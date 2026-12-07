@@ -23,6 +23,21 @@ use core::panic::PanicInfo;
 
 // Bring println! into scope from our vga_buffer module via lib.rs
 use velora_os::println;
+// Boot self-check results go to the serial port, not the screen: the
+// screen belongs to the shell. Run with `-serial stdio` (as `cargo test`
+// does) to read them.
+use velora_os::serial_println;
+
+/// The ring-3 boot demos below that print to the *screen* themselves
+/// (through `sys_write`, which can't be redirected to serial): the
+/// HELLO.TXT open/read demo, the bad-syscall-pointer kill demo, and the
+/// spawn/wait demo. Each proved its feature once and is still worth
+/// re-running after touching that code, but left on they fill the screen
+/// above the shell on every boot. The same things are visible from the
+/// shell now anyway: `GREET.ELF hi` exercises spawn/wait and argument
+/// passing, and `FAULT.ELF` shows a crashing process being killed.
+#[cfg(not(test))]
+const RUN_RING3_BOOT_DEMOS: bool = false;
 
 // ------------------------------------------------------------------
 // KERNEL ENTRY POINT
@@ -107,9 +122,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         velora_os::ata::read_sector(velora_os::ata::Drive::Primary, 0, &mut sector);
         let has_boot_signature = sector[510] == 0x55 && sector[511] == 0xAA;
         if has_boot_signature {
-            println!("[ata]   boot sector read back OK (0x55AA signature present)");
+            serial_println!("[ata]   boot sector read back OK (0x55AA signature present)");
         } else {
-            println!("[ata]   FAILED — boot signature missing, something is wrong with the ATA driver");
+            serial_println!("[ata]   FAILED — boot signature missing, something is wrong with the ATA driver");
         }
     }
 
@@ -174,9 +189,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
         let isolated_addr = VirtAddr::new(velora_os::userspace::ISOLATED_USER_PAGE_ADDR);
         if mapper.translate_addr(isolated_addr).is_none() {
-            println!("[proc]  isolation OK — kernel cannot see the isolated demo's page");
+            serial_println!("[proc]  isolation OK — kernel cannot see the isolated demo's page");
         } else {
-            println!("[proc]  FAILED — kernel can still see the isolated demo's page");
+            serial_println!("[proc]  FAILED — kernel can still see the isolated demo's page");
         }
     }
 
@@ -209,7 +224,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     {
         match velora_os::fs::read_file("ECHO.ELF") {
             Some(elf_bytes) => {
-                println!("[fs]    read ECHO.ELF ({} bytes) off the FAT16 disk", elf_bytes.len());
+                serial_println!("[fs]    read ECHO.ELF ({} bytes) off the FAT16 disk", elf_bytes.len());
                 velora_os::userspace::spawn_disk_elf_demo(
                     &elf_bytes,
                     &mut mapper,
@@ -218,7 +233,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
                     false,
                 );
             }
-            None => println!(
+            None => serial_println!(
                 "[fs]    ECHO.ELF not found on the FAT16 disk (was fs.img built? see build.rs)"
             ),
         }
@@ -234,7 +249,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // small file exactly once and exits for good, rather than looping
     // forever the way an stdin-echo demo would.
     #[cfg(not(test))]
-    {
+    if RUN_RING3_BOOT_DEMOS {
         println!("[fs]    HELLO.TXT via ring-3 sys_open/sys_read/sys_write:");
         let pid = velora_os::userspace::spawn_open_read_demo(&mut mapper, phys_mem_offset, &mut frame_allocator, true);
         wait_for_demo(pid);
@@ -255,7 +270,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // whether it exits or gets killed, this thread is gone for good either
     // way after its one and only syscall.
     #[cfg(not(test))]
-    {
+    if RUN_RING3_BOOT_DEMOS {
         let pid = velora_os::userspace::spawn_bad_pointer_demo(&mut mapper, phys_mem_offset, &mut frame_allocator, true);
         wait_for_demo(pid);
     }
@@ -274,7 +289,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // syscall demos above: it (and the child it spawns) each run exactly
     // once and exit for good.
     #[cfg(not(test))]
-    {
+    if RUN_RING3_BOOT_DEMOS {
         let pid = velora_os::userspace::spawn_spawn_wait_demo(&mut mapper, phys_mem_offset, &mut frame_allocator, true);
         wait_for_demo(pid);
     }
@@ -298,7 +313,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         velora_os::scheduler::spawn(exit_demo_thread);
         velora_os::scheduler::yield_now();
         if i == 39 {
-            println!("[sched] 40 threads spawned/exited through a 16-slot table OK");
+            serial_println!("[sched] 40 threads spawned/exited through a 16-slot table OK");
         }
     }
 
@@ -350,7 +365,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         );
         velora_os::scheduler::yield_now();
     }
-    println!("[sched] 20 isolated address spaces spawned/exited and fully reclaimed OK");
+    serial_println!("[sched] 20 isolated address spaces spawned/exited and fully reclaimed OK");
 
     // The interactive shell (disk/shell.s -> SHELL.ELF): reads a program
     // name from the keyboard and spawns it (`syscall::SYS_SPAWN`), waiting
@@ -364,8 +379,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // running forever, never waited on: this *is* the interactive end
     // state now, not `print_keypresses`'s own loop below, which keeps
     // running underneath it purely to feed the keyboard queue `SYS_READ`
-    // pulls from and echo what's typed to the screen (see disk/shell.s's
-    // own comment for why the shell doesn't also echo).
+    // pulls from (and to echo typed keys for programs that leave echo
+    // on; the shell turns it off and draws its own line — see
+    // disk/shell.s).
     #[cfg(not(test))]
     {
         match velora_os::fs::read_file("SHELL.ELF") {
@@ -378,7 +394,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
                     true,
                 );
             }
-            None => println!("[fs]    SHELL.ELF not found (was fs.img built? see build.rs)"),
+            None => serial_println!("[fs]    SHELL.ELF not found (was fs.img built? see build.rs)"),
         }
     }
 
@@ -386,8 +402,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     #[cfg(test)]
     test_main();
 
-    println!();
-    println!("Velora OS ready — the shell is running below. Type a program name (e.g. GREET.ELF) and press Enter.");
+    serial_println!("Velora OS ready — shell running");
 
     // Hand off to the cooperative-multitasking executor. It never returns:
     // it polls ready tasks and `hlt`s the CPU whenever there's nothing to
@@ -423,9 +438,21 @@ fn run_bringup_demo(
     // call create_example_mapping to create a mapping for the page
     memory::create_example_mapping(page, mapper, frame_allocator);
 
-    // write the string `New!` to the screen through the new mapping
-    let page_ptr: *mut u64 = page.start_address().as_mut_ptr();
-    unsafe { page_ptr.offset(400).write_volatile(0x_f021_f077_f065_f04e) };
+    // The page now aliases the VGA text buffer. This used to prove it by
+    // writing "New!" to the screen through it; that's gone with the rest
+    // of the on-screen boot log, so read a cell back through the alias
+    // instead and compare it with the same cell read directly at 0xb8000,
+    // which proves the same mapping without drawing anything. Row 23 is
+    // the "=========" line kernel_main has just printed, so the cell isn't
+    // blank and a match can't be a coincidence of two zeroed pages.
+    const CELL: usize = 23 * 80;
+    let via_alias = unsafe { (page.start_address().as_ptr::<u16>()).add(CELL).read_volatile() };
+    let direct = unsafe { (0xb8000 as *const u16).add(CELL).read_volatile() };
+    if via_alias == direct && via_alias != 0 {
+        serial_println!("[mem]   example mapping OK — VGA cell {:#06x} read back through the alias", via_alias);
+    } else {
+        serial_println!("[mem]   example mapping FAILED — alias read {:#06x}, direct read {:#06x}", via_alias, direct);
+    }
 
     // A write to an unmapped address (e.g. 0xdeadbeef) triggers a page
     // fault; with no handler for it, that becomes a double fault, and with
@@ -451,7 +478,7 @@ fn run_bringup_demo(
     core::mem::drop(reference_counted);
     let refcount_after_drop = Rc::strong_count(&cloned_reference);
 
-    println!(
+    serial_println!(
         "[mem]   heap OK — Box at {:p}, Vec at {:p}, Rc refcount {} -> {}",
         heap_value,
         vec.as_ptr(),

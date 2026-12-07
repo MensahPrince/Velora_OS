@@ -684,12 +684,18 @@ pub fn yield_now() {
 /// exactly the same whether the thread is exiting on purpose or being cut
 /// off mid-syscall.
 ///
+/// Also reached from the CPU exception handlers (`interrupts::
+/// user_fault_or_panic`) when a ring-3 program faults — a bad memory
+/// access, an illegal instruction, a divide by zero — for the same reason.
+/// `reason` takes anything printable, not just a `&str`, so those can
+/// include the faulting address without a heap allocation.
+///
 /// `println!` is safe to call here regardless of which address space is
 /// currently active: it only ever touches the VGA buffer, a fixed
 /// physical address identity-mapped into every address space this kernel
 /// builds, the same reasoning `syscall::sys_write`'s own doc comment
 /// already relies on.
-pub fn kill_current_thread(reason: &str) -> ! {
+pub fn kill_current_thread(reason: impl core::fmt::Display) -> ! {
     crate::println!("[proc]  thread killed: {}", reason);
     exit_current_thread()
 }

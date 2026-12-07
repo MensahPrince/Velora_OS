@@ -17,6 +17,22 @@ lazy_static! {
         }
         idt.page_fault.set_handler_fn(page_fault_handler);
         idt.general_protection_fault.set_handler_fn(general_protection_fault_handler);
+
+        // The rest of the CPU exceptions a buggy program can trigger. Before
+        // these existed, each one hit an empty IDT slot and escalated to a
+        // double fault, taking the whole kernel down. Now each goes through
+        // `user_fault_or_panic`, which kills just the offending process if
+        // it came from ring 3.
+        idt.divide_error.set_handler_fn(divide_error_handler);
+        idt.overflow.set_handler_fn(overflow_handler);
+        idt.bound_range_exceeded.set_handler_fn(bound_range_exceeded_handler);
+        idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
+        idt.device_not_available.set_handler_fn(device_not_available_handler);
+        idt.segment_not_present.set_handler_fn(segment_not_present_handler);
+        idt.stack_segment_fault.set_handler_fn(stack_segment_fault_handler);
+        idt.x87_floating_point.set_handler_fn(x87_floating_point_handler);
+        idt.alignment_check.set_handler_fn(alignment_check_handler);
+        idt.simd_floating_point.set_handler_fn(simd_floating_point_handler);
         idt[InterruptIndex::Timer.as_usize()].set_handler_fn(timer_interrupt_handler);
         idt[InterruptIndex::Keyboard.as_usize()].set_handler_fn(keyboard_interrupt_handler);
 
@@ -84,21 +100,41 @@ extern "x86-interrupt" fn double_fault_handler(
     );
 }
 
-// Without this, any page fault (a bad pointer, a missing mapping — exactly
-// what per-process page tables will make more common) hits an empty IDT
-// slot, double-faults, and reboots with no diagnostic. CR2 holds the
-// address that was actually accessed when the fault happened.
+/// Decide what a CPU exception means, based on where it happened.
+///
+/// From ring 3 (the low two bits of the saved CS, its privilege level, are
+/// 3): it's a bug in that one program — a bad pointer, an illegal
+/// instruction, a divide by zero. Kill just that process
+/// (`scheduler::kill_current_thread`, the same path a bad syscall pointer
+/// already takes) and let everything else, the shell included, carry on.
+/// That's safe from inside an exception handler for the same reason it's
+/// safe from inside a syscall: entering from ring 3 always lands on the
+/// faulting thread's own kernel stack (RSP0), and ring-3 code can't be
+/// holding any kernel lock.
+///
+/// From ring 0: the kernel itself is broken, and there's no sensible way to
+/// carry on, so this still panics with the full details.
+fn user_fault_or_panic(stack_frame: &InterruptStackFrame, what: core::fmt::Arguments) {
+    if stack_frame.code_segment & 3 == 3 {
+        crate::scheduler::kill_current_thread(format_args!(
+            "{} at rip {:#x}",
+            what,
+            stack_frame.instruction_pointer.as_u64()
+        ));
+    }
+    panic!("EXCEPTION: {}\n{:#?}", what, stack_frame);
+}
+
+// CR2 holds the address that was actually accessed when the fault happened.
 extern "x86-interrupt" fn page_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
     use x86_64::registers::control::Cr2;
 
-    panic!(
-        "EXCEPTION: PAGE FAULT\nAccessed Address: {:?}\nError Code: {:?}\n{:#?}",
-        Cr2::read(),
-        error_code,
-        stack_frame
+    user_fault_or_panic(
+        &stack_frame,
+        format_args!("page fault accessing {:#x} ({:?})", Cr2::read().as_u64(), error_code),
     );
 }
 
@@ -106,10 +142,68 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
-    panic!(
-        "EXCEPTION: GENERAL PROTECTION FAULT\nError Code: {:#x}\n{:#?}",
-        error_code, stack_frame
+    user_fault_or_panic(
+        &stack_frame,
+        format_args!("general protection fault (error code {:#x})", error_code),
     );
+}
+
+extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame) {
+    user_fault_or_panic(&stack_frame, format_args!("divide error"));
+}
+
+extern "x86-interrupt" fn overflow_handler(stack_frame: InterruptStackFrame) {
+    user_fault_or_panic(&stack_frame, format_args!("overflow"));
+}
+
+extern "x86-interrupt" fn bound_range_exceeded_handler(stack_frame: InterruptStackFrame) {
+    user_fault_or_panic(&stack_frame, format_args!("bound range exceeded"));
+}
+
+extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
+    user_fault_or_panic(&stack_frame, format_args!("invalid opcode"));
+}
+
+extern "x86-interrupt" fn device_not_available_handler(stack_frame: InterruptStackFrame) {
+    user_fault_or_panic(&stack_frame, format_args!("device not available (FPU/SSE)"));
+}
+
+extern "x86-interrupt" fn segment_not_present_handler(
+    stack_frame: InterruptStackFrame,
+    error_code: u64,
+) {
+    user_fault_or_panic(
+        &stack_frame,
+        format_args!("segment not present (error code {:#x})", error_code),
+    );
+}
+
+extern "x86-interrupt" fn stack_segment_fault_handler(
+    stack_frame: InterruptStackFrame,
+    error_code: u64,
+) {
+    user_fault_or_panic(
+        &stack_frame,
+        format_args!("stack segment fault (error code {:#x})", error_code),
+    );
+}
+
+extern "x86-interrupt" fn x87_floating_point_handler(stack_frame: InterruptStackFrame) {
+    user_fault_or_panic(&stack_frame, format_args!("x87 floating-point error"));
+}
+
+extern "x86-interrupt" fn alignment_check_handler(
+    stack_frame: InterruptStackFrame,
+    error_code: u64,
+) {
+    user_fault_or_panic(
+        &stack_frame,
+        format_args!("alignment check (error code {:#x})", error_code),
+    );
+}
+
+extern "x86-interrupt" fn simd_floating_point_handler(stack_frame: InterruptStackFrame) {
+    user_fault_or_panic(&stack_frame, format_args!("SIMD floating-point error"));
 }
 
 // Ring-3 code (src/userspace.rs) reaches src/syscall.rs via `int 0x80`.

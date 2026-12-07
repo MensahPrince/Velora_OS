@@ -772,7 +772,7 @@ fn spawn_loaded_elf_demo(
         elf::load(elf_bytes, physical_memory_offset, frame_allocator, &[])
             .expect("elf::load: kernel's own or build.rs's ECHO.ELF should always be well-formed");
 
-    crate::println!(
+    crate::serial_println!(
         "[elf]   loaded OK — entry={:#x}, stack_top={:#x}",
         loaded.entry.as_u64(),
         loaded.stack_top.as_u64(),

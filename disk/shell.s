@@ -478,7 +478,8 @@ history_push:
 
 .section .rodata
 banner:
-    .ascii "Velora shell. Try: ECHO.ELF  GREET.ELF  (arrows/Home/End edit, Up/Down history)\n"
+    .ascii "Velora shell. Programs: ECHO.ELF  GREET.ELF  FAULT.ELF\n"
+    .ascii "Arrows/Home/End edit the line, Up/Down recall history.\n"
 banner_len = . - banner
 prompt_str:
     .ascii "\n> "

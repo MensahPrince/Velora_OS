@@ -50,6 +50,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
     ("echo", "ECHO.ELF"),
     ("greet", "GREET.ELF"),
     ("shell", "SHELL.ELF"),
+    ("fault", "FAULT.ELF"),
 ];
 
 fn main() {
