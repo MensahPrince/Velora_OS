@@ -139,12 +139,58 @@ pub struct Writer {
     color_code: ColorCode,  // what color we're writing in
     buffer: &'static mut Buffer, // the whiteboard we're writing on (lives at 0xb8000)
                             // 'static means this reference is valid for the entire program runtime
+    escape: EscapeState,    // how far into an ANSI escape sequence we are (see below)
+    cursor_enabled: bool,   // whether the hardware cursor's shape has been set up yet
+}
+
+// A small subset of the ANSI/VT100 escape sequences a real terminal
+// understands, so a program can move the cursor *without* erasing what's
+// under it — which backspace (0x08) here always does. The shell's in-line
+// editing (disk/shell.s) is built on these:
+//   ESC [ n D   cursor left n columns (default 1), stopping at column 0
+//   ESC [ n C   cursor right n columns (default 1), stopping at the line's end
+//   ESC [ K     erase from the cursor to the end of the line; cursor stays put
+// Like backspace, these only ever act on the current (bottom) line. Any
+// other sequence is consumed and ignored rather than printed as garbage.
+// The state lives in the Writer, not a local, so a sequence split across
+// two separate writes still parses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeState {
+    Ground,             // not in a sequence: bytes are ordinary output
+    Escape,             // just saw ESC (0x1B), expecting '['
+    Csi { param: usize }, // inside ESC [ ..., collecting a decimal parameter
 }
 
 impl Writer {
     // write_byte — write a single character to the screen
     pub fn write_byte(&mut self, byte: u8) {
+        match self.escape {
+            EscapeState::Ground => {}
+            EscapeState::Escape => {
+                self.escape = if byte == b'[' {
+                    EscapeState::Csi { param: 0 }
+                } else {
+                    EscapeState::Ground // not a sequence we know; drop it
+                };
+                return;
+            }
+            EscapeState::Csi { param } => {
+                if byte.is_ascii_digit() {
+                    // Capped so a long run of digits can't overflow; nothing
+                    // here needs a count anywhere near this big anyway.
+                    let param = (param * 10 + (byte - b'0') as usize).min(BUFFER_WIDTH);
+                    self.escape = EscapeState::Csi { param };
+                } else {
+                    self.escape = EscapeState::Ground;
+                    self.apply_csi(byte, param);
+                }
+                return;
+            }
+        }
+
         match byte {
+            0x1B => self.escape = EscapeState::Escape,
+
             // If the byte is a newline character, move to the next line
             b'\n' => self.new_line(),
 
@@ -192,6 +238,62 @@ impl Writer {
         }
     }
 
+    // apply_csi — act on a finished ESC [ <param> <final> sequence.
+    fn apply_csi(&mut self, final_byte: u8, param: usize) {
+        let count = param.max(1); // a missing parameter means 1, as in VT100
+        match final_byte {
+            b'D' => self.column_position = self.column_position.saturating_sub(count),
+            b'C' => self.column_position = (self.column_position + count).min(BUFFER_WIDTH),
+            b'K' if param == 0 => {
+                let row = BUFFER_HEIGHT - 1;
+                let blank = ScreenChar {
+                    ascii_character: b' ',
+                    color_code: self.color_code,
+                };
+                for col in self.column_position..BUFFER_WIDTH {
+                    self.buffer.chars[row][col].write(blank);
+                }
+            }
+            _ => {} // unsupported sequence: swallowed, see EscapeState
+        }
+    }
+
+    // update_hardware_cursor — move the blinking VGA cursor to where the next
+    // character will land. Without this the cursor stays wherever the BIOS
+    // left it, so there'd be no way to *see* where in-line editing is
+    // happening. The CRT controller is programmed through an index port
+    // (0x3D4) that selects a register and a data port (0x3D5) that sets it.
+    // Port I/O doesn't depend on CR3, so this is safe from inside any
+    // process's syscall, same as the VGA buffer writes themselves.
+    fn update_hardware_cursor(&mut self) {
+        use x86_64::instructions::port::Port;
+        let mut index: Port<u8> = Port::new(0x3D4);
+        let mut data: Port<u8> = Port::new(0x3D5);
+
+        if !self.cursor_enabled {
+            // Cursor shape: scanlines 14-15 of each 16-line cell, an
+            // underline. Bit 5 of register 0x0A clear means "cursor visible".
+            unsafe {
+                index.write(0x0A);
+                data.write(14);
+                index.write(0x0B);
+                data.write(15);
+            }
+            self.cursor_enabled = true;
+        }
+
+        // column_position can briefly be BUFFER_WIDTH (the line is full and
+        // the next character will wrap); park the cursor on the last cell.
+        let col = self.column_position.min(BUFFER_WIDTH - 1);
+        let position = ((BUFFER_HEIGHT - 1) * BUFFER_WIDTH + col) as u16;
+        unsafe {
+            index.write(0x0F);
+            data.write((position & 0xFF) as u8);
+            index.write(0x0E);
+            data.write((position >> 8) as u8);
+        }
+    }
+
     // write_string — write a whole string one character at a time.
     // Iterating by `char` (not `byte`) matters for non-ASCII text: a
     // multi-byte UTF-8 codepoint is one logical character and should turn
@@ -201,7 +303,8 @@ impl Writer {
             match c {
                 // Only write printable ASCII characters (space=0x20 to tilde=0x7e), newlines,
                 // and backspace. VGA hardware only understands ASCII + code page 437.
-                ' '..='~' | '\n' | '\u{8}' => self.write_byte(c as u8),
+                // ESC is let through too, for the escape sequences above.
+                ' '..='~' | '\n' | '\u{8}' | '\u{1b}' => self.write_byte(c as u8),
 
                 // For anything outside that range (like non-ASCII characters),
                 // print ■ (0xfe) as a placeholder — VGA can't display them.
@@ -283,6 +386,8 @@ lazy_static! {
         // then dereference and borrow it as a mutable reference.
         // unsafe is required because we're telling Rust "trust me, this address is valid."
         buffer: unsafe { &mut *(0xb8000 as *mut Buffer) },
+        escape: EscapeState::Ground,
+        cursor_enabled: false,
     });
 }
 
@@ -316,7 +421,9 @@ pub fn _print(args: fmt::Arguments) {
     // If an interrupt occurred while we have the WRITER locked,
     // and the handler also tried to write to the screen, it would hang forever.
     interrupts::without_interrupts(|| {
-        WRITER.lock().write_fmt(args).unwrap();
+        let mut writer = WRITER.lock();
+        writer.write_fmt(args).unwrap();
+        writer.update_hardware_cursor();
     });
 }
 
@@ -361,6 +468,42 @@ fn test_backspace_erases_last_char() {
         // Backspacing again, now at column 0, must not panic or underflow.
         writer.write_byte(0x08);
         assert_eq!(writer.column_position, start_column);
+    });
+}
+
+// Escape-sequence test — ESC[nD moves left without erasing, ESC[C moves
+// right, ESC[K blanks from the cursor to the end of the line, and an
+// unsupported sequence is swallowed rather than printed.
+#[test_case]
+fn test_cursor_escape_sequences() {
+    use x86_64::instructions::interrupts;
+
+    interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        writer.new_line();
+        let row = BUFFER_HEIGHT - 1;
+        let cell = |writer: &Writer, col: usize| writer.buffer.chars[row][col].read().ascii_character;
+
+        writer.write_string("abcd");
+        writer.write_string("\x1b[3D"); // back to just after 'a'
+        assert_eq!(writer.column_position, 1);
+        assert_eq!(cell(&writer, 3), b'd'); // moving left erased nothing
+
+        writer.write_string("\x1b[C"); // default count of 1
+        assert_eq!(writer.column_position, 2);
+
+        writer.write_string("\x1b[K"); // erase "cd", cursor stays
+        assert_eq!(writer.column_position, 2);
+        assert_eq!(cell(&writer, 1), b'b');
+        assert_eq!(cell(&writer, 2), b' ');
+        assert_eq!(cell(&writer, 3), b' ');
+
+        writer.write_string("\x1b[99D"); // clamps at column 0
+        assert_eq!(writer.column_position, 0);
+
+        writer.write_string("\x1b[5mX"); // unsupported: swallowed, X still prints
+        assert_eq!(cell(&writer, 0), b'X');
+        assert_eq!(writer.column_position, 1);
     });
 }
 

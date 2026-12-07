@@ -26,6 +26,7 @@ pub const SYS_OPEN: u64 = 3;
 pub const SYS_CLOSE: u64 = 4;
 pub const SYS_SPAWN: u64 = 5;
 pub const SYS_WAIT: u64 = 6;
+pub const SYS_SET_ECHO: u64 = 7;
 
 /// The IDT entry (src/interrupts.rs) points directly at this, via
 /// `Entry::set_handler_addr` rather than `set_handler_fn` — it can't be a
@@ -113,6 +114,7 @@ extern "C" fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) 
         SYS_CLOSE => sys_close(arg1),
         SYS_SPAWN => sys_spawn(arg1, arg2, arg3, arg4),
         SYS_WAIT => sys_wait(arg1),
+        SYS_SET_ECHO => sys_set_echo(arg1),
         // `scheduler::exit_current_thread()` returns `!`, not `u64` — it
         // never comes back here to produce a value, the same way it never
         // comes back to `entry`'s own `call {dispatch}` either (see that
@@ -199,6 +201,18 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> u64 {
         Err(_) => crate::print!("<sys_write: invalid utf-8>"),
     }
     len as u64
+}
+
+/// set_echo(enabled) -> 0. Turns the kernel's own screen echo of typed
+/// characters on (`enabled != 0`) or off (`enabled == 0`) — see
+/// `task::keyboard::ECHO_ENABLED`. With echo off, `read` still delivers
+/// every key exactly as before; nothing appears on screen unless the
+/// caller writes it there itself. No pointer arguments, so nothing to
+/// validate, and no CR3 switch needed: the flag is a static in the kernel
+/// image, which every address space maps.
+fn sys_set_echo(enabled: u64) -> u64 {
+    crate::task::keyboard::set_echo(enabled != 0);
+    0
 }
 
 /// read(fd, ptr, len) -> bytes read (possibly 0 if none are available right

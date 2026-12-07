@@ -15,6 +15,7 @@ use crate::print;
 use conquer_once::spin::OnceCell;
 use core::{
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
 };
 use crossbeam_queue::ArrayQueue;
@@ -83,6 +84,28 @@ impl InputQueue {
 }
 
 static INPUT_QUEUE: Mutex<InputQueue> = Mutex::new(InputQueue::new());
+
+/// Whether `print_keypresses` echoes typed characters to the screen itself,
+/// the same switch a real terminal's `termios` `ECHO` flag is. On by default,
+/// so every program that just reads keys (ECHO.ELF, the ring-3 demos) keeps
+/// showing what's typed without doing anything. A program that edits a line
+/// in place (`disk/shell.s`, via `syscall::SYS_SET_ECHO`) turns it off and
+/// draws the line itself: the kernel's echo only ever appends at the end,
+/// so it can't show a character inserted in the middle of a line.
+///
+/// One global flag, not per-process: there's only one console. That's the
+/// same reason `termios` settings belong to the terminal, not the process.
+/// A program that turns echo off is responsible for turning it back on
+/// before handing the keyboard to another one (the shell does this around
+/// `SYS_SPAWN`/`SYS_WAIT`).
+static ECHO_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Turn `print_keypresses`' own screen echo on or off (see `ECHO_ENABLED`).
+/// Takes effect from the next decoded key on; keys already echoed stay on
+/// screen.
+pub fn set_echo(enabled: bool) {
+    ECHO_ENABLED.store(enabled, Ordering::Relaxed);
+}
 
 /// Push one decoded byte, from `print_keypresses`.
 fn push_input_byte(byte: u8) {
@@ -169,7 +192,9 @@ pub async fn print_keypresses() {
             if let Some(key) = keyboard.process_keyevent(key_event) {
                 match key {
                     DecodedKey::Unicode(character) => {
-                        print!("{}", character);
+                        if ECHO_ENABLED.load(Ordering::Relaxed) {
+                            print!("{}", character);
+                        }
                         // Also feed syscall::sys_read, for anything that
                         // wants real keyboard input rather than just the
                         // screen echo above (see src/userspace.rs's echo
