@@ -108,6 +108,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // which now drives preemptive scheduling — start firing.
     velora_os::task::keyboard::init_queue();
     velora_os::scheduler::init();
+    velora_os::scheduler::set_current_name(b"kernel");
     velora_os::enable_interrupts();
 
     run_bringup_demo(&mut mapper, &mut frame_allocator);
@@ -644,11 +645,12 @@ fn panic(info: &PanicInfo) -> ! {
 fn init_loop() -> ! {
     use velora_os::{println, scheduler};
     println!("BusyBox shell. Type `help` for the built-in commands, `busybox` for the rest.");
+    scheduler::set_current_name(b"init");
     loop {
-        match velora_os::syscall::spawn_program("/busybox", b"sh") {
+        match velora_os::syscall::spawn_program("/busybox", "sh", b"") {
             Some(pid) => {
                 while scheduler::thread_alive(pid) {
-                    scheduler::yield_now();
+                    scheduler::wait_yield();
                 }
                 println!("[init] the shell exited; starting a new one");
             }

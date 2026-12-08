@@ -420,7 +420,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> u64 
     if needs_switch {
         unsafe { Cr3::write(kernel_page_table, flags) };
     }
-    let pid = spawn_from_path(path, args);
+    let pid = spawn_from_path(path, path, args);
     if needs_switch {
         unsafe { Cr3::write(caller_page_table, flags) };
     }
@@ -442,8 +442,11 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> u64 
 /// each space-separated word of `args`), for kernel code such as the boot
 /// sequence's init loop. Must be called with the kernel's page table
 /// active. The new process becomes the terminal's foreground group.
-pub fn spawn_program(path: &str, args: &[u8]) -> Option<scheduler::Pid> {
-    let pid = x86_64::instructions::interrupts::without_interrupts(|| spawn_from_path(path, args))?;
+///
+/// `name` is the program's argv[0] (`sh` for `/busybox`, so it's a shell
+/// by name to `ps` and `pidof`, as on Linux).
+pub fn spawn_program(path: &str, name: &str, args: &[u8]) -> Option<scheduler::Pid> {
+    let pid = x86_64::instructions::interrupts::without_interrupts(|| spawn_from_path(path, name, args))?;
     crate::tty::set_foreground_group(pid);
     Some(pid)
 }
@@ -453,11 +456,11 @@ pub fn spawn_program(path: &str, args: &[u8]) -> Option<scheduler::Pid> {
 /// is (one that understands VT100 escape sequences).
 pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/", b"HOME=/", b"TERM=vt100", b"PWD=/"];
 
-pub(crate) fn spawn_from_path(path: &str, args: &[u8]) -> Option<scheduler::Pid> {
+pub(crate) fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler::Pid> {
     let data = crate::fs::read_file(path)?;
     let physical_memory_offset = memory::physical_memory_offset();
-    // argv: the path, then each space-separated word of `args`.
-    let argv: Vec<&[u8]> = core::iter::once(path.as_bytes())
+    // argv: `argv0`, then each space-separated word of `args`.
+    let argv: Vec<&[u8]> = core::iter::once(argv0.as_bytes())
         .chain(args.split(|&b| b == b' ').filter(|w| !w.is_empty()))
         .collect();
     let start = elf::StartInfo { argv: &argv, envp: DEFAULT_ENVIRONMENT };
@@ -483,6 +486,7 @@ pub(crate) fn spawn_from_path(path: &str, args: &[u8]) -> Option<scheduler::Pid>
     // Interrupts are off for the whole syscall, so the new process can't
     // run before this is set.
     scheduler::init_user_memory(pid, brk_start, crate::linux::MMAP_BASE);
+    scheduler::set_identity_of(pid, scheduler::Identity::new(path.as_bytes(), &argv));
     Some(pid)
 }
 
@@ -505,7 +509,7 @@ fn sys_wait(pid: u64) -> u64 {
         return u64::MAX;
     }
     while scheduler::thread_alive(pid) {
-        scheduler::yield_now();
+        scheduler::wait_yield();
     }
     0
 }

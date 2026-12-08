@@ -945,6 +945,60 @@ pub unsafe fn mapper_for(l4_frame: PhysFrame, physical_memory_offset: VirtAddr) 
     unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) }
 }
 
+/// Depth-first over an address space's tables, calling `visit` with
+/// (address, frame, flags) for every user-accessible 4 KiB page, until it
+/// returns false. Skips L4 entry `skip_index` (the physical-memory map).
+fn walk_user_pages(
+    frame: PhysFrame,
+    level: u8,
+    base: u64,
+    offset: VirtAddr,
+    skip_index: usize,
+    visit: &mut dyn FnMut(u64, PhysFrame, x86_64::structures::paging::PageTableFlags) -> bool,
+) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    let table = unsafe { table_at(frame, offset) };
+    let shift = 12 + 9 * (level as u32 - 1);
+    for (i, entry) in table.iter().enumerate() {
+        let flags = entry.flags();
+        if !flags.contains(PageTableFlags::PRESENT) || (level == 4 && i == skip_index) {
+            continue;
+        }
+        let mut addr = base | ((i as u64) << shift);
+        if level == 4 && i >= 256 {
+            addr |= 0xFFFF_0000_0000_0000; // sign-extend the upper half
+        }
+        if flags.contains(PageTableFlags::HUGE_PAGE) {
+            continue; // only the kernel's mappings use huge pages
+        }
+        let Ok(child) = entry.frame() else { continue };
+        if level == 1 {
+            if flags.contains(PageTableFlags::USER_ACCESSIBLE) && !visit(addr, child, flags) {
+                return false;
+            }
+        } else if flags.contains(PageTableFlags::USER_ACCESSIBLE) || level == 4 {
+            // Only user-reachable subtrees can hold user pages (every
+            // table above a user page is marked USER_ACCESSIBLE too).
+            if !walk_user_pages(child, level - 1, addr, offset, skip_index, visit) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// How many user pages address space `l4_frame` has mapped (its
+/// resident size: everything is resident, nothing is swapped).
+pub fn count_user_pages(l4_frame: PhysFrame) -> u64 {
+    let offset = physical_memory_offset();
+    let mut count = 0;
+    walk_user_pages(l4_frame, 4, 0, offset, usize::from(offset.p4_index()), &mut |_, _, _| {
+        count += 1;
+        true
+    });
+    count
+}
+
 /// A copy of the address space `l4_frame` for `fork`: a new address space
 /// (`new_address_space`) with a private copy of every page the program
 /// itself can reach (every page mapped USER_ACCESSIBLE), at the same
@@ -963,47 +1017,7 @@ pub fn copy_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
     let (child_frame, mut child) = unsafe { new_address_space(offset, &mut GlobalFrameAllocator) };
     let offset_p4_index = usize::from(offset.p4_index());
 
-    // Depth-first over the parent's tables, collecting (address, frame,
-    // flags) for every user leaf page, then copying each.
-    fn walk(
-        frame: PhysFrame,
-        level: u8,
-        base: u64,
-        offset: VirtAddr,
-        skip_index: usize,
-        visit: &mut dyn FnMut(u64, PhysFrame, PageTableFlags) -> bool,
-    ) -> bool {
-        let table = unsafe { table_at(frame, offset) };
-        let shift = 12 + 9 * (level as u32 - 1);
-        for (i, entry) in table.iter().enumerate() {
-            let flags = entry.flags();
-            if !flags.contains(PageTableFlags::PRESENT) || (level == 4 && i == skip_index) {
-                continue;
-            }
-            let mut addr = base | ((i as u64) << shift);
-            if level == 4 && i >= 256 {
-                addr |= 0xFFFF_0000_0000_0000; // sign-extend the upper half
-            }
-            if flags.contains(PageTableFlags::HUGE_PAGE) {
-                continue; // only the kernel's mappings use huge pages
-            }
-            let Ok(child) = entry.frame() else { continue };
-            if level == 1 {
-                if flags.contains(PageTableFlags::USER_ACCESSIBLE) && !visit(addr, child, flags) {
-                    return false;
-                }
-            } else if flags.contains(PageTableFlags::USER_ACCESSIBLE) || level == 4 {
-                // Only user-reachable subtrees can hold user pages (every
-                // table above a user page is marked USER_ACCESSIBLE too).
-                if !walk(child, level - 1, addr, offset, skip_index, visit) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    let ok = walk(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, parent_frame, flags| {
+    let ok = walk_user_pages(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, parent_frame, flags| {
         let Some(frame) = GlobalFrameAllocator.allocate_frame() else { return false };
         unsafe {
             core::ptr::copy_nonoverlapping(

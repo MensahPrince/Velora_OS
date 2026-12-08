@@ -232,6 +232,15 @@ struct Thread {
     fork_frame: Option<[u64; FORK_FRAME_WORDS]>,
     /// What `wait4` reports once this exits (set by `exit_with_status`).
     exit_status: u32,
+    /// Its name and command line, for `/proc` (`ps`, `top`).
+    identity: Identity,
+    /// TSC cycles spent running, counted at each switch away from it.
+    cpu_cycles: u64,
+    /// When it started, in nanoseconds since boot.
+    started_nanos: u64,
+    /// In a blocking wait (`wait_yield`): shown as sleeping rather than
+    /// running.
+    waiting: bool,
     /// For a thread meant to drop into ring 3 via the shared
     /// `ring3_trampoline` (`spawn_user`, below) — the user-mode entry
     /// point, initial stack pointer, and argument block (where it lives in
@@ -268,6 +277,56 @@ pub const MAX_OPEN_FILES: usize = 32;
 /// `SyscallFrame`).
 pub const FORK_FRAME_WORDS: usize = 16;
 
+/// How much of a command line `/proc/<pid>/cmdline` keeps.
+pub const CMDLINE_CAPACITY: usize = 256;
+
+/// A process's name (what Linux calls `comm`: the program file's name, at
+/// most 15 bytes) and command line (its arguments, each ending in a NUL).
+/// Kept inline, like the rest of `Thread`.
+#[derive(Clone, Copy)]
+pub struct Identity {
+    name: [u8; 16],
+    name_len: usize,
+    cmdline: [u8; CMDLINE_CAPACITY],
+    cmdline_len: usize,
+}
+
+impl Identity {
+    const EMPTY: Identity = Identity { name: [0; 16], name_len: 0, cmdline: [0; CMDLINE_CAPACITY], cmdline_len: 0 };
+
+    /// The identity of a program started from file `path` with arguments
+    /// `argv`.
+    pub fn new(path: &[u8], argv: &[&[u8]]) -> Identity {
+        let mut identity = Identity::EMPTY;
+        identity.set_name(path.rsplit(|&b| b == b'/').next().unwrap_or(path));
+        for arg in argv {
+            let room = CMDLINE_CAPACITY - identity.cmdline_len;
+            if room < 1 {
+                break;
+            }
+            let take = arg.len().min(room - 1);
+            identity.cmdline[identity.cmdline_len..identity.cmdline_len + take].copy_from_slice(&arg[..take]);
+            identity.cmdline_len += take + 1; // the NUL is already there
+        }
+        identity
+    }
+
+    pub fn set_name(&mut self, name: &[u8]) {
+        let len = name.iter().position(|&b| b == 0).unwrap_or(name.len()).min(15);
+        self.name = [0; 16];
+        self.name[..len].copy_from_slice(&name[..len]);
+        self.name_len = len;
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+
+    pub fn cmdline(&self) -> &[u8] {
+        &self.cmdline[..self.cmdline_len]
+    }
+}
+
 impl Thread {
     /// A thread with nothing open and nothing set: the fields every kind
     /// of thread starts from.
@@ -297,6 +356,10 @@ impl Thread {
             signals: SignalState::new(),
             fork_frame: None,
             exit_status: 0,
+            identity: Identity::EMPTY,
+            cpu_cycles: 0,
+            started_nanos: crate::time::uptime_nanos(),
+            waiting: false,
             user_entry,
         }
     }
@@ -402,6 +465,19 @@ struct SchedulerState {
     slot_generations: [u64; MAX_THREADS],
     /// Exited processes whose parents haven't `wait`ed for them yet.
     exited: [Option<ExitRecord>; MAX_EXIT_RECORDS],
+    /// The TSC when the running thread was switched to, for CPU time.
+    switched_in: u64,
+    /// Switches between threads since boot (`/proc/stat`'s `ctxt`).
+    switches: u64,
+    /// TSC cycles spent in user processes, kernel threads, and the boot
+    /// thread (which halts the CPU when there's nothing to do, so its time
+    /// is idle time), since boot.
+    cpu_totals: [u64; 3],
+    /// Load averages over 1, 5 and 15 minutes: fixed point, 11 fraction
+    /// bits. Updated every 5 seconds.
+    loads: [u64; 3],
+    /// The TSC at the last load sample.
+    load_sampled: u64,
 }
 
 /// An opaque handle to a specific thread, returned by `spawn_isolated`/
@@ -455,6 +531,11 @@ pub fn init() {
             zombie: None,
             slot_generations,
             exited: [None; MAX_EXIT_RECORDS],
+            switched_in: unsafe { core::arch::x86_64::_rdtsc() },
+            switches: 0,
+            cpu_totals: [0; 3],
+            loads: [0; 3],
+            load_sampled: 0,
         });
     });
 }
@@ -940,7 +1021,39 @@ pub fn thread_alive(pid: Pid) -> bool {
 /// Called from the timer interrupt handler. Rotates to the next ready
 /// thread, if there is one to switch to.
 pub fn tick() {
+    sample_load();
     schedule();
+}
+
+/// Every 5 seconds, fold the number of processes that want the CPU into
+/// the load averages: an exponentially decaying average, as Unix systems
+/// have always computed it, with weights e^(-5/60), e^(-5/300) and
+/// e^(-5/900) in 11-bit fixed point.
+fn sample_load() {
+    const FIXED_1: u64 = 1 << 11;
+    const DECAY: [u64; 3] = [1884, 2014, 2037];
+    let hz = crate::time::tsc_hz();
+    if hz == 0 {
+        return;
+    }
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(state) = guard.as_mut() else { return };
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        if now.wrapping_sub(state.load_sampled) < 5 * hz {
+            return;
+        }
+        state.load_sampled = now;
+        let wanting = state
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(slot, t)| *slot != 0 && state.zombie != Some(*slot) && t.as_ref().is_some_and(|t| !t.waiting))
+            .count() as u64;
+        for (load, decay) in state.loads.iter_mut().zip(DECAY) {
+            *load = (*load * decay + wanting * FIXED_1 * (FIXED_1 - decay)) >> 11;
+        }
+    });
 }
 
 /// Voluntarily give up the rest of this thread's turn. Unlike `tick()`,
@@ -1188,6 +1301,23 @@ fn schedule() {
             .expect("current thread missing from thread table");
         previous_thread.fs_base = FsBase::read().as_u64();
         previous_thread.fpu_state.save();
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let ran = now.wrapping_sub(state.switched_in);
+        // A waiting thread only ran to check whether it can stop waiting:
+        // that's idle time, not its own.
+        let kind = if previous_thread.waiting || previous == 0 {
+            2
+        } else if previous_thread.page_table.is_some() {
+            0
+        } else {
+            1
+        };
+        if kind != 2 {
+            previous_thread.cpu_cycles += ran;
+        }
+        state.cpu_totals[kind] += ran;
+        state.switched_in = now;
+        state.switches += 1;
         &mut previous_thread.stack_pointer as *mut u64
     };
     let next_thread = state.threads[next]
@@ -1503,9 +1633,9 @@ pub fn fork_current(
         unsafe { Cr3::write(state.kernel_page_table, flags) };
         let current = state.current;
         let (child_slot, _) = unpack_pid(child);
-        let (files, cwd, user_memory, pgid, sid, signals) = {
+        let (files, cwd, user_memory, pgid, sid, signals, identity) = {
             let me = state.threads[current].as_ref().expect("current thread missing");
-            (me.open_files.clone(), me.cwd.clone(), me.user_memory, me.pgid, me.sid, me.signals.for_fork())
+            (me.open_files.clone(), me.cwd.clone(), me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity)
         };
         let thread = state.threads[child_slot].as_mut().expect("fork child missing");
         thread.open_files = files; // the console defaults it was given are dropped here
@@ -1515,6 +1645,7 @@ pub fn fork_current(
         thread.pgid = pgid;
         thread.sid = sid;
         thread.signals = signals;
+        thread.identity = identity;
         thread.fs_base = fs_base;
         thread.fpu_state.save(); // the caller's live SSE registers
         thread.fork_frame = Some(frame);
@@ -1564,5 +1695,136 @@ pub fn set_fs_base_of(pid: Pid, base: u64) {
                 thread.fs_base = base;
             }
         }
+    })
+}
+
+/// Block for a moment: yield, showing as sleeping (S) rather than running
+/// meanwhile. For the polling loops that wait on input, children and
+/// time.
+pub fn wait_yield() {
+    with_current_thread(|thread| thread.waiting = true);
+    yield_now();
+    with_current_thread(|thread| thread.waiting = false);
+}
+
+/// Give the running process a new identity (`execve`, Velora's spawn).
+pub fn set_current_identity(identity: Identity) {
+    with_current_thread(|thread| thread.identity = identity);
+}
+
+/// Set process `pid`'s identity.
+pub fn set_identity_of(pid: Pid, identity: Identity) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        if let Some(slot) = slot_of(state, pid) {
+            if let Some(thread) = state.threads[slot].as_mut() {
+                thread.identity = identity;
+            }
+        }
+    });
+}
+
+/// Rename the running process (`prctl(PR_SET_NAME)`).
+pub fn set_current_name(name: &[u8]) {
+    with_current_thread(|thread| thread.identity.set_name(name));
+}
+
+/// The running process's name.
+pub fn current_name() -> [u8; 16] {
+    with_current_thread(|thread| thread.identity.name)
+}
+
+/// What `/proc` shows about one process.
+pub struct ProcessInfo {
+    pub pid: Pid,
+    pub parent: Pid,
+    pub pgid: Pid,
+    pub sid: Pid,
+    pub identity: Identity,
+    /// 'R' (running or ready) or 'S' (waiting).
+    pub state: u8,
+    pub cpu_nanos: u64,
+    pub started_nanos: u64,
+    /// Its own address space, or `None` for a kernel thread.
+    pub page_table: Option<PhysFrame>,
+    pub user_memory: UserMemory,
+    pub cwd: String,
+}
+
+/// Every process and kernel thread, lowest slot first, except the boot
+/// thread: it's the idle loop (like Linux's pid 0, which isn't listed
+/// either). Allocates: call under the kernel's page table.
+pub fn processes() -> Vec<ProcessInfo> {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref().expect("scheduler not initialized");
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let mut out = Vec::new();
+        for (slot, thread) in state.threads.iter().enumerate() {
+            let Some(thread) = thread else { continue };
+            if slot == 0 || state.zombie == Some(slot) {
+                continue;
+            }
+            let mut cycles = thread.cpu_cycles;
+            if slot == state.current {
+                cycles += now.wrapping_sub(state.switched_in);
+            }
+            out.push(ProcessInfo {
+                pid: pack_pid(slot, state.slot_generations[slot]),
+                parent: thread.parent,
+                pgid: thread.pgid,
+                sid: thread.sid,
+                identity: thread.identity,
+                state: if thread.waiting && slot != state.current { b'S' } else { b'R' },
+                cpu_nanos: crate::time::cycles_to_nanos(cycles),
+                started_nanos: thread.started_nanos,
+                page_table: thread.page_table,
+                user_memory: thread.user_memory,
+                cwd: thread.cwd.clone(),
+            });
+        }
+        out
+    })
+}
+
+/// (thread switches since boot, threads ever created), for `/proc/stat`.
+pub fn counters() -> (u64, u64) {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref().expect("scheduler not initialized");
+        (state.switches, state.slot_generations.iter().sum())
+    })
+}
+
+/// CPU time since boot in nanoseconds: (user processes, kernel threads,
+/// idle).
+pub fn cpu_totals() -> (u64, u64, u64) {
+    let cycles = interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        guard.as_ref().expect("scheduler not initialized").cpu_totals
+    });
+    let nanos = crate::time::cycles_to_nanos;
+    (nanos(cycles[0]), nanos(cycles[1]), nanos(cycles[2]))
+}
+
+/// The 1, 5 and 15 minute load averages, fixed point with 11 fraction
+/// bits.
+pub fn load_averages() -> [u64; 3] {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        guard.as_ref().expect("scheduler not initialized").loads
+    })
+}
+
+/// Whether any thread other than the boot thread (the idle loop) wants
+/// the CPU: one that isn't waiting for something.
+pub fn has_runnable_thread() -> bool {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let Some(state) = guard.as_ref() else { return false };
+        state.threads.iter().enumerate().any(|(slot, thread)| {
+            slot != 0 && state.zombie != Some(slot) && thread.as_ref().is_some_and(|t| !t.waiting)
+        })
     })
 }

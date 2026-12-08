@@ -137,13 +137,15 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     let copied = copy_string_array(argv_ptr, &mut argv, &mut total)
         .and_then(|_| copy_string_array(envp_ptr, &mut envp, &mut total));
 
-    let loaded = with_kernel_page_table(|| {
+    let loaded = with_kernel_page_table(|| -> Result<_, i64> {
         copied?;
-        load_program(path, &mut argv, &envp)
+        let loaded = load_program(path, &mut argv, &envp)?;
+        let args: Vec<&[u8]> = argv.iter().map(|a| a.as_slice()).collect();
+        Ok((loaded, scheduler::Identity::new(path.as_bytes(), &args)))
     });
     // The lists are on the kernel heap: free them under its page table.
     with_kernel_page_table(move || drop((argv, envp)));
-    let (new_table, entry, stack_top, brk_start) = match loaded {
+    let ((new_table, entry, stack_top, brk_start), identity) = match loaded {
         Ok(loaded) => loaded,
         Err(errno) => return -errno,
     };
@@ -152,6 +154,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     with_kernel_page_table(|| drop(scheduler::fd_take_cloexec()));
     let memory = UserMemory { brk_start, brk: brk_start, mmap_next: MMAP_BASE };
     let old_table = scheduler::replace_current_image(new_table, memory);
+    scheduler::set_current_identity(identity);
     if let Some(old_table) = old_table {
         let stack = scheduler::current_kernel_stack();
         with_kernel_page_table(|| unsafe {
@@ -244,7 +247,7 @@ pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
                 if interrupted() {
                     return -EINTR;
                 }
-                scheduler::yield_now();
+                scheduler::wait_yield();
             }
         }
     }
@@ -364,6 +367,30 @@ pub fn sigprocmask(how: u64, set: u64, old: u64) -> i64 {
 /// Whether a blocking syscall should give up with EINTR: a signal is
 /// pending that will actually do something (run a handler, or end the
 /// process). Pending signals that would be ignored are dropped here.
+/// rt_sigsuspend(mask, size): wait for a signal with `mask` as the blocked
+/// set, then return EINTR; the old mask is back once the handler has run.
+/// This is how a shell's `wait` sleeps until SIGCHLD.
+pub fn sigsuspend(mask_ptr: u64, size: u64) -> i64 {
+    if size != 8 {
+        return -EINVAL;
+    }
+    if !user_range_ok(mask_ptr, 8, false) {
+        return -crate::linux::EFAULT;
+    }
+    let mut raw = [0u8; 8];
+    copy_from_user(mask_ptr, &mut raw);
+    let unblockable = signal::bit(signal::SIGKILL) | signal::bit(signal::SIGSTOP);
+    let mask = u64::from_le_bytes(raw) & !unblockable;
+    scheduler::with_signals(|signals| {
+        signals.saved_mask = Some(signals.blocked);
+        signals.blocked = mask;
+    });
+    while !interrupted() {
+        scheduler::wait_yield();
+    }
+    -crate::linux::EINTR
+}
+
 pub fn interrupted() -> bool {
     scheduler::with_signals(|signals| {
         while let Some(sig) = signals.next_deliverable() {
@@ -404,7 +431,15 @@ pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
             signals.pending &= !signal::bit(sig);
             Some((sig, signals.actions[sig as usize - 1]))
         });
-        let Some((sig, action)) = next else { return result };
+        let Some((sig, action)) = next else {
+            // Nothing to run a handler for: a `sigsuspend` mask goes now.
+            scheduler::with_signals(|signals| {
+                if let Some(mask) = signals.saved_mask.take() {
+                    signals.blocked = mask;
+                }
+            });
+            return result;
+        };
         match action.handler {
             SIG_IGN => continue,
             SIG_DFL => match signal::default_action(sig) {
@@ -417,7 +452,9 @@ pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
                     scheduler::exit_with_status(sig as u32);
                 }
                 let old_mask = scheduler::with_signals(|signals| {
-                    let old = signals.blocked;
+                    // The mask the handler's return restores: the one from
+                    // before `sigsuspend`, if this ends one.
+                    let old = signals.saved_mask.take().unwrap_or(signals.blocked);
                     signals.blocked |= action.mask;
                     if action.flags & SA_NODEFER == 0 {
                         signals.blocked |= signal::bit(sig);
@@ -646,6 +683,6 @@ pub fn poll(fds_ptr: u64, count: u64, timeout_ms: i64) -> i64 {
         if interrupted() {
             return -EINTR;
         }
-        scheduler::yield_now();
+        scheduler::wait_yield();
     }
 }

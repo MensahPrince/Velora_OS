@@ -172,6 +172,21 @@ fn with_root_dir<T>(f: impl FnOnce(&Dir<'_>) -> Option<T>) -> Option<T> {
     })
 }
 
+/// The volume's size and free space, for `statfs` (`df`): (cluster size in
+/// bytes, total clusters, free clusters). Counting the free clusters reads
+/// the whole FAT.
+pub fn usage() -> Option<(u64, u64, u64)> {
+    interrupts::without_interrupts(|| {
+        let _guard = FS_LOCK.lock();
+        let disk = AtaDisk { drive: FS_DRIVE, position: 0, cache: None };
+        let fs = FileSystem::new(disk, fatfs::FsOptions::new()).ok()?;
+        let stats = fs.stats().ok()?;
+        let usage = (stats.cluster_size() as u64, stats.total_clusters() as u64, stats.free_clusters() as u64);
+        fs.unmount().ok()?;
+        Some(usage)
+    })
+}
+
 /// `fatfs` paths are relative to the directory they're looked up in, so
 /// a leading `/` (meaning "from the root", which is the only place lookups
 /// start here anyway) is dropped.

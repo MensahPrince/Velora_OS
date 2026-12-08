@@ -1,0 +1,277 @@
+// ============================================================
+// procfs.rs
+// /proc: files that describe the running system, made up fresh each time
+// one is opened. This is what `ps`, `top`, `free`, `df`, `pidof` and
+// `uptime` read.
+//
+//   /proc/<pid>/   stat, status, statm, cmdline, comm   one per process
+//   /proc/self/    the same, for whoever is asking
+//   /proc/meminfo, stat, uptime, loadavg, mounts, cpuinfo, version,
+//   filesystems
+//
+// The formats are the ones documented in proc(5), so programs written for
+// Linux parse them unchanged. Times are in clock ticks of 1/100 s (what
+// `sysconf(_SC_CLK_TCK)` reports), sizes in pages or kB as the man page
+// says. Everything is read-only.
+// ============================================================
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use crate::fs::DirEntry;
+use crate::scheduler::{self, Pid, ProcessInfo};
+
+/// Clock ticks per second, as Linux reports to programs.
+const USER_HZ: u64 = 100;
+const NANOS_PER_TICK: u64 = 1_000_000_000 / USER_HZ;
+
+/// The terminal's device number (major 4, minor 1: tty1), for
+/// `/proc/<pid>/stat`'s `tty_nr`.
+const CONSOLE_DEVICE: u64 = (4 << 8) | 1;
+
+/// What a path under /proc is.
+pub enum Node {
+    Dir(Vec<DirEntry>),
+    File(Vec<u8>),
+}
+
+/// Whether `path` (absolute, resolved) is /proc or inside it.
+pub fn is_proc_path(path: &str) -> bool {
+    path == "/proc" || path.starts_with("/proc/")
+}
+
+const SYSTEM_FILES: [&str; 8] = ["meminfo", "stat", "uptime", "loadavg", "mounts", "cpuinfo", "version", "filesystems"];
+const PROCESS_FILES: [&str; 5] = ["stat", "status", "statm", "cmdline", "comm"];
+
+/// Look up `path` (for which `is_proc_path` holds), producing its listing
+/// or contents. `None` if it doesn't exist. Allocates: call under the
+/// kernel's page table.
+pub fn lookup(path: &str) -> Option<Node> {
+    let rest = path.strip_prefix("/proc").unwrap_or("").trim_start_matches('/');
+    let mut parts = rest.split('/').filter(|p| !p.is_empty());
+    let Some(first) = parts.next() else { return Some(Node::Dir(root_listing())) };
+    let second = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+
+    if let Some(pid) = parse_pid(first) {
+        let process = scheduler::processes().into_iter().find(|p| p.pid == pid)?;
+        return match second {
+            None => Some(Node::Dir(PROCESS_FILES.iter().map(|name| file_entry(name)).collect())),
+            Some(name) => process_file(&process, name).map(Node::File),
+        };
+    }
+    if second.is_some() {
+        return None;
+    }
+    let text = match first {
+        "meminfo" => meminfo(),
+        "stat" => system_stat(),
+        "uptime" => uptime(),
+        "loadavg" => loadavg(),
+        "mounts" => String::from("/dev/hdb / vfat rw 0 0\nproc /proc proc rw 0 0\n"),
+        "cpuinfo" => cpuinfo(),
+        "version" => format!("Velora OS version {} (rustc, no_std)\n", env!("CARGO_PKG_VERSION")),
+        "filesystems" => String::from("\tvfat\nnodev\tproc\n"),
+        _ => return None,
+    };
+    Some(Node::File(text.into_bytes()))
+}
+
+/// A pid directory's name: digits, or `self` for the caller.
+fn parse_pid(name: &str) -> Option<Pid> {
+    if name == "self" {
+        return Some(scheduler::current_pid());
+    }
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    name.parse().ok()
+}
+
+fn file_entry(name: &str) -> DirEntry {
+    DirEntry { name: name.to_string(), is_dir: false, size: 0 }
+}
+
+fn root_listing() -> Vec<DirEntry> {
+    let mut entries: Vec<DirEntry> = scheduler::processes()
+        .iter()
+        .map(|p| DirEntry { name: p.pid.to_string(), is_dir: true, size: 0 })
+        .collect();
+    entries.push(DirEntry { name: "self".to_string(), is_dir: true, size: 0 });
+    entries.extend(SYSTEM_FILES.iter().map(|name| file_entry(name)));
+    entries
+}
+
+/// The name `ps` shows: the program's, or for a kernel thread that never
+/// got one, "kthread".
+fn name_of(process: &ProcessInfo) -> String {
+    let name = process.identity.name();
+    if name.is_empty() {
+        String::from("kthread")
+    } else {
+        String::from_utf8_lossy(name).into_owned()
+    }
+}
+
+/// How many pages the process has mapped (all of them resident).
+fn pages_of(process: &ProcessInfo) -> u64 {
+    process.page_table.map_or(0, crate::memory::count_user_pages)
+}
+
+fn process_file(process: &ProcessInfo, name: &str) -> Option<Vec<u8>> {
+    let text = match name {
+        "cmdline" => return Some(process.identity.cmdline().to_vec()),
+        "comm" => format!("{}\n", name_of(process)),
+        "stat" => process_stat(process),
+        "status" => process_status(process),
+        "statm" => {
+            let pages = pages_of(process);
+            format!("{pages} {pages} 0 0 0 {pages} 0\n")
+        }
+        _ => return None,
+    };
+    Some(text.into_bytes())
+}
+
+/// /proc/<pid>/stat: one line of 52 fields (proc(5)).
+fn process_stat(p: &ProcessInfo) -> String {
+    let pages = pages_of(p);
+    let user = p.page_table.is_some();
+    let (tty, tpgid) = if user { (CONSOLE_DEVICE, crate::tty::foreground_group()) } else { (0, 0) };
+    let flags: u64 = if user { 0 } else { 0x0020_0000 }; // PF_KTHREAD
+    let utime = p.cpu_nanos / NANOS_PER_TICK;
+    let start = p.started_nanos / NANOS_PER_TICK;
+    let memory = &p.user_memory;
+    let mut line = String::new();
+    let _ = write!(
+        line,
+        "{pid} ({name}) {state} {ppid} {pgrp} {sid} {tty} {tpgid} {flags} 0 0 0 0 {utime} 0 0 0 20 0 1 0 {start} {vsize} {pages} \
+         18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 {brk_start} 0 0 0 0 0\n",
+        pid = p.pid,
+        name = name_of(p),
+        state = p.state as char,
+        ppid = p.parent,
+        pgrp = p.pgid,
+        sid = p.sid,
+        vsize = pages * 4096,
+        brk_start = memory.brk_start,
+    );
+    line
+}
+
+/// /proc/<pid>/status: the same facts, one per line, for people.
+fn process_status(p: &ProcessInfo) -> String {
+    let kb = pages_of(p) * 4;
+    let state = if p.state == b'S' { "S (sleeping)" } else { "R (running)" };
+    let mut text = String::new();
+    let _ = write!(
+        text,
+        "Name:\t{}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+        name_of(p),
+        state,
+        p.parent,
+        pid = p.pid,
+    );
+    if p.page_table.is_some() {
+        let _ = write!(text, "VmSize:\t{kb:8} kB\nVmRSS:\t{kb:8} kB\n");
+    }
+    let cwd = if p.cwd.is_empty() { "/" } else { &p.cwd };
+    let _ = write!(text, "Threads:\t1\nCwd:\t{cwd}\n");
+    text
+}
+
+fn meminfo() -> String {
+    let (total, free) = crate::memory::memory_stats();
+    let (total, free) = (total / 1024, free / 1024);
+    let mut text = String::new();
+    for (name, value) in [
+        ("MemTotal", total),
+        ("MemFree", free),
+        ("MemAvailable", free),
+        ("Buffers", 0),
+        ("Cached", 0),
+        ("SwapCached", 0),
+        ("SwapTotal", 0),
+        ("SwapFree", 0),
+        ("Shmem", 0),
+        ("SReclaimable", 0),
+    ] {
+        let _ = writeln!(text, "{:<16}{value:8} kB", format!("{name}:"));
+    }
+    text
+}
+
+/// /proc/stat: CPU time since boot in ticks (user, nice, system, idle, and
+/// six more Velora doesn't distinguish), and a few counters.
+fn system_stat() -> String {
+    let (user, system, idle) = scheduler::cpu_totals();
+    let (user, system, idle) = (user / NANOS_PER_TICK, system / NANOS_PER_TICK, idle / NANOS_PER_TICK);
+    let (switches, created) = scheduler::counters();
+    let processes = scheduler::processes();
+    let running = processes.iter().filter(|p| p.state == b'R' && p.page_table.is_some()).count();
+    let blocked = 0;
+    let cpu = format!("{user} 0 {system} {idle} 0 0 0 0 0 0");
+    format!(
+        "cpu  {cpu}\ncpu0 {cpu}\nintr 0\nctxt {switches}\nbtime {}\nprocesses {created}\nprocs_running {running}\nprocs_blocked {blocked}\n",
+        crate::time::boot_epoch_seconds(),
+    )
+}
+
+/// Seconds since boot, and seconds spent idle, to the hundredth.
+fn uptime() -> String {
+    let up = crate::time::uptime_nanos() / NANOS_PER_TICK;
+    let idle = scheduler::cpu_totals().2 / NANOS_PER_TICK;
+    format!("{}.{:02} {}.{:02}\n", up / 100, up % 100, idle / 100, idle % 100)
+}
+
+/// Load averages over 1, 5 and 15 minutes, runnable/total processes, and
+/// the newest pid.
+fn loadavg() -> String {
+    let loads = scheduler::load_averages();
+    let processes = scheduler::processes();
+    let running = processes.iter().filter(|p| p.state == b'R' && p.page_table.is_some()).count();
+    let newest = processes.iter().map(|p| p.pid).max().unwrap_or(0);
+    let mut text = String::new();
+    for load in loads {
+        // Fixed point with 11 fraction bits; two decimal places.
+        let hundredths = (load * 100 + (1 << 10)) >> 11;
+        let _ = write!(text, "{}.{:02} ", hundredths / 100, hundredths % 100);
+    }
+    let _ = writeln!(text, "{running}/{} {newest}", processes.len());
+    text
+}
+
+/// One processor's description, from CPUID.
+fn cpuinfo() -> String {
+    use core::arch::x86_64::__cpuid;
+    let leaf0 = __cpuid(0);
+    let mut vendor = [0u8; 12];
+    vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+    vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+    vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+
+    let mut model = String::from("unknown");
+    if __cpuid(0x8000_0000).eax >= 0x8000_0004 {
+        let mut brand = [0u8; 48];
+        for (i, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
+            let r = __cpuid(leaf);
+            for (j, reg) in [r.eax, r.ebx, r.ecx, r.edx].iter().enumerate() {
+                brand[i * 16 + j * 4..i * 16 + j * 4 + 4].copy_from_slice(&reg.to_le_bytes());
+            }
+        }
+        let end = brand.iter().position(|&b| b == 0).unwrap_or(48);
+        model = String::from_utf8_lossy(&brand[..end]).trim().to_string();
+    }
+    let leaf1 = __cpuid(1);
+    let family = (leaf1.eax >> 8) & 0xF;
+    let model_number = (leaf1.eax >> 4) & 0xF;
+    let mhz = crate::time::tsc_hz() / 1_000_000;
+    format!(
+        "processor\t: 0\nvendor_id\t: {}\ncpu family\t: {family}\nmodel\t\t: {model_number}\nmodel name\t: {model}\ncpu MHz\t\t: {mhz}.000\ncpu cores\t: 1\n\n",
+        String::from_utf8_lossy(&vendor),
+    )
+}

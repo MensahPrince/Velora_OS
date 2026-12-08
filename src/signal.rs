@@ -67,6 +67,9 @@ pub struct SignalState {
     pub blocked: u64,
     /// Signals sent but not yet acted on.
     pub pending: u64,
+    /// The mask to restore once `sigsuspend`'s temporary one has done its
+    /// job: when the handler that ends the wait returns.
+    pub saved_mask: Option<u64>,
 }
 
 impl SignalState {
@@ -75,13 +78,14 @@ impl SignalState {
             actions: [SigAction { handler: SIG_DFL, flags: 0, restorer: 0, mask: 0 }; NSIG],
             blocked: 0,
             pending: 0,
+            saved_mask: None,
         }
     }
 
     /// What a child gets from `fork`: the same handlers and mask, nothing
     /// pending.
     pub fn for_fork(&self) -> SignalState {
-        SignalState { pending: 0, ..*self }
+        SignalState { pending: 0, saved_mask: None, ..*self }
     }
 
     /// What survives `execve`: handlers are reset to the default (the code
@@ -89,6 +93,7 @@ impl SignalState {
     /// mask and pending set carry over, as on Linux.
     pub fn for_exec(&self) -> SignalState {
         let mut next = *self;
+        next.saved_mask = None;
         for action in next.actions.iter_mut() {
             if action.handler != SIG_IGN {
                 *action = SigAction::default();

@@ -77,7 +77,9 @@ const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_RT_SIGSUSPEND: u64 = 130;
 const SYS_IOCTL: u64 = 16;
+const SYS_READV: u64 = 19;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
 const SYS_NANOSLEEP: u64 = 35;
@@ -98,6 +100,10 @@ const SYS_READLINK: u64 = 89;
 const SYS_UMASK: u64 = 95;
 const SYS_GETTIMEOFDAY: u64 = 96;
 const SYS_SYSINFO: u64 = 99;
+const SYS_TRUNCATE: u64 = 76;
+const SYS_FTRUNCATE: u64 = 77;
+const SYS_STATFS: u64 = 137;
+const SYS_FSTATFS: u64 = 138;
 const SYS_GETUID: u64 = 102;
 const SYS_GETGID: u64 = 104;
 const SYS_GETEUID: u64 = 107;
@@ -122,8 +128,8 @@ const SYS_UTIMENSAT: u64 = 280;
 const SYS_RENAMEAT2: u64 = 316;
 
 // errno values, returned negated. (File-related ones come from src/file.rs.)
-const EINTR: i64 = 4;
-const EFAULT: i64 = 14;
+pub(crate) const EINTR: i64 = 4;
+pub(crate) const EFAULT: i64 = 14;
 const ENOTTY: i64 = 25;
 const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
@@ -309,6 +315,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         // Files and directories.
         SYS_READ => linux_read(a1, a2, a3),
         SYS_WRITE => linux_write(a1, a2, a3),
+        SYS_READV => linux_readv(a1, a2, a3),
         SYS_WRITEV => linux_writev(a1, a2, a3),
         SYS_SENDFILE => linux_sendfile(a1, a2, a3, a4),
         SYS_OPEN => with_path(a1, |path| open(path, a2)),
@@ -327,6 +334,10 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_GETDENTS64 => linux_getdents64(a1, a2, a3),
         SYS_STAT | SYS_LSTAT => with_path(a1, |path| stat_path(path, a2)),
         SYS_FSTAT => linux_fstat(a1, a2),
+        SYS_TRUNCATE => with_path(a1, |path| kernel(|| file::truncate_path(path, a2).map(|_| 0))),
+        SYS_FTRUNCATE => kernel(|| file::truncate(a1, a2).map(|_| 0)),
+        SYS_STATFS => with_path(a1, |path| linux_statfs(Some(path), a2)),
+        SYS_FSTATFS => linux_statfs(None, a2),
         SYS_NEWFSTATAT => {
             if a4 & AT_EMPTY_PATH != 0 && c_string_is_empty(a2) {
                 linux_fstat(a1, a3)
@@ -372,6 +383,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_TGKILL => process::kill(a2, a3),
         SYS_RT_SIGACTION => process::sigaction(a1, a2, a3),
         SYS_RT_SIGPROCMASK => process::sigprocmask(a1, a2, a3),
+        SYS_RT_SIGSUSPEND => process::sigsuspend(a1, a2),
         SYS_RT_SIGRETURN => return process::sigreturn(frame),
         SYS_SIGALTSTACK => 0, // accepted; handlers always run on the normal stack
         SYS_SETPGID => process::setpgid(a1, a2),
@@ -501,11 +513,48 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
                 // Wait outside the kernel's page table: whoever runs next
                 // switches to their own, and this thread comes back under
                 // its own.
-                scheduler::yield_now();
+                scheduler::wait_yield();
             }
             Err(errno) => return -errno,
         }
     }
+}
+
+/// readv(fd, iov, iovcnt): `read` into each `struct iovec` in turn (musl's
+/// `fread` reads into the caller's buffer and its own this way). Only the
+/// first read waits; after that it stops as soon as nothing more is ready,
+/// or a read comes back short.
+fn linux_readv(fd: u64, iov: u64, iovcnt: u64) -> i64 {
+    if iovcnt > 1024 || !user_range_ok(iov, iovcnt as usize * 16, false) {
+        return -EINVAL;
+    }
+    let mut total = 0i64;
+    for i in 0..iovcnt {
+        let mut entry = [0u8; 16];
+        copy_from_user(iov + i * 16, &mut entry);
+        let base = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+        let mut done = 0;
+        while done < len {
+            if total > 0 {
+                let ready = with_kernel_page_table(|| file::poll_status(fd)).is_some_and(|(readable, _, _)| readable);
+                if !ready {
+                    return total;
+                }
+            }
+            let wanted = (len - done).min(4096);
+            let read = linux_read(fd, base + done, wanted);
+            if read < 0 {
+                return if total > 0 { total } else { read };
+            }
+            total += read;
+            done += read as u64;
+            if (read as u64) < wanted {
+                return total;
+            }
+        }
+    }
+    total
 }
 
 /// pread64(fd, buf, count, offset): read at `offset` without moving the
@@ -566,7 +615,7 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
                 if process::interrupted() {
                     return Err(EINTR);
                 }
-                scheduler::yield_now();
+                scheduler::wait_yield();
             }
             Err(errno) => {
                 if errno == file::EPIPE {
@@ -640,6 +689,12 @@ fn print_bytes(bytes: &[u8]) {
         crate::print!("{}", chunk.valid());
         if !chunk.invalid().is_empty() {
             crate::print!("\u{FFFD}");
+        }
+    }
+    // A query (where's the cursor?) is answered on the terminal's input.
+    if let Some((reply, len)) = crate::vga_buffer::take_report() {
+        for &byte in &reply[..len] {
+            crate::tty::input(byte);
         }
     }
 }
@@ -787,6 +842,53 @@ fn stat_path(path: &str, buf: u64) -> i64 {
         Ok(stat) => write_stat(buf, &stat),
         Err(errno) => -errno,
     }
+}
+
+/// statfs(path, buf) / fstatfs(fd, buf): the filesystem's size and free
+/// space, for `df`. `/proc` reports nothing; everything else is the FAT
+/// volume (fstatfs always reports it).
+fn linux_statfs(path: Option<&str>, buf: u64) -> i64 {
+    const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+    const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+    if !user_range_ok(buf, 120, true) {
+        return -EFAULT;
+    }
+    let found = with_kernel_page_table(|| -> Result<_, i64> {
+        let Some(path) = path else { return Ok(Some(crate::fs::usage().ok_or(file::EIO)?)) };
+        file::stat(path)?;
+        if crate::procfs::is_proc_path(&file::resolve(path)) {
+            Ok(None)
+        } else {
+            Ok(Some(crate::fs::usage().ok_or(file::EIO)?))
+        }
+    });
+    // struct statfs: type, bsize, blocks, bfree, bavail, files, ffree,
+    // fsid (two ints), namelen, frsize, flags, 4 spare: 15 words.
+    let mut words = [0u64; 15];
+    match found {
+        Err(errno) => return -errno,
+        Ok(None) => {
+            words[0] = PROC_SUPER_MAGIC;
+            words[1] = 4096;
+            words[8] = 255;
+            words[9] = 4096;
+        }
+        Ok(Some((cluster, total, free))) => {
+            words[0] = MSDOS_SUPER_MAGIC;
+            words[1] = cluster;
+            words[2] = total;
+            words[3] = free;
+            words[4] = free;
+            words[8] = 255;
+            words[9] = cluster;
+        }
+    }
+    let mut bytes = [0u8; 120];
+    for (chunk, word) in bytes.chunks_mut(8).zip(words) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    copy_to_user(buf, &bytes);
+    0
 }
 
 fn linux_fstat(fd: u64, buf: u64) -> i64 {
@@ -942,19 +1044,26 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
 }
 
 /// prctl(option, arg): only the process name (PR_SET_NAME / PR_GET_NAME),
-/// which isn't kept: setting it is accepted, reading it gives "velora".
+/// which `/proc/<pid>/comm` and `ps` show.
 fn linux_prctl(option: u64, arg: u64) -> i64 {
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
     match option {
-        PR_SET_NAME => 0,
+        PR_SET_NAME => {
+            let mut name = [0u8; 256];
+            match copy_c_string(arg, &mut name) {
+                Ok(len) => {
+                    scheduler::set_current_name(&name[..len]);
+                    0
+                }
+                Err(errno) => errno,
+            }
+        }
         PR_GET_NAME => {
             if !user_range_ok(arg, 16, true) {
                 return -EFAULT;
             }
-            let mut name = [0u8; 16];
-            name[..6].copy_from_slice(b"velora");
-            copy_to_user(arg, &name);
+            copy_to_user(arg, &scheduler::current_name());
             0
         }
         _ => -EINVAL,
@@ -1105,7 +1214,7 @@ fn linux_nanosleep(clock: u64, flags: u64, req: u64) -> i64 {
             // care (sleep loops) just see EINTR and the signal's effect.
             return -EINTR;
         }
-        scheduler::yield_now();
+        scheduler::wait_yield();
     }
     0
 }

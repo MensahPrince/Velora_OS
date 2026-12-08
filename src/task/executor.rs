@@ -122,10 +122,15 @@ impl Executor {
         use x86_64::instructions::interrupts::{self, enable_and_hlt};
 
         interrupts::disable();
-        if self.task_queue.is_empty() {
-            enable_and_hlt();
-        } else {
+        if !self.task_queue.is_empty() {
             interrupts::enable();
+        } else if crate::scheduler::has_runnable_thread() {
+            // Another thread has work: let it have the CPU rather than
+            // halting through the rest of this turn.
+            interrupts::enable();
+            crate::scheduler::yield_now();
+        } else {
+            enable_and_hlt();
         }
     }
 

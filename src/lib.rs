@@ -41,6 +41,7 @@ pub mod linux;
 pub mod process;
 pub mod time;
 pub mod tty;
+pub mod procfs;
 pub mod signal;
 use core::panic::PanicInfo;
 

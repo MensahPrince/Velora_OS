@@ -135,80 +135,104 @@ struct Buffer {
 // Writer keeps track of where we are on screen and handles all writing.
 // Think of it as a person holding a marker at a specific position on the whiteboard.
 pub struct Writer {
-    column_position: usize, // which column we're currently at (0-79)
-    color_code: ColorCode,  // what color we're writing in
+    column_position: usize, // the cursor's column (0-79; 80 means "wrap before the next character")
+    row: usize,             // the cursor's row (0-24)
+    color_code: ColorCode,  // colours set by ESC [ ... m, before reverse video
+    reverse: bool,          // ESC [ 7 m: foreground and background swapped
     buffer: &'static mut Buffer, // the whiteboard we're writing on (lives at 0xb8000)
-                            // 'static means this reference is valid for the entire program runtime
-    escape: EscapeState,    // how far into an ANSI escape sequence we are (see below)
+    escape: EscapeState,    // how far into an escape sequence we are (see below)
     csi: CsiParams,         // the parameters of that sequence so far
     bold: bool,             // ESC [ 1 m is on: colours 30-37 show as their bright versions
     cursor_enabled: bool,   // whether the hardware cursor's shape has been set up yet
+    cursor_visible: bool,   // ESC [ ? 25 l hides it, ESC [ ? 25 h shows it
+    saved: SavedCursor,     // ESC 7 / ESC [ s, restored by ESC 8 / ESC [ u
+    scroll_top: usize,      // the scrolling region (ESC [ top ; bottom r):
+    scroll_bottom: usize,   //   line feeds at its bottom scroll only these rows
+    report: [u8; 16],       // a reply the terminal owes the program (ESC [ 6 n),
+    report_len: usize,      //   collected by take_report()
 }
 
-// A small subset of the ANSI/VT100 escape sequences a real terminal
-// understands, so a program can move the cursor *without* erasing what's
-// under it — which backspace (0x08) here always does. The shell's in-line
-// editing (disk/shell.s) is built on these:
-//   ESC [ n D   cursor left n columns (default 1), stopping at column 0
-//   ESC [ n C   cursor right n columns (default 1), stopping at the line's end
-//   ESC [ K     erase from the cursor to the end of the line; cursor stays put
-//   ESC [ 2 J   clear the whole screen (what `clear` sends)
-//   ESC [ ... m set colours (SGR): 0 reset, 1 bold (bright text), 22 not
-//               bold, 30-37 / 90-97 text colour, 39 default text colour,
-//               40-47 background, 49 default background. Several can be
-//               combined, as in ESC [ 1 ; 32 m, which `ls` uses.
-// Like backspace, the cursor movements only act on the current (bottom)
-// line. Any other sequence is consumed and ignored rather than printed as
-// garbage.
-// The state lives in the Writer, not a local, so a sequence split across
-// two separate writes still parses.
+#[derive(Debug, Clone, Copy)]
+struct SavedCursor {
+    row: usize,
+    column: usize,
+    color_code: ColorCode,
+    bold: bool,
+    reverse: bool,
+}
+
+// The writer understands the VT100 escape sequences that full-screen
+// programs (vi, less, top) and line editors use, as the Linux console
+// does (console_codes(4)): cursor movement and positioning, erasing,
+// inserting and deleting characters and lines, scrolling regions,
+// colours and reverse video, saving the cursor, and reporting its
+// position. Anything else is swallowed whole rather than printed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EscapeState {
     Ground,             // not in a sequence: bytes are ordinary output
-    Escape,             // just saw ESC (0x1B), expecting '['
+    Escape,             // just saw ESC (0x1B)
     Csi,                // inside ESC [ ..., collecting parameters into `csi`
+    Charset,            // ESC ( or ESC ): one more byte (the character set) to swallow
 }
 
-/// The parameters of the escape sequence being parsed, e.g. [1, 32] for
-/// ESC [ 1 ; 32 m. A missing parameter is 0.
 #[derive(Debug, Clone, Copy)]
 struct CsiParams {
     values: [u16; 8],
-    count: usize, // how many have been started (the last may still be growing)
+    count: usize,  // how many have been started (the last may still be growing)
+    private: bool, // ESC [ ? ...: a DEC private mode
 }
 
 impl CsiParams {
-    const EMPTY: CsiParams = CsiParams { values: [0; 8], count: 0 };
+    const EMPTY: CsiParams = CsiParams { values: [0; 8], count: 0, private: false };
 
     fn params(&self) -> &[u16] {
         &self.values[..self.count]
     }
 
-    /// The first parameter, or 0 if there isn't one.
     fn first(&self) -> usize {
         self.params().first().copied().unwrap_or(0) as usize
     }
+
+    /// Parameter `i`, with a missing or 0 value meaning `default`.
+    fn get(&self, i: usize, default: usize) -> usize {
+        match self.params().get(i) {
+            Some(&v) if v != 0 => v as usize,
+            _ => default,
+        }
+    }
 }
 
-/// ANSI colour numbers (black, red, green, yellow, blue, magenta, cyan,
-/// white) to the VGA palette, which orders them differently.
 const ANSI_TO_VGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
-/// The colours text starts in, and goes back to on ESC [ 0 m.
 const DEFAULT_FOREGROUND: u8 = Color::Yellow as u8;
 const DEFAULT_BACKGROUND: u8 = Color::Black as u8;
 
 impl Writer {
-    // write_byte — write a single character to the screen
     pub fn write_byte(&mut self, byte: u8) {
         match self.escape {
             EscapeState::Ground => {}
             EscapeState::Escape => {
-                self.escape = if byte == b'[' {
-                    self.csi = CsiParams::EMPTY;
-                    EscapeState::Csi
-                } else {
-                    EscapeState::Ground // not a sequence we know; drop it
-                };
+                self.escape = EscapeState::Ground;
+                match byte {
+                    b'[' => {
+                        self.csi = CsiParams::EMPTY;
+                        self.escape = EscapeState::Csi;
+                    }
+                    b'(' | b')' => self.escape = EscapeState::Charset,
+                    b'7' => self.save_cursor(),
+                    b'8' => self.restore_cursor(),
+                    b'D' => self.line_feed(),
+                    b'E' => {
+                        self.column_position = 0;
+                        self.line_feed();
+                    }
+                    b'M' => self.reverse_index(),
+                    b'c' => self.reset(),
+                    _ => {} // not a sequence we know; drop it
+                }
+                return;
+            }
+            EscapeState::Charset => {
+                self.escape = EscapeState::Ground;
                 return;
             }
             EscapeState::Csi => {
@@ -219,7 +243,6 @@ impl Writer {
                             csi.count = 1;
                         }
                         let slot = &mut csi.values[csi.count - 1];
-                        // Capped so a long run of digits can't overflow.
                         *slot = (*slot * 10 + (byte - b'0') as u16).min(9999);
                     }
                     b';' => {
@@ -230,8 +253,7 @@ impl Writer {
                             csi.count += 1;
                         }
                     }
-                    // Other parameter and intermediate bytes (like the '?'
-                    // in ESC [ ? 25 l) don't change anything here.
+                    b'?' | b'>' | b'=' => csi.private = true,
                     0x20..=0x3F => {}
                     _ => {
                         self.escape = EscapeState::Ground;
@@ -246,103 +268,180 @@ impl Writer {
         match byte {
             0x1B => self.escape = EscapeState::Escape,
 
-            // If the byte is a newline character, move to the next line
+            // A newline also returns to column 0, as the console's output
+            // processing (ONLCR) would.
             b'\n' => self.new_line(),
 
-            // Carriage return: back to the start of the line, erasing
-            // nothing (line editors use it to redraw the prompt).
             b'\r' => self.column_position = 0,
 
-            // Tab: spaces up to the next multiple of 8 columns, as on a
-            // terminal (`du`, `wc` and friends line columns up with tabs).
             b'\t' => {
                 let next_stop = (self.column_position / 8 + 1) * 8;
-                while self.column_position < next_stop.min(BUFFER_WIDTH) {
-                    self.write_byte(b' ');
-                }
+                self.column_position = next_stop.min(BUFFER_WIDTH - 1);
             }
 
-            // Backspace: step the column back and blank the cell there.
-            // Only handles the current line — there's no record of how long
-            // the previous line was, so backspacing past column 0 is simply
-            // a no-op rather than wrapping up to the row above.
+            // Backspace moves left without erasing, as on a VT100; erasing
+            // is "\b \b".
             0x08 => {
-                if self.column_position > 0 {
-                    self.column_position -= 1;
-                    let row = BUFFER_HEIGHT - 1;
-                    let col = self.column_position;
-                    let blank = ScreenChar {
-                        ascii_character: b' ',
-                        color_code: self.color_code,
-                    };
-                    self.buffer.chars[row][col].write(blank);
-                }
+                self.column_position = self.column_position.min(BUFFER_WIDTH - 1).saturating_sub(1);
             }
 
-            // For any other byte, write it to the screen
+            // Other control characters (the bell, ...) do nothing.
+            0x00..=0x1F | 0x7F => {}
+
             byte => {
-                // If we've reached the end of the line (column 80), wrap to next line
                 if self.column_position >= BUFFER_WIDTH {
                     self.new_line();
                 }
-
-                // Always write to the last row (row 24).
-                // new_line() shifts everything up, so the bottom row is always "current".
-                let row = BUFFER_HEIGHT - 1;
-                let col = self.column_position;
-
-                let color_code = self.color_code;
-
-                // Write the ScreenChar (character + color) to the buffer.
-                // .write() is from Volatile — it ensures the compiler keeps this write.
-                self.buffer.chars[row][col].write(ScreenChar {
+                let attribute = self.attribute();
+                self.buffer.chars[self.row][self.column_position].write(ScreenChar {
                     ascii_character: byte,
-                    color_code,
+                    color_code: attribute,
                 });
-
-                // Move the marker one step forward
                 self.column_position += 1;
             }
         }
     }
 
-    // apply_csi — act on a finished ESC [ <params> <final> sequence.
+    /// The colours characters are written in: `color_code`, swapped if
+    /// reverse video is on. (VGA's background has only 8 colours; the top
+    /// bit means blinking.)
+    fn attribute(&self) -> ColorCode {
+        let code = self.color_code.0;
+        if self.reverse {
+            ColorCode(((code & 0x07) << 4) | ((code >> 4) & 0x07))
+        } else {
+            code_without_blink(code)
+        }
+    }
+
+    fn blank(&self) -> ScreenChar {
+        ScreenChar { ascii_character: b' ', color_code: self.attribute() }
+    }
+
     fn apply_csi(&mut self, final_byte: u8, csi: &CsiParams) {
-        let param = csi.first();
-        let count = param.clamp(1, BUFFER_WIDTH); // a missing parameter means 1, as in VT100
-        match final_byte {
-            b'D' => self.column_position = self.column_position.saturating_sub(count),
-            b'C' => self.column_position = (self.column_position + count).min(BUFFER_WIDTH),
-            b'K' if param == 0 => {
-                let row = BUFFER_HEIGHT - 1;
-                let blank = ScreenChar {
-                    ascii_character: b' ',
-                    color_code: self.color_code,
-                };
-                for col in self.column_position..BUFFER_WIDTH {
-                    self.buffer.chars[row][col].write(blank);
+        if csi.private {
+            // ESC [ ? 25 h / l: show or hide the cursor. Other private modes
+            // (alternate screen, auto-wrap, ...) are accepted and ignored.
+            if csi.params().contains(&25) {
+                match final_byte {
+                    b'h' => self.cursor_visible = true,
+                    b'l' => self.cursor_visible = false,
+                    _ => {}
                 }
             }
-            b'J' if param == 2 => {
-                for _ in 0..BUFFER_HEIGHT {
-                    self.new_line();
-                }
+            return;
+        }
+        let n = csi.get(0, 1); // a missing count means 1
+        let column = self.column_position.min(BUFFER_WIDTH - 1);
+        match final_byte {
+            b'A' => self.row = self.row.saturating_sub(n),
+            b'B' => self.row = (self.row + n).min(BUFFER_HEIGHT - 1),
+            b'C' => self.column_position = (column + n).min(BUFFER_WIDTH - 1),
+            b'D' => self.column_position = column.saturating_sub(n),
+            b'E' => {
+                self.row = (self.row + n).min(BUFFER_HEIGHT - 1);
                 self.column_position = 0;
             }
+            b'F' => {
+                self.row = self.row.saturating_sub(n);
+                self.column_position = 0;
+            }
+            b'G' | b'`' => self.column_position = (n - 1).min(BUFFER_WIDTH - 1),
+            b'd' => self.row = (n - 1).min(BUFFER_HEIGHT - 1),
+            b'H' | b'f' => {
+                self.row = (csi.get(0, 1) - 1).min(BUFFER_HEIGHT - 1);
+                self.column_position = (csi.get(1, 1) - 1).min(BUFFER_WIDTH - 1);
+            }
+            b'J' => match csi.first() {
+                0 => {
+                    self.erase_cells(self.row, column, BUFFER_WIDTH);
+                    for row in self.row + 1..BUFFER_HEIGHT {
+                        self.erase_cells(row, 0, BUFFER_WIDTH);
+                    }
+                }
+                1 => {
+                    for row in 0..self.row {
+                        self.erase_cells(row, 0, BUFFER_WIDTH);
+                    }
+                    self.erase_cells(self.row, 0, column + 1);
+                }
+                _ => {
+                    for row in 0..BUFFER_HEIGHT {
+                        self.erase_cells(row, 0, BUFFER_WIDTH);
+                    }
+                }
+            },
+            b'K' => match csi.first() {
+                0 => self.erase_cells(self.row, self.column_position.min(BUFFER_WIDTH), BUFFER_WIDTH),
+                1 => self.erase_cells(self.row, 0, column + 1),
+                _ => self.erase_cells(self.row, 0, BUFFER_WIDTH),
+            },
+            b'X' => self.erase_cells(self.row, column, (column + n).min(BUFFER_WIDTH)),
+            b'P' => {
+                // Delete n characters: the rest of the line moves left.
+                let n = n.min(BUFFER_WIDTH - column);
+                for col in column..BUFFER_WIDTH - n {
+                    let moved = self.buffer.chars[self.row][col + n].read();
+                    self.buffer.chars[self.row][col].write(moved);
+                }
+                self.erase_cells(self.row, BUFFER_WIDTH - n, BUFFER_WIDTH);
+                self.column_position = column;
+            }
+            b'@' => {
+                // Insert n blanks: the rest of the line moves right.
+                let n = n.min(BUFFER_WIDTH - column);
+                for col in (column + n..BUFFER_WIDTH).rev() {
+                    let moved = self.buffer.chars[self.row][col - n].read();
+                    self.buffer.chars[self.row][col].write(moved);
+                }
+                self.erase_cells(self.row, column, column + n);
+                self.column_position = column;
+            }
+            b'L' | b'M' => {
+                // Insert or delete n lines at the cursor, within the
+                // scrolling region.
+                if (self.scroll_top..=self.scroll_bottom).contains(&self.row) {
+                    if final_byte == b'L' {
+                        self.scroll_down(self.row, self.scroll_bottom, n);
+                    } else {
+                        self.scroll_up(self.row, self.scroll_bottom, n);
+                    }
+                    self.column_position = 0;
+                }
+            }
+            b'S' => self.scroll_up(self.scroll_top, self.scroll_bottom, n),
+            b'T' => self.scroll_down(self.scroll_top, self.scroll_bottom, n),
+            b'r' => {
+                let top = csi.get(0, 1) - 1;
+                let bottom = (csi.get(1, BUFFER_HEIGHT) - 1).min(BUFFER_HEIGHT - 1);
+                if top < bottom {
+                    self.scroll_top = top;
+                    self.scroll_bottom = bottom;
+                    self.row = 0;
+                    self.column_position = 0;
+                }
+            }
+            b's' => self.save_cursor(),
+            b'u' => self.restore_cursor(),
+            b'n' => match csi.first() {
+                5 => self.set_report(format_args!("\x1b[0n")),
+                6 => self.set_report(format_args!("\x1b[{};{}R", self.row + 1, column + 1)),
+                _ => {}
+            },
+            b'c' => self.set_report(format_args!("\x1b[?1;2c")), // "a VT100 with advanced video"
             b'm' => self.apply_sgr(csi.params()),
             _ => {} // unsupported sequence: swallowed, see EscapeState
         }
     }
 
-    // apply_sgr — ESC [ ... m: change the colour of text written from now on.
     fn apply_sgr(&mut self, params: &[u16]) {
         let mut foreground = self.color_code.0 & 0x0F;
         let mut background = (self.color_code.0 >> 4) & 0x07;
-        // With no parameters, ESC [ m means ESC [ 0 m.
         for &param in if params.is_empty() { &[0][..] } else { params } {
             match param {
                 0 => {
                     self.bold = false;
+                    self.reverse = false;
                     foreground = DEFAULT_FOREGROUND;
                     background = DEFAULT_BACKGROUND;
                 }
@@ -354,6 +453,8 @@ impl Writer {
                     self.bold = false;
                     foreground &= 0x07;
                 }
+                7 => self.reverse = true,
+                27 => self.reverse = false,
                 30..=37 => {
                     foreground = ANSI_TO_VGA[(param - 30) as usize] | if self.bold { 0x08 } else { 0 };
                 }
@@ -361,40 +462,83 @@ impl Writer {
                 40..=47 => background = ANSI_TO_VGA[(param - 40) as usize],
                 49 => background = DEFAULT_BACKGROUND,
                 90..=97 => foreground = ANSI_TO_VGA[(param - 90) as usize] | 0x08,
-                _ => {}
+                100..=107 => background = ANSI_TO_VGA[(param - 100) as usize],
+                _ => {} // underline, blink, ...: VGA text mode can't show them
             }
         }
         self.color_code = ColorCode((background << 4) | foreground);
     }
 
-    // update_hardware_cursor — move the blinking VGA cursor to where the next
-    // character will land. Without this the cursor stays wherever the BIOS
-    // left it, so there'd be no way to *see* where in-line editing is
-    // happening. The CRT controller is programmed through an index port
-    // (0x3D4) that selects a register and a data port (0x3D5) that sets it.
-    // Port I/O doesn't depend on CR3, so this is safe from inside any
-    // process's syscall, same as the VGA buffer writes themselves.
+    /// Queue a reply for the program (see `take_report`).
+    fn set_report(&mut self, args: fmt::Arguments) {
+        struct Buf<'a>(&'a mut [u8; 16], usize);
+        impl fmt::Write for Buf<'_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let bytes = s.as_bytes();
+                let end = (self.1 + bytes.len()).min(self.0.len());
+                self.0[self.1..end].copy_from_slice(&bytes[..end - self.1]);
+                self.1 = end;
+                Ok(())
+            }
+        }
+        let mut buf = Buf(&mut self.report, 0);
+        let _ = fmt::write(&mut buf, args);
+        self.report_len = buf.1;
+    }
+
+    fn save_cursor(&mut self) {
+        self.saved = SavedCursor {
+            row: self.row,
+            column: self.column_position,
+            color_code: self.color_code,
+            bold: self.bold,
+            reverse: self.reverse,
+        };
+    }
+
+    fn restore_cursor(&mut self) {
+        let saved = self.saved;
+        self.row = saved.row;
+        self.column_position = saved.column;
+        self.color_code = saved.color_code;
+        self.bold = saved.bold;
+        self.reverse = saved.reverse;
+    }
+
+    /// ESC c: back to how the screen started, and cleared.
+    fn reset(&mut self) {
+        self.color_code = ColorCode::new(Color::Yellow, Color::Black);
+        self.bold = false;
+        self.reverse = false;
+        self.cursor_visible = true;
+        self.scroll_top = 0;
+        self.scroll_bottom = BUFFER_HEIGHT - 1;
+        for row in 0..BUFFER_HEIGHT {
+            self.erase_cells(row, 0, BUFFER_WIDTH);
+        }
+        self.row = 0;
+        self.column_position = 0;
+    }
+
     fn update_hardware_cursor(&mut self) {
         use x86_64::instructions::port::Port;
         let mut index: Port<u8> = Port::new(0x3D4);
         let mut data: Port<u8> = Port::new(0x3D5);
 
-        if !self.cursor_enabled {
-            // Cursor shape: scanlines 14-15 of each 16-line cell, an
-            // underline. Bit 5 of register 0x0A clear means "cursor visible".
+        // Register 0x0A is the cursor's first scan line; bit 5 turns it off.
+        let visible = self.cursor_visible;
+        if !self.cursor_enabled || self.cursor_enabled != visible {
             unsafe {
                 index.write(0x0A);
-                data.write(14);
+                data.write(if visible { 14 } else { 0x20 });
                 index.write(0x0B);
                 data.write(15);
             }
-            self.cursor_enabled = true;
         }
+        self.cursor_enabled = visible;
 
-        // column_position can briefly be BUFFER_WIDTH (the line is full and
-        // the next character will wrap); park the cursor on the last cell.
         let col = self.column_position.min(BUFFER_WIDTH - 1);
-        let position = ((BUFFER_HEIGHT - 1) * BUFFER_WIDTH + col) as u16;
+        let position = (self.row * BUFFER_WIDTH + col) as u16;
         unsafe {
             index.write(0x0F);
             data.write((position & 0xFF) as u8);
@@ -403,62 +547,84 @@ impl Writer {
         }
     }
 
-    // write_string — write a whole string one character at a time.
-    // Iterating by `char` (not `byte`) matters for non-ASCII text: a
-    // multi-byte UTF-8 codepoint is one logical character and should turn
-    // into a single ■ placeholder, not one placeholder per encoded byte.
     pub fn write_string(&mut self, s: &str) {
         for c in s.chars() {
             match c {
-                // Only write printable ASCII characters (space=0x20 to tilde=0x7e), newlines,
-                // backspace and tab. VGA hardware only understands ASCII + code page 437.
-                // ESC is let through too, for the escape sequences above.
-                ' '..='~' | '\n' | '\r' | '\u{8}' | '\t' | '\u{1b}' => self.write_byte(c as u8),
-
-                // For anything outside that range (like non-ASCII characters),
-                // print ■ (0xfe) as a placeholder — VGA can't display them.
+                '\u{0}'..='\u{7f}' => self.write_byte(c as u8),
                 _ => self.write_byte(0xfe),
             }
         }
     }
 
-    // new_line — scroll the screen up by one row and clear the bottom row
+    /// Carriage return and line feed.
     fn new_line(&mut self) {
-        // Go through every row starting from row 1 (skip row 0 — it scrolls off screen).
-        // Copy each row's content into the row above it.
-        // Result: everything moves up one row, and row 0 disappears.
-        for row in 1..BUFFER_HEIGHT {
-            for col in 0..BUFFER_WIDTH {
-                let character = self.buffer.chars[row][col].read();
-                self.buffer.chars[row - 1][col].write(character);
-            }
-        }
-
-        // Clear the bottom row so it's blank and ready for new text
-        self.clear_row(BUFFER_HEIGHT - 1);
-
-        // Reset column position to start of the line
         self.column_position = 0;
+        self.line_feed();
     }
 
-    // clear_row — fill an entire row with blank space characters
-    fn clear_row(&mut self, row: usize) {
-        // A blank cell is just a space character with the current color
-        let blank = ScreenChar {
-            ascii_character: b' ', // space
-            color_code: self.color_code,
-        };
+    /// Down a row, scrolling the region up if the cursor is at its bottom.
+    fn line_feed(&mut self) {
+        if self.row == self.scroll_bottom {
+            self.scroll_up(self.scroll_top, self.scroll_bottom, 1);
+        } else if self.row < BUFFER_HEIGHT - 1 {
+            self.row += 1;
+        }
+    }
 
-        // Overwrite every column in the row with a blank
+    /// Up a row, scrolling the region down if the cursor is at its top.
+    fn reverse_index(&mut self) {
+        if self.row == self.scroll_top {
+            self.scroll_down(self.scroll_top, self.scroll_bottom, 1);
+        } else {
+            self.row = self.row.saturating_sub(1);
+        }
+    }
+
+    /// Move rows `top..=bottom` up by `n`, blanking the rows that open up
+    /// at the bottom.
+    fn scroll_up(&mut self, top: usize, bottom: usize, n: usize) {
+        let n = n.min(bottom + 1 - top);
+        for row in top..bottom + 1 - n {
+            self.copy_row(row + n, row);
+        }
+        for row in bottom + 1 - n..=bottom {
+            self.erase_cells(row, 0, BUFFER_WIDTH);
+        }
+    }
+
+    /// Move rows `top..=bottom` down by `n`, blanking the rows that open
+    /// up at the top.
+    fn scroll_down(&mut self, top: usize, bottom: usize, n: usize) {
+        let n = n.min(bottom + 1 - top);
+        for row in (top + n..=bottom).rev() {
+            self.copy_row(row - n, row);
+        }
+        for row in top..top + n {
+            self.erase_cells(row, 0, BUFFER_WIDTH);
+        }
+    }
+
+    fn copy_row(&mut self, from: usize, to: usize) {
         for col in 0..BUFFER_WIDTH {
+            let character = self.buffer.chars[from][col].read();
+            self.buffer.chars[to][col].write(character);
+        }
+    }
+
+    /// Blank columns `from..to` of `row`.
+    fn erase_cells(&mut self, row: usize, from: usize, to: usize) {
+        let blank = self.blank();
+        for col in from..to {
             self.buffer.chars[row][col].write(blank);
         }
     }
 }
 
-// ------------------------------------------------------------------
-// FORMATTING SUPPORT — makes println! work
-// ------------------------------------------------------------------
+/// A colour code with VGA's blink bit cleared (it would blink, not show a
+/// bright background).
+fn code_without_blink(code: u8) -> ColorCode {
+    ColorCode(code & 0x7F)
+}
 
 // By implementing fmt::Write for Writer, we're telling Rust:
 // "Writer knows how to accept formatted text."
@@ -489,6 +655,8 @@ lazy_static! {
     // Without Mutex, two things could write simultaneously and corrupt the output.
     pub static ref WRITER: Mutex<Writer> = Mutex::new(Writer {
         column_position: 0, // start at the leftmost column
+        row: BUFFER_HEIGHT - 1, // of the bottom row; output scrolls up from there
+        reverse: false,
         color_code: ColorCode::new(Color::Yellow, Color::Black), // yellow text on black background
         // This is where the magic happens:
         // Cast the integer 0xb8000 to a raw mutable pointer to Buffer,
@@ -499,6 +667,18 @@ lazy_static! {
         csi: CsiParams::EMPTY,
         bold: false,
         cursor_enabled: false,
+        cursor_visible: true,
+        saved: SavedCursor {
+            row: 0,
+            column: 0,
+            color_code: ColorCode::new(Color::Yellow, Color::Black),
+            bold: false,
+            reverse: false,
+        },
+        scroll_top: 0,
+        scroll_bottom: BUFFER_HEIGHT - 1,
+        report: [0; 16],
+        report_len: 0,
     });
 }
 
@@ -529,6 +709,17 @@ macro_rules! println {
 /// to move when erasing a tab.
 pub fn cursor_column() -> usize {
     x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().column_position.min(BUFFER_WIDTH - 1))
+}
+
+/// A reply the screen owes the program that wrote to it (the answer to
+/// ESC [ 6 n, "where is the cursor?"), if any: the terminal feeds it back
+/// as input, as a real terminal would.
+pub fn take_report() -> Option<([u8; 16], usize)> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        let len = core::mem::take(&mut writer.report_len);
+        (len > 0).then_some((writer.report, len))
+    })
 }
 
 pub fn _print(args: fmt::Arguments) {
@@ -563,9 +754,9 @@ fn test_println_many() {
     }
 }
 
-// Backspace test — writing a character then backspace should leave the
-// cell blank and the cursor back where the character was, and backspacing
-// at column 0 should be a harmless no-op rather than underflowing.
+// Backspace test — backspace moves the cursor back without erasing (as on
+// a VT100), "\b \b" erases, and backspacing at column 0 is a harmless
+// no-op rather than underflowing.
 #[test_case]
 fn test_backspace_erases_last_char() {
     use x86_64::instructions::interrupts;
@@ -579,9 +770,10 @@ fn test_backspace_erases_last_char() {
         writer.write_byte(0x08);
 
         assert_eq!(writer.column_position, start_column);
-        let row = BUFFER_HEIGHT - 1;
-        let screen_char = writer.buffer.chars[row][start_column].read();
-        assert_eq!(screen_char.ascii_character, b' ');
+        let row = writer.row;
+        assert_eq!(writer.buffer.chars[row][start_column].read().ascii_character, b'x');
+        writer.write_string("\x08 \x08");
+        assert_eq!(writer.buffer.chars[row][start_column].read().ascii_character, b' ');
 
         // Backspacing again, now at column 0, must not panic or underflow.
         writer.write_byte(0x08);
@@ -687,5 +879,61 @@ fn test_tab_stops() {
         assert_eq!(writer.buffer.chars[row][8].read().ascii_character, b'a');
         assert_eq!(writer.buffer.chars[row][16].read().ascii_character, b'c');
         assert_eq!(writer.buffer.chars[row][1].read().ascii_character, b' ');
+    });
+}
+
+// Full-screen test — what vi, less and top rely on: positioning, erasing
+// to the end of the screen, inserting and deleting lines and characters,
+// a scrolling region, reverse video, and reporting the cursor position.
+#[test_case]
+fn test_full_screen_sequences() {
+    use x86_64::instructions::interrupts;
+
+    interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        let cell = |writer: &Writer, row: usize, col: usize| writer.buffer.chars[row][col].read().ascii_character;
+
+        writer.write_string("\x1b[H\x1b[2J"); // home, clear
+        assert_eq!((writer.row, writer.column_position), (0, 0));
+        writer.write_string("\x1b[3;5Hhello"); // row 3, column 5 (1-based)
+        assert_eq!(cell(&writer, 2, 4), b'h');
+        assert_eq!((writer.row, writer.column_position), (2, 9));
+
+        writer.write_string("\x1b[3;6H\x1b[2P"); // delete "el"
+        assert_eq!(cell(&writer, 2, 5), b'l');
+        assert_eq!(cell(&writer, 2, 6), b'o');
+        writer.write_string("\x1b[@"); // insert a blank before "lo"
+        assert_eq!(cell(&writer, 2, 5), b' ');
+        assert_eq!(cell(&writer, 2, 6), b'l');
+
+        // Insert a line at row 2: "hello" moves down to row 4.
+        writer.write_string("\x1b[2;1H\x1b[L");
+        assert_eq!(cell(&writer, 3, 4), b'h');
+        writer.write_string("\x1b[M"); // and delete it again
+        assert_eq!(cell(&writer, 2, 4), b'h');
+
+        // A scrolling region of rows 2-4: a line feed at row 4 scrolls only
+        // those, leaving row 1 alone.
+        writer.write_string("\x1b[1;1Htop\x1b[2;4r\x1b[4;1H\n");
+        assert_eq!(cell(&writer, 0, 0), b't');
+        assert_eq!(cell(&writer, 1, 4), b'h'); // row 3 moved up to row 2
+        writer.write_string("\x1b[r"); // whole screen again
+
+        writer.write_string("\x1b[5;1H\x1b[7mR\x1b[27mN");
+        let normal = ColorCode::new(Color::Yellow, Color::Black);
+        assert_eq!(writer.buffer.chars[4][0].read().color_code, ColorCode::new(Color::Black, Color::Brown));
+        assert_eq!(writer.buffer.chars[4][1].read().color_code, normal);
+
+        writer.write_string("\x1b[7;12H\x1b[6n");
+        assert_eq!(&writer.report[..writer.report_len], b"\x1b[7;12R");
+        writer.report_len = 0;
+
+        writer.write_string("\x1b[J"); // erase from the cursor to the end
+        assert_eq!(cell(&writer, 4, 0), b'R');
+        writer.write_string("\x1b[1;1H\x1b[J");
+        assert_eq!(cell(&writer, 4, 0), b' ');
+
+        // Leave the cursor on the bottom row, where the other tests expect it.
+        writer.write_string("\x1b[25;1H");
     });
 }

@@ -41,6 +41,25 @@ pub fn uptime_nanos() -> u64 {
     (cycles * 1_000_000_000 / hz as u128) as u64
 }
 
+/// The TSC's rate in Hz (0 before `init`).
+pub fn tsc_hz() -> u64 {
+    TSC_HZ.load(Ordering::Relaxed)
+}
+
+/// Convert a count of TSC cycles to nanoseconds.
+pub fn cycles_to_nanos(cycles: u64) -> u64 {
+    let hz = TSC_HZ.load(Ordering::Relaxed);
+    if hz == 0 {
+        return 0;
+    }
+    (cycles as u128 * 1_000_000_000 / hz as u128) as u64
+}
+
+/// The time Velora booted, in seconds since the Unix epoch.
+pub fn boot_epoch_seconds() -> u64 {
+    BOOT_EPOCH_SECONDS.load(Ordering::Relaxed)
+}
+
 /// The current time as seconds and nanoseconds since the Unix epoch.
 pub fn now() -> (u64, u64) {
     let uptime = uptime_nanos();
@@ -57,7 +76,28 @@ pub fn init() {
     BOOT_TSC.store(rdtsc(), Ordering::Relaxed);
     TSC_HZ.store(hz, Ordering::Relaxed);
     BOOT_EPOCH_SECONDS.store(read_rtc_epoch_seconds(), Ordering::Relaxed);
-    crate::serial_println!("[time]  TSC runs at {} MHz", hz / 1_000_000);
+    set_timer_rate(TIMER_HZ);
+    crate::serial_println!("[time]  TSC runs at {} MHz; timer at {} Hz", hz / 1_000_000, TIMER_HZ);
+}
+
+/// How often the timer interrupt fires, and so how often the scheduler
+/// switches. The PC's default is 18.2 Hz, which left a waiting program up
+/// to 55 ms behind its input: long enough for vi to read Escape and the
+/// next key as one escape sequence. 250 Hz is a 4 ms tick.
+pub const TIMER_HZ: u64 = 250;
+
+/// Program PIT channel 0 (the timer interrupt, IRQ 0) to fire `hz` times
+/// a second.
+fn set_timer_rate(hz: u64) {
+    let divisor = (PIT_INPUT_HZ / hz).clamp(1, 0xFFFF);
+    let mut mode: Port<u8> = Port::new(0x43);
+    let mut channel0: Port<u8> = Port::new(0x40);
+    unsafe {
+        // Channel 0, low byte then high byte, mode 3 (square wave), binary.
+        mode.write(0b0011_0110);
+        channel0.write((divisor & 0xFF) as u8);
+        channel0.write((divisor >> 8) as u8);
+    }
 }
 
 /// Count TSC cycles across a 10 ms countdown on PIT channel 2.

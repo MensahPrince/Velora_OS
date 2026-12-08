@@ -30,6 +30,7 @@
 // ============================================================
 
 use crate::fs;
+use crate::procfs;
 use crate::scheduler;
 use crate::tty;
 use alloc::string::String;
@@ -40,6 +41,7 @@ use spin::Mutex;
 // errno values (negated when returned to Linux programs).
 pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
+pub const EACCES: i64 = 13;
 pub const EBADF: i64 = 9;
 pub const EAGAIN: i64 = 11;
 pub const EEXIST: i64 = 17;
@@ -270,6 +272,19 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
     if is_console_path(&path) {
         return Ok(new_handle(Object::Console, kept_flags));
     }
+    if procfs::is_proc_path(&path) {
+        if writable {
+            return Err(EACCES);
+        }
+        return match procfs::lookup(&path).ok_or(ENOENT)? {
+            procfs::Node::Dir(entries) => Ok(new_handle(Object::Dir(Directory { path, entries, next: 0 }), kept_flags)),
+            procfs::Node::File(_) if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
+            procfs::Node::File(data) => Ok(new_handle(
+                Object::File(RegularFile { path, data, offset: 0, readable: true, writable: false, dirty: false }),
+                kept_flags,
+            )),
+        };
+    }
     if path == "/dev/null" {
         // Reads see end-of-file, writes vanish: an empty file nobody saves.
         let null = RegularFile { path: String::new(), data: Vec::new(), offset: 0, readable: true, writable, dirty: false };
@@ -281,7 +296,10 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
             if writable {
                 return Err(EISDIR);
             }
-            let entries = fs::list_dir(&path).ok_or(EIO)?;
+            let mut entries = fs::list_dir(&path).ok_or(EIO)?;
+            if path == "/" {
+                entries.push(fs::DirEntry { name: String::from("proc"), is_dir: true, size: 0 });
+            }
             Object::Dir(Directory { path, entries, next: 0 })
         }
         Some(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
@@ -513,6 +531,11 @@ pub fn stat(path: &str) -> Result<Stat, i64> {
     if is_console_path(&path) || path == "/dev/null" {
         return Ok(Stat { kind: Kind::Console, size: 0, inode: inode_of(&path), executable: false });
     }
+    if procfs::is_proc_path(&path) {
+        // Sizes are 0, as on Linux: the contents are made when read.
+        let is_dir = matches!(procfs::lookup(&path).ok_or(ENOENT)?, procfs::Node::Dir(_));
+        return Ok(Stat { kind: if is_dir { Kind::Dir } else { Kind::File }, size: 0, inode: inode_of(&path), executable: is_dir });
+    }
     let meta = fs::metadata(&path).ok_or(ENOENT)?;
     Ok(Stat {
         kind: if meta.is_dir { Kind::Dir } else { Kind::File },
@@ -520,6 +543,38 @@ pub fn stat(path: &str) -> Result<Stat, i64> {
         inode: inode_of(&path),
         executable: looks_executable(&path),
     })
+}
+
+/// ftruncate(fd, length): cut the file down (or extend it with zeros) to
+/// `length` bytes. The position stays where it was.
+pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
+    let handle = handle(fd)?;
+    let mut object = handle.object.lock();
+    match &mut *object {
+        Object::File(f) if f.writable => {
+            let length = usize::try_from(length).map_err(|_| EINVAL)?;
+            f.data.resize(length, 0);
+            f.dirty = true;
+            Ok(())
+        }
+        Object::Dir(_) => Err(EISDIR),
+        _ => Err(EINVAL),
+    }
+}
+
+/// truncate(path, length): `ftruncate` on a file by name.
+pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
+    let handle = open_handle(path, O_WRONLY)?;
+    let mut object = handle.object.lock();
+    match &mut *object {
+        Object::File(f) => {
+            let length = usize::try_from(length).map_err(|_| EINVAL)?;
+            f.data.resize(length, 0);
+            f.dirty = true;
+            f.write_back()
+        }
+        _ => Err(EISDIR),
+    }
 }
 
 /// fsync(fd): write the file back now.
@@ -597,6 +652,15 @@ pub fn rename(from: &str, to: &str) -> Result<(), i64> {
 /// chdir(path).
 pub fn chdir(path: &str) -> Result<(), i64> {
     let path = resolve(path);
+    if procfs::is_proc_path(&path) {
+        return match procfs::lookup(&path).ok_or(ENOENT)? {
+            procfs::Node::Dir(_) => {
+                scheduler::set_current_cwd(path);
+                Ok(())
+            }
+            procfs::Node::File(_) => Err(ENOTDIR),
+        };
+    }
     match fs::metadata(&path) {
         Some(meta) if meta.is_dir => {
             scheduler::set_current_cwd(path);
