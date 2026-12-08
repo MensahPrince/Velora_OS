@@ -1,8 +1,8 @@
 // ============================================================
 // ata.rs
-// A minimal ATA PIO (Programmed I/O) driver: enough to read sectors off
-// either drive on the primary IDE bus, by polling. No interrupts, no
-// writes, no drive identification — the standard legacy ATA I/O ports
+// A minimal ATA PIO (Programmed I/O) driver: enough to read and write
+// sectors on either drive on the primary IDE bus, by polling. No
+// interrupts, no DMA, no drive identification — the standard legacy ATA I/O ports
 // (0x1F0-0x1F7) work unchanged from 1990s hardware through today's
 // chipsets running in IDE-compatibility mode, and QEMU emulates them for
 // its `-drive` disks without any extra configuration. The master drive is
@@ -26,6 +26,8 @@ const DRIVE_HEAD: u16 = 0x1F6;
 const COMMAND_STATUS: u16 = 0x1F7;
 
 const CMD_READ_SECTORS: u8 = 0x20;
+const CMD_WRITE_SECTORS: u8 = 0x30;
+const CMD_CACHE_FLUSH: u8 = 0xE7;
 
 const STATUS_ERR: u8 = 1 << 0;
 const STATUS_DRQ: u8 = 1 << 3;
@@ -95,14 +97,7 @@ pub fn read_sector(drive: Drive, lba: u32, buf: &mut [u8; SECTOR_SIZE]) {
 
     unsafe {
         wait_until_not_busy();
-
-        // 0xE0: LBA mode, plus the drive-select bit, plus the top 4 bits of
-        // the LBA (bits 24-27) in the low nibble.
-        Port::<u8>::new(DRIVE_HEAD).write(0xE0 | drive.select_bit() | ((lba >> 24) & 0x0F) as u8);
-        Port::<u8>::new(SECTOR_COUNT).write(1);
-        Port::<u8>::new(LBA_LOW).write((lba & 0xFF) as u8);
-        Port::<u8>::new(LBA_MID).write(((lba >> 8) & 0xFF) as u8);
-        Port::<u8>::new(LBA_HIGH).write(((lba >> 16) & 0xFF) as u8);
+        select_and_address(drive, lba);
         Port::<u8>::new(COMMAND_STATUS).write(CMD_READ_SECTORS);
 
         wait_for_data();
@@ -114,6 +109,72 @@ pub fn read_sector(drive: Drive, lba: u32, buf: &mut [u8; SECTOR_SIZE]) {
             word_bytes[0] = (word & 0xFF) as u8;
             word_bytes[1] = (word >> 8) as u8;
         }
+    }
+}
+
+/// Write one 512-byte sector from `buf` to LBA `lba` on `drive`.
+///
+/// The drive may hold the data in its own write cache after this returns;
+/// call `flush_cache` to be sure it has reached the disk.
+///
+/// # Panics
+/// Same conditions as `read_sector`.
+pub fn write_sector(drive: Drive, lba: u32, buf: &[u8; SECTOR_SIZE]) {
+    assert!(lba < (1 << 28), "LBA28 only supports 28-bit sector addresses");
+
+    unsafe {
+        wait_until_not_busy();
+        select_and_address(drive, lba);
+        Port::<u8>::new(COMMAND_STATUS).write(CMD_WRITE_SECTORS);
+
+        // The drive raises DRQ when it's ready to accept the sector.
+        wait_for_data();
+
+        let mut data_port = Port::<u16>::new(DATA);
+        for word_bytes in buf.chunks_exact(2) {
+            data_port.write(u16::from_le_bytes([word_bytes[0], word_bytes[1]]));
+        }
+
+        wait_until_not_busy();
+        check_error();
+    }
+}
+
+/// Ask `drive` to write everything in its write cache out to the disk
+/// (ATA FLUSH CACHE), and wait until it has.
+pub fn flush_cache(drive: Drive) {
+    unsafe {
+        wait_until_not_busy();
+        Port::<u8>::new(DRIVE_HEAD).write(0xE0 | drive.select_bit());
+        Port::<u8>::new(COMMAND_STATUS).write(CMD_CACHE_FLUSH);
+        wait_until_not_busy();
+        check_error();
+    }
+}
+
+/// Select `drive` and load `lba` and a sector count of 1 into the task-file
+/// registers, ready for a read or write command.
+///
+/// # Safety
+/// Same requirement as `wait_until_not_busy`.
+unsafe fn select_and_address(drive: Drive, lba: u32) {
+    unsafe {
+        // 0xE0: LBA mode, plus the drive-select bit, plus the top 4 bits of
+        // the LBA (bits 24-27) in the low nibble.
+        Port::<u8>::new(DRIVE_HEAD).write(0xE0 | drive.select_bit() | ((lba >> 24) & 0x0F) as u8);
+        Port::<u8>::new(SECTOR_COUNT).write(1);
+        Port::<u8>::new(LBA_LOW).write((lba & 0xFF) as u8);
+        Port::<u8>::new(LBA_MID).write(((lba >> 8) & 0xFF) as u8);
+        Port::<u8>::new(LBA_HIGH).write(((lba >> 16) & 0xFF) as u8);
+    }
+}
+
+/// # Safety
+/// Same requirement as `wait_until_not_busy`.
+unsafe fn check_error() {
+    let status = unsafe { Port::<u8>::new(COMMAND_STATUS).read() };
+    if status & STATUS_ERR != 0 {
+        panic!("ATA: drive reported an error (status {:#x})", status);
     }
 }
 

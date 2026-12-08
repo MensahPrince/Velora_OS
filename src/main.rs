@@ -128,6 +128,13 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         }
     }
 
+    // The filesystem (src/fs.rs, on the `fatfs` crate): read a file from a
+    // subdirectory by its long name, as mtools wrote it (build.rs), then
+    // make a directory, write a file into it, read it back, list it, and
+    // delete both again so the disk image ends up as it started.
+    #[cfg(not(test))]
+    fs_self_check();
+
     // Two demo kernel threads that proved the scheduler actually preempts
     // (thread A relying purely on timer preemption, thread B yielding
     // explicitly every iteration) — verified working via a real QEMU boot.
@@ -485,6 +492,50 @@ fn run_bringup_demo(
         refcount_before_drop,
         refcount_after_drop,
     );
+}
+
+/// See the call site in `kernel_main`. Results go to serial, like every
+/// other boot self-check.
+#[cfg(not(test))]
+fn fs_self_check() {
+    use velora_os::fs;
+
+    const LONG_NAME_PATH: &str = "/docs/a long file name.txt"; // build.rs
+    const LONG_NAME_CONTENTS: &[u8] = b"read from a subdirectory, by its long name\n";
+    match fs::read_file(LONG_NAME_PATH) {
+        Some(data) if data == LONG_NAME_CONTENTS => {
+            serial_println!("[fs]    read {} OK (subdirectory + long name)", LONG_NAME_PATH)
+        }
+        Some(_) => serial_println!("[fs]    FAILED — {} has the wrong contents", LONG_NAME_PATH),
+        None => {
+            serial_println!("[fs]    FAILED — couldn't read {} (was fs.img built?)", LONG_NAME_PATH);
+            return;
+        }
+    }
+
+    const DIR: &str = "/selftest";
+    const FILE: &str = "/selftest/written by velora.txt";
+    let contents: Vec<u8> = (0..1500u32).map(|i| b'a' + (i % 26) as u8).collect(); // spans 3 sectors
+
+    let ok = fs::create_dir(DIR).is_some()
+        && fs::write_file(FILE, &contents).is_some()
+        && fs::read_file(FILE).as_deref() == Some(&contents[..])
+        && fs::list_dir(DIR).is_some_and(|entries| {
+            entries.len() == 1 && entries[0].name == "written by velora.txt" && entries[0].size == 1500
+        });
+    // Clean up whether or not the checks above passed.
+    let removed = fs::remove(FILE).is_some() && fs::remove(DIR).is_some();
+    let gone = fs::read_file(FILE).is_none()
+        && fs::list_dir("/").is_some_and(|entries| entries.iter().all(|e| e.name != "selftest"));
+
+    if ok && removed && gone {
+        serial_println!("[fs]    mkdir/write/read/list/remove round trip OK");
+    } else {
+        serial_println!(
+            "[fs]    FAILED — round trip (checks {}, removed {}, gone {})",
+            ok, removed, gone
+        );
+    }
 }
 
 /// Block until the ring-3 syscall demo `pid` refers to (`None` if it

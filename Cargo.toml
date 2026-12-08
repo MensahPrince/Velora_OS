@@ -22,6 +22,10 @@ linked_list_allocator = "0.9.0"
 crossbeam-queue = { version = "0.3.11", default-features = false, features = ["alloc"] }
 conquer-once = { version = "0.4.0", default-features = false }
 futures-util = { version = "0.3.4", default-features = false, features = ["alloc"] }
+# FAT12/16/32 with writes, subdirectories and long filenames (MIT). The
+# crates.io release (0.3.x) only supports no_std through the abandoned
+# core_io crate; the repository's main branch has its own no_std I/O traits.
+fatfs = { git = "https://github.com/rafalh/rust-fatfs", rev = "38b3a7950bf0e765e34286d1dfe76c519ee347e2", default-features = false, features = ["alloc", "lfn"] }
 
 
 [package.metadata.bootimage]

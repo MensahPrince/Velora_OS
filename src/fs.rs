@@ -1,253 +1,254 @@
 // ============================================================
 // fs.rs
-// A minimal, read-only FAT16 driver: enough to look a file up by its 8.3
-// name in the root directory and read its full contents back, from the
-// second IDE drive (`ata::Drive::Secondary`, see src/ata.rs). No writes,
-// no subdirectories, no long filenames — the smallest real subset of a
-// real, widely-documented on-disk format that can actually load a file.
+// The kernel's filesystem: a FAT volume on the second IDE drive
+// (`ata::Drive::Secondary`, see src/ata.rs), read and written through the
+// `fatfs` crate (MIT, github.com/rafalh/rust-fatfs). That gives FAT12/16/32,
+// subdirectories, long filenames, and writes, none of which the earlier
+// hand-written read-only FAT16 driver here had.
 //
-// FAT16 (rather than a from-scratch format) is deliberate: the disk image
-// itself is built by real host tooling (`mkfs.fat`, `mtools` — see
-// build.rs) rather than by this kernel, so this driver's own first real
-// test is the same shape as ata.rs's own: reading back something a
-// completely independent, well-known implementation wrote, not just
-// something this driver invented for itself to pass.
+// This file only provides what `fatfs` needs from the kernel, a seekable
+// byte stream over raw disk sectors (`AtaDisk`), plus a small path-based
+// API on top (`read_file`, `write_file`, `create_dir`, `remove`,
+// `list_dir`) so the rest of the kernel never touches `fatfs` types.
+//
+// The disk image itself is still built by real host tooling (`mkfs.fat`,
+// `mtools` — see build.rs), so reads are checked against an independent
+// FAT implementation, not just against this one.
+//
+// Writes go straight to the disk (and, under QEMU, straight into `fs.img`
+// on the host), so they persist across reboots until build.rs next
+// rebuilds the image.
 // ============================================================
 
 use crate::ata::{self, Drive, SECTOR_SIZE};
+use alloc::string::String;
 use alloc::vec::Vec;
+use fatfs::{IoBase, Read, Seek, SeekFrom, Write};
+use spin::Mutex;
+use x86_64::instructions::interrupts;
 
 /// The whole filesystem lives on the secondary drive — the boot disk
 /// (`Drive::Primary`) is left untouched, still just the bootloader/kernel
 /// image it always was.
 const FS_DRIVE: Drive = Drive::Secondary;
 
-/// A FAT16 directory entry is fixed at 32 bytes regardless of the field
-/// contents (8.3 name, attributes, timestamps, first cluster, size).
-const DIR_ENTRY_SIZE: usize = 32;
+/// Serializes every filesystem operation. The ATA ports are one shared
+/// piece of hardware, and two half-finished FAT updates interleaved on the
+/// same volume would corrupt it.
+static FS_LOCK: Mutex<()> = Mutex::new(());
 
-/// The first byte of a directory entry's name field when the entry is
-/// unused (deleted, or past the last real entry) — the FAT spec's
-/// "nothing more to see here" markers.
-const DIR_ENTRY_FREE: u8 = 0xE5;
-const DIR_ENTRY_END: u8 = 0x00;
-
-/// The attribute byte value used for VFAT long-filename entries, which
-/// this driver deliberately doesn't understand — they're laid out as
-/// otherwise-plausible-looking directory entries with this exact
-/// attribute combination, so skipping any entry with these bits set is
-/// what keeps a long-named file from being misread as a garbled 8.3 one.
-const ATTR_LONG_NAME: u8 = 0x0F;
-const ATTR_VOLUME_ID: u8 = 0x08;
-const ATTR_DIRECTORY: u8 = 0x10;
-
-fn read_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
-}
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+/// A drive presented as one long, seekable byte stream, which is what
+/// `fatfs` reads and writes through. Byte-granular requests that don't line
+/// up with 512-byte sectors are turned into whole-sector reads, and
+/// read-modify-write cycles for partial writes.
+///
+/// `fatfs` reads metadata in small pieces (a 32-byte directory entry, a
+/// 2-byte FAT entry), often many from the same sector in a row, so the last
+/// sector touched is kept in `cache`. Without it, every one of those small
+/// reads was a full PIO sector read from the drive, which made boot
+/// noticeably slower. Writes go through to the disk and update the cache,
+/// so it never holds anything the disk doesn't. An `AtaDisk` only lives for
+/// one mount (see `with_root_dir`), so nothing else can change the disk
+/// underneath it.
+struct AtaDisk {
+    drive: Drive,
+    position: u64,
+    cache: Option<(u32, [u8; SECTOR_SIZE])>,
 }
 
-/// The handful of BIOS Parameter Block fields this driver actually needs,
-/// parsed fresh from the boot sector on every lookup — cheap enough (one
-/// sector read) that there's no reason to cache it, and it sidesteps ever
-/// needing a `once`-style global for filesystem state.
-struct BiosParameterBlock {
-    reserved_sector_count: u16,
-    num_fats: u8,
-    root_entry_count: u16,
-    fat_size_sectors: u16,
-    sectors_per_cluster: u8,
+impl IoBase for AtaDisk {
+    // The ATA driver panics on a hardware error rather than returning one
+    // (see `ata::read_sector`), so there's nothing to carry here.
+    type Error = ();
 }
 
-impl BiosParameterBlock {
-    /// `None` if the boot sector doesn't look like a 512-byte-sector FAT16
-    /// volume this driver understands — including the harmless case where
-    /// the secondary drive has no filesystem on it at all (e.g. a dev
-    /// machine that hasn't run `build.rs`'s FAT-image step because
-    /// `mkfs.fat`/`mtools` aren't installed): a boot sector of all zeroes
-    /// reads back as `bytes_per_sector == 0`, which just fails this check
-    /// like any other malformed BPB rather than needing a separate case.
-    fn parse(boot_sector: &[u8; SECTOR_SIZE]) -> Option<Self> {
-        let bytes_per_sector = read_u16(boot_sector, 0x0B);
-        if bytes_per_sector as usize != SECTOR_SIZE {
-            return None;
+impl AtaDisk {
+    fn lba_and_offset(&self) -> Result<(u32, usize), ()> {
+        let lba = self.position / SECTOR_SIZE as u64;
+        if lba >= 1 << 28 {
+            return Err(()); // past what LBA28 can address
         }
-
-        Some(Self {
-            reserved_sector_count: read_u16(boot_sector, 0x0E),
-            num_fats: boot_sector[0x10],
-            root_entry_count: read_u16(boot_sector, 0x11),
-            fat_size_sectors: read_u16(boot_sector, 0x16),
-            sectors_per_cluster: boot_sector[0x0D],
-        })
+        Ok((lba as u32, (self.position % SECTOR_SIZE as u64) as usize))
     }
 
-    fn first_fat_sector(&self) -> u32 {
-        self.reserved_sector_count as u32
-    }
-
-    /// The root directory, on FAT16, is a fixed-size run of sectors right
-    /// after the FATs — not itself a cluster chain the way subdirectories
-    /// are, which is exactly what lets this driver get away with never
-    /// having implemented cluster-chain directory reading at all.
-    fn root_dir_sector_count(&self) -> u32 {
-        let root_dir_bytes = self.root_entry_count as u32 * DIR_ENTRY_SIZE as u32;
-        root_dir_bytes.div_ceil(SECTOR_SIZE as u32)
-    }
-
-    fn first_root_dir_sector(&self) -> u32 {
-        self.first_fat_sector() + self.num_fats as u32 * self.fat_size_sectors as u32
-    }
-
-    fn first_data_sector(&self) -> u32 {
-        self.first_root_dir_sector() + self.root_dir_sector_count()
-    }
-
-    /// Cluster numbering starts at 2 (0 and 1 are reserved FAT entries),
-    /// so the data region's very first cluster — number 2 — maps to its
-    /// very first sector, with no gap.
-    fn cluster_to_lba(&self, cluster: u16) -> u32 {
-        self.first_data_sector() + (cluster as u32 - 2) * self.sectors_per_cluster as u32
-    }
-}
-
-fn read_sector(lba: u32) -> [u8; SECTOR_SIZE] {
-    let mut buf = [0u8; SECTOR_SIZE];
-    ata::read_sector(FS_DRIVE, lba, &mut buf);
-    buf
-}
-
-/// Format an 8.3 name (`"ECHO.ELF"`, case-insensitive) into FAT's own
-/// fixed 11-byte, space-padded, uppercase on-disk representation
-/// (`"ECHO    ELF"`), so a directory entry's raw name bytes can be
-/// compared against it directly.
-fn to_fat_83(name: &str) -> Option<[u8; 11]> {
-    let (base, ext) = match name.split_once('.') {
-        Some((base, ext)) => (base, ext),
-        None => (name, ""),
-    };
-    if base.is_empty() || base.len() > 8 || ext.len() > 3 {
-        return None;
-    }
-
-    let mut fat_name = [b' '; 11];
-    for (i, b) in base.bytes().enumerate() {
-        fat_name[i] = b.to_ascii_uppercase();
-    }
-    for (i, b) in ext.bytes().enumerate() {
-        fat_name[8 + i] = b.to_ascii_uppercase();
-    }
-    Some(fat_name)
-}
-
-struct DirEntry {
-    first_cluster: u16,
-    file_size: u32,
-}
-
-/// Scan the (fixed-size, non-cluster-chained) root directory for `name`,
-/// reading it one sector at a time straight off disk — small enough on
-/// any FAT16 volume this driver would realistically be pointed at that
-/// there's no benefit to reading it in bulk first.
-fn find_in_root_dir(bpb: &BiosParameterBlock, name: &[u8; 11]) -> Option<DirEntry> {
-    let first_sector = bpb.first_root_dir_sector();
-    let sector_count = bpb.root_dir_sector_count();
-
-    'sectors: for i in 0..sector_count {
-        let sector = read_sector(first_sector + i);
-        for entry in sector.chunks_exact(DIR_ENTRY_SIZE) {
-            match entry[0] {
-                DIR_ENTRY_END => break 'sectors,
-                DIR_ENTRY_FREE => continue,
-                _ => {}
-            }
-            let attributes = entry[0x0B];
-            if attributes == ATTR_LONG_NAME || attributes & ATTR_VOLUME_ID != 0 {
-                continue;
-            }
-            if attributes & ATTR_DIRECTORY != 0 {
-                continue; // no subdirectory traversal — root dir only
-            }
-            if &entry[0..11] == name {
-                return Some(DirEntry {
-                    first_cluster: read_u16(entry, 0x1A),
-                    file_size: read_u32(entry, 0x1C),
-                });
-            }
+    /// The contents of sector `lba`, from the cache if it's there.
+    fn sector(&mut self, lba: u32) -> &mut [u8; SECTOR_SIZE] {
+        if self.cache.as_ref().is_none_or(|(cached, _)| *cached != lba) {
+            let mut data = [0u8; SECTOR_SIZE];
+            ata::read_sector(self.drive, lba, &mut data);
+            self.cache = Some((lba, data));
         }
-    }
-    None
-}
-
-/// Look up the FAT entry for `cluster` — the 16-bit slot, at
-/// `first_fat_sector + (cluster * 2) / 512`, that holds either the next
-/// cluster in this file's chain or one of FAT16's reserved
-/// end-of-chain/bad-cluster markers.
-fn next_cluster(bpb: &BiosParameterBlock, cluster: u16) -> Option<u16> {
-    let fat_byte_offset = cluster as u32 * 2;
-    let sector = bpb.first_fat_sector() + fat_byte_offset / SECTOR_SIZE as u32;
-    let offset_in_sector = (fat_byte_offset % SECTOR_SIZE as u32) as usize;
-
-    let fat_sector = read_sector(sector);
-    let entry = read_u16(&fat_sector, offset_in_sector);
-
-    // 0xFFF8-0xFFFF: end of chain. 0xFFF7: bad cluster — treated the same
-    // as end-of-chain here (no error path back to the caller yet, same
-    // "fail loudly or stop" tradeoff ata.rs makes; a genuinely bad cluster
-    // in the middle of a file just means the read comes back short).
-    if entry >= 0xFFF8 || entry == 0xFFF7 {
-        None
-    } else {
-        Some(entry)
+        &mut self.cache.as_mut().unwrap().1
     }
 }
 
-/// Read the full contents of `name` (an 8.3 filename, case-insensitive —
-/// e.g. `"ECHO.ELF"`) from the root directory of the filesystem disk.
-/// Returns `None` if no such file exists, if `name` isn't even
-/// representable as an 8.3 name (longer than 8 characters before the dot,
-/// or more than 3 after it — this driver has no long-filename support, so
-/// such a name could never have matched anything found on disk anyway), or
-/// if the secondary drive doesn't hold a FAT16 filesystem this driver
-/// recognizes at all (see `BiosParameterBlock::parse`) — deliberately not a
-/// hard failure for any of these: a bad name is exactly what a ring-3
-/// caller's own `syscall::SYS_OPEN` (src/syscall.rs) can hand this
-/// unvalidated, and an unbuilt `fs.img` is the expected state on a dev
-/// machine that hasn't run `build.rs`'s FAT-image step yet.
-pub fn read_file(name: &str) -> Option<Vec<u8>> {
-    let fat_name = to_fat_83(name)?;
+impl Read for AtaDisk {
+    /// Reads from the current position to, at most, the end of its sector.
+    /// `fatfs` calls `read_exact`, which loops until the request is filled.
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (lba, offset) = self.lba_and_offset()?;
+        let count = buf.len().min(SECTOR_SIZE - offset);
+        buf[..count].copy_from_slice(&self.sector(lba)[offset..offset + count]);
+        self.position += count as u64;
+        Ok(count)
+    }
+}
 
-    let boot_sector = read_sector(0);
-    let bpb = BiosParameterBlock::parse(&boot_sector)?;
+impl Write for AtaDisk {
+    /// Writes from the current position to, at most, the end of its sector.
+    fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let (lba, offset) = self.lba_and_offset()?;
+        let count = buf.len().min(SECTOR_SIZE - offset);
 
-    let entry = find_in_root_dir(&bpb, &fat_name)?;
+        if count == SECTOR_SIZE {
+            // A whole sector: no need to read the old contents first.
+            let mut data = [0u8; SECTOR_SIZE];
+            data.copy_from_slice(&buf[..count]);
+            self.cache = Some((lba, data));
+        } else {
+            // Only part of the sector changes: keep the rest as it was.
+            self.sector(lba)[offset..offset + count].copy_from_slice(&buf[..count]);
+        }
+        let drive = self.drive;
+        ata::write_sector(drive, lba, self.sector(lba));
 
-    let mut data = Vec::with_capacity(entry.file_size as usize);
-    let mut cluster = entry.first_cluster;
-
-    // A zero-length file has no cluster chain to walk (first_cluster is 0,
-    // which isn't a valid data cluster) — the loop below would try to read
-    // cluster 0 and misbehave, so it's short-circuited here instead.
-    if entry.file_size == 0 {
-        return Some(data);
+        self.position += count as u64;
+        Ok(count)
     }
 
-    loop {
-        let first_lba = bpb.cluster_to_lba(cluster);
-        for i in 0..bpb.sectors_per_cluster as u32 {
-            let sector = read_sector(first_lba + i);
-            let remaining = entry.file_size as usize - data.len();
-            let take = remaining.min(SECTOR_SIZE);
-            data.extend_from_slice(&sector[..take]);
-            if data.len() >= entry.file_size as usize {
+    fn flush(&mut self) -> Result<(), ()> {
+        ata::flush_cache(self.drive);
+        Ok(())
+    }
+}
+
+impl Seek for AtaDisk {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64, ()> {
+        self.position = match pos {
+            SeekFrom::Start(offset) => offset,
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta).ok_or(())?,
+            // Would need the drive's size (ATA IDENTIFY), and `fatfs` gets
+            // the volume size from the boot sector instead.
+            SeekFrom::End(_) => return Err(()),
+        };
+        Ok(self.position)
+    }
+}
+
+type FileSystem = fatfs::FileSystem<AtaDisk, fatfs::NullTimeProvider, fatfs::LossyOemCpConverter>;
+type Dir<'a> = fatfs::Dir<'a, AtaDisk, fatfs::NullTimeProvider, fatfs::LossyOemCpConverter>;
+
+/// Mount the volume, run `f` against its root directory, then unmount
+/// (which flushes the FAT and the drive's write cache).
+///
+/// Mounting fresh every call costs a couple of sector reads and means no
+/// filesystem state outlives a call, the same trade the old driver made by
+/// re-reading the boot sector on every lookup.
+///
+/// Interrupts stay off throughout: callers include syscalls (which already
+/// run with interrupts off) and ordinary kernel threads. If a kernel thread
+/// were preempted while holding `FS_LOCK`, a syscall that then tried to
+/// take it would spin forever with interrupts off, never letting that
+/// thread run again to release it. ATA PIO here is pure polling, so it
+/// needs no interrupts itself.
+///
+/// Returns `None` if the drive holds no FAT volume `fatfs` recognizes (for
+/// example a blank placeholder image, when build.rs couldn't run
+/// `mkfs.fat`), or if `f` does.
+fn with_root_dir<T>(f: impl FnOnce(&Dir<'_>) -> Option<T>) -> Option<T> {
+    interrupts::without_interrupts(|| {
+        let _guard = FS_LOCK.lock();
+        let disk = AtaDisk { drive: FS_DRIVE, position: 0, cache: None };
+        let fs = FileSystem::new(disk, fatfs::FsOptions::new()).ok()?;
+        let result = f(&fs.root_dir());
+        let unmounted = fs.unmount().is_ok();
+        if unmounted { result } else { None }
+    })
+}
+
+/// `fatfs` paths are relative to the directory they're looked up in, so
+/// a leading `/` (meaning "from the root", which is the only place lookups
+/// start here anyway) is dropped.
+fn relative(path: &str) -> &str {
+    path.trim_start_matches('/')
+}
+
+/// Read the full contents of the file at `path` (e.g. `"ECHO.ELF"` or
+/// `"/docs/readme.txt"`; matching is case-insensitive, as FAT is). Returns
+/// `None` if there's no such file or no filesystem at all — never a panic,
+/// since `path` can come straight from a ring-3 program's `SYS_OPEN` or
+/// `SYS_SPAWN`.
+pub fn read_file(path: &str) -> Option<Vec<u8>> {
+    with_root_dir(|root| {
+        let mut file = root.open_file(relative(path)).ok()?;
+        let mut data = Vec::new();
+        let mut chunk = [0u8; SECTOR_SIZE];
+        loop {
+            let count = file.read(&mut chunk).ok()?;
+            if count == 0 {
                 return Some(data);
             }
+            data.extend_from_slice(&chunk[..count]);
         }
+    })
+}
 
-        cluster = match next_cluster(&bpb, cluster) {
-            Some(next) => next,
-            None => return Some(data), // chain ended short of file_size
+/// Create the file at `path` (its parent directory must already exist), or
+/// replace the contents of the one already there, with `data`.
+pub fn write_file(path: &str, data: &[u8]) -> Option<()> {
+    with_root_dir(|root| {
+        let mut file = root.create_file(relative(path)).ok()?;
+        file.truncate().ok()?; // create_file keeps an existing file's old contents
+        file.write_all(data).ok()?;
+        file.flush().ok()
+    })
+}
+
+/// Create a directory at `path`. Succeeds if it already exists.
+pub fn create_dir(path: &str) -> Option<()> {
+    with_root_dir(|root| root.create_dir(relative(path)).ok().map(|_| ()))
+}
+
+/// Delete the file, or empty directory, at `path`.
+pub fn remove(path: &str) -> Option<()> {
+    with_root_dir(|root| root.remove(relative(path)).ok())
+}
+
+/// One entry from `list_dir`.
+#[derive(Debug, Clone)]
+pub struct DirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// List the directory at `path` (`""` or `"/"` for the root), skipping the
+/// `.` and `..` entries every subdirectory has.
+pub fn list_dir(path: &str) -> Option<Vec<DirEntry>> {
+    with_root_dir(|root| {
+        let path = relative(path);
+        let opened;
+        let dir = if path.is_empty() {
+            root
+        } else {
+            opened = root.open_dir(path).ok()?;
+            &opened
         };
-    }
+        let mut entries = Vec::new();
+        for entry in dir.iter() {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            entries.push(DirEntry { name, is_dir: entry.is_dir(), size: entry.len() });
+        }
+        Some(entries)
+    })
 }

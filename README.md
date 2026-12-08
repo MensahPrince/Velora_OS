@@ -4,7 +4,7 @@ A bare-metal x86-64 operating system kernel implemented in Rust, developed as an
 
 ## Abstract
 
-Velora OS is a `no_std`, `no_main` freestanding kernel targeting x86-64 in BIOS long mode. It implements, from first principles, the core subsystems of a conventional monolithic kernel: physical and virtual memory management, interrupt and exception handling, a preemptive round-robin scheduler, cooperative asynchronous task execution, a minimal process model with hardware-enforced memory isolation, a system-call ABI, a loader for a constrained subset of the ELF64 executable format, and a read-only FAT16 filesystem sufficient to load that ELF64 executable from an actual disk. Every subsystem is implemented without external kernel frameworks; hardware interfacing (paging structures, the GDT/IDT/TSS, the PIC, and the legacy ATA interface) is programmed directly against the relevant Intel/AMD and device specifications.
+Velora OS is a `no_std`, `no_main` freestanding kernel targeting x86-64 in BIOS long mode. It implements, from first principles, the core subsystems of a conventional monolithic kernel: physical and virtual memory management, interrupt and exception handling, a preemptive round-robin scheduler, cooperative asynchronous task execution, a minimal process model with hardware-enforced memory isolation, a system-call ABI, a loader for a constrained subset of the ELF64 executable format, and a FAT filesystem (read and write, with subdirectories and long filenames) on an actual disk. Every subsystem is implemented without external kernel frameworks; hardware interfacing (paging structures, the GDT/IDT/TSS, the PIC, and the legacy ATA interface) is programmed directly against the relevant Intel/AMD and device specifications.
 
 ## Motivation
 
@@ -45,8 +45,8 @@ The project exists to develop a rigorous, from-scratch understanding of the mech
 
 ### Storage I/O and Filesystem
 
-- `ata::read_sector` implements polling-mode Programmed I/O against the legacy primary ATA interface (I/O ports `0x1F0`-`0x1F7`), sufficient to read arbitrary LBA28 sectors from either drive on that bus (`ata::Drive::Primary`/`Secondary`, selected via the drive-select bit — no second bus's worth of ports needed).
-- `fs::read_file` implements a minimal, read-only FAT16 driver: BIOS Parameter Block parsing, root-directory 8.3-name lookup, and cluster-chain following, sufficient to read a whole file back from the secondary drive. That drive carries a filesystem entirely independent of the boot disk (`ata::Drive::Primary`, whose sector 0 is still just the bootloader), built by real host tooling (`mkfs.fat`, `mtools`) rather than by this kernel itself — see `build.rs`.
+- `ata::read_sector`/`write_sector` (plus `flush_cache`) implement polling-mode Programmed I/O against the legacy primary ATA interface (I/O ports `0x1F0`-`0x1F7`), sufficient to read and write arbitrary LBA28 sectors on either drive on that bus (`ata::Drive::Primary`/`Secondary`, selected via the drive-select bit — no second bus's worth of ports needed).
+- `fs.rs` is a thin layer over the [`fatfs`](https://github.com/rafalh/rust-fatfs) crate (MIT, pinned to a commit on its main branch, whose `no_std` support doesn't depend on the abandoned `core_io` crate the crates.io release needs). The kernel supplies `AtaDisk`, a seekable byte stream over raw sectors with a one-sector cache, and exposes a path-based API: `read_file`, `write_file`, `create_dir`, `remove`, `list_dir`. That brings FAT12/16/32, subdirectories, long filenames and writes. Every call mounts, works, and unmounts under one lock with interrupts off, so no filesystem state outlives a call. The volume lives on the secondary drive, independent of the boot disk, and is built by real host tooling (`mkfs.fat`, `mtools`) — see `build.rs`. A boot self-check reads a long-named file from a subdirectory that mtools wrote, then does a mkdir/write/read/list/remove round trip. Under QEMU, writes land in `fs.img` on the host.
 - `build.rs` assembles every real userspace program under `disk/` (each, e.g. `disk/echo.s`, linked via the shared `disk/link.ld` into a static, non-PIE ELF64 executable using the host's own `as`/`ld`) and copies them onto a freshly formatted FAT16 image (`fs.img`) as `ECHO.ELF`, `GREET.ELF`, `FAULT.ELF`, and `SHELL.ELF`, attached to QEMU as the secondary drive. `SHELL.ELF` is what `main.rs` actually runs at boot now (via `fs::read_file` and the real ELF loader, `elf::load`): a real interactive shell — prompt, read a line, `syscall::SYS_SPAWN` whatever program it names, `SYS_WAIT` for it to finish, prompt again — the first thing in this kernel that turns typed input into a *launched program* rather than a fixed, hardcoded demo. `GREET.ELF` exists purely as something for the shell (or another program, via `SYS_SPAWN`) to launch that actually exits, and — by printing back whatever argument bytes it was given — as proof that `SYS_SPAWN`'s argument passing actually reaches a spawned program; `ECHO.ELF`'s own read/write echo loop never does, so it stays useful only as something to launch by hand and watch, the same way it always was.
 
 ## Project Structure
@@ -66,7 +66,7 @@ velora_os/
 │   ├── userspace.rs       Ring-3 demonstration payloads
 │   ├── elf.rs             ELF64 loader
 │   ├── ata.rs             ATA PIO disk driver (primary + secondary drive)
-│   ├── fs.rs              Read-only FAT16 filesystem driver
+│   ├── fs.rs              FAT filesystem (read/write, via the fatfs crate)
 │   ├── vga_buffer.rs      VGA text-mode output driver
 │   └── serial.rs          UART 16550 serial output driver
 ├── disk/                  Source for the on-disk programs (see build.rs)
@@ -115,19 +115,19 @@ cargo test    # execute the integration test suite (headless)
 | System-call interface | Implemented (`read`, `write`, `exit`, `open`, `close`, `spawn`, `wait`) |
 | ELF64 loading | Implemented (static `PT_LOAD` executables only) |
 | Disk I/O | Implemented (PIO sector reads, primary + secondary drive) |
-| Filesystem | Implemented (read-only FAT16: file lookup by 8.3 name, cluster-chain reads) |
+| Filesystem | Implemented (FAT12/16/32 via `fatfs`: read, write, subdirectories, long filenames; kernel-side API, ring 3 can read only) |
 | Process lifecycle (spawn/exit) | Implemented (thread-table slot, kernel-stack, and — for isolated processes — full address-space reclamation on exit) |
 | Interactive shell | Implemented (`disk/shell.s` — reads a program name (and, after the first space, argument bytes passed through to it via `SYS_SPAWN`) from the keyboard, `spawn`s and `wait`s on it, then prompts again; Up/Down recall previous lines from a small in-memory history; Left/Right/Home/End move the cursor, typing inserts at it, and Backspace/Delete remove characters on either side of it) |
 
 ## Known Limitations
 
 - **ELF loader constraints.** Only statically linked, non-PIE executables with page-aligned `PT_LOAD` segments are supported; there is no relocation processing, dynamic linking, or section-header parsing.
-- **Filesystem constraints.** `fs.rs` is read-only, FAT16-only (no FAT12/32), root-directory-only (no subdirectories), and 8.3-name-only (no long filenames) — enough to look up and read back a single flat file, not a general-purpose filesystem.
+- **Filesystem constraints.** Ring-3 programs can only read files so far (`open`/`read`); writing, creating directories and listing are kernel-side only until the syscall interface grows. Files have no timestamps (`fatfs` is built without a clock).
 - **No NX enforcement.** `EFER.NXE` is not enabled, so the page table's `NO_EXECUTE` bit is not currently meaningful.
 
 ## Future Work
 
-In approximate dependency order: true `fork()` (copy-on-write address-space duplication — `SYS_SPAWN` deliberately doesn't attempt this, see its own doc comment); Ctrl+C in the shell, to kill a running program that never exits; and, further out, filesystem writes and subdirectory support.
+In approximate dependency order: true `fork()` (copy-on-write address-space duplication — `SYS_SPAWN` deliberately doesn't attempt this, see its own doc comment); Ctrl+C in the shell, to kill a running program that never exits; and syscalls exposing filesystem writes, directories and listing to ring-3 programs.
 
 ## References
 

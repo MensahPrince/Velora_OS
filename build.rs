@@ -84,7 +84,7 @@ fn main() {
         println!(
             "cargo:warning=fs.img: skipping FAT16 disk image build ({reason}); \
              writing a blank placeholder instead. Install `as`/`ld` (binutils) \
-             and `mkfs.fat`/`mcopy` (dosfstools + mtools) and rebuild to get a \
+             and `mkfs.fat`/`mcopy`/`mmd` (dosfstools + mtools) and rebuild to get a \
              real filesystem `cargo run` can load from (see src/fs.rs)."
         );
         write_placeholder_image(&fs_image);
@@ -97,7 +97,7 @@ fn build_fs_image(
     out_dir: &Path,
     fs_image: &Path,
 ) -> Result<(), String> {
-    for tool in ["as", "ld", "mkfs.fat", "mcopy"] {
+    for tool in ["as", "ld", "mkfs.fat", "mcopy", "mmd"] {
         which(tool).ok_or_else(|| format!("`{tool}` not found on PATH"))?;
     }
 
@@ -142,6 +142,20 @@ fn build_fs_image(
         .arg(&hello_txt)
         .arg("::HELLO.TXT"))?;
 
+    // A subdirectory holding a file with a long (non-8.3) name, both made
+    // by mtools rather than the kernel: the boot self-check in main.rs
+    // reads it back to prove src/fs.rs handles subdirectories and long
+    // filenames on a volume an independent FAT implementation wrote.
+    run(Command::new("mmd").arg("-i").arg(fs_image).arg("::docs"))?;
+    let long_name_txt = out_dir.join("long-name.txt");
+    std::fs::write(&long_name_txt, LONG_NAME_TXT_CONTENTS)
+        .map_err(|e| format!("failed to write {}: {e}", long_name_txt.display()))?;
+    run(Command::new("mcopy")
+        .arg("-i")
+        .arg(fs_image)
+        .arg(&long_name_txt)
+        .arg(format!("::docs/{LONG_NAME_TXT_NAME}")))?;
+
     Ok(())
 }
 
@@ -149,6 +163,11 @@ fn build_fs_image(
 /// — that demo's read buffer must be at least this long, or its one read()
 /// call won't come back with the whole message.
 const HELLO_TXT_CONTENTS: &[u8] = b"hello from the on-disk filesystem, opened via sys_open\n";
+
+/// Kept in sync with the boot self-check in src/main.rs, which reads this
+/// file back by path and compares it byte for byte.
+const LONG_NAME_TXT_NAME: &str = "a long file name.txt";
+const LONG_NAME_TXT_CONTENTS: &[u8] = b"read from a subdirectory, by its long name\n";
 
 /// A fixed-size, all-zero file — not a valid FAT16 volume (its "boot
 /// sector" reads back as `bytes_per_sector == 0`), but enough for QEMU to
