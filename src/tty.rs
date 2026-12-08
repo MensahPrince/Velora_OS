@@ -7,23 +7,31 @@
 // programs read and change with `tcgetattr`/`tcsetattr`:
 //
 // - Canonical mode (ICANON, the default): input is collected a line at a
-//   time. Backspace and Ctrl+U edit the line before any program sees it,
-//   and `read` gets nothing until Enter is pressed (or Ctrl+D, which ends
-//   the input). This is what makes `cat` or a plain `read()` behave.
-// - Raw mode (ICANON off): every byte goes straight to the reader. Line
-//   editors (BusyBox's, Velora's own shell) use this and draw the line
-//   themselves.
-// - ECHO: typed characters appear on screen as they're typed.
-// - ISIG: Ctrl+C sends SIGINT to the foreground process group (the one
-//   `tcsetpgrp` chose), which is how a running program gets stopped.
+//   time, and `read` gets nothing until Enter is pressed (or Ctrl+D, which
+//   ends the input). Before that the line can be edited: Backspace erases
+//   a character, Ctrl+U the whole line, Ctrl+W a word; Ctrl+V makes the
+//   next key literal and Ctrl+R reprints the line.
+// - Raw mode (ICANON off): bytes go straight to the reader once VMIN of
+//   them have arrived. Line editors (BusyBox's, Velora's own shell) use
+//   this and draw the line themselves.
+// - ECHO: typed characters appear on screen as they're typed, control
+//   characters as ^X (ECHOCTL).
+// - ISIG: Ctrl+C, Ctrl+\ and Ctrl+Z send SIGINT, SIGQUIT and SIGTSTP to
+//   the foreground process group (the one `tcsetpgrp` chose), throwing
+//   away any input not yet read.
 //
-// There's one console, so one global terminal state.
+// The behaviour follows Linux's terminal line discipline (as documented
+// in termios(3), and as Linux's drivers/tty/n_tty.c behaves; this is
+// Velora's own implementation of it, not a port). There's one console, so
+// one global terminal state.
 // ============================================================
 
 use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
 // termios flag bits (Linux's values: include/uapi/asm-generic/termbits.h).
+pub const INLCR: u32 = 0o100;
+pub const IGNCR: u32 = 0o200;
 pub const ICRNL: u32 = 0o400;
 pub const IXON: u32 = 0o2000;
 pub const OPOST: u32 = 0o1;
@@ -36,6 +44,8 @@ pub const ICANON: u32 = 0o2;
 pub const ECHO: u32 = 0o10;
 pub const ECHOE: u32 = 0o20;
 pub const ECHOK: u32 = 0o40;
+pub const ECHONL: u32 = 0o100;
+pub const NOFLSH: u32 = 0o200;
 pub const ECHOCTL: u32 = 0o1000;
 pub const ECHOKE: u32 = 0o4000;
 pub const IEXTEN: u32 = 0o100000;
@@ -127,6 +137,11 @@ struct Tty {
     /// The line being typed, in canonical mode: not readable until Enter.
     line: [u8; LINE_CAPACITY],
     line_len: usize,
+    /// The screen column the line started at, for working out how wide a
+    /// tab in it is when erasing it.
+    line_column: usize,
+    /// Ctrl+V was just typed: the next byte goes in as-is.
+    literal_next: bool,
     /// Bytes ready for `read`, oldest first (a ring buffer).
     ready: [u8; READY_CAPACITY],
     ready_head: usize,
@@ -159,21 +174,30 @@ impl Tty {
     }
 }
 
-static TTY: Mutex<Tty> = Mutex::new(Tty {
-    termios: Termios::DEFAULT,
-    line: [0; LINE_CAPACITY],
-    line_len: 0,
-    ready: [0; READY_CAPACITY],
-    ready_head: 0,
-    ready_len: 0,
-    eof_pending: false,
-    foreground: 0,
-});
+impl Tty {
+    const fn new() -> Tty {
+        Tty {
+            termios: Termios::DEFAULT,
+            line: [0; LINE_CAPACITY],
+            line_len: 0,
+            line_column: 0,
+            literal_next: false,
+            ready: [0; READY_CAPACITY],
+            ready_head: 0,
+            ready_len: 0,
+            eof_pending: false,
+            foreground: 0,
+        }
+    }
+}
 
-/// Up to a few bytes to print, collected under the lock and printed after
-/// it's released (printing takes the screen's own lock).
+static TTY: Mutex<Tty> = Mutex::new(Tty::new());
+
+/// Bytes to print, collected under the lock and printed after it's
+/// released (printing takes the screen's own lock). Big enough to erase or
+/// reprint a whole line.
 struct Echo {
-    bytes: [u8; 8],
+    bytes: [u8; 4 * LINE_CAPACITY],
     len: usize,
 }
 
@@ -186,6 +210,32 @@ impl Echo {
             }
         }
     }
+
+    /// Echo one input byte the way a terminal shows it: with ECHOCTL,
+    /// control characters (other than tab and newline) as ^X, and DEL as
+    /// ^?.
+    fn char(&mut self, termios: &Termios, byte: u8) {
+        if termios.lflag & ECHOCTL != 0 && is_control(byte) && byte != b'\t' && byte != b'\n' {
+            self.push(&[b'^', byte ^ 0x40]);
+        } else {
+            self.push(&[byte]);
+        }
+    }
+}
+
+fn is_control(byte: u8) -> bool {
+    byte < 0x20 || byte == 0x7F
+}
+
+/// How many screen columns `byte` takes when echoed at `column`.
+fn echo_width(termios: &Termios, byte: u8, column: usize) -> usize {
+    if byte == b'\t' {
+        8 - column % 8
+    } else if is_control(byte) && termios.lflag & ECHOCTL != 0 {
+        2
+    } else {
+        1
+    }
 }
 
 /// What a key press set off besides echo: a signal for the foreground
@@ -195,84 +245,207 @@ enum Action {
     Signal(u64, u8),
 }
 
+impl Tty {
+    /// The screen column just after the first `count` bytes of the line.
+    fn column_after(&self, count: usize) -> usize {
+        let t = &self.termios;
+        self.line[..count].iter().fold(self.line_column, |column, &b| column + echo_width(t, b, column))
+    }
+
+    /// Erase the last character of the line, on screen too if echoing.
+    fn erase_last(&mut self, echo: &mut Echo) {
+        let Some(last) = self.line_len.checked_sub(1) else { return };
+        let t = self.termios;
+        if t.lflag & ECHO != 0 {
+            if t.lflag & ECHOE == 0 {
+                echo.char(&t, t.cc[VERASE]); // show the erase character instead
+            } else {
+                let cells = self.column_after(self.line_len) - self.column_after(last);
+                for _ in 0..cells {
+                    echo.push(if self.line[last] == b'\t' { b"\x08" } else { b"\x08 \x08" });
+                }
+            }
+        }
+        self.line_len = last;
+    }
+
+    /// Ctrl+W: erase back to the start of the previous word (letters,
+    /// digits and underscores), along with whatever follows it.
+    fn erase_word(&mut self, echo: &mut Echo) {
+        let mut seen_word = false;
+        while let Some(&last) = self.line[..self.line_len].last() {
+            let in_word = last.is_ascii_alphanumeric() || last == b'_';
+            if in_word {
+                seen_word = true;
+            } else if seen_word {
+                break;
+            }
+            self.erase_last(echo);
+        }
+    }
+
+    /// Ctrl+U: throw away the whole line. Erased from the screen character
+    /// by character with ECHOK, ECHOKE and ECHOE all on (the default);
+    /// otherwise the kill character is shown, then a newline if ECHOK.
+    fn kill_line(&mut self, echo: &mut Echo) {
+        let t = self.termios;
+        if self.line_len == 0 {
+            return;
+        }
+        let visual = ECHO | ECHOK | ECHOKE | ECHOE;
+        if t.lflag & visual == visual {
+            while self.line_len > 0 {
+                self.erase_last(echo);
+            }
+            return;
+        }
+        self.line_len = 0;
+        if t.lflag & ECHO != 0 {
+            echo.char(&t, t.cc[VKILL]);
+            if t.lflag & ECHOK != 0 {
+                echo.push(b"\n");
+            }
+        }
+    }
+
+    /// Hand the line over to readers, optionally followed by `terminator`.
+    fn commit_line(&mut self, terminator: Option<u8>) {
+        for i in 0..self.line_len {
+            let byte = self.line[i];
+            self.push_ready(byte);
+        }
+        if let Some(byte) = terminator {
+            self.push_ready(byte);
+        }
+        self.line_len = 0;
+    }
+
+    /// Throw away everything typed and not yet read.
+    fn flush(&mut self) {
+        self.line_len = 0;
+        self.ready_len = 0;
+        self.eof_pending = false;
+        self.literal_next = false;
+    }
+
+    /// The byte as it enters the line discipline, after the input
+    /// translations: `None` if it's to be ignored.
+    fn translate(&self, byte: u8) -> Option<u8> {
+        let iflag = self.termios.iflag;
+        match byte {
+            b'\r' if iflag & IGNCR != 0 => None,
+            b'\r' if iflag & ICRNL != 0 => Some(b'\n'),
+            b'\n' if iflag & INLCR != 0 => Some(b'\r'),
+            _ => Some(byte),
+        }
+    }
+
+    /// Handle one byte of input.
+    fn receive(&mut self, byte: u8, column: usize, echo: &mut Echo) -> Action {
+        let t = self.termios;
+        let Some(byte) = self.translate(byte) else { return Action::None };
+        let echoing = t.lflag & ECHO != 0;
+        let canonical = t.lflag & ICANON != 0;
+
+        if self.literal_next {
+            self.literal_next = false;
+            if echoing && t.lflag & ECHOCTL != 0 {
+                echo.push(b"\x08"); // the ^ shown for Ctrl+V goes
+            }
+            return self.add(byte, column, echo);
+        }
+
+        if t.lflag & ISIG != 0 {
+            let signal = if byte == t.cc[VINTR] {
+                Some(crate::signal::SIGINT)
+            } else if byte == t.cc[VQUIT] {
+                Some(crate::signal::SIGQUIT)
+            } else if byte == t.cc[VSUSP] {
+                Some(crate::signal::SIGTSTP)
+            } else {
+                None
+            };
+            if let Some(signal) = signal {
+                if t.lflag & NOFLSH == 0 {
+                    self.flush();
+                }
+                if echoing {
+                    echo.char(&t, byte);
+                }
+                return Action::Signal(self.foreground, signal);
+            }
+        }
+
+        if !canonical {
+            return self.add(byte, column, echo);
+        }
+
+        let extended = t.lflag & IEXTEN != 0;
+        if byte == t.cc[VERASE] {
+            self.erase_last(echo);
+        } else if byte == t.cc[VWERASE] && extended {
+            self.erase_word(echo);
+        } else if byte == t.cc[VKILL] {
+            self.kill_line(echo);
+        } else if byte == t.cc[VLNEXT] && extended {
+            self.literal_next = true;
+            if echoing && t.lflag & ECHOCTL != 0 {
+                echo.push(b"^");
+            }
+        } else if byte == t.cc[VREPRINT] && extended && echoing {
+            echo.char(&t, byte);
+            echo.push(b"\n");
+            self.line_column = 0;
+            for i in 0..self.line_len {
+                echo.char(&t, self.line[i]);
+            }
+        } else if byte == b'\n' {
+            if echoing || t.lflag & ECHONL != 0 {
+                echo.push(b"\n");
+            }
+            self.commit_line(Some(b'\n'));
+        } else if byte == t.cc[VEOF] {
+            // Ends the line without adding anything; on an empty line, the
+            // reader gets end-of-file.
+            if self.line_len == 0 {
+                self.eof_pending = true;
+            }
+            self.commit_line(None);
+        } else {
+            return self.add(byte, column, echo);
+        }
+        Action::None
+    }
+
+    /// An ordinary byte: onto the line (canonical) or straight to readers
+    /// (raw), echoed if ECHO is on.
+    fn add(&mut self, byte: u8, column: usize, echo: &mut Echo) -> Action {
+        let t = self.termios;
+        if t.lflag & ICANON == 0 {
+            self.push_ready(byte);
+        } else {
+            if self.line_len >= LINE_CAPACITY - 1 {
+                return Action::None; // full: drop it, as Linux does
+            }
+            if self.line_len == 0 {
+                self.line_column = column;
+            }
+            self.line[self.line_len] = byte;
+            self.line_len += 1;
+        }
+        if t.lflag & ECHO != 0 {
+            echo.char(&t, byte);
+        }
+        Action::None
+    }
+}
+
 /// One byte of keyboard input. Called by the keyboard task as keys are
 /// pressed.
 pub fn input(byte: u8) {
-    let mut echo = Echo { bytes: [0; 8], len: 0 };
-    let action = without_interrupts(|| {
-        let mut tty = TTY.lock();
-        let t = tty.termios;
-        let byte = if byte == b'\r' && t.iflag & ICRNL != 0 { b'\n' } else { byte };
-        let echoing = t.lflag & ECHO != 0;
-
-        if t.lflag & ISIG != 0 && (byte == t.cc[VINTR] || byte == t.cc[VQUIT]) {
-            tty.line_len = 0;
-            if echoing {
-                echo.push(if byte == t.cc[VINTR] { b"^C\n" } else { b"^\\\n" });
-            }
-            let signal = if byte == t.cc[VINTR] { crate::signal::SIGINT } else { crate::signal::SIGQUIT };
-            return Action::Signal(tty.foreground, signal);
-        }
-
-        if t.lflag & ICANON == 0 {
-            tty.push_ready(byte);
-            if echoing {
-                echo.push(&[byte]);
-            }
-            return Action::None;
-        }
-
-        // Canonical mode: edit the line, hand it over on Enter.
-        if byte == t.cc[VERASE] || byte == 0x08 {
-            if tty.line_len > 0 {
-                tty.line_len -= 1;
-                if echoing {
-                    echo.push(&[0x08]); // the screen's backspace also blanks the cell
-                }
-            }
-        } else if byte == t.cc[VKILL] {
-            if echoing {
-                for _ in 0..tty.line_len.min(8) {
-                    echo.push(&[0x08]);
-                }
-            }
-            tty.line_len = 0;
-        } else if byte == t.cc[VEOF] {
-            if tty.line_len == 0 {
-                tty.eof_pending = true;
-            }
-            let len = tty.line_len;
-            for i in 0..len {
-                let b = tty.line[i];
-                tty.push_ready(b);
-            }
-            tty.line_len = 0;
-        } else if byte == b'\n' {
-            let len = tty.line_len;
-            for i in 0..len {
-                let b = tty.line[i];
-                tty.push_ready(b);
-            }
-            tty.push_ready(b'\n');
-            tty.line_len = 0;
-            if echoing || t.lflag & 0o100 != 0 {
-                echo.push(b"\n"); // ECHONL echoes newlines even without ECHO
-            }
-        } else if tty.line_len < LINE_CAPACITY - 1 {
-            let len = tty.line_len;
-            tty.line[len] = byte;
-            tty.line_len += 1;
-            if echoing {
-                if byte < 0x20 && t.lflag & ECHOCTL != 0 && byte != b'\t' {
-                    echo.push(&[b'^', byte + 0x40]);
-                } else {
-                    echo.push(&[byte]);
-                }
-            }
-        }
-        Action::None
-    });
-
+    let column = crate::vga_buffer::cursor_column();
+    let mut echo = Echo { bytes: [0; 4 * LINE_CAPACITY], len: 0 };
+    let action = without_interrupts(|| TTY.lock().receive(byte, column, &mut echo));
     if echo.len > 0 {
         print_raw(&echo.bytes[..echo.len]);
     }
@@ -298,6 +471,11 @@ pub fn read(buf: &mut [u8]) -> Option<usize> {
     without_interrupts(|| {
         let mut tty = TTY.lock();
         let canonical = tty.termios.lflag & ICANON != 0;
+        // Raw mode waits until VMIN bytes (or as many as fit) are ready.
+        let minimum = (tty.termios.cc[VMIN] as usize).min(buf.len());
+        if !canonical && minimum > 0 && tty.ready_len < minimum {
+            return None;
+        }
         let mut count = 0;
         while count < buf.len() {
             let Some(byte) = tty.pop_ready() else { break };
@@ -314,7 +492,8 @@ pub fn read(buf: &mut [u8]) -> Option<usize> {
             tty.eof_pending = false;
             return Some(0);
         }
-        // Raw mode with VMIN 0: don't wait.
+        // Raw mode with VMIN 0: don't wait (VTIME's timed wait isn't
+        // supported; such a read returns at once).
         if !canonical && tty.termios.cc[VMIN] == 0 {
             return Some(0);
         }
@@ -381,4 +560,112 @@ pub fn flush_input() {
         tty.line_len = 0;
         tty.eof_pending = false;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // No heap in the library's test kernel, so fixed buffers throughout.
+
+    /// Feed `input` to `tty` (with its line starting at `column`),
+    /// returning everything echoed.
+    fn feed(tty: &mut Tty, input: &[u8], column: usize) -> Echo {
+        let mut echo = Echo { bytes: [0; 4 * LINE_CAPACITY], len: 0 };
+        for &byte in input {
+            tty.receive(byte, column, &mut echo);
+        }
+        echo
+    }
+
+    impl Echo {
+        fn as_slice(&self) -> &[u8] {
+            &self.bytes[..self.len]
+        }
+    }
+
+    /// Everything ready to read, drained.
+    fn ready(tty: &mut Tty) -> ([u8; 64], usize) {
+        let mut out = [0u8; 64];
+        let mut len = 0;
+        while let Some(byte) = tty.pop_ready() {
+            out[len] = byte;
+            len += 1;
+        }
+        (out, len)
+    }
+
+    #[test_case]
+    fn erase_and_enter() {
+        let mut tty = Tty::new();
+        let echo = feed(&mut tty, b"ab\x7fc\r", 0);
+        let (out, len) = ready(&mut tty);
+        assert_eq!(&out[..len], b"ac\n");
+        assert_eq!(echo.as_slice(), b"ab\x08 \x08c\n");
+    }
+
+    #[test_case]
+    fn word_and_line_kill() {
+        let mut tty = Tty::new();
+        feed(&mut tty, b"foo bar_1 ", 0);
+        feed(&mut tty, &[0x17], 0); // Ctrl+W: erases "bar_1 "
+        assert_eq!(&tty.line[..tty.line_len], b"foo ");
+        feed(&mut tty, b"a much longer line than eight", 0);
+        let echo = feed(&mut tty, &[0x15], 0); // Ctrl+U: all of it, on screen too
+        assert_eq!(tty.line_len, 0);
+        assert_eq!(echo.len, 3 * (4 + 29));
+    }
+
+    #[test_case]
+    fn control_characters_echo_and_erase_as_two_cells() {
+        let mut tty = Tty::new();
+        let echo = feed(&mut tty, &[0x01, 0x7F], 0);
+        assert_eq!(echo.as_slice(), b"^A\x08 \x08\x08 \x08");
+        assert_eq!(tty.line_len, 0);
+    }
+
+    #[test_case]
+    fn tab_erases_back_to_where_it_started() {
+        let mut tty = Tty::new();
+        feed(&mut tty, b"a\t", 2); // 'a' at column 2, tab to column 8
+        let echo = feed(&mut tty, &[0x7F], 2);
+        assert_eq!(echo.as_slice(), b"\x08\x08\x08\x08\x08");
+    }
+
+    #[test_case]
+    fn interrupt_flushes_input_and_echoes_caret_c() {
+        let mut tty = Tty::new();
+        tty.foreground = 42;
+        feed(&mut tty, b"ready\r", 0);
+        feed(&mut tty, b"half", 0);
+        let mut echo = Echo { bytes: [0; 4 * LINE_CAPACITY], len: 0 };
+        let action = tty.receive(0x03, 0, &mut echo);
+        assert!(matches!(action, Action::Signal(42, crate::signal::SIGINT)));
+        assert_eq!(&echo.bytes[..echo.len], b"^C");
+        assert_eq!(tty.line_len, 0);
+        assert_eq!(tty.ready_len, 0);
+    }
+
+    #[test_case]
+    fn literal_next_keeps_a_special_character() {
+        let mut tty = Tty::new();
+        feed(&mut tty, &[0x16, 0x03, b'\r'], 0); // Ctrl+V Ctrl+C Enter
+        let (out, len) = ready(&mut tty);
+        assert_eq!(&out[..len], &[0x03, b'\n']);
+    }
+
+    #[test_case]
+    fn raw_mode_waits_for_vmin_bytes() {
+        let mut tty = Tty::new();
+        tty.termios.lflag &= !(ICANON | ECHO);
+        tty.termios.cc[VMIN] = 2;
+        feed(&mut tty, b"x", 0);
+        assert_eq!(tty.ready_len, 1);
+        // `read` would wait: fewer than VMIN ready. (Checked through the
+        // same rule `read` applies.)
+        let minimum = (tty.termios.cc[VMIN] as usize).min(16);
+        assert!(tty.ready_len < minimum);
+        feed(&mut tty, b"y", 0);
+        assert!(tty.ready_len >= minimum);
+    }
 }

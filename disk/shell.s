@@ -108,10 +108,10 @@ read_char:
 
     cmp $0x1B, %al                  # ESC — start of an ANSI escape sequence?
     je handle_escape
-    cmp $0x08, %al                   # backspace?
+    cmp $0x7F, %al                   # Backspace (DEL, as the Linux console sends it)?
     je handle_backspace
-    cmp $0x7F, %al                    # Delete (pc_keyboard decodes it as DEL)?
-    je handle_delete
+    cmp $0x08, %al                    # Ctrl+H: the other traditional backspace
+    je handle_backspace
     cmp $0x0A, %al                     # newline (LF)?
     je handle_newline
     cmp $0x0D, %al                      # newline (CR, some layouts use this for Enter)?

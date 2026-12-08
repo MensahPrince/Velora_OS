@@ -110,14 +110,29 @@ pub async fn print_keypresses() {
             if matches!(key_event.code, KeyCode::LShift | KeyCode::RShift) {
                 shift_down = key_event.state != KeyState::Up;
             }
+            let code = key_event.code;
             if let Some(key) = keyboard.process_keyevent(key_event) {
                 match key {
                     DecodedKey::Unicode(character) => {
                         // Echo, line editing and Ctrl+C are the terminal's
-                        // job (src/tty.rs). Only ASCII fits in a byte;
-                        // anything else is dropped.
-                        if character.is_ascii() {
-                            crate::tty::input(character as u8);
+                        // job (src/tty.rs). The bytes sent are the Linux
+                        // console's: Backspace is DEL (0x7F), Enter is a
+                        // carriage return (the terminal's ICRNL turns it
+                        // into a newline), and Delete is ESC [ 3 ~.
+                        // pc-keyboard decodes those three differently
+                        // (0x08, '\n', 0x7F), so they're picked out by key.
+                        match code {
+                            KeyCode::Backspace => crate::tty::input(0x7F),
+                            KeyCode::Return | KeyCode::NumpadEnter => crate::tty::input(b'\r'),
+                            KeyCode::Delete => {
+                                for &byte in b"\x1b[3~" {
+                                    crate::tty::input(byte);
+                                }
+                            }
+                            // Only ASCII fits in a byte; anything else is
+                            // dropped.
+                            _ if character.is_ascii() => crate::tty::input(character as u8),
+                            _ => {}
                         }
                     }
                     // `Keyboard::process_keyevent` (pc_keyboard) reports a
@@ -186,11 +201,11 @@ fn ansi_escape_sequence(key: KeyCode) -> Option<&'static [u8]> {
         KeyCode::End => Some(b"\x1b[4~"),
         KeyCode::PageUp => Some(b"\x1b[5~"),
         KeyCode::PageDown => Some(b"\x1b[6~"),
-        KeyCode::F1 => Some(b"\x1b[11~"),
-        KeyCode::F2 => Some(b"\x1b[12~"),
-        KeyCode::F3 => Some(b"\x1b[13~"),
-        KeyCode::F4 => Some(b"\x1b[14~"),
-        KeyCode::F5 => Some(b"\x1b[15~"),
+        KeyCode::F1 => Some(b"\x1b[[A"),
+        KeyCode::F2 => Some(b"\x1b[[B"),
+        KeyCode::F3 => Some(b"\x1b[[C"),
+        KeyCode::F4 => Some(b"\x1b[[D"),
+        KeyCode::F5 => Some(b"\x1b[[E"),
         KeyCode::F6 => Some(b"\x1b[17~"),
         KeyCode::F7 => Some(b"\x1b[18~"),
         KeyCode::F8 => Some(b"\x1b[19~"),

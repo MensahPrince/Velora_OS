@@ -524,6 +524,13 @@ macro_rules! println {
 }
 
 #[doc(hidden)]
+/// The column the next character will be written at (0-79). The terminal
+/// (src/tty.rs) notes it when a line of input starts, to know how far back
+/// to move when erasing a tab.
+pub fn cursor_column() -> usize {
+    x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().column_position.min(BUFFER_WIDTH - 1))
+}
+
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
     use x86_64::instructions::interrupts;
