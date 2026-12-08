@@ -38,6 +38,14 @@ The project exists to develop a rigorous, from-scratch understanding of the mech
 - `spawn` is what lets a *running* ring-3 program launch another one by path — every process before it was spawned directly by kernel boot code (`main.rs` calling `elf::load`/`scheduler::spawn_isolated` itself), never by another running program. It loads the named file through `fs::read_file` and `elf::load` and starts it as a new isolated thread (`scheduler::spawn_user`), returning a `Pid` a caller can pass to `wait` to block until that thread exits (no real blocking primitive exists yet, so `wait` polls `scheduler::thread_alive` in a `yield_now` loop — invisible to the caller, which just sees an ordinary syscall that takes a while to return). Not real `fork()`: it never duplicates the calling process's own memory the way a true fork would, only ever loading and running a *different* program from a path — closer to `posix_spawn`, and deliberately so, since a shell needs to launch other programs rather than clone itself, and true `fork` would additionally need copy-on-write address-space duplication this kernel has no machinery for at all. `elf::load` itself had to be hardened alongside this: it used to `panic!` on a malformed file, an accepted shortcut while the only ELF binaries it ever parsed were ones this kernel (or its own build scripts) built; `spawn` can now hand it an arbitrary file a ring-3 program named by path, so every parsing failure — truncated file, out-of-range program header, an offset/size that would overflow — returns `None` instead, freeing whatever partial address space had already been built rather than leaking it.
 - Every syscall argument that's actually a pointer into the caller's own address space is validated before use (`syscall::copy_from_user`/`copy_to_user`), rather than trusted outright: each walks the calling thread's own page table — the right one to check, since `int 0x80` never switches CR3 — confirming every page the argument's range touches is really mapped and accessible from CPL 3 (and, for a write destination, actually writable) at *every* level of the walk, not just the leaf, matching how the CPU itself evaluates access permissions. Before this, a bad pointer from a ring-3 program would page-fault straight into a kernel panic, one process's mistake taking the whole kernel down with it. Now it kills just the offending thread (`scheduler::kill_current_thread`, reusing the same reclamation path as a voluntary `exit()`) and the kernel keeps running — proven by a ring-3 demo that deliberately calls `write` with an unmapped address and confirms the kernel survives it (off by default with the other screen-printing boot demos; see `RUN_RING3_BOOT_DEMOS` in `main.rs`).
 
+### Linux System-Call Interface
+
+- Statically linked Linux x86-64 programs run unmodified. `src/linux.rs` implements Linux's `syscall`-instruction interface (STAR/LSTAR/SFMASK, a naked entry stub that switches to the thread's kernel stack, saves every register Linux preserves, and returns with `sysretq`) using Linux's syscall numbers and register convention. It sits beside Velora's own `int 0x80` interface; the instruction a program uses decides which one it gets, so Velora's own programs are unaffected.
+- Implemented so far: `read` (blocking on stdin), `write`, `writev`, `open`/`openat` (read-only), `close`, `ioctl` (`TIOCGWINSZ` on the console), `brk`, anonymous `mmap`/`munmap`, `mprotect` (accepted, nothing to change yet), `arch_prctl` (FS base, for thread-local storage), `getpid`/`gettid`/`set_tid_address`, and `exit`/`exit_group`. Anything else returns `-ENOSYS` and is logged to serial, which shows what the next program needs.
+- Supporting changes: the ELF loader handles segments that aren't page-aligned and that share a page, and builds the Linux initial stack (argc, argv, an empty envp, and the auxiliary vector including `AT_PHDR` and `AT_RANDOM`); SSE is enabled, and each thread's x87/SSE state (`fxsave`/`fxrstor`) and FS base are saved and restored on every switch; each process gets private copies of the page tables covering low memory, so programs can load at the usual `0x400000` without writing into the kernel's shared tables; the GDT is ordered as `syscall`/`sysret` require.
+- `build.rs` compiles the C programs in `disk/` (`hello.c`, `memtest.c`) with the host's gcc and links them statically against the real musl libc that ships with Rust's `x86_64-unknown-linux-musl` target. `hello` prints its argv and reads a file with `fopen`/`fgets`; `memtest` allocates, verifies and frees memory through musl's `malloc` (both `brk` and `mmap` paths) and prints floating-point results.
+- Interface only: no Linux source code is used. The numbers and behaviors follow the documented ABI.
+
 ### Process Loading and Lifecycle
 
 - `elf::load` parses the ELF64 file and program-header tables of a static, non-relocatable executable, maps its `PT_LOAD` segments into a freshly constructed isolated address space with permissions derived from `p_flags`, zero-fills the BSS region, and allocates a user-mode stack.
@@ -62,7 +70,8 @@ velora_os/
 │   ├── allocator.rs       Heap initialization
 │   ├── scheduler/         Preemptive round-robin scheduler and context switching
 │   ├── task/              Async executor and cooperative task infrastructure
-│   ├── syscall.rs         System-call entry point and dispatch
+│   ├── syscall.rs         Velora's own system calls (int 0x80)
+│   ├── linux.rs           Linux system-call interface (syscall instruction)
 │   ├── userspace.rs       Ring-3 demonstration payloads
 │   ├── elf.rs             ELF64 loader
 │   ├── ata.rs             ATA PIO disk driver (primary + secondary drive)
@@ -92,7 +101,7 @@ rustup component add rust-src llvm-tools-preview
 cargo install bootimage
 ```
 
-`qemu-system-x86_64` must be available on `PATH`. Building the filesystem test image (`fs.img`, via `build.rs`) additionally needs `mkfs.fat`/`mcopy` (`dosfstools` + `mtools`); if they're missing, the build still succeeds (with a warning) and `cargo run` boots with a blank secondary disk instead — `fs::read_file` reports no filesystem found rather than panicking.
+`qemu-system-x86_64` must be available on `PATH`. The Linux test programs (`disk/*.c`) need gcc and Rust's musl target (`rustup target add x86_64-unknown-linux-musl`); without the target, they're skipped with a warning. Building the filesystem test image (`fs.img`, via `build.rs`) additionally needs `mkfs.fat`/`mcopy` (`dosfstools` + `mtools`); if they're missing, the build still succeeds (with a warning) and `cargo run` boots with a blank secondary disk instead — `fs::read_file` reports no filesystem found rather than panicking.
 
 ### Running
 
@@ -112,22 +121,24 @@ cargo test    # execute the integration test suite (headless)
 | Cooperative async task execution | Implemented |
 | Ring-3 execution | Implemented |
 | Isolated address spaces (per-process paging) | Implemented |
-| System-call interface | Implemented (`read`, `write`, `exit`, `open`, `close`, `spawn`, `wait`) |
-| ELF64 loading | Implemented (static `PT_LOAD` executables only) |
-| Disk I/O | Implemented (PIO sector reads, primary + secondary drive) |
+| System-call interface | Implemented (Velora's own over `int 0x80`: `read`, `write`, `exit`, `open`, `close`, `spawn`, `wait`, `set_echo`) |
+| Linux system-call interface | Partial (enough for static musl C programs: I/O, files read-only, `brk`/`mmap` memory, TLS; see `src/linux.rs`) |
+| ELF64 loading | Implemented (static, non-PIE executables; unaligned segments; Linux initial stack) |
+| Disk I/O | Implemented (PIO sector reads and writes, primary + secondary drive) |
 | Filesystem | Implemented (FAT12/16/32 via `fatfs`: read, write, subdirectories, long filenames; kernel-side API, ring 3 can read only) |
 | Process lifecycle (spawn/exit) | Implemented (thread-table slot, kernel-stack, and — for isolated processes — full address-space reclamation on exit) |
 | Interactive shell | Implemented (`disk/shell.s` — reads a program name (and, after the first space, argument bytes passed through to it via `SYS_SPAWN`) from the keyboard, `spawn`s and `wait`s on it, then prompts again; Up/Down recall previous lines from a small in-memory history; Left/Right/Home/End move the cursor, typing inserts at it, and Backspace/Delete remove characters on either side of it) |
 
 ## Known Limitations
 
-- **ELF loader constraints.** Only statically linked, non-PIE executables with page-aligned `PT_LOAD` segments are supported; there is no relocation processing, dynamic linking, or section-header parsing.
+- **ELF loader constraints.** Only statically linked, non-PIE executables are supported; there is no relocation processing (so no static-PIE), dynamic linking, or section-header parsing.
+- **Linux interface gaps.** No `fork`/`execve`/`wait4`, signals, file writes or directory listing (`getdents64`), file-backed `mmap`, environment variables, or terminal line editing on `read` (keys arrive as typed). The console is the only terminal.
 - **Filesystem constraints.** Ring-3 programs can only read files so far (`open`/`read`); writing, creating directories and listing are kernel-side only until the syscall interface grows. Files have no timestamps (`fatfs` is built without a clock).
 - **No NX enforcement.** `EFER.NXE` is not enabled, so the page table's `NO_EXECUTE` bit is not currently meaningful.
 
 ## Future Work
 
-In approximate dependency order: true `fork()` (copy-on-write address-space duplication — `SYS_SPAWN` deliberately doesn't attempt this, see its own doc comment); Ctrl+C in the shell, to kill a running program that never exits; and syscalls exposing filesystem writes, directories and listing to ring-3 programs.
+In approximate dependency order: more of the Linux interface — file writes and `getdents64` (the filesystem already supports both kernel-side), then `execve`/`wait4` and a C shell to replace `disk/shell.s`, then BusyBox; true `fork()` (copy-on-write address-space duplication — `SYS_SPAWN` deliberately doesn't attempt this, see its own doc comment); Ctrl+C in the shell, to kill a running program that never exits.
 
 ## References
 

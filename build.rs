@@ -53,6 +53,13 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
     ("fault", "FAULT.ELF"),
 ];
 
+/// C programs under `disk/` (source file stem, name on `fs.img`), built as
+/// real static Linux executables: the host's gcc, linked against the musl C
+/// library that ships with Rust's `x86_64-unknown-linux-musl` target. They
+/// run on Velora through its Linux syscall interface (src/linux.rs).
+/// Skipped, with a warning, if that target isn't installed.
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest")];
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -77,6 +84,13 @@ fn main() {
             manifest_dir.join("disk").join(format!("{stem}.s")).display()
         );
     }
+    for (stem, _) in C_PROGRAMS {
+        println!(
+            "cargo:rerun-if-changed={}",
+            manifest_dir.join("disk").join(format!("{stem}.c")).display()
+        );
+    }
+    println!("cargo:rerun-if-changed={}", manifest_dir.join("disk/libc.h").display());
     println!("cargo:rerun-if-changed={}", link_script.display());
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -97,7 +111,7 @@ fn build_fs_image(
     out_dir: &Path,
     fs_image: &Path,
 ) -> Result<(), String> {
-    for tool in ["as", "ld", "mkfs.fat", "mcopy", "mmd"] {
+    for tool in ["as", "ld", "gcc", "mkfs.fat", "mcopy", "mmd"] {
         which(tool).ok_or_else(|| format!("`{tool}` not found on PATH"))?;
     }
 
@@ -156,7 +170,75 @@ fn build_fs_image(
         .arg(&long_name_txt)
         .arg(format!("::docs/{LONG_NAME_TXT_NAME}")))?;
 
+    match musl_dir() {
+        Ok(musl) => {
+            for (stem, disk_name) in C_PROGRAMS {
+                let elf = build_c_program(manifest_dir, out_dir, &musl, stem)?;
+                run(Command::new("mcopy")
+                    .arg("-i")
+                    .arg(fs_image)
+                    .arg(&elf)
+                    .arg(format!("::{disk_name}")))?;
+            }
+        }
+        Err(reason) => println!(
+            "cargo:warning=fs.img: skipping the C programs ({reason}). \
+             Run `rustup target add x86_64-unknown-linux-musl` to get them."
+        ),
+    }
+
     Ok(())
+}
+
+/// The directory holding musl's `libc.a` and C runtime start files, as
+/// shipped with Rust's musl target for the toolchain building this crate.
+fn musl_dir() -> Result<PathBuf, String> {
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let output = Command::new(&rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|e| format!("failed to run {rustc}: {e}"))?;
+    let sysroot = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let dir = PathBuf::from(sysroot).join("lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained");
+    if dir.join("libc.a").is_file() {
+        Ok(dir)
+    } else {
+        Err(format!("musl not found at {}", dir.display()))
+    }
+}
+
+/// Compile and link `disk/{stem}.c` into a static, non-PIE Linux executable.
+/// `-nostdinc`/`-nostdlib` keep the host's glibc out of it entirely: the
+/// only headers are `disk/libc.h`, and the only library is musl, linked by
+/// hand in the order its start files require.
+fn build_c_program(manifest_dir: &Path, out_dir: &Path, musl: &Path, stem: &str) -> Result<PathBuf, String> {
+    let source = manifest_dir.join("disk").join(format!("{stem}.c"));
+    let object = out_dir.join(format!("{stem}.c.o"));
+    let elf = out_dir.join(stem);
+
+    run(Command::new("gcc")
+        .args(["-O2", "-nostdinc", "-fno-pie", "-fno-stack-protector", "-c", "-o"])
+        .arg(&object)
+        .arg(&source))?;
+
+    let libgcc = Command::new("gcc")
+        .arg("-print-libgcc-file-name")
+        .output()
+        .map_err(|e| format!("failed to run gcc: {e}"))?;
+    let libgcc = String::from_utf8_lossy(&libgcc.stdout).trim().to_string();
+
+    run(Command::new("gcc")
+        .args(["-static", "-no-pie", "-nostdlib", "-o"])
+        .arg(&elf)
+        .arg(musl.join("crt1.o"))
+        .arg(musl.join("crti.o"))
+        .arg(musl.join("crtbegin.o"))
+        .arg(&object)
+        .arg(musl.join("libc.a"))
+        .arg(libgcc)
+        .arg(musl.join("crtend.o"))
+        .arg(musl.join("crtn.o")))?;
+    Ok(elf)
 }
 
 /// Kept in sync with `userspace::OPEN_READ_DEMO_READ_LEN` (src/userspace.rs)

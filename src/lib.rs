@@ -36,6 +36,7 @@ pub mod syscall;
 pub mod elf;
 pub mod ata;
 pub mod fs;
+pub mod linux;
 use core::panic::PanicInfo;
 
 
@@ -161,9 +162,29 @@ pub fn exit_qemu(exit_code: QemuExitCode) {
 /// first, and the heap isn't set up yet at this point in boot.
 pub fn init() {
     gdt::init();
+    enable_sse();
+    linux::init();
     interrupts::init_idt();
     unsafe {
         interrupts::PICS.lock().initialize();
+    }
+}
+
+/// Let user programs use x87 and SSE instructions. The kernel itself is
+/// built soft-float and never does, but C libraries do (memset, printf),
+/// and with SSE off every such instruction is an invalid-opcode fault.
+/// CR0: no emulation (EM clear), and MP set so `wait`/`fwait` honor TS.
+/// CR4: OSFXSR enables SSE and `fxsave`/`fxrstor` (used per thread on
+/// every switch, see `scheduler::FpuState`), and OSXMMEXCPT reports
+/// unmasked SIMD floating-point exceptions as #XM rather than #UD.
+fn enable_sse() {
+    use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+    unsafe {
+        Cr0::update(|flags| {
+            flags.remove(Cr0Flags::EMULATE_COPROCESSOR);
+            flags.insert(Cr0Flags::MONITOR_COPROCESSOR);
+        });
+        Cr4::update(|flags| flags.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE));
     }
 }
 

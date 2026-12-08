@@ -24,21 +24,26 @@ pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 static mut TSS: TaskStateSegment = TaskStateSegment::new();
 
 lazy_static! {
+    // The order matters: the `syscall`/`sysret` instructions (the Linux
+    // syscall path, src/linux.rs) don't read descriptors, they derive
+    // segment selectors from the STAR MSR by fixed offsets. `syscall`
+    // loads CS = kernel code and SS = kernel code + 8, so kernel data must
+    // come right after kernel code; `sysret` loads SS = base + 8 and
+    // CS = base + 16, so user data must come right before user code.
     static ref GDT: (GlobalDescriptorTable, Selectors) = {
         let mut gdt = GlobalDescriptorTable::new();
         let code_selector = gdt.add_entry(Descriptor::kernel_code_segment());
-        // SAFETY: only the *address* of TSS is needed here (to bake into
-        // the descriptor) — its fields don't need to be populated yet,
-        // and this shared reference doesn't outlive this statement.
+        let kernel_data_selector = gdt.add_entry(Descriptor::kernel_data_segment());
+        let user_data_selector = gdt.add_entry(Descriptor::user_data_segment());
+        let user_code_selector = gdt.add_entry(Descriptor::user_code_segment());
         let tss_selector = gdt.add_entry(Descriptor::tss_segment(unsafe {
             &*core::ptr::addr_of!(TSS)
         }));
-        let user_code_selector = gdt.add_entry(Descriptor::user_code_segment());
-        let user_data_selector = gdt.add_entry(Descriptor::user_data_segment());
         (
             gdt,
             Selectors {
                 code_selector,
+                kernel_data_selector,
                 tss_selector,
                 user_code_selector,
                 user_data_selector,
@@ -46,8 +51,10 @@ lazy_static! {
         )
     };
 }
+
 struct Selectors {
     code_selector: SegmentSelector,
+    kernel_data_selector: SegmentSelector,
     tss_selector: SegmentSelector,
     user_code_selector: SegmentSelector,
     user_data_selector: SegmentSelector,
@@ -55,7 +62,7 @@ struct Selectors {
 
 pub fn init() {
     use x86_64::instructions::tables::load_tss;
-    use x86_64::instructions::segmentation::{CS, Segment};
+    use x86_64::instructions::segmentation::{CS, DS, ES, SS, Segment};
 
     unsafe {
         let tss = &mut *core::ptr::addr_of_mut!(TSS);
@@ -85,6 +92,12 @@ pub fn init() {
     GDT.0.load();
     unsafe {
         CS::set_reg(GDT.1.code_selector);
+        // Every other segment register gets the kernel data selector too,
+        // so none is left holding a selector from the bootloader's GDT,
+        // whose layout differs from this one.
+        SS::set_reg(GDT.1.kernel_data_selector);
+        DS::set_reg(GDT.1.kernel_data_selector);
+        ES::set_reg(GDT.1.kernel_data_selector);
         load_tss(GDT.1.tss_selector);
     }
 }
@@ -95,6 +108,25 @@ pub fn init() {
 pub fn user_selectors() -> (SegmentSelector, SegmentSelector) {
     (GDT.1.user_code_selector, GDT.1.user_data_selector)
 }
+
+/// The four selectors the STAR MSR needs for `syscall`/`sysret`, in the
+/// order `x86_64::registers::model_specific::Star::write` takes them:
+/// user code, user data, kernel code, kernel data.
+pub fn syscall_selectors() -> (SegmentSelector, SegmentSelector, SegmentSelector, SegmentSelector) {
+    (
+        GDT.1.user_code_selector,
+        GDT.1.user_data_selector,
+        GDT.1.code_selector,
+        GDT.1.kernel_data_selector,
+    )
+}
+
+/// The current thread's RSP0, mirrored for `linux::syscall_entry`. The CPU
+/// switches to RSP0 by itself on an interrupt from ring 3, but `syscall`
+/// doesn't switch stacks at all, so the entry stub loads this by hand.
+/// Read only from that stub, with interrupts off.
+#[unsafe(no_mangle)]
+pub static mut SYSCALL_KERNEL_RSP: u64 = 0;
 
 /// Point RSP0 at `stack_top` — called by `scheduler::schedule` on every
 /// switch, so whichever thread is about to run has its *own* privilege-
@@ -115,5 +147,6 @@ pub fn user_selectors() -> (SegmentSelector, SegmentSelector) {
 pub unsafe fn set_rsp0(stack_top: VirtAddr) {
     unsafe {
         (*core::ptr::addr_of_mut!(TSS)).privilege_stack_table[0] = stack_top;
+        *core::ptr::addr_of_mut!(SYSCALL_KERNEL_RSP) = stack_top.as_u64();
     }
 }

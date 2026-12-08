@@ -28,6 +28,13 @@ use x86_64::structures::paging::OffsetPageTable;
 /// to virtual memory at `physical_memory_offset`. Must only be called
 /// once to avoid aliasing `&mut` references (undefined behaviour).
 pub unsafe fn init(physical_memory_offset: VirtAddr) -> OffsetPageTable<'static> {
+    // Remember which L4 table is the kernel's own, so new address spaces
+    // are always built from (and later freed against) it rather than
+    // whichever table happens to be active at the time.
+    KERNEL_L4_FRAME.store(
+        x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     unsafe {
         // Grab a mutable reference to the active L4 page table, then wrap
         // it. From this point on, `OffsetPageTable` owns the walk logic.
@@ -426,24 +433,32 @@ pub unsafe fn init_frame_allocator(memory_map: &'static MemoryMap) {
 pub struct GlobalFrameAllocator;
 
 unsafe impl FrameAllocator<Size4KiB> for GlobalFrameAllocator {
+    // Interrupts stay off while the lock is held, here and in
+    // `deallocate_frame`: `scheduler::reap_zombie` frees an exited
+    // process's frames from inside `schedule()`, which the timer interrupt
+    // calls. If that interrupt landed while the interrupted code held this
+    // lock, it would spin on it forever with interrupts off. That
+    // occasionally froze boot partway through the address-space self-check.
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
-        FRAME_ALLOCATOR
-            .lock()
-            .as_mut()
-            .expect("memory::init_frame_allocator was never called")
-            .allocate_frame()
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            FRAME_ALLOCATOR
+                .lock()
+                .as_mut()
+                .expect("memory::init_frame_allocator was never called")
+                .allocate_frame()
+        })
     }
 }
 
 impl FrameDeallocator<Size4KiB> for GlobalFrameAllocator {
     unsafe fn deallocate_frame(&mut self, frame: PhysFrame) {
-        unsafe {
+        x86_64::instructions::interrupts::without_interrupts(|| unsafe {
             FRAME_ALLOCATOR
                 .lock()
                 .as_mut()
                 .expect("memory::init_frame_allocator was never called")
                 .deallocate_frame(frame)
-        }
+        })
     }
 }
 
@@ -459,14 +474,63 @@ pub fn set_physical_memory_offset(offset: VirtAddr) {
 }
 
 pub fn physical_memory_offset() -> VirtAddr {
-    PHYSICAL_MEMORY_OFFSET
-        .lock()
-        .expect("memory::set_physical_memory_offset was never called")
+    // Interrupts off while locked, as for the frame allocator: this is
+    // also read during process cleanup from the timer interrupt.
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        PHYSICAL_MEMORY_OFFSET
+            .lock()
+            .expect("memory::set_physical_memory_offset was never called")
+    })
 }
 
 // ------------------------------------------------------------------
 // Separate address spaces (real process isolation)
 // ------------------------------------------------------------------
+
+/// Physical address of the kernel's own L4 table, recorded once by `init`.
+static KERNEL_L4_FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn kernel_l4_frame() -> PhysFrame {
+    PhysFrame::containing_address(PhysAddr::new(
+        KERNEL_L4_FRAME.load(core::sync::atomic::Ordering::Relaxed),
+    ))
+}
+
+/// Make `entry` point at a private copy of the table it currently points
+/// at: allocate a frame, copy all 512 entries across, and repoint `entry`
+/// there. Everything the copied entries point at is still shared; only
+/// this one level becomes private. Returns the copy, or `None` (leaving
+/// `entry` alone) if it isn't a present pointer to a table at all.
+///
+/// The entry also gains USER_ACCESSIBLE and WRITABLE, so user pages can be
+/// mapped underneath it. That exposes nothing of the kernel's: the CPU
+/// checks those bits at every level of the walk, and the kernel's own leaf
+/// entries still lack USER_ACCESSIBLE.
+unsafe fn privatize_table(
+    entry: &mut x86_64::structures::paging::page_table::PageTableEntry,
+    physical_memory_offset: VirtAddr,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Option<&'static mut PageTable> {
+    use x86_64::structures::paging::PageTableFlags;
+
+    let flags = entry.flags();
+    if !flags.contains(PageTableFlags::PRESENT) || flags.contains(PageTableFlags::HUGE_PAGE) {
+        return None;
+    }
+    let shared = unsafe { table_at(entry.frame().ok()?, physical_memory_offset) };
+    let copy_frame = frame_allocator
+        .allocate_frame()
+        .expect("no physical frames left for a private page-table copy");
+    let copy = unsafe { table_at(copy_frame, physical_memory_offset) };
+    for (dst, src) in copy.iter_mut().zip(shared.iter()) {
+        *dst = src.clone();
+    }
+    entry.set_addr(
+        copy_frame.start_address(),
+        flags | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE,
+    );
+    Some(copy)
+}
 
 /// Build a fresh, mostly-empty top-level (L4) page table for an isolated
 /// address space, and return both the physical frame holding it (to load
@@ -479,7 +543,7 @@ pub fn physical_memory_offset() -> VirtAddr {
 /// RAM — so a frame belonging to the *new* table can still be reached
 /// through the alias that's already active under the *current* one.
 ///
-/// Two entries are copied in from the currently active L4 table before
+/// Two entries are copied in from the kernel's own L4 table before
 /// anything else touches the new one: the one covering low memory (where
 /// the kernel image itself, and identity-mapped regions like the VGA
 /// buffer, live) and the one covering the physical-memory-offset window
@@ -489,6 +553,17 @@ pub fn physical_memory_offset() -> VirtAddr {
 /// what makes this a genuinely separate address space rather than just a
 /// relabeled view of the same one. A process built on top of this can
 /// only see what's explicitly mapped into it afterward.
+///
+/// Low memory is shared one level more carefully than the offset window:
+/// the L3 table under L4 entry 0, and the L2 table for its first GiB, are
+/// private copies (`privatize_table`). Ordinary Linux executables load at
+/// 0x400000, inside that first GiB, right next to the kernel image at
+/// 0x200000. Without the copies, mapping such a program would write its
+/// pages into the kernel's own tables, and from there into every other
+/// address space too. With them, the kernel's mappings are still all
+/// there (the copies point at the same lower-level tables), but a new
+/// mapping lands only in this address space. `elf::load` still refuses
+/// any 2 MiB region the kernel itself already uses (`kernel_uses_region`).
 ///
 /// # Safety
 /// `physical_memory_offset` must be the same value passed to `memory::init`
@@ -510,20 +585,108 @@ pub unsafe fn new_address_space(
         &mut *new_l4_ptr
     };
 
-    let active_l4_table = unsafe { active_level_4_table(physical_memory_offset) };
+    let kernel_l4_table = unsafe { table_at(kernel_l4_frame(), physical_memory_offset) };
 
-    // Index 0: low memory / the kernel image itself.
-    new_l4_table[0] = active_l4_table[0].clone();
+    // Index 0: low memory / the kernel image itself, with private copies of
+    // the two levels below it that user programs map into (see above).
+    new_l4_table[0] = kernel_l4_table[0].clone();
+    if let Some(l3) = unsafe { privatize_table(&mut new_l4_table[0], physical_memory_offset, frame_allocator) } {
+        unsafe { privatize_table(&mut l3[0], physical_memory_offset, frame_allocator) };
+    }
     // Whichever single entry covers physical_memory_offset. One L4 entry
     // spans 512 GiB, far more RAM than this kernel is ever run with, so
     // the offset window fitting inside just one entry is a safe
     // assumption here (rather than something to compute precisely from
     // the actual installed RAM).
     let offset_p4_index = usize::from(physical_memory_offset.p4_index());
-    new_l4_table[offset_p4_index] = active_l4_table[offset_p4_index].clone();
+    new_l4_table[offset_p4_index] = kernel_l4_table[offset_p4_index].clone();
 
     let mapper = unsafe { OffsetPageTable::new(new_l4_table, physical_memory_offset) };
     (new_l4_frame, mapper)
+}
+
+/// Whether the kernel's own page tables map anything in the 2 MiB region
+/// containing `addr` (in low memory, the part of the address space every
+/// process shares with the kernel). A user mapping there would have to go
+/// into one of the kernel's own L1 tables, which every address space
+/// shares, so `elf::load` refuses it.
+pub fn kernel_uses_region(addr: u64, physical_memory_offset: VirtAddr) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+
+    if addr >> 39 != 0 {
+        return false; // only L4 entry 0 is shared that deeply
+    }
+    let mut table = unsafe { table_at(kernel_l4_frame(), physical_memory_offset) };
+    for shift in [39u32, 30, 21] {
+        let entry = &table[((addr >> shift) & 0x1FF) as usize];
+        let flags = entry.flags();
+        if !flags.contains(PageTableFlags::PRESENT) {
+            return false;
+        }
+        if shift == 21 || flags.contains(PageTableFlags::HUGE_PAGE) {
+            return true;
+        }
+        table = match entry.frame() {
+            Ok(frame) => unsafe { table_at(frame, physical_memory_offset) },
+            Err(_) => return true,
+        };
+    }
+    true
+}
+
+/// Map `count` fresh, zeroed, user-writable pages starting at page-aligned
+/// `start` into the address space rooted at `l4_frame` — for growing a
+/// process's heap (`brk`) or handing it anonymous memory (`mmap`), see
+/// src/linux.rs. All or nothing: if any page can't be mapped (already
+/// mapped, in a region the kernel uses, out of memory), the ones already
+/// mapped are undone and this returns false.
+///
+/// The kernel's own page table must be active: the frame allocator keeps
+/// its state on the kernel heap.
+pub fn map_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_memory_offset: VirtAddr) -> bool {
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags};
+
+    let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+    for i in 0..count {
+        let addr = start + i * 4096;
+        let mapped = (|| {
+            let page = Page::<Size4KiB>::from_start_address(VirtAddr::try_new(addr).ok()?).ok()?;
+            if kernel_uses_region(addr, physical_memory_offset) || mapper.translate_page(page).is_ok() {
+                return None;
+            }
+            let frame = GlobalFrameAllocator.allocate_frame()?;
+            let dst = (physical_memory_offset + frame.start_address().as_u64()).as_mut_ptr::<u8>();
+            unsafe { core::ptr::write_bytes(dst, 0, 4096) };
+            // `ignore`: this table is the caller's, not the active one, and
+            // the switch back to it reloads CR3, which flushes the TLB.
+            unsafe { mapper.map_to(page, frame, flags, &mut GlobalFrameAllocator).ok()?.ignore() };
+            Some(())
+        })();
+        if mapped.is_none() {
+            unmap_user_pages(l4_frame, start, i, physical_memory_offset);
+            return false;
+        }
+    }
+    true
+}
+
+/// Unmap whatever's mapped among the `count` pages from page-aligned
+/// `start` in the address space rooted at `l4_frame`, and free their
+/// frames. Only for memory `map_user_pages` handed out. Same precondition
+/// as `map_user_pages`; the caller's CR3 reload flushes the TLB.
+pub fn unmap_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_memory_offset: VirtAddr) {
+    use x86_64::structures::paging::{Mapper, Page};
+
+    let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
+    for i in 0..count {
+        let Ok(addr) = VirtAddr::try_new(start + i * 4096) else { continue };
+        let page = Page::<Size4KiB>::containing_address(addr);
+        if let Ok((frame, flush)) = mapper.unmap(page) {
+            flush.ignore();
+            unsafe { GlobalFrameAllocator.deallocate_frame(frame) };
+        }
+    }
 }
 
 /// The counterpart to `new_address_space`: free every physical frame owned
@@ -534,9 +697,12 @@ pub unsafe fn new_address_space(
 /// reuse. Called from `scheduler::reap_zombie` once an isolated thread has
 /// exited for good.
 ///
-/// The two L4 entries `new_address_space` cloned in from the kernel's own
-/// table (index 0, and whichever index covers `physical_memory_offset`)
-/// are deliberately skipped rather than walked into: they're shared with
+/// The L4 entry covering `physical_memory_offset`, cloned in from the
+/// kernel's own table, is deliberately skipped rather than walked into;
+/// so is everything under entry 0 that still matches the kernel's own
+/// tables (`free_private_copy` — only the private L3/L2 copies and
+/// whatever the process itself mapped beneath them are freed). Those
+/// are they're shared with
 /// the kernel's own address space (and every other isolated one), not
 /// owned by this one, so freeing anything reachable through them would
 /// pull frames out from under whichever address space is actually still
@@ -579,9 +745,18 @@ pub unsafe fn free_address_space(
     let l4_table = unsafe { table_at(l4_frame, physical_memory_offset) };
     let offset_p4_index = usize::from(physical_memory_offset.p4_index());
 
+    let kernel_l4_table = unsafe { table_at(kernel_l4_frame(), physical_memory_offset) };
+    if let (Ok(own), Ok(kernels)) = (l4_table[0].frame(), kernel_l4_table[0].frame()) {
+        if own != kernels {
+            unsafe {
+                free_private_copy(own, kernels, 3, 0, physical_memory_offset, &borrowed_data_range, frame_allocator)
+            };
+        }
+    }
+
     for (i, entry) in l4_table.iter().enumerate() {
         if i == 0 || i == offset_p4_index {
-            continue; // shared with the kernel's own address space — not owned by this one
+            continue; // handled above / shared with the kernel's own address space
         }
         if !entry.flags().contains(PageTableFlags::PRESENT) {
             continue;
@@ -601,6 +776,64 @@ pub unsafe fn free_address_space(
     }
 
     unsafe { frame_allocator.deallocate_frame(l4_frame) };
+}
+
+/// Free a private copy (`privatize_table`) of the kernel table `kernel_frame`,
+/// at `level`: every entry that still matches the kernel's is shared and
+/// skipped; an entry that's itself a further private copy of a kernel table
+/// is recursed into the same way; anything else is this process's own and
+/// is freed outright (`free_table`). Then the copy itself.
+///
+/// Relies on the kernel never removing or replacing a low-memory mapping
+/// after boot: an entry that differs from the kernel's is taken to be this
+/// process's own.
+unsafe fn free_private_copy(
+    frame: PhysFrame,
+    kernel_frame: PhysFrame,
+    level: u8,
+    base_addr: u64,
+    physical_memory_offset: VirtAddr,
+    borrowed_data_range: &core::ops::Range<u64>,
+    frame_allocator: &mut impl FrameDeallocator<Size4KiB>,
+) {
+    use x86_64::structures::paging::PageTableFlags;
+
+    let table = unsafe { table_at(frame, physical_memory_offset) };
+    let kernel_table = unsafe { table_at(kernel_frame, physical_memory_offset) };
+    let shift = 12 + 9 * (level as u32 - 1);
+    for (i, (entry, kernel_entry)) in table.iter().zip(kernel_table.iter()).enumerate() {
+        if !entry.flags().contains(PageTableFlags::PRESENT) {
+            continue;
+        }
+        let kernel_present = kernel_entry.flags().contains(PageTableFlags::PRESENT);
+        if kernel_present && entry.addr() == kernel_entry.addr() {
+            continue; // still the kernel's own: shared
+        }
+        let child = entry.frame().expect("present page-table entry with no frame (huge page?)");
+        let child_addr = base_addr | ((i as u64) << shift);
+        let kernel_child = if kernel_present { kernel_entry.frame().ok() } else { None };
+        match kernel_child {
+            Some(kernel_child) if level > 1 => unsafe {
+                free_private_copy(
+                    child,
+                    kernel_child,
+                    level - 1,
+                    child_addr,
+                    physical_memory_offset,
+                    borrowed_data_range,
+                    frame_allocator,
+                )
+            },
+            _ if level > 1 => unsafe {
+                free_table(child, level - 1, child_addr, physical_memory_offset, borrowed_data_range, frame_allocator)
+            },
+            _ if !borrowed_data_range.contains(&child_addr) => unsafe {
+                frame_allocator.deallocate_frame(child)
+            },
+            _ => {}
+        }
+    }
+    unsafe { frame_allocator.deallocate_frame(frame) };
 }
 
 /// Reinterpret `frame` as a page table, through the physical-memory-offset

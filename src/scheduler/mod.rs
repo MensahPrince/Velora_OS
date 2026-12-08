@@ -18,6 +18,7 @@
 
 mod context;
 
+use x86_64::registers::model_specific::FsBase;
 use crate::gdt;
 use crate::memory;
 use alloc::alloc::Layout;
@@ -58,6 +59,102 @@ const STACK_SIZE: usize = 64 * 1024;
 
 pub type ThreadId = usize;
 
+/// Where a process's heap and `mmap` memory currently end. The pages
+/// themselves live in its page table, and are freed with the rest of its
+/// address space when it exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserMemory {
+    /// First page boundary above the program's segments: the heap's floor.
+    pub brk_start: u64,
+    /// Current end of the heap (`brk`). Pages are mapped up to it, rounded
+    /// up to a whole page.
+    pub brk: u64,
+    /// Next free address in the `mmap` region, which is handed out upward
+    /// and never reused (a freed range's frames are, its addresses aren't).
+    pub mmap_next: u64,
+}
+
+impl UserMemory {
+    const EMPTY: UserMemory = UserMemory { brk_start: 0, brk: 0, mmap_next: 0 };
+}
+
+/// The running thread's `UserMemory`.
+pub fn current_user_memory() -> UserMemory {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref().expect("scheduler not initialized");
+        state.threads[state.current].as_ref().map_or(UserMemory::EMPTY, |t| t.user_memory)
+    })
+}
+
+/// Replace the running thread's `UserMemory`.
+pub fn set_current_user_memory(memory: UserMemory) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let current = state.current;
+        if let Some(thread) = state.threads[current].as_mut() {
+            thread.user_memory = memory;
+        }
+    })
+}
+
+/// Set up `pid`'s heap to start at `brk_start` and its `mmap` region at
+/// `mmap_base`, right after spawning it. Does nothing if `pid` is gone.
+pub fn init_user_memory(pid: Pid, brk_start: u64, mmap_base: u64) {
+    interrupts::without_interrupts(|| {
+        let (slot, generation) = unpack_pid(pid);
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        if slot < MAX_THREADS && state.slot_generations[slot] == generation {
+            if let Some(thread) = state.threads[slot].as_mut() {
+                thread.user_memory = UserMemory { brk_start, brk: brk_start, mmap_next: mmap_base };
+            }
+        }
+    })
+}
+
+/// The page table the running thread runs under: its own, if it's an
+/// isolated process, otherwise the kernel's.
+pub fn current_page_table() -> PhysFrame {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref().expect("scheduler not initialized");
+        state.threads[state.current]
+            .as_ref()
+            .and_then(|t| t.page_table)
+            .unwrap_or(state.kernel_page_table)
+    })
+}
+
+/// The 512-byte `fxsave`/`fxrstor` area (see `Thread::fpu_state`), which
+/// the CPU requires to be 16-byte aligned.
+#[repr(C, align(16))]
+struct FpuState([u8; 512]);
+
+impl FpuState {
+    /// The state a fresh thread starts with: what `fninit` would give
+    /// (x87 control word 0x037F) and the default SSE control register
+    /// (MXCSR 0x1F80, every floating-point exception masked). All zeros
+    /// would unmask them, so ordinary arithmetic like 1.0/3.0 would fault.
+    const fn new() -> Self {
+        let mut area = [0u8; 512];
+        area[0] = 0x7F;
+        area[1] = 0x03;
+        area[24] = 0x80;
+        area[25] = 0x1F;
+        FpuState(area)
+    }
+
+    fn save(&mut self) {
+        unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) self.0.as_mut_ptr(), options(nostack)) };
+    }
+
+    fn restore(&self) {
+        unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) self.0.as_ptr(), options(nostack)) };
+    }
+}
+
 struct Thread {
     /// Saved RSP. Only meaningful while this thread is *not* the one
     /// currently running — `schedule()` updates it right before switching
@@ -89,6 +186,23 @@ struct Thread {
     /// has no kernel-allocated stack of its own and is never expected to
     /// enter ring 3.
     kernel_stack_top: u64,
+    /// The FS segment base (IA32_FS_BASE), which a Linux program's C
+    /// library points at its thread-local storage via `arch_prctl`
+    /// (src/linux.rs). Each thread has its own, so `schedule()` saves the
+    /// outgoing thread's and loads the incoming one's on every switch. The
+    /// kernel itself never uses FS.
+    fs_base: u64,
+    /// This thread's x87/SSE register state, saved with `fxsave` when it's
+    /// switched away from and restored with `fxrstor` when it's switched
+    /// back to. The kernel is built soft-float and never touches these
+    /// registers, but user programs do (a C library's memset and printf
+    /// use SSE), and without this one program's values would leak into,
+    /// and corrupt, another's. Kept inline rather than boxed: a switch can
+    /// happen under a process's page table, which doesn't map the heap.
+    fpu_state: FpuState,
+    /// A Linux program's heap and anonymous-memory bookkeeping (see
+    /// `UserMemory` and src/linux.rs). All zero for anything else.
+    user_memory: UserMemory,
     /// This thread's own open files (`syscall::SYS_OPEN`/`SYS_READ`/
     /// `SYS_CLOSE`) — per-thread rather than one shared table, so an
     /// isolated process can't see or exhaust another's file descriptors,
@@ -130,10 +244,11 @@ struct OpenFile {
 /// slots.
 pub const MAX_OPEN_FILES: usize = 4;
 
-/// The lowest fd `syscall::SYS_OPEN` will ever hand back — 0 and 1 stay
-/// permanently reserved for stdin/stdout (`syscall::sys_read`/`sys_write`),
-/// so a real open file's fd never collides with either.
-pub const FIRST_FILE_FD: u64 = 2;
+/// The lowest fd `syscall::SYS_OPEN` will ever hand back — 0, 1 and 2 stay
+/// permanently reserved for stdin/stdout/stderr, so a real open file's fd
+/// never collides with any of them. (2 was handed out as a file until the
+/// Linux syscall interface arrived, where fd 2 is always stderr.)
+pub const FIRST_FILE_FD: u64 = 3;
 
 /// A fixed-capacity FIFO of thread ids — deliberately not a heap-backed
 /// `VecDeque`. `schedule()` runs from inside the timer ISR, which can fire
@@ -251,6 +366,9 @@ pub fn init() {
                 entry: None,
                 page_table: None,
                 kernel_stack_top: 0,
+                fs_base: 0,
+                fpu_state: FpuState::new(),
+                user_memory: UserMemory::EMPTY,
                 open_files: core::array::from_fn(|_| None),
                 user_entry: None,
             })
@@ -323,6 +441,30 @@ fn with_current_thread<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
             unsafe { Cr3::write(caller_page_table, flags) };
         }
         result
+    })
+}
+
+/// The pid of the running thread, as `spawn`/`spawn_user` would have
+/// returned it.
+pub fn current_pid() -> Pid {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref().expect("scheduler not initialized");
+        pack_pid(state.current, state.slot_generations[state.current])
+    })
+}
+
+/// Set the running thread's FS base (see `Thread::fs_base`), both in the
+/// CPU now and in the thread table, so it survives the next switch.
+pub fn set_current_fs_base(base: VirtAddr) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let current = state.current;
+        if let Some(thread) = state.threads[current].as_mut() {
+            thread.fs_base = base.as_u64();
+        }
+        FsBase::write(base);
     })
 }
 
@@ -411,6 +553,9 @@ pub fn spawn(entry: fn() -> !) {
             entry: Some(entry),
             page_table: None,
             kernel_stack_top: stack_base as u64 + STACK_SIZE as u64,
+            fs_base: 0,
+            fpu_state: FpuState::new(),
+            user_memory: UserMemory::EMPTY,
             open_files: core::array::from_fn(|_| None),
             user_entry: None,
         });
@@ -543,6 +688,9 @@ fn spawn_isolated_inner(
             entry: Some(entry),
             page_table: Some(page_table),
             kernel_stack_top: stack_base as u64 + STACK_SIZE as u64,
+            fs_base: 0,
+            fpu_state: FpuState::new(),
+            user_memory: UserMemory::EMPTY,
             open_files: core::array::from_fn(|_| None),
             user_entry,
         });
@@ -767,6 +915,9 @@ pub fn exit_current_thread() -> ! {
     unsafe {
         gdt::set_rsp0(VirtAddr::new(new_rsp0));
     }
+    // Only canonical values are ever stored (see `set_current_fs_base`).
+    FsBase::write(VirtAddr::new_truncate(next_thread.fs_base));
+    next_thread.fpu_state.restore();
 
     // Same reasoning as schedule()'s own drop(guard): switch_to leaves via
     // a raw `ret` that never returns here, so a held guard would never
@@ -900,6 +1051,8 @@ fn schedule() {
         let previous_thread = state.threads[previous]
             .as_mut()
             .expect("current thread missing from thread table");
+        previous_thread.fs_base = FsBase::read().as_u64();
+        previous_thread.fpu_state.save();
         &mut previous_thread.stack_pointer as *mut u64
     };
     let next_thread = state.threads[next]
@@ -920,6 +1073,9 @@ fn schedule() {
     unsafe {
         gdt::set_rsp0(VirtAddr::new(new_rsp0));
     }
+    // Only canonical values are ever stored (see `set_current_fs_base`).
+    FsBase::write(VirtAddr::new_truncate(next_thread.fs_base));
+    next_thread.fpu_state.restore();
 
     // Unlock before the switch: holding a spin::Mutex guard across
     // switch_to would deadlock the first time anything tried to lock

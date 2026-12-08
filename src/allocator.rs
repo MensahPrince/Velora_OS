@@ -3,8 +3,28 @@
 
 use linked_list_allocator::LockedHeap;
 
-#[global_allocator]
 static ALLOCATOR: LockedHeap = LockedHeap::empty();
+
+/// The kernel heap, as the global allocator: `ALLOCATOR` with interrupts
+/// kept off while its lock is held. `scheduler::reap_zombie` frees an
+/// exited thread's kernel stack from inside `schedule()`, which the timer
+/// interrupt calls; if that interrupt landed while the interrupted code was
+/// itself allocating or freeing, the handler would spin on the heap's lock
+/// forever. (Same reasoning as `memory::GlobalFrameAllocator`.)
+struct InterruptSafeHeap;
+
+unsafe impl core::alloc::GlobalAlloc for InterruptSafeHeap {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        x86_64::instructions::interrupts::without_interrupts(|| unsafe { ALLOCATOR.alloc(layout) })
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        x86_64::instructions::interrupts::without_interrupts(|| unsafe { ALLOCATOR.dealloc(ptr, layout) })
+    }
+}
+
+#[global_allocator]
+static GLOBAL: InterruptSafeHeap = InterruptSafeHeap;
 
 pub const HEAP_START: u64 = 0x4444_4444_0000;
 // Bumped from the original 100 KiB: two 16 KiB kernel-thread stacks

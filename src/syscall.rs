@@ -135,7 +135,7 @@ extern "C" fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) 
 /// irreversible (popping a keystroke, advancing an open file's read
 /// position) — checking only after would mean a bad `ptr` silently
 /// discards real data instead of failing before it's ever touched.
-fn user_range_ok(ptr: u64, len: usize, need_write: bool) -> bool {
+pub(crate) fn user_range_ok(ptr: u64, len: usize, need_write: bool) -> bool {
     if ptr == 0 {
         return false;
     }
@@ -153,7 +153,7 @@ fn user_range_ok(ptr: u64, len: usize, need_write: bool) -> bool {
 /// of mistake a real OS answers with `SIGSEGV`, not something worth
 /// handing back to the offending program as an ordinary return value to
 /// maybe notice.
-fn copy_from_user(ptr: u64, out: &mut [u8]) {
+pub(crate) fn copy_from_user(ptr: u64, out: &mut [u8]) {
     if !user_range_ok(ptr, out.len(), false) {
         scheduler::kill_current_thread("syscall argument pointer not mapped for read");
     }
@@ -166,7 +166,7 @@ fn copy_from_user(ptr: u64, out: &mut [u8]) {
 /// into the calling thread's own address space at `ptr`, killing the
 /// calling thread under the same conditions `user_range_ok` rejects (with
 /// `need_write: true`, so a read-only mapping counts as rejected too).
-fn copy_to_user(ptr: u64, data: &[u8]) {
+pub(crate) fn copy_to_user(ptr: u64, data: &[u8]) {
     if !user_range_ok(ptr, data.len(), true) {
         scheduler::kill_current_thread("syscall argument pointer not mapped for write");
     }
@@ -253,7 +253,7 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> u64 {
 /// after would mean a bad `ptr` loses real input to a kill that happens
 /// to come after it's already been consumed, rather than before anything
 /// is touched at all.
-fn sys_read_stdin(ptr: u64, len: usize) -> u64 {
+pub(crate) fn sys_read_stdin(ptr: u64, len: usize) -> u64 {
     if !user_range_ok(ptr, len, true) {
         scheduler::kill_current_thread("sys_read: destination pointer not mapped for write");
     }
@@ -299,7 +299,7 @@ fn sys_read_stdin(ptr: u64, len: usize) -> u64 {
 /// validated before `read_open_file` ever advances the file's read
 /// position, so a bad `ptr` is caught before it can skip past real file
 /// contents that were never actually delivered anywhere.
-fn sys_read_file(fd: u64, ptr: u64, len: usize) -> u64 {
+pub(crate) fn sys_read_file(fd: u64, ptr: u64, len: usize) -> u64 {
     if !user_range_ok(ptr, len, true) {
         scheduler::kill_current_thread("sys_read: destination pointer not mapped for write");
     }
@@ -376,7 +376,7 @@ fn sys_open(path_ptr: u64, path_len: u64) -> u64 {
 /// slot in its own `scheduler::MAX_OPEN_FILES`-sized table without exiting;
 /// nothing about correctness depends on a program ever calling this, since
 /// `reap_zombie` frees every still-open file at exit regardless.
-fn sys_close(fd: u64) -> u64 {
+pub(crate) fn sys_close(fd: u64) -> u64 {
     if scheduler::close_file(fd) { 0 } else { u64::MAX }
 }
 
@@ -455,18 +455,19 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> u64 
 /// switch out to the kernel's own address space and back, rather than the
 /// file lookup, the ELF parse, and the actual spawn each separately
 /// reasoning about which table needs to be active.
-fn spawn_from_path(path: &str, args: &[u8]) -> Option<scheduler::Pid> {
+pub(crate) fn spawn_from_path(path: &str, args: &[u8]) -> Option<scheduler::Pid> {
     let data = crate::fs::read_file(path)?;
     let physical_memory_offset = memory::physical_memory_offset();
     let (mut isolated_mapper, loaded) =
-        elf::load(&data, physical_memory_offset, &mut memory::GlobalFrameAllocator, args)?;
+        elf::load(&data, physical_memory_offset, &mut memory::GlobalFrameAllocator, path, args)?;
 
     // No long-lived mapper of its own to reach for here, unlike
     // kernel_main — memory::current_mapper builds one fresh over whatever
     // table is already active (which this function requires to be the
     // kernel's own, per sys_spawn's CR3 switch above).
     let mut kernel_mapper = unsafe { memory::current_mapper(physical_memory_offset) };
-    Some(scheduler::spawn_user(
+    let brk_start = loaded.brk_start;
+    let pid = scheduler::spawn_user(
         loaded.entry,
         loaded.stack_top,
         loaded.args_ptr,
@@ -475,7 +476,11 @@ fn spawn_from_path(path: &str, args: &[u8]) -> Option<scheduler::Pid> {
         &mut kernel_mapper,
         &mut isolated_mapper,
         &mut memory::GlobalFrameAllocator,
-    ))
+    );
+    // Interrupts are off for the whole syscall, so the new process can't
+    // run before this is set.
+    scheduler::init_user_memory(pid, brk_start, crate::linux::MMAP_BASE);
+    Some(pid)
 }
 
 /// wait(pid) -> 0 once the thread `pid` refers to (from `sys_spawn`'s
