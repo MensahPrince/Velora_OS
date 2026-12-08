@@ -1,0 +1,651 @@
+// ============================================================
+// process.rs
+// The Linux syscalls that create, replace, wait for and signal processes
+// (fork/vfork/clone, execve, wait4, kill, sigaction, sigprocmask,
+// sigreturn, process groups), plus the descriptor plumbing a shell needs
+// to connect them (pipe, dup, poll). src/linux.rs dispatches to these.
+//
+// The model, briefly: a process is one scheduler thread with its own
+// address space (memory.rs), descriptor table (file.rs) and signal state
+// (signal.rs). `fork` copies all three; `execve` replaces the address
+// space in place and keeps the descriptors; `exit` leaves a small record
+// behind for the parent's `wait4` (scheduler::ExitRecord).
+// ============================================================
+
+use crate::file::{self, EAGAIN, EBADF, EINVAL};
+use crate::linux::{copy_c_string, kernel, SyscallFrame, MMAP_BASE};
+use crate::memory;
+use crate::scheduler::{self, with_kernel_page_table, UserMemory, WaitResult, FORK_FRAME_WORDS};
+use crate::signal::{self, SigAction, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
+use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use alloc::vec::Vec;
+use x86_64::registers::rflags::RFlags;
+
+const ENOENT: i64 = 2;
+const ESRCH: i64 = 3;
+const EINTR: i64 = 4;
+const E2BIG: i64 = 7;
+const ENOEXEC: i64 = 8;
+const ECHILD: i64 = 10;
+const ENOMEM: i64 = 12;
+const EFAULT: i64 = 14;
+const ENOSYS: i64 = 38;
+
+const CLONE_VM: u64 = 0x100;
+const CLONE_THREAD: u64 = 0x10000;
+const CLONE_SETTLS: u64 = 0x80000;
+const WNOHANG: u64 = 1;
+
+// ------------------------------------------------------------------
+// fork, execve, exit, wait4
+// ------------------------------------------------------------------
+
+/// fork(), vfork() and clone(): a new process that's a copy of this one,
+/// returning the child's pid here and 0 in the child.
+///
+/// `vfork` and `clone(CLONE_VM | CLONE_VFORK)` (what `posix_spawn` uses)
+/// are meant to share memory with the parent until the child calls
+/// `execve`. Here they get a copy instead, which behaves the same for
+/// everything that follows the rules (the child only calls `execve` or
+/// `_exit`). Real threads (CLONE_THREAD) aren't supported.
+pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, tls: u64) -> i64 {
+    if flags & CLONE_THREAD != 0 {
+        return -ENOSYS;
+    }
+    let mut registers = frame.to_words();
+    registers[SyscallFrame::RAX] = 0; // what the child sees fork() return
+    registers[SyscallFrame::R11] |= RFlags::INTERRUPT_FLAG.bits();
+    if child_stack != 0 && flags & CLONE_VM != 0 {
+        registers[SyscallFrame::USER_RSP] = child_stack;
+    }
+    let parent_table = scheduler::current_page_table();
+
+    let child = kernel(|| {
+        let (child_table, mut child_mapper) = memory::copy_address_space(parent_table).ok_or(ENOMEM)?;
+        let physical_memory_offset = memory::physical_memory_offset();
+        let mut kernel_mapper = unsafe { memory::mapper_for(scheduler::kernel_page_table(), physical_memory_offset) };
+        match scheduler::fork_current(
+            registers,
+            child_table,
+            &mut kernel_mapper,
+            &mut child_mapper,
+            &mut memory::GlobalFrameAllocator,
+        ) {
+            Some(pid) => Ok(pid as i64),
+            None => {
+                unsafe {
+                    memory::free_address_space(child_table, physical_memory_offset, 0..0, &mut memory::GlobalFrameAllocator)
+                };
+                Err(EAGAIN)
+            }
+        }
+    });
+    if child > 0 && flags & CLONE_SETTLS != 0 {
+        scheduler::set_fs_base_of(child as u64, tls);
+    }
+    child
+}
+
+/// The most argument and environment bytes `execve` accepts in total.
+const MAX_EXEC_STRINGS: usize = 64 * 1024;
+/// And the most separate strings.
+const MAX_EXEC_COUNT: usize = 1024;
+
+/// Copy a NULL-terminated array of string pointers (argv or envp) in from
+/// the program, onto the kernel heap.
+fn copy_string_array(array: u64, out: &mut Vec<Vec<u8>>, total: &mut usize) -> Result<(), i64> {
+    if array == 0 {
+        return Ok(()); // Linux accepts NULL as an empty list
+    }
+    for i in 0..MAX_EXEC_COUNT as u64 {
+        let slot = array.checked_add(i * 8).ok_or(EFAULT)?;
+        if !user_range_ok(slot, 8, false) {
+            return Err(EFAULT);
+        }
+        let mut pointer = [0u8; 8];
+        copy_from_user(slot, &mut pointer);
+        let pointer = u64::from_le_bytes(pointer);
+        if pointer == 0 {
+            return Ok(());
+        }
+        let mut buf = [0u8; 256];
+        let len = copy_c_string(pointer, &mut buf).map_err(|e| -e)?;
+        *total += len + 1;
+        if *total > MAX_EXEC_STRINGS {
+            return Err(E2BIG);
+        }
+        with_kernel_page_table(|| out.push(buf[..len].to_vec()));
+    }
+    Err(E2BIG)
+}
+
+/// execve(path, argv, envp): replace this process's program with the one
+/// at `path`. Descriptors stay open (except close-on-exec ones), as do the
+/// pid, parent, directory and ignored signals. Doesn't return on success:
+/// the syscall "returns" into the new program's entry point.
+pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
+    let mut path_buf = [0u8; 256];
+    let path_len = match copy_c_string(path_ptr, &mut path_buf) {
+        Ok(len) => len,
+        Err(errno) => return errno,
+    };
+    let Ok(path) = core::str::from_utf8(&path_buf[..path_len]) else { return -ENOENT };
+
+    let mut argv: Vec<Vec<u8>> = Vec::new();
+    let mut envp: Vec<Vec<u8>> = Vec::new();
+    let mut total = 0;
+    let copied = copy_string_array(argv_ptr, &mut argv, &mut total)
+        .and_then(|_| copy_string_array(envp_ptr, &mut envp, &mut total));
+
+    let loaded = with_kernel_page_table(|| {
+        copied?;
+        load_program(path, &mut argv, &envp)
+    });
+    // The lists are on the kernel heap: free them under its page table.
+    with_kernel_page_table(move || drop((argv, envp)));
+    let (new_table, entry, stack_top, brk_start) = match loaded {
+        Ok(loaded) => loaded,
+        Err(errno) => return -errno,
+    };
+
+    // Past the point of no return: the old program is gone from here on.
+    with_kernel_page_table(|| drop(scheduler::fd_take_cloexec()));
+    let memory = UserMemory { brk_start, brk: brk_start, mmap_next: MMAP_BASE };
+    let old_table = scheduler::replace_current_image(new_table, memory);
+    if let Some(old_table) = old_table {
+        let stack = scheduler::current_kernel_stack();
+        with_kernel_page_table(|| unsafe {
+            memory::free_address_space(old_table, memory::physical_memory_offset(), stack, &mut memory::GlobalFrameAllocator)
+        });
+    }
+
+    // Start the new program with clean registers, as Linux does.
+    *frame = SyscallFrame::from_words([0; FORK_FRAME_WORDS]);
+    frame.rcx = entry;
+    frame.user_rsp = stack_top;
+    frame.r11 = RFlags::INTERRUPT_FLAG.bits() | 0x2;
+    0
+}
+
+/// Read and load the program at `path` into a new address space, for
+/// `execve`. A script starting with `#!` runs its interpreter instead,
+/// with the script's path added to the arguments. Returns the new page
+/// table, entry point, initial stack pointer and heap start.
+fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result<(x86_64::structures::paging::PhysFrame, u64, u64, u64), i64> {
+    let resolved = file::resolve(path);
+    let meta = crate::fs::metadata(&resolved).ok_or(ENOENT)?;
+    if meta.is_dir {
+        return Err(13); // EACCES
+    }
+    let mut data = crate::fs::read_file(&resolved).ok_or(ENOENT)?;
+
+    if data.starts_with(b"#!") {
+        let line_end = data.iter().position(|&b| b == b'\n').unwrap_or(data.len()).min(256);
+        let line = core::str::from_utf8(&data[2..line_end]).map_err(|_| ENOEXEC)?.trim();
+        let (interpreter, argument) = match line.split_once(char::is_whitespace) {
+            Some((interpreter, argument)) => (interpreter, Some(argument.trim())),
+            None => (line, None),
+        };
+        // argv becomes: interpreter [argument] script-path original-argv[1..]
+        let mut new_argv = Vec::new();
+        new_argv.push(interpreter.as_bytes().to_vec());
+        if let Some(argument) = argument.filter(|a| !a.is_empty()) {
+            new_argv.push(argument.as_bytes().to_vec());
+        }
+        new_argv.push(path.as_bytes().to_vec());
+        new_argv.extend(argv.drain(..).skip(1));
+        *argv = new_argv;
+        let interpreter = file::resolve(interpreter);
+        data = crate::fs::read_file(&interpreter).ok_or(ENOENT)?;
+    }
+
+    let argv_refs: Vec<&[u8]> = argv.iter().map(|a| a.as_slice()).collect();
+    let envp_refs: Vec<&[u8]> = envp.iter().map(|e| e.as_slice()).collect();
+    let start = crate::elf::StartInfo { argv: &argv_refs, envp: &envp_refs };
+    let (mut mapper, loaded) =
+        crate::elf::load(&data, memory::physical_memory_offset(), &mut memory::GlobalFrameAllocator, &[], &start)
+            .ok_or(ENOEXEC)?;
+    if !scheduler::map_current_kernel_stack(&mut mapper, &mut memory::GlobalFrameAllocator) {
+        let stack = scheduler::current_kernel_stack();
+        unsafe {
+            memory::free_address_space(loaded.page_table, memory::physical_memory_offset(), stack, &mut memory::GlobalFrameAllocator)
+        };
+        return Err(ENOMEM);
+    }
+    Ok((loaded.page_table, loaded.entry.as_u64(), loaded.stack_top.as_u64(), loaded.brk_start))
+}
+
+/// exit(code) / exit_group(code).
+pub fn exit(code: u64) -> ! {
+    scheduler::exit_with_status(((code & 0xFF) as u32) << 8)
+}
+
+/// wait4(pid, status, options, rusage): wait for a child to exit (see
+/// `scheduler::wait_child` for what `pid` selects), store its status, and
+/// return its pid. With WNOHANG, returns 0 instead of waiting.
+pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
+    loop {
+        match scheduler::wait_child(pid as i64) {
+            WaitResult::Exited(child, status) => {
+                if status_ptr != 0 {
+                    if !user_range_ok(status_ptr, 4, true) {
+                        return -EFAULT;
+                    }
+                    copy_to_user(status_ptr, &status.to_le_bytes());
+                }
+                if rusage != 0 && user_range_ok(rusage, 144, true) {
+                    copy_to_user(rusage, &[0u8; 144]);
+                }
+                return child as i64;
+            }
+            WaitResult::NoChildren => return -ECHILD,
+            WaitResult::NotYet if options & WNOHANG != 0 => return 0,
+            WaitResult::NotYet => {
+                if interrupted() {
+                    return -EINTR;
+                }
+                scheduler::yield_now();
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Signals
+// ------------------------------------------------------------------
+
+/// kill(pid, signal): pid > 0 is one process, 0 the caller's process
+/// group, < -1 group -pid. Signal 0 only checks the target exists.
+pub fn kill(pid: u64, signal: u64) -> i64 {
+    if signal > signal::NSIG as u64 {
+        return -EINVAL;
+    }
+    let pid = pid as i64;
+    let signal = signal as u8;
+    let found = match pid {
+        p if p > 0 => {
+            if signal == 0 {
+                scheduler::pgid_of(p as u64).is_some()
+            } else {
+                scheduler::signal_pid(p as u64, signal)
+            }
+        }
+        0 => {
+            let group = scheduler::pgid_of(0).unwrap_or(0);
+            signal == 0 || scheduler::signal_group(group, signal) > 0
+        }
+        -1 => true, // "everyone": not supported, quietly succeeds
+        p => signal == 0 || scheduler::signal_group((-p) as u64, signal) > 0,
+    };
+    if found { 0 } else { -ESRCH }
+}
+
+/// rt_sigaction(signal, act, oldact, sigsetsize).
+pub fn sigaction(signal: u64, act: u64, old: u64) -> i64 {
+    let signal = signal as usize;
+    if signal == 0 || signal > signal::NSIG {
+        return -EINVAL;
+    }
+    let mut new = None;
+    if act != 0 {
+        if signal == signal::SIGKILL as usize || signal == signal::SIGSTOP as usize {
+            return -EINVAL;
+        }
+        if !user_range_ok(act, 32, false) {
+            return -EFAULT;
+        }
+        let mut raw = [0u8; 32];
+        copy_from_user(act, &mut raw);
+        let word = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+        new = Some(SigAction { handler: word(0), flags: word(1), restorer: word(2), mask: word(3) });
+    }
+    let previous = scheduler::with_signals(|signals| {
+        let previous = signals.actions[signal - 1];
+        if let Some(new) = new {
+            signals.actions[signal - 1] = new;
+            if new.handler == SIG_IGN {
+                signals.pending &= !signal::bit(signal as u8);
+            }
+        }
+        previous
+    });
+    if old != 0 {
+        if !user_range_ok(old, 32, true) {
+            return -EFAULT;
+        }
+        let mut raw = [0u8; 32];
+        for (i, word) in [previous.handler, previous.flags, previous.restorer, previous.mask].iter().enumerate() {
+            raw[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        copy_to_user(old, &raw);
+    }
+    0
+}
+
+/// rt_sigprocmask(how, set, oldset, sigsetsize).
+pub fn sigprocmask(how: u64, set: u64, old: u64) -> i64 {
+    const SIG_BLOCK: u64 = 0;
+    const SIG_UNBLOCK: u64 = 1;
+    const SIG_SETMASK: u64 = 2;
+    let mut new = None;
+    if set != 0 {
+        if !user_range_ok(set, 8, false) {
+            return -EFAULT;
+        }
+        let mut raw = [0u8; 8];
+        copy_from_user(set, &mut raw);
+        new = Some(u64::from_le_bytes(raw));
+        if how > SIG_SETMASK {
+            return -EINVAL;
+        }
+    }
+    let unblockable = signal::bit(signal::SIGKILL) | signal::bit(signal::SIGSTOP);
+    let previous = scheduler::with_signals(|signals| {
+        let previous = signals.blocked;
+        if let Some(new) = new {
+            signals.blocked = match how {
+                SIG_BLOCK => previous | new,
+                SIG_UNBLOCK => previous & !new,
+                _ => new,
+            } & !unblockable;
+        }
+        previous
+    });
+    if old != 0 {
+        if !user_range_ok(old, 8, true) {
+            return -EFAULT;
+        }
+        copy_to_user(old, &previous.to_le_bytes());
+    }
+    let _ = SIG_UNBLOCK;
+    0
+}
+
+/// Whether a blocking syscall should give up with EINTR: a signal is
+/// pending that will actually do something (run a handler, or end the
+/// process). Pending signals that would be ignored are dropped here.
+pub fn interrupted() -> bool {
+    scheduler::with_signals(|signals| {
+        while let Some(sig) = signals.next_deliverable() {
+            let action = signals.actions[sig as usize - 1];
+            let ignored = action.handler == SIG_IGN
+                || (action.handler == SIG_DFL && signal::default_action(sig) != signal::DefaultAction::Terminate);
+            if !ignored {
+                return true;
+            }
+            signals.pending &= !signal::bit(sig);
+        }
+        false
+    })
+}
+
+/// The layout of the frame a handler runs on, from its (16-aligned) base:
+/// the saved SSE state, the saved registers, the mask to restore, then
+/// siginfo. The handler's return address (the C library's restorer, which
+/// calls `rt_sigreturn`) sits just below the base.
+const FRAME_FPU: u64 = 0;
+const FRAME_REGISTERS: u64 = 512;
+const FRAME_MASK: u64 = FRAME_REGISTERS + 8 * FORK_FRAME_WORDS as u64;
+const FRAME_SIGINFO: u64 = FRAME_MASK + 8;
+const FRAME_SIZE: u64 = FRAME_SIGINFO + 128;
+
+#[repr(C, align(16))]
+struct FxArea([u8; 512]);
+
+/// On the way back to ring 3 from a syscall: act on any pending signal.
+/// The default action ends the process; a handler gets a frame pushed on
+/// the user stack and runs next, returning through `rt_sigreturn`.
+/// `result` is the syscall's return value, which the handler's frame
+/// preserves. Returns what RAX should hold.
+pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
+    loop {
+        let next = scheduler::with_signals(|signals| {
+            let sig = signals.next_deliverable()?;
+            signals.pending &= !signal::bit(sig);
+            Some((sig, signals.actions[sig as usize - 1]))
+        });
+        let Some((sig, action)) = next else { return result };
+        match action.handler {
+            SIG_IGN => continue,
+            SIG_DFL => match signal::default_action(sig) {
+                signal::DefaultAction::Terminate => scheduler::exit_with_status(sig as u32),
+                _ => continue,
+            },
+            handler => {
+                if action.flags & SA_RESTORER == 0 {
+                    // No way back from the handler: treat as fatal.
+                    scheduler::exit_with_status(sig as u32);
+                }
+                let old_mask = scheduler::with_signals(|signals| {
+                    let old = signals.blocked;
+                    signals.blocked |= action.mask;
+                    if action.flags & SA_NODEFER == 0 {
+                        signals.blocked |= signal::bit(sig);
+                    }
+                    if action.flags & SA_RESETHAND != 0 {
+                        signals.actions[sig as usize - 1] = SigAction::default();
+                    }
+                    old
+                });
+
+                let base = (frame.user_rsp.wrapping_sub(128 + FRAME_SIZE)) & !15;
+                let return_slot = base - 8;
+                if !user_range_ok(return_slot, (FRAME_SIZE + 8) as usize, true) {
+                    scheduler::exit_with_status(signal::SIGSEGV as u32);
+                }
+                let mut fpu = FxArea([0; 512]);
+                unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fpu.0.as_mut_ptr(), options(nostack)) };
+                let mut registers = frame.to_words();
+                registers[SyscallFrame::RAX] = result;
+                let mut saved = [0u8; 8 * FORK_FRAME_WORDS];
+                for (i, word) in registers.iter().enumerate() {
+                    saved[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                let mut siginfo = [0u8; 128];
+                siginfo[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+                siginfo[8..12].copy_from_slice(&0x80i32.to_le_bytes()); // si_code: SI_KERNEL
+
+                copy_to_user(base + FRAME_FPU, &fpu.0);
+                copy_to_user(base + FRAME_REGISTERS, &saved);
+                copy_to_user(base + FRAME_MASK, &old_mask.to_le_bytes());
+                copy_to_user(base + FRAME_SIGINFO, &siginfo);
+                copy_to_user(return_slot, &action.restorer.to_le_bytes());
+
+                frame.rdi = sig as u64;
+                frame.rsi = base + FRAME_SIGINFO;
+                frame.rdx = base + FRAME_REGISTERS;
+                frame.rax = 0;
+                frame.rcx = handler;
+                frame.user_rsp = return_slot;
+                // The direction flag must be clear on entry to a function.
+                frame.r11 &= !RFlags::DIRECTION_FLAG.bits();
+                return 0;
+            }
+        }
+    }
+}
+
+/// rt_sigreturn(): undo `deliver_signals` once the handler returns,
+/// restoring the registers, SSE state and signal mask it saved. Returns the
+/// original syscall's result (which goes back into RAX).
+pub fn sigreturn(frame: &mut SyscallFrame) -> u64 {
+    // The restorer was "returned to", popping its address: the frame base
+    // is right at the stack pointer now.
+    let base = frame.user_rsp;
+    if !user_range_ok(base, FRAME_SIZE as usize, false) {
+        scheduler::exit_with_status(signal::SIGSEGV as u32);
+    }
+    let mut fpu = FxArea([0; 512]);
+    copy_from_user(base + FRAME_FPU, &mut fpu.0);
+    // MXCSR's reserved bits must be zero, or fxrstor faults.
+    let mxcsr = u32::from_le_bytes(fpu.0[24..28].try_into().unwrap()) & 0xFFFF;
+    fpu.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+    let mut saved = [0u8; 8 * FORK_FRAME_WORDS];
+    copy_from_user(base + FRAME_REGISTERS, &mut saved);
+    let mut mask = [0u8; 8];
+    copy_from_user(base + FRAME_MASK, &mut mask);
+
+    let mut registers = [0u64; FORK_FRAME_WORDS];
+    for (i, word) in registers.iter_mut().enumerate() {
+        *word = u64::from_le_bytes(saved[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    let result = registers[SyscallFrame::RAX];
+    *frame = SyscallFrame::from_words(registers);
+    // Returning to ring 3 with the handler's choice of RFLAGS is fine,
+    // except interrupts must stay on.
+    frame.r11 = (frame.r11 | RFlags::INTERRUPT_FLAG.bits()) & !(RFlags::IOPL_LOW.bits() | RFlags::IOPL_HIGH.bits());
+    let unblockable = signal::bit(signal::SIGKILL) | signal::bit(signal::SIGSTOP);
+    scheduler::with_signals(|signals| signals.blocked = u64::from_le_bytes(mask) & !unblockable);
+    unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fpu.0.as_ptr(), options(nostack)) };
+    result
+}
+
+/// Called from the timer interrupt when it interrupted ring 3: a process
+/// stuck in a loop with no syscalls still has to die on Ctrl+C. Only
+/// signals whose effect is to end the process are acted on here; handlers
+/// run at the next syscall.
+pub fn check_fatal_signal() {
+    let fatal = scheduler::with_signals(|signals| {
+        let sig = signals.next_deliverable()?;
+        let action = signals.actions[sig as usize - 1];
+        let terminates = sig == signal::SIGKILL
+            || (action.handler == SIG_DFL && signal::default_action(sig) == signal::DefaultAction::Terminate);
+        terminates.then_some(sig)
+    });
+    if let Some(sig) = fatal {
+        scheduler::exit_with_status(sig as u32);
+    }
+}
+
+// ------------------------------------------------------------------
+// Process groups and sessions
+// ------------------------------------------------------------------
+
+pub fn setpgid(pid: u64, pgid: u64) -> i64 {
+    match scheduler::set_pgid(pid, pgid) {
+        Ok(()) => 0,
+        Err(errno) => -errno,
+    }
+}
+
+pub fn getpgid(pid: u64) -> i64 {
+    scheduler::pgid_of(pid).map_or(-ESRCH, |pgid| pgid as i64)
+}
+
+// ------------------------------------------------------------------
+// Descriptors: pipe, dup, poll
+// ------------------------------------------------------------------
+
+/// pipe2(fds, flags) (and pipe(fds), with no flags).
+pub fn pipe(fds_ptr: u64, flags: u64) -> i64 {
+    if !user_range_ok(fds_ptr, 8, true) {
+        return -EFAULT;
+    }
+    let fds = kernel(|| {
+        let (read_end, write_end) = file::pipe(flags);
+        let cloexec = flags & file::O_CLOEXEC != 0;
+        let read_fd = scheduler::fd_install(read_end, cloexec, 0).ok_or(file::EMFILE)?;
+        match scheduler::fd_install(write_end, cloexec, 0) {
+            Some(write_fd) => Ok(((write_fd as i64) << 32) | read_fd as i64),
+            None => {
+                drop(scheduler::fd_take(read_fd));
+                Err(file::EMFILE)
+            }
+        }
+    });
+    if fds < 0 {
+        return fds;
+    }
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&((fds & 0xFFFF_FFFF) as i32).to_le_bytes());
+    out[4..8].copy_from_slice(&((fds >> 32) as i32).to_le_bytes());
+    copy_to_user(fds_ptr, &out);
+    0
+}
+
+/// dup(fd), and fcntl's F_DUPFD / F_DUPFD_CLOEXEC (lowest free at or above
+/// `min`).
+pub fn dup(fd: u64, min: u64, cloexec: bool) -> i64 {
+    kernel(|| {
+        let handle = scheduler::fd_get(fd).ok_or(EBADF)?;
+        scheduler::fd_install(handle, cloexec, min).map(|new| new as i64).ok_or(file::EMFILE)
+    })
+}
+
+/// dup2(old, new) / dup3(old, new, flags): make `new` refer to what `old`
+/// does, closing whatever `new` was first.
+pub fn dup2(old: u64, new: u64, flags: u64, is_dup3: bool) -> i64 {
+    if is_dup3 && old == new {
+        return -EINVAL;
+    }
+    kernel(|| {
+        let handle = scheduler::fd_get(old).ok_or(EBADF)?;
+        if old == new {
+            return Ok(new as i64);
+        }
+        let previous = scheduler::fd_set(new, handle, flags & file::O_CLOEXEC != 0).map_err(|_| EBADF)?;
+        drop(previous); // closes it, if that was its last descriptor
+        Ok(new as i64)
+    })
+}
+
+/// poll(fds, nfds, timeout_ms): wait until one of the descriptors is
+/// ready (readable, writable, or hung up), or the timeout passes (negative
+/// means wait forever). Returns how many have something to report.
+pub fn poll(fds_ptr: u64, count: u64, timeout_ms: i64) -> i64 {
+    const POLLIN: u16 = 0x1;
+    const POLLOUT: u16 = 0x4;
+    const POLLHUP: u16 = 0x10;
+    const POLLNVAL: u16 = 0x20;
+    const MAX: usize = 64;
+    if count as usize > MAX {
+        return -EINVAL;
+    }
+    let count = count as usize;
+    if count > 0 && !user_range_ok(fds_ptr, count * 8, true) {
+        return -EFAULT;
+    }
+    let mut entries = [0u8; MAX * 8];
+    copy_from_user(fds_ptr, &mut entries[..count * 8]);
+    let deadline = (timeout_ms >= 0).then(|| crate::time::uptime_nanos() + timeout_ms as u64 * 1_000_000);
+
+    loop {
+        let mut ready = 0;
+        with_kernel_page_table(|| {
+            for entry in entries[..count * 8].chunks_exact_mut(8) {
+                let fd = i32::from_le_bytes(entry[0..4].try_into().unwrap());
+                let events = u16::from_le_bytes(entry[4..6].try_into().unwrap());
+                let mut revents = 0u16;
+                if fd >= 0 {
+                    match file::poll_status(fd as u64) {
+                        Some((readable, writable, hung_up)) => {
+                            if readable && events & POLLIN != 0 {
+                                revents |= POLLIN;
+                            }
+                            if writable && events & POLLOUT != 0 {
+                                revents |= POLLOUT;
+                            }
+                            if hung_up {
+                                revents |= POLLHUP;
+                            }
+                        }
+                        None => revents = POLLNVAL,
+                    }
+                }
+                entry[6..8].copy_from_slice(&revents.to_le_bytes());
+                if revents != 0 {
+                    ready += 1;
+                }
+            }
+        });
+        let timed_out = deadline.is_some_and(|d| crate::time::uptime_nanos() >= d);
+        if ready > 0 || timed_out {
+            copy_to_user(fds_ptr, &entries[..count * 8]);
+            return ready;
+        }
+        if interrupted() {
+            return -EINTR;
+        }
+        scheduler::yield_now();
+    }
+}

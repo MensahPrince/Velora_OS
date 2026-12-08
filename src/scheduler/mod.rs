@@ -214,10 +214,24 @@ struct Thread {
     /// dropped at the end of `reap_zombie`, by which point CR3 is already
     /// forced back to the shared kernel table (see that function), so the
     /// heap these `Vec`s are backed by is guaranteed mapped.
-    open_files: [Option<OpenFile>; MAX_OPEN_FILES],
+    open_files: [Option<FdEntry>; MAX_OPEN_FILES],
     /// Current working directory, as an absolute path; empty means the
     /// root. Relative paths resolve against it (`file::resolve`).
     cwd: String,
+    /// The process that started this one (by `fork`, or Velora's
+    /// `spawn`), which `wait4` reports its exit to; 0 for none.
+    parent: Pid,
+    /// Process group and session, for job control: Ctrl+C goes to the
+    /// terminal's foreground group (src/tty.rs).
+    pgid: Pid,
+    sid: Pid,
+    /// Signal handlers, the blocked mask and pending signals.
+    signals: SignalState,
+    /// A `fork` child's saved registers, consumed by `fork_trampoline` to
+    /// return to ring 3 exactly where the parent made the call.
+    fork_frame: Option<[u64; FORK_FRAME_WORDS]>,
+    /// What `wait4` reports once this exits (set by `exit_with_status`).
+    exit_status: u32,
     /// For a thread meant to drop into ring 3 via the shared
     /// `ring3_trampoline` (`spawn_user`, below) — the user-mode entry
     /// point, initial stack pointer, and argument block (where it lives in
@@ -234,12 +248,73 @@ struct Thread {
 }
 
 /// What an open descriptor refers to: see src/file.rs.
-use crate::file::OpenFile;
+use crate::file::Handle;
+use crate::signal::SignalState;
 
-/// How many files a single thread can have open at once — fixed, same
+/// One slot of a process's descriptor table.
+#[derive(Clone)]
+struct FdEntry {
+    handle: Handle,
+    /// FD_CLOEXEC: closed by `execve`.
+    cloexec: bool,
+}
+
+/// How many descriptors a process can have open at once — fixed, same
 /// reasoning as `MAX_THREADS`: nothing here needs to grow, so nothing here
 /// needs to allocate a resizable container just to hold the slots.
-pub const MAX_OPEN_FILES: usize = 16;
+pub const MAX_OPEN_FILES: usize = 32;
+
+/// How many registers a fork child's saved frame holds (src/linux.rs's
+/// `SyscallFrame`).
+pub const FORK_FRAME_WORDS: usize = 16;
+
+impl Thread {
+    /// A thread with nothing open and nothing set: the fields every kind
+    /// of thread starts from.
+    fn new(
+        stack_pointer: u64,
+        stack_base: *mut u8,
+        stack_size: usize,
+        entry: Option<fn() -> !>,
+        page_table: Option<PhysFrame>,
+        user_entry: Option<(VirtAddr, VirtAddr, VirtAddr, u64)>,
+    ) -> Thread {
+        Thread {
+            stack_pointer,
+            stack_base,
+            stack_size,
+            entry,
+            page_table,
+            kernel_stack_top: if stack_base.is_null() { 0 } else { stack_base as u64 + stack_size as u64 },
+            fs_base: 0,
+            fpu_state: FpuState::new(),
+            user_memory: UserMemory::EMPTY,
+            open_files: core::array::from_fn(|_| None),
+            cwd: String::new(),
+            parent: 0,
+            pgid: 0,
+            sid: 0,
+            signals: SignalState::new(),
+            fork_frame: None,
+            exit_status: 0,
+            user_entry,
+        }
+    }
+}
+
+/// A process that has exited but whose parent hasn't collected its status
+/// with `wait4` yet (what Unix calls a zombie; here only this record is
+/// kept, everything else is already freed).
+#[derive(Clone, Copy)]
+struct ExitRecord {
+    pid: Pid,
+    parent: Pid,
+    pgid: Pid,
+    /// In `wait`'s encoding: exit code << 8, or the signal that killed it.
+    status: u32,
+}
+
+const MAX_EXIT_RECORDS: usize = 2 * MAX_THREADS;
 
 /// The lowest fd `syscall::SYS_OPEN` will ever hand back — 0, 1 and 2 stay
 /// permanently reserved for stdin/stdout/stderr, so a real open file's fd
@@ -325,6 +400,8 @@ struct SchedulerState {
     /// every slot repeatedly within a single boot (see the reclamation
     /// demos in main.rs), a real possibility, not just a theoretical one.
     slot_generations: [u64; MAX_THREADS],
+    /// Exited processes whose parents haven't `wait`ed for them yet.
+    exited: [Option<ExitRecord>; MAX_EXIT_RECORDS],
 }
 
 /// An opaque handle to a specific thread, returned by `spawn_isolated`/
@@ -356,20 +433,7 @@ pub fn init() {
             // on one. `stack_pointer` is never read for it until the first
             // time it's switched *away* from, at which point `schedule`
             // fills in a real value.
-            Some(Thread {
-                stack_pointer: 0,
-                stack_base: core::ptr::null_mut(),
-                stack_size: 0,
-                entry: None,
-                page_table: None,
-                kernel_stack_top: 0,
-                fs_base: 0,
-                fpu_state: FpuState::new(),
-                user_memory: UserMemory::EMPTY,
-                open_files: core::array::from_fn(|_| None),
-                cwd: String::new(),
-                user_entry: None,
-            })
+            Some(Thread::new(0, core::ptr::null_mut(), 0, None, None, None))
         } else {
             None
         }
@@ -390,6 +454,7 @@ pub fn init() {
             kernel_page_table,
             zombie: None,
             slot_generations,
+            exited: [None; MAX_EXIT_RECORDS],
         });
     });
 }
@@ -466,46 +531,81 @@ pub fn set_current_fs_base(base: VirtAddr) {
     })
 }
 
-/// Put `file` in the running thread's lowest free descriptor slot and
-/// return that descriptor, or `None` if all `MAX_OPEN_FILES` are in use.
-pub fn insert_open_file(file: OpenFile) -> Option<u64> {
+/// The description open at descriptor `fd` of the running process.
+pub fn fd_get(fd: u64) -> Option<Handle> {
     with_current_thread(|thread| {
-        let slot = thread.open_files.iter().position(Option::is_none)?;
-        thread.open_files[slot] = Some(file);
-        Some(slot as u64 + FIRST_FILE_FD)
+        let slot = thread.open_files.get(usize::try_from(fd).ok()?)?;
+        slot.as_ref().map(|entry| entry.handle.clone())
     })
 }
 
-/// Run `f` on the running thread's open file `fd`, or return `None` if
-/// there's no such descriptor. The scheduler's lock is held while `f`
-/// runs, so `f` must be quick and must not call back into the scheduler.
-pub fn with_open_file<R>(fd: u64, f: impl FnOnce(&mut OpenFile) -> R) -> Option<R> {
+/// Give `handle` the lowest free descriptor at or above `min`, as `open`,
+/// `dup` and `F_DUPFD` do. `None` if every slot from there up is taken.
+pub fn fd_install(handle: Handle, cloexec: bool, min: u64) -> Option<u64> {
     with_current_thread(|thread| {
-        let slot = fd.checked_sub(FIRST_FILE_FD)? as usize;
-        thread.open_files.get_mut(slot)?.as_mut().map(f)
+        let start = usize::try_from(min).ok()?;
+        let slot = (start..MAX_OPEN_FILES).find(|&i| thread.open_files[i].is_none())?;
+        thread.open_files[slot] = Some(FdEntry { handle, cloexec });
+        Some(slot as u64)
     })
 }
 
-/// Remove open file `fd` from the running thread's table and hand it back.
-pub fn take_open_file(fd: u64) -> Option<OpenFile> {
+/// Put `handle` at exactly descriptor `fd` (`dup2`), returning whatever was
+/// there before so the caller can close it. `Err(())` if `fd` is out of
+/// range.
+pub fn fd_set(fd: u64, handle: Handle, cloexec: bool) -> Result<Option<Handle>, ()> {
     with_current_thread(|thread| {
-        let slot = fd.checked_sub(FIRST_FILE_FD)? as usize;
-        thread.open_files.get_mut(slot)?.take()
+        let slot = thread.open_files.get_mut(usize::try_from(fd).map_err(|_| ())?).ok_or(())?;
+        Ok(slot.replace(FdEntry { handle, cloexec }).map(|old| old.handle))
     })
 }
 
-/// Put `file` back at descriptor `fd` (after `take_open_file`).
-pub fn put_open_file(fd: u64, file: OpenFile) {
+/// Free descriptor `fd`, handing back its description.
+pub fn fd_take(fd: u64) -> Option<Handle> {
     with_current_thread(|thread| {
-        if let Some(slot) = fd.checked_sub(FIRST_FILE_FD).and_then(|s| thread.open_files.get_mut(s as usize)) {
-            *slot = Some(file);
+        let slot = thread.open_files.get_mut(usize::try_from(fd).ok()?)?;
+        slot.take().map(|entry| entry.handle)
+    })
+}
+
+/// Free every descriptor, handing back their descriptions.
+pub fn fd_take_all() -> Vec<Handle> {
+    with_current_thread(|thread| {
+        thread.open_files.iter_mut().filter_map(Option::take).map(|entry| entry.handle).collect()
+    })
+}
+
+/// Free every descriptor marked close-on-exec (for `execve`).
+pub fn fd_take_cloexec() -> Vec<Handle> {
+    with_current_thread(|thread| {
+        thread
+            .open_files
+            .iter_mut()
+            .filter(|slot| slot.as_ref().is_some_and(|entry| entry.cloexec))
+            .filter_map(Option::take)
+            .map(|entry| entry.handle)
+            .collect()
+    })
+}
+
+/// FD_CLOEXEC for descriptor `fd`: `Some(flag)`, or `None` if it isn't open.
+pub fn fd_cloexec(fd: u64) -> Option<bool> {
+    with_current_thread(|thread| {
+        thread.open_files.get(usize::try_from(fd).ok()?)?.as_ref().map(|entry| entry.cloexec)
+    })
+}
+
+/// Set FD_CLOEXEC on descriptor `fd`. False if it isn't open.
+pub fn fd_set_cloexec(fd: u64, cloexec: bool) -> bool {
+    with_current_thread(|thread| {
+        match thread.open_files.get_mut(fd as usize).and_then(Option::as_mut) {
+            Some(entry) => {
+                entry.cloexec = cloexec;
+                true
+            }
+            None => false,
         }
     })
-}
-
-/// Remove and return every file the running thread has open.
-pub fn take_all_open_files() -> Vec<OpenFile> {
-    with_current_thread(|thread| thread.open_files.iter_mut().filter_map(Option::take).collect())
 }
 
 /// The running thread's current directory, as an absolute path.
@@ -535,14 +635,19 @@ pub fn with_kernel_page_table<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Velora's own `open`: `data` becomes a new read-only open file.
+/// Velora's own `open`: `data` becomes a new read-only open file, at
+/// descriptor 3 or above (Velora's own programs use 0-2 as the console
+/// whatever the table holds there).
 pub fn open_file(data: Vec<u8>) -> Option<u64> {
-    with_kernel_page_table(|| insert_open_file(crate::file::read_only(data)))
+    with_kernel_page_table(|| fd_install(crate::file::read_only(data), false, FIRST_FILE_FD))
 }
 
 /// Velora's own `read` on an open file. `None` for a bad descriptor.
 pub fn read_open_file(fd: u64, buf: &mut [u8]) -> Option<usize> {
-    crate::file::read(fd, buf).ok()
+    if fd < FIRST_FILE_FD {
+        return None;
+    }
+    with_kernel_page_table(|| crate::file::read(fd, buf).ok())
 }
 
 /// Velora's own `close`. False for a bad descriptor. The file's buffer is
@@ -578,20 +683,7 @@ pub fn spawn(entry: fn() -> !) {
             .expect("thread table full (MAX_THREADS exceeded)");
         state.slot_generations[id] += 1;
 
-        state.threads[id] = Some(Thread {
-            stack_pointer,
-            stack_base,
-            stack_size: STACK_SIZE,
-            entry: Some(entry),
-            page_table: None,
-            kernel_stack_top: stack_base as u64 + STACK_SIZE as u64,
-            fs_base: 0,
-            fpu_state: FpuState::new(),
-            user_memory: UserMemory::EMPTY,
-            open_files: core::array::from_fn(|_| None),
-            cwd: String::new(),
-            user_entry: None,
-        });
+        state.threads[id] = Some(Thread::new(stack_pointer, stack_base, STACK_SIZE, Some(entry), None, None));
         state.ready_queue.push_back(id);
     });
 }
@@ -619,6 +711,7 @@ pub fn spawn_isolated(
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Pid {
     spawn_isolated_inner(entry, None, page_table, kernel_mapper, isolated_mapper, frame_allocator)
+        .expect("thread table full (MAX_THREADS exceeded)")
 }
 
 /// Like `spawn_isolated`, but for a thread meant to run a *dynamically*
@@ -641,7 +734,7 @@ pub fn spawn_user(
     kernel_mapper: &mut OffsetPageTable,
     isolated_mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
-) -> Pid {
+) -> Option<Pid> {
     spawn_isolated_inner(
         ring3_trampoline,
         Some((user_entry, user_stack_top, args_ptr, args_len)),
@@ -662,11 +755,17 @@ fn spawn_isolated_inner(
     kernel_mapper: &mut OffsetPageTable,
     isolated_mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
-) -> Pid {
+) -> Option<Pid> {
     interrupts::without_interrupts(|| {
+        // Refuse up front if the table is full, before allocating anything.
+        if SCHEDULER.lock().as_ref()?.threads.iter().all(Option::is_some) {
+            return None;
+        }
         let layout = Layout::from_size_align(STACK_SIZE, 4096).unwrap();
         let stack_base = unsafe { alloc::alloc::alloc(layout) };
-        assert!(!stack_base.is_null(), "kernel thread stack allocation failed");
+        if stack_base.is_null() {
+            return None;
+        }
         let stack_pointer = unsafe { build_initial_stack(stack_base) };
 
         // This thread's kernel-mode stack lives in the shared kernel heap,
@@ -714,23 +813,21 @@ fn spawn_isolated_inner(
         state.slot_generations[id] += 1;
         let generation = state.slot_generations[id];
 
-        state.threads[id] = Some(Thread {
-            stack_pointer,
-            stack_base,
-            stack_size: STACK_SIZE,
-            entry: Some(entry),
-            page_table: Some(page_table),
-            kernel_stack_top: stack_base as u64 + STACK_SIZE as u64,
-            fs_base: 0,
-            fpu_state: FpuState::new(),
-            user_memory: UserMemory::EMPTY,
-            open_files: core::array::from_fn(|_| None),
-            cwd: String::new(),
-            user_entry,
-        });
+        let mut thread = Thread::new(stack_pointer, stack_base, STACK_SIZE, Some(entry), Some(page_table), user_entry);
+        if user_entry.is_some() || entry as *const () == fork_trampoline as *const () {
+            // A user process: descriptors 0, 1 and 2 are the console. (A
+            // fork child's are replaced with copies of its parent's.)
+            for fd in 0..3 {
+                thread.open_files[fd] = Some(FdEntry { handle: crate::file::console(), cloexec: false });
+            }
+        }
+        let pid = pack_pid(id, generation);
+        thread.pgid = pid;
+        thread.sid = pid;
+        state.threads[id] = Some(thread);
         state.ready_queue.push_back(id);
 
-        pack_pid(id, generation)
+        Some(pid)
     })
 }
 
@@ -879,10 +976,10 @@ pub fn yield_now() {
 /// already relies on.
 pub fn kill_current_thread(reason: impl core::fmt::Display) -> ! {
     crate::println!("[proc]  thread killed: {}", reason);
-    // Whatever it wrote to files so far still reaches the disk, as it
-    // would on Linux (where it's already in the page cache).
-    with_kernel_page_table(crate::file::close_all);
-    exit_current_thread()
+    // Reported to its parent as killed by SIGSEGV. Whatever it wrote to
+    // files so far still reaches the disk (closing does that), as it would
+    // on Linux, where it's already in the page cache.
+    exit_with_status(crate::signal::SIGSEGV as u32)
 }
 
 /// Terminate the calling thread for good: remove it from the round-robin
@@ -919,6 +1016,7 @@ pub fn exit_current_thread() -> ! {
 
     let id = state.current;
     assert_ne!(id, 0, "the boot thread can't exit");
+    record_exit(state, id);
 
     let next = state
         .ready_queue
@@ -1140,4 +1238,331 @@ fn schedule() {
     if interrupts_were_enabled {
         interrupts::enable();
     }
+}
+
+
+// ------------------------------------------------------------------
+// Processes: parents, exit status, wait, signals, fork and exec.
+// ------------------------------------------------------------------
+
+/// Whether `pid` names a thread that's still running.
+fn slot_of(state: &SchedulerState, pid: Pid) -> Option<ThreadId> {
+    let (slot, generation) = unpack_pid(pid);
+    (slot < MAX_THREADS && state.threads[slot].is_some() && state.slot_generations[slot] == generation)
+        .then_some(slot)
+}
+
+/// Bookkeeping for thread `id`, which is exiting: its children lose their
+/// parent, their unclaimed exit records go, and its own exit is recorded
+/// for its parent (who also gets SIGCHLD).
+fn record_exit(state: &mut SchedulerState, id: ThreadId) {
+    let me = pack_pid(id, state.slot_generations[id]);
+    let (parent, pgid, status) = {
+        let thread = state.threads[id].as_ref().expect("exiting thread missing");
+        (thread.parent, thread.pgid, thread.exit_status)
+    };
+    for thread in state.threads.iter_mut().flatten() {
+        if thread.parent == me {
+            thread.parent = 0;
+        }
+    }
+    for record in state.exited.iter_mut() {
+        if record.is_some_and(|r| r.parent == me) {
+            *record = None;
+        }
+    }
+    if parent == 0 {
+        return;
+    }
+    if let Some(parent_slot) = slot_of(state, parent) {
+        if let Some(free) = state.exited.iter_mut().find(|r| r.is_none()) {
+            *free = Some(ExitRecord { pid: me, parent, pgid, status });
+        }
+        if let Some(parent_thread) = state.threads[parent_slot].as_mut() {
+            parent_thread.signals.pending |= crate::signal::bit(crate::signal::SIGCHLD);
+        }
+    }
+}
+
+/// End the running process with `status` (in `wait`'s encoding: an exit
+/// code shifted left 8, or a signal number), closing its files first.
+pub fn exit_with_status(status: u32) -> ! {
+    with_current_thread(|thread| thread.exit_status = status);
+    with_kernel_page_table(crate::file::close_all);
+    exit_current_thread()
+}
+
+/// The parent of the running process (0 if none).
+pub fn current_parent() -> Pid {
+    with_current_thread(|thread| thread.parent)
+}
+
+/// `getpgid(pid)` (0 for the caller). `None` if there's no such process.
+pub fn pgid_of(pid: Pid) -> Option<Pid> {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref()?;
+        let slot = if pid == 0 { state.current } else { slot_of(state, pid)? };
+        state.threads[slot].as_ref().map(|t| t.pgid)
+    })
+}
+
+/// `getsid(0)`.
+pub fn current_sid() -> Pid {
+    with_current_thread(|thread| thread.sid)
+}
+
+/// `setpgid(pid, pgid)`: move the caller or one of its children into
+/// process group `pgid` (0 meaning a new group named after the process).
+pub fn set_pgid(pid: Pid, pgid: Pid) -> Result<(), i64> {
+    const ESRCH: i64 = 3;
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().ok_or(ESRCH)?;
+        let me = pack_pid(state.current, state.slot_generations[state.current]);
+        let target = if pid == 0 { me } else { pid };
+        let slot = slot_of(state, target).ok_or(ESRCH)?;
+        let thread = state.threads[slot].as_mut().ok_or(ESRCH)?;
+        if target != me && thread.parent != me {
+            return Err(ESRCH);
+        }
+        thread.pgid = if pgid == 0 { target } else { pgid };
+        Ok(())
+    })
+}
+
+/// `setsid()`: the caller starts a new session and process group, both
+/// named after itself.
+pub fn set_sid() -> Pid {
+    let me = current_pid();
+    with_current_thread(|thread| {
+        thread.sid = me;
+        thread.pgid = me;
+    });
+    me
+}
+
+/// Mark `signal` pending for process `pid`. False if there's no such
+/// process.
+pub fn signal_pid(pid: Pid, signal: u8) -> bool {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(state) = guard.as_mut() else { return false };
+        let Some(slot) = slot_of(state, pid) else { return false };
+        if let Some(thread) = state.threads[slot].as_mut() {
+            thread.signals.pending |= crate::signal::bit(signal);
+        }
+        true
+    })
+}
+
+/// Mark `signal` pending for every process in group `group`. Returns how
+/// many there were.
+pub fn signal_group(group: Pid, signal: u8) -> usize {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(state) = guard.as_mut() else { return 0 };
+        let mut count = 0;
+        for thread in state.threads.iter_mut().flatten() {
+            if thread.pgid == group && thread.page_table.is_some() {
+                thread.signals.pending |= crate::signal::bit(signal);
+                count += 1;
+            }
+        }
+        count
+    })
+}
+
+/// Run `f` on the running process's signal state.
+pub fn with_signals<R>(f: impl FnOnce(&mut SignalState) -> R) -> R {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let current = state.current;
+        f(&mut state.threads[current].as_mut().expect("current thread missing").signals)
+    })
+}
+
+/// Whether the running thread has a signal it should act on now.
+pub fn signal_pending() -> bool {
+    with_signals(|signals| signals.next_deliverable().is_some())
+}
+
+/// What `wait_child` found.
+pub enum WaitResult {
+    /// A child exited: its pid and status.
+    Exited(Pid, u32),
+    /// Matching children exist but none has exited yet.
+    NotYet,
+    /// No child matches at all (ECHILD).
+    NoChildren,
+}
+
+/// `wait4`'s search: `filter` > 0 waits for that pid, -1 for any child, 0
+/// for any child in the caller's process group, < -1 for any child in
+/// group -filter. Claims (removes) the exit record it returns.
+pub fn wait_child(filter: i64) -> WaitResult {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let me = pack_pid(state.current, state.slot_generations[state.current]);
+        let my_pgid = state.threads[state.current].as_ref().map_or(0, |t| t.pgid);
+        let matches = |pid: Pid, pgid: Pid| match filter {
+            -1 => true,
+            0 => pgid == my_pgid,
+            f if f > 0 => pid == f as Pid,
+            f => pgid == (-f) as Pid,
+        };
+        for record in state.exited.iter_mut() {
+            if let Some(r) = *record {
+                if r.parent == me && matches(r.pid, r.pgid) {
+                    *record = None;
+                    return WaitResult::Exited(r.pid, r.status);
+                }
+            }
+        }
+        let living = state.threads.iter().enumerate().any(|(slot, thread)| {
+            thread.as_ref().is_some_and(|t| {
+                t.parent == me && matches(pack_pid(slot, state.slot_generations[slot]), t.pgid)
+            })
+        });
+        if living { WaitResult::NotYet } else { WaitResult::NoChildren }
+    })
+}
+
+/// The running thread's kernel stack, as an address range: it has to be
+/// mapped into any new address space the thread will run under (`execve`).
+pub fn current_kernel_stack() -> core::ops::Range<u64> {
+    with_current_thread(|thread| {
+        let base = thread.stack_base as u64;
+        base..base + thread.stack_size as u64
+    })
+}
+
+/// Map the running thread's kernel stack into `mapper`'s address space, at
+/// the same addresses (kernel-only), as `spawn_isolated_inner` does for a
+/// new thread.
+pub fn map_current_kernel_stack(
+    mapper: &mut OffsetPageTable,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> bool {
+    let range = current_kernel_stack();
+    let kernel_mapper = unsafe { memory::mapper_for(kernel_page_table(), memory::physical_memory_offset()) };
+    let first_page = Page::<Size4KiB>::containing_address(VirtAddr::new(range.start));
+    for i in 0..(range.end - range.start) / 4096 {
+        let page = first_page + i;
+        let Ok(frame) = kernel_mapper.translate_page(page) else { return false };
+        let mapped = unsafe { mapper.map_to(page, frame, PageTableFlags::PRESENT | PageTableFlags::WRITABLE, frame_allocator) };
+        match mapped {
+            Ok(flush) => flush.ignore(),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// `execve`'s switch: the running process now runs in `page_table`, with
+/// a fresh FS base, FPU state, heap/mmap bookkeeping and signal handlers.
+/// Returns the old page table for the caller to free. Call with
+/// interrupts off; CR3 is switched here.
+pub fn replace_current_image(page_table: PhysFrame, memory: UserMemory) -> Option<PhysFrame> {
+    let old = with_current_thread(|thread| {
+        let old = thread.page_table.replace(page_table);
+        thread.fs_base = 0;
+        thread.fpu_state = FpuState::new();
+        thread.user_memory = memory;
+        thread.signals = thread.signals.for_exec();
+        old
+    });
+    FsBase::write(VirtAddr::new(0));
+    FpuState::new().restore();
+    unsafe { Cr3::write(page_table, Cr3::read().1) };
+    old
+}
+
+/// Start a copy of the running process (`fork`): a new thread running in
+/// `page_table` (already a copy of the caller's memory, with its kernel
+/// stack mapped by `spawn_isolated_inner`), with copies of the caller's
+/// descriptors, directory, signal handlers and FS base, which returns to
+/// ring 3 with `frame`'s registers. Returns the child's pid, or `None` if
+/// the thread table is full.
+pub fn fork_current(
+    frame: [u64; FORK_FRAME_WORDS],
+    page_table: PhysFrame,
+    kernel_mapper: &mut OffsetPageTable,
+    child_mapper: &mut OffsetPageTable,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Option<Pid> {
+    let child = spawn_isolated_inner(fork_trampoline, None, page_table, kernel_mapper, child_mapper, frame_allocator)?;
+    let parent = current_pid();
+    let fs_base = FsBase::read().as_u64();
+    interrupts::without_interrupts(|| {
+        let (caller_page_table, flags) = Cr3::read();
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        unsafe { Cr3::write(state.kernel_page_table, flags) };
+        let current = state.current;
+        let (child_slot, _) = unpack_pid(child);
+        let (files, cwd, user_memory, pgid, sid, signals) = {
+            let me = state.threads[current].as_ref().expect("current thread missing");
+            (me.open_files.clone(), me.cwd.clone(), me.user_memory, me.pgid, me.sid, me.signals.for_fork())
+        };
+        let thread = state.threads[child_slot].as_mut().expect("fork child missing");
+        thread.open_files = files; // the console defaults it was given are dropped here
+        thread.cwd = cwd;
+        thread.user_memory = user_memory;
+        thread.parent = parent;
+        thread.pgid = pgid;
+        thread.sid = sid;
+        thread.signals = signals;
+        thread.fs_base = fs_base;
+        thread.fpu_state.save(); // the caller's live SSE registers
+        thread.fork_frame = Some(frame);
+        unsafe { Cr3::write(caller_page_table, flags) };
+    });
+    Some(child)
+}
+
+/// Where a `fork` child starts: back to ring 3 with its parent's
+/// registers, as if returning from the same syscall (with 0 in RAX).
+fn fork_trampoline() -> ! {
+    let frame = interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let current = state.current;
+        state.threads[current]
+            .as_mut()
+            .and_then(|t| t.fork_frame.take())
+            .expect("fork_trampoline entered for a thread with no fork frame")
+    });
+    crate::linux::return_to_user(&frame)
+}
+
+/// Give a process started by Velora's own `spawn` its parent (so `wait4`
+/// can collect it, if the parent is a Linux program) and its own process
+/// group, which becomes the terminal's foreground group.
+pub fn set_spawned_parent(child: Pid, parent: Pid) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(state) = guard.as_mut() else { return };
+        if let Some(slot) = slot_of(state, child) {
+            if let Some(thread) = state.threads[slot].as_mut() {
+                thread.parent = parent;
+            }
+        }
+    })
+}
+
+/// Set the FS base a not-yet-run process will start with (`clone` with
+/// CLONE_SETTLS).
+pub fn set_fs_base_of(pid: Pid, base: u64) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(state) = guard.as_mut() else { return };
+        if let Some(slot) = slot_of(state, pid) {
+            if let Some(thread) = state.threads[slot].as_mut() {
+                thread.fs_base = base;
+            }
+        }
+    })
 }

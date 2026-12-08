@@ -3,53 +3,91 @@
 // Open files, as a process sees them: what a file descriptor refers to,
 // and the operations on it (read, write, seek, list, stat, close). Both
 // syscall interfaces use this — Velora's own (src/syscall.rs) and Linux's
-// (src/linux.rs) — with the descriptor table itself living in each
-// thread's entry in the scheduler (`scheduler::insert_open_file` and
-// friends).
+// (src/linux.rs).
+//
+// As on Linux there are two layers. A *descriptor* is a small number in a
+// process's own table (kept in its scheduler entry: `scheduler::fd_get`
+// and friends). It refers to an *open file description* (`Description`
+// here): the open thing itself, with its position and flags. `dup`,
+// `dup2` and `fork` make more descriptors for the same description, so
+// they share one position: a shell's child writing to its inherited stdout
+// moves the same offset the shell sees. A description goes away when the
+// last descriptor for it is closed, which for a pipe end is what tells the
+// other side "no more data" (or "nobody's reading").
 //
 // A regular file's whole contents are held in memory while it's open:
 // read in when it's opened, changed in place by writes, and written back
-// to the disk (src/fs.rs) when it's closed, `fsync`ed, or its process
-// exits. Simple, and fine for the small files this system deals with; a
+// to the disk (src/fs.rs) when it's fsync'ed or its last descriptor is
+// closed. Simple, and fine for the small files this system deals with; a
 // page cache would be the next step up.
 //
-// Every function here must run with the kernel's page table active (file
-// contents live on the kernel heap); callers copy to and from user memory
-// themselves, outside these calls.
+// Every function here must run with the kernel's page table active (all
+// of this lives on the kernel heap); callers copy to and from user memory
+// themselves, outside these calls. Nothing here blocks: an operation that
+// would have to wait (reading an empty pipe, or the keyboard before
+// anything's typed) returns `WOULD_BLOCK`, and the caller waits, outside
+// the kernel's page table, and tries again.
 // ============================================================
 
 use crate::fs;
 use crate::scheduler;
+use crate::tty;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use spin::Mutex;
 
 // errno values (negated when returned to Linux programs).
 pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
 pub const EBADF: i64 = 9;
+pub const EAGAIN: i64 = 11;
 pub const EEXIST: i64 = 17;
 pub const ENOTDIR: i64 = 20;
 pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
 pub const EMFILE: i64 = 24;
+pub const ESPIPE: i64 = 29;
+pub const EPIPE: i64 = 32;
 pub const ENOTEMPTY: i64 = 39;
+
+/// Not an errno: "nothing yet, wait and retry". Callers turn it into
+/// waiting, or into EAGAIN for a non-blocking descriptor.
+pub const WOULD_BLOCK: i64 = -1;
 
 // open() flags.
 pub const O_ACCMODE: u64 = 3;
+pub const O_RDONLY: u64 = 0;
 pub const O_WRONLY: u64 = 1;
 pub const O_RDWR: u64 = 2;
 pub const O_CREAT: u64 = 0o100;
 pub const O_EXCL: u64 = 0o200;
 pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
+pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_DIRECTORY: u64 = 0o200000;
+pub const O_CLOEXEC: u64 = 0o2000000;
 
-pub enum OpenFile {
-    File(RegularFile),
-    Dir(Directory),
+/// An open file description: one open file, directory, pipe end or the
+/// console, shared by every descriptor that refers to it.
+pub struct Description {
+    object: Mutex<Object>,
+    /// The flags `fcntl(F_GETFL)` reports: access mode, O_APPEND,
+    /// O_NONBLOCK. Only O_APPEND and O_NONBLOCK can change (F_SETFL).
+    flags: Mutex<u64>,
 }
 
-pub struct RegularFile {
+pub type Handle = Arc<Description>;
+
+enum Object {
+    Console,
+    File(RegularFile),
+    Dir(Directory),
+    PipeRead(PipeEnd),
+    PipeWrite(PipeEnd),
+}
+
+struct RegularFile {
     /// Absolute path, for writing the contents back. Empty for a file
     /// opened through Velora's own read-only `open`, which never writes.
     path: String,
@@ -57,27 +95,86 @@ pub struct RegularFile {
     offset: usize,
     readable: bool,
     writable: bool,
-    append: bool,
     /// Changed since it was read in or last written back.
     dirty: bool,
 }
 
-pub struct Directory {
+impl Drop for RegularFile {
+    /// The last descriptor is gone (closed, or its process exited):
+    /// changes reach the disk now.
+    fn drop(&mut self) {
+        let _ = self.write_back();
+    }
+}
+
+impl RegularFile {
+    fn write_back(&mut self) -> Result<(), i64> {
+        if self.dirty && !self.path.is_empty() {
+            fs::write_file(&self.path, &self.data).ok_or(EIO)?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+}
+
+struct Directory {
     path: String,
     entries: Vec<fs::DirEntry>,
     /// Index of the next entry `getdents` hands out.
     next: usize,
 }
 
+/// A pipe's buffer, shared by its two ends.
+struct Pipe {
+    buffer: Mutex<PipeBuffer>,
+}
+
+const PIPE_CAPACITY: usize = 4096;
+
+struct PipeBuffer {
+    bytes: [u8; PIPE_CAPACITY],
+    head: usize,
+    len: usize,
+    /// How many read ends and write ends are still open.
+    readers: usize,
+    writers: usize,
+}
+
+/// One end of a pipe. Dropping it (when its description goes) counts it
+/// as closed.
+struct PipeEnd {
+    pipe: Arc<Pipe>,
+    reader: bool,
+}
+
+impl Drop for PipeEnd {
+    fn drop(&mut self) {
+        let mut buffer = self.pipe.buffer.lock();
+        if self.reader {
+            buffer.readers -= 1;
+        } else {
+            buffer.writers -= 1;
+        }
+    }
+}
+
 /// What `stat` and friends report.
 pub struct Stat {
-    pub is_dir: bool,
+    pub kind: Kind,
     pub size: u64,
     /// A stable number per path (FAT has no inode numbers of its own).
     pub inode: u64,
     /// Whether to report it as executable. FAT has no permission bits, so
     /// this goes by name: see `looks_executable`.
     pub executable: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Console,
+    Pipe,
 }
 
 /// FAT keeps no permission bits, so a file counts as executable if its
@@ -91,17 +188,34 @@ pub fn looks_executable(path: &str) -> bool {
     }
 }
 
+fn new_handle(object: Object, flags: u64) -> Handle {
+    Arc::new(Description { object: Mutex::new(object), flags: Mutex::new(flags) })
+}
+
+/// A description for the console, open for reading and writing: what a
+/// new process gets as descriptors 0, 1 and 2.
+pub fn console() -> Handle {
+    new_handle(Object::Console, O_RDWR)
+}
+
+/// A new pipe: (read end, write end).
+pub fn pipe(flags: u64) -> (Handle, Handle) {
+    let pipe = Arc::new(Pipe {
+        buffer: Mutex::new(PipeBuffer { bytes: [0; PIPE_CAPACITY], head: 0, len: 0, readers: 1, writers: 1 }),
+    });
+    let status = flags & O_NONBLOCK;
+    (
+        new_handle(Object::PipeRead(PipeEnd { pipe: pipe.clone(), reader: true }), O_RDONLY | status),
+        new_handle(Object::PipeWrite(PipeEnd { pipe, reader: false }), O_WRONLY | status),
+    )
+}
+
 /// A read-only file over `data`, for Velora's own `open` syscall.
-pub fn read_only(data: Vec<u8>) -> OpenFile {
-    OpenFile::File(RegularFile {
-        path: String::new(),
-        data,
-        offset: 0,
-        readable: true,
-        writable: false,
-        append: false,
-        dirty: false,
-    })
+pub fn read_only(data: Vec<u8>) -> Handle {
+    new_handle(
+        Object::File(RegularFile { path: String::new(), data, offset: 0, readable: true, writable: false, dirty: false }),
+        O_RDONLY,
+    )
 }
 
 /// Turn `path` into an absolute path with no `.` or `..` parts, relative
@@ -135,76 +249,134 @@ fn inode_of(path: &str) -> u64 {
     hash.max(1)
 }
 
+/// The few paths that aren't on the disk.
+fn is_console_path(path: &str) -> bool {
+    matches!(path, "/dev/tty" | "/dev/console" | "/dev/tty0" | "/dev/tty1")
+}
+
 /// open(path, flags): returns the new descriptor.
 pub fn open(path: &str, flags: u64) -> Result<u64, i64> {
+    let handle = open_handle(path, flags)?;
+    scheduler::fd_install(handle, flags & O_CLOEXEC != 0, 0).ok_or(EMFILE)
+}
+
+/// Open `path` as a description, without giving it a descriptor yet.
+pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
     let path = resolve(path);
     let access = flags & O_ACCMODE;
     let writable = access == O_WRONLY || access == O_RDWR;
+    let kept_flags = access | (flags & (O_APPEND | O_NONBLOCK));
 
-    let file = match fs::metadata(&path) {
+    if is_console_path(&path) {
+        return Ok(new_handle(Object::Console, kept_flags));
+    }
+    if path == "/dev/null" {
+        // Reads see end-of-file, writes vanish: an empty file nobody saves.
+        let null = RegularFile { path: String::new(), data: Vec::new(), offset: 0, readable: true, writable, dirty: false };
+        return Ok(new_handle(Object::File(null), kept_flags));
+    }
+
+    let object = match fs::metadata(&path) {
         Some(meta) if meta.is_dir => {
             if writable {
                 return Err(EISDIR);
             }
             let entries = fs::list_dir(&path).ok_or(EIO)?;
-            OpenFile::Dir(Directory { path, entries, next: 0 })
+            Object::Dir(Directory { path, entries, next: 0 })
         }
         Some(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
         Some(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(EEXIST),
         Some(_) => {
             let truncate = writable && flags & O_TRUNC != 0;
             let data = if truncate { Vec::new() } else { fs::read_file(&path).ok_or(EIO)? };
-            OpenFile::File(RegularFile {
-                path,
-                data,
-                offset: 0,
-                readable: access != O_WRONLY,
-                writable,
-                append: flags & O_APPEND != 0,
-                dirty: truncate,
-            })
+            Object::File(RegularFile { path, data, offset: 0, readable: access != O_WRONLY, writable, dirty: truncate })
         }
         None if flags & O_CREAT != 0 => {
             // Create it now, so it exists (and shows up in listings) even
             // before the first write-back.
             fs::write_file(&path, &[]).ok_or(ENOENT)?;
-            OpenFile::File(RegularFile {
+            Object::File(RegularFile {
                 path,
                 data: Vec::new(),
                 offset: 0,
                 readable: access != O_WRONLY,
                 writable,
-                append: flags & O_APPEND != 0,
                 dirty: false,
             })
         }
         None => return Err(ENOENT),
     };
-    scheduler::insert_open_file(file).ok_or(EMFILE)
+    Ok(new_handle(object, kept_flags))
 }
 
-/// read(fd, buf): fills `buf` from the current position.
+fn handle(fd: u64) -> Result<Handle, i64> {
+    scheduler::fd_get(fd).ok_or(EBADF)
+}
+
+/// Whether descriptor `fd` is non-blocking (O_NONBLOCK).
+pub fn nonblocking(fd: u64) -> bool {
+    scheduler::fd_get(fd).is_some_and(|h| *h.flags.lock() & O_NONBLOCK != 0)
+}
+
+/// read(fd, buf): fills `buf` from the current position. `WOULD_BLOCK` if
+/// nothing's available yet (an empty pipe, or the keyboard).
 pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
-    scheduler::with_open_file(fd, |file| match file {
-        OpenFile::File(f) if f.readable => {
+    let handle = handle(fd)?;
+    let access = *handle.flags.lock() & O_ACCMODE;
+    let mut object = handle.object.lock();
+    match &mut *object {
+        _ if access == O_WRONLY => Err(EBADF),
+        Object::Console => tty::read(buf).ok_or(WOULD_BLOCK),
+        Object::File(f) if f.readable => {
             let start = f.offset.min(f.data.len());
             let count = (f.data.len() - start).min(buf.len());
             buf[..count].copy_from_slice(&f.data[start..start + count]);
             f.offset = start + count;
             Ok(count)
         }
-        OpenFile::File(_) => Err(EBADF),
-        OpenFile::Dir(_) => Err(EISDIR),
-    })
-    .unwrap_or(Err(EBADF))
+        Object::File(_) | Object::PipeWrite(_) => Err(EBADF),
+        Object::Dir(_) => Err(EISDIR),
+        Object::PipeRead(end) => {
+            let mut pipe = end.pipe.buffer.lock();
+            if pipe.len == 0 {
+                // Empty: end of data once every writer has gone.
+                return if pipe.writers == 0 { Ok(0) } else { Err(WOULD_BLOCK) };
+            }
+            let count = pipe.len.min(buf.len());
+            for byte in buf.iter_mut().take(count) {
+                *byte = pipe.bytes[pipe.head];
+                pipe.head = (pipe.head + 1) % PIPE_CAPACITY;
+                pipe.len -= 1;
+            }
+            Ok(count)
+        }
+    }
+}
+
+/// What `write` did with the bytes for the console: the caller prints them
+/// (printing from under a description's lock isn't wanted).
+pub enum Written {
+    Count(usize),
+    ToConsole,
 }
 
 /// write(fd, data): writes at the current position (or the end, for a file
-/// opened with O_APPEND), growing the file as needed.
-pub fn write(fd: u64, data: &[u8]) -> Result<usize, i64> {
-    scheduler::with_open_file(fd, |file| match file {
-        OpenFile::File(f) if f.writable => {
-            if f.append {
+/// opened with O_APPEND), growing the file as needed. `WOULD_BLOCK` if a
+/// pipe is full; EPIPE if nobody's left to read it.
+pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
+    let handle = handle(fd)?;
+    let flags = *handle.flags.lock();
+    if flags & O_ACCMODE == O_RDONLY {
+        return Err(EBADF);
+    }
+    let mut object = handle.object.lock();
+    match &mut *object {
+        Object::Console => Ok(Written::ToConsole),
+        Object::File(f) if f.writable => {
+            if f.path.is_empty() {
+                return Ok(Written::Count(data.len())); // /dev/null
+            }
+            if flags & O_APPEND != 0 {
                 f.offset = f.data.len();
             }
             let end = f.offset + data.len();
@@ -214,31 +386,47 @@ pub fn write(fd: u64, data: &[u8]) -> Result<usize, i64> {
             f.data[f.offset..end].copy_from_slice(data);
             f.offset = end;
             f.dirty = true;
-            Ok(data.len())
+            Ok(Written::Count(data.len()))
+        }
+        Object::PipeWrite(end) => {
+            let mut pipe = end.pipe.buffer.lock();
+            if pipe.readers == 0 {
+                return Err(EPIPE);
+            }
+            let room = PIPE_CAPACITY - pipe.len;
+            if room == 0 {
+                return Err(WOULD_BLOCK);
+            }
+            let count = room.min(data.len());
+            for &byte in &data[..count] {
+                let index = (pipe.head + pipe.len) % PIPE_CAPACITY;
+                pipe.bytes[index] = byte;
+                pipe.len += 1;
+            }
+            Ok(Written::Count(count))
         }
         _ => Err(EBADF),
-    })
-    .unwrap_or(Err(EBADF))
+    }
 }
 
 /// lseek(fd, offset, whence): SEEK_SET (0), SEEK_CUR (1) or SEEK_END (2).
 pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
-    scheduler::with_open_file(fd, |file| {
-        let (position, length) = match file {
-            OpenFile::File(f) => (&mut f.offset, f.data.len()),
-            OpenFile::Dir(d) => (&mut d.next, d.entries.len()),
-        };
-        let base = match whence {
-            0 => 0,
-            1 => *position as i64,
-            2 => length as i64,
-            _ => return Err(EINVAL),
-        };
-        let target = base.checked_add(offset).filter(|t| *t >= 0).ok_or(EINVAL)?;
-        *position = target as usize;
-        Ok(target as u64)
-    })
-    .unwrap_or(Err(EBADF))
+    let handle = handle(fd)?;
+    let mut object = handle.object.lock();
+    let (position, length) = match &mut *object {
+        Object::File(f) => (&mut f.offset, f.data.len()),
+        Object::Dir(d) => (&mut d.next, d.entries.len()),
+        _ => return Err(ESPIPE),
+    };
+    let base = match whence {
+        0 => 0,
+        1 => *position as i64,
+        2 => length as i64,
+        _ => return Err(EINVAL),
+    };
+    let target = base.checked_add(offset).filter(|t| *t >= 0).ok_or(EINVAL)?;
+    *position = target as usize;
+    Ok(target as u64)
 }
 
 /// One directory entry, as `getdents` hands it out.
@@ -252,83 +440,123 @@ pub struct DirEntryOut {
 /// called with each candidate and says whether there's room). Returns them
 /// and advances past them; an empty result means the end.
 pub fn read_dir(fd: u64, mut fits: impl FnMut(&str) -> bool) -> Result<Vec<DirEntryOut>, i64> {
-    scheduler::with_open_file(fd, |file| match file {
-        OpenFile::Dir(d) => {
-            let mut out = Vec::new();
-            while let Some(entry) = d.entries.get(d.next) {
-                if !fits(&entry.name) {
-                    break;
-                }
-                let mut full = d.path.clone();
-                if !full.ends_with('/') {
-                    full.push('/');
-                }
-                full.push_str(&entry.name);
-                out.push(DirEntryOut { name: entry.name.clone(), is_dir: entry.is_dir, inode: inode_of(&full) });
-                d.next += 1;
-            }
-            Ok(out)
+    let handle = handle(fd)?;
+    let mut object = handle.object.lock();
+    let Object::Dir(d) = &mut *object else { return Err(ENOTDIR) };
+    let mut out = Vec::new();
+    while let Some(entry) = d.entries.get(d.next) {
+        if !fits(&entry.name) {
+            break;
         }
-        OpenFile::File(_) => Err(ENOTDIR),
-    })
-    .unwrap_or(Err(EBADF))
+        let mut full = d.path.clone();
+        if !full.ends_with('/') {
+            full.push('/');
+        }
+        full.push_str(&entry.name);
+        out.push(DirEntryOut { name: entry.name.clone(), is_dir: entry.is_dir, inode: inode_of(&full) });
+        d.next += 1;
+    }
+    Ok(out)
 }
 
 /// stat for an open descriptor.
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
-    scheduler::with_open_file(fd, |file| match file {
-        OpenFile::File(f) => Stat {
-            is_dir: false,
+    let handle = handle(fd)?;
+    let object = handle.object.lock();
+    Ok(match &*object {
+        Object::File(f) => Stat {
+            kind: Kind::File,
             size: f.data.len() as u64,
             inode: inode_of(&f.path),
             executable: looks_executable(&f.path),
         },
-        OpenFile::Dir(d) => Stat { is_dir: true, size: 0, inode: inode_of(&d.path), executable: true },
+        Object::Dir(d) => Stat { kind: Kind::Dir, size: 0, inode: inode_of(&d.path), executable: true },
+        Object::Console => Stat { kind: Kind::Console, size: 0, inode: 2, executable: false },
+        Object::PipeRead(end) | Object::PipeWrite(end) => Stat {
+            kind: Kind::Pipe,
+            size: 0,
+            inode: Arc::as_ptr(&end.pipe) as u64,
+            executable: false,
+        },
     })
-    .ok_or(EBADF)
+}
+
+/// For `poll`: whether `fd` is readable, writable, and hung up (a pipe
+/// whose other end has closed). `None` if `fd` isn't open.
+pub fn poll_status(fd: u64) -> Option<(bool, bool, bool)> {
+    let handle = scheduler::fd_get(fd)?;
+    let object = handle.object.lock();
+    Some(match &*object {
+        Object::Console => (tty::readable(), true, false),
+        Object::File(_) | Object::Dir(_) => (true, true, false),
+        Object::PipeRead(end) => {
+            let pipe = end.pipe.buffer.lock();
+            (pipe.len > 0 || pipe.writers == 0, false, pipe.writers == 0)
+        }
+        Object::PipeWrite(end) => {
+            let pipe = end.pipe.buffer.lock();
+            (false, pipe.readers == 0 || pipe.len < PIPE_CAPACITY, pipe.readers == 0)
+        }
+    })
+}
+
+/// Whether `fd` is the console (for `isatty`, i.e. the terminal ioctls).
+pub fn is_console(fd: u64) -> Result<bool, i64> {
+    let handle = handle(fd)?;
+    let object = handle.object.lock();
+    Ok(matches!(&*object, Object::Console))
 }
 
 /// stat for a path.
 pub fn stat(path: &str) -> Result<Stat, i64> {
     let path = resolve(path);
-    let meta = fs::metadata(&path).ok_or(ENOENT)?;
-    Ok(Stat { is_dir: meta.is_dir, size: meta.size, inode: inode_of(&path), executable: looks_executable(&path) })
-}
-
-/// Write a regular file's contents back to the disk if they've changed.
-fn write_back(file: &mut OpenFile) -> Result<(), i64> {
-    if let OpenFile::File(f) = file {
-        if f.dirty && !f.path.is_empty() {
-            fs::write_file(&f.path, &f.data).ok_or(EIO)?;
-            f.dirty = false;
-        }
+    if is_console_path(&path) || path == "/dev/null" {
+        return Ok(Stat { kind: Kind::Console, size: 0, inode: inode_of(&path), executable: false });
     }
-    Ok(())
+    let meta = fs::metadata(&path).ok_or(ENOENT)?;
+    Ok(Stat {
+        kind: if meta.is_dir { Kind::Dir } else { Kind::File },
+        size: meta.size,
+        inode: inode_of(&path),
+        executable: looks_executable(&path),
+    })
 }
 
 /// fsync(fd): write the file back now.
 pub fn sync(fd: u64) -> Result<(), i64> {
-    // Taken out of the table while it's written back, so the disk work
-    // doesn't happen with the scheduler's lock held, then put back.
-    let mut file = scheduler::take_open_file(fd).ok_or(EBADF)?;
-    let result = write_back(&mut file);
-    scheduler::put_open_file(fd, file);
-    result
-}
-
-/// close(fd): write the file back if it changed, and free the descriptor.
-pub fn close(fd: u64) -> Result<(), i64> {
-    let mut file = scheduler::take_open_file(fd).ok_or(EBADF)?;
-    write_back(&mut file)
-}
-
-/// Close every file the running process has open, writing back any that
-/// changed, as Linux effectively does at exit (there, the data is already
-/// in the page cache). Called on exit and when a process is killed.
-pub fn close_all() {
-    for mut file in scheduler::take_all_open_files() {
-        let _ = write_back(&mut file);
+    let handle = handle(fd)?;
+    let mut object = handle.object.lock();
+    match &mut *object {
+        Object::File(f) => f.write_back(),
+        _ => Ok(()),
     }
+}
+
+/// F_GETFL.
+pub fn get_flags(fd: u64) -> Result<u64, i64> {
+    Ok(*handle(fd)?.flags.lock())
+}
+
+/// F_SETFL: only O_APPEND and O_NONBLOCK can change.
+pub fn set_flags(fd: u64, new: u64) -> Result<(), i64> {
+    let handle = handle(fd)?;
+    let mut flags = handle.flags.lock();
+    let changeable = O_APPEND | O_NONBLOCK;
+    *flags = (*flags & !changeable) | (new & changeable);
+    Ok(())
+}
+
+/// close(fd): free the descriptor. If it was the last one for its
+/// description, that closes too (writing a changed file back).
+pub fn close(fd: u64) -> Result<(), i64> {
+    drop(scheduler::fd_take(fd).ok_or(EBADF)?);
+    Ok(())
+}
+
+/// Close every descriptor the running process has open. Called on exit
+/// and when a process is killed.
+pub fn close_all() {
+    drop(scheduler::fd_take_all());
 }
 
 /// mkdir(path).

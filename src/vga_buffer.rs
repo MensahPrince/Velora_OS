@@ -249,6 +249,10 @@ impl Writer {
             // If the byte is a newline character, move to the next line
             b'\n' => self.new_line(),
 
+            // Carriage return: back to the start of the line, erasing
+            // nothing (line editors use it to redraw the prompt).
+            b'\r' => self.column_position = 0,
+
             // Tab: spaces up to the next multiple of 8 columns, as on a
             // terminal (`du`, `wc` and friends line columns up with tabs).
             b'\t' => {
@@ -409,7 +413,7 @@ impl Writer {
                 // Only write printable ASCII characters (space=0x20 to tilde=0x7e), newlines,
                 // backspace and tab. VGA hardware only understands ASCII + code page 437.
                 // ESC is let through too, for the escape sequences above.
-                ' '..='~' | '\n' | '\u{8}' | '\t' | '\u{1b}' => self.write_byte(c as u8),
+                ' '..='~' | '\n' | '\r' | '\u{8}' | '\t' | '\u{1b}' => self.write_byte(c as u8),
 
                 // For anything outside that range (like non-ASCII characters),
                 // print ■ (0xfe) as a placeholder — VGA can't display them.
@@ -642,6 +646,12 @@ fn test_color_escape_sequences() {
         writer.new_line();
         let row = BUFFER_HEIGHT - 1;
         let cell = |writer: &Writer, col: usize| writer.buffer.chars[row][col].read();
+
+        // A carriage return goes back to column 0 without erasing.
+        writer.write_string("xy\rZ");
+        assert_eq!(cell(&writer, 0).ascii_character, b'Z');
+        assert_eq!(cell(&writer, 1).ascii_character, b'y');
+        writer.new_line();
 
         // `ls` colours a directory as bold blue: ESC [ 1 ; 34 m.
         writer.write_string("\x1b[1;34mD\x1b[0mf\x1b[31;42mr\x1b[m\x1b[?25lz");

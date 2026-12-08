@@ -26,7 +26,16 @@ make defconfig >/dev/null
 sed -i -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' \
        -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
        -e 's/^CONFIG_FEATURE_TC_INGRESS=y/# CONFIG_FEATURE_TC_INGRESS is not set/' .config
-yes "" | make oldconfig CC=musl-gcc >/dev/null
+# The shell runs applets (ls, cat, ...) by name without needing a /bin
+# full of links: it re-executes BusyBox itself, which lives at /busybox
+# (the default, /proc/self/exe, needs a /proc that doesn't exist yet).
+sed -i -e 's/^# CONFIG_FEATURE_PREFER_APPLETS is not set/CONFIG_FEATURE_PREFER_APPLETS=y/' \
+       -e 's/^# CONFIG_FEATURE_SH_STANDALONE is not set/CONFIG_FEATURE_SH_STANDALONE=y/' \
+       -e 's/^# CONFIG_FEATURE_SH_NOFORK is not set/CONFIG_FEATURE_SH_NOFORK=y/' \
+       -e 's|^CONFIG_BUSYBOX_EXEC_PATH=.*|CONFIG_BUSYBOX_EXEC_PATH="/busybox"|' .config
+# `yes` dies of SIGPIPE when make stops reading, which pipefail would
+# count as a failure.
+(yes "" || true) | make oldconfig CC=musl-gcc >/dev/null
 
 # musl-gcc has no Linux kernel headers (linux/*.h, asm/*.h) of its own;
 # -idirafter lets the system's fill in after musl's. Non-PIE because

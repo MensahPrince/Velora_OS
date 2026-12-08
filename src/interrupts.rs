@@ -272,11 +272,16 @@ unhandled_pic_interrupt!(irq15_handler, PIC_2_OFFSET + 7);
 // long time from now. Acknowledging the interrupt has to happen right
 // away regardless, or the PIC would never deliver another timer interrupt.
 extern "x86-interrupt" fn timer_interrupt_handler(
-    _stack_frame: InterruptStackFrame)
+    stack_frame: InterruptStackFrame)
 {
     unsafe {
         PICS.lock()
             .notify_end_of_interrupt(InterruptIndex::Timer.as_u8());
+    }
+    // A program interrupted in ring 3 may have been sent a signal that
+    // ends it (Ctrl+C) while it never makes a syscall, so check here too.
+    if stack_frame.code_segment & 3 == 3 {
+        crate::process::check_fatal_signal();
     }
     crate::scheduler::tick();
 }

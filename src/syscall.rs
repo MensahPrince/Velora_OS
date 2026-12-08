@@ -12,6 +12,7 @@
 // or two.
 // ============================================================
 
+use alloc::vec::Vec;
 use crate::elf;
 use crate::memory;
 use crate::scheduler;
@@ -120,7 +121,7 @@ extern "C" fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) 
         // comes back to `entry`'s own `call {dispatch}` either (see that
         // naked_asm's doc comment). Diverging is fine as a match arm: `!`
         // coerces to whatever type the other arms settle on.
-        SYS_EXIT => scheduler::exit_current_thread(),
+        SYS_EXIT => scheduler::exit_with_status(0),
         _ => u64::MAX, // unknown syscall
     }
 }
@@ -203,15 +204,14 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> u64 {
     len as u64
 }
 
-/// set_echo(enabled) -> 0. Turns the kernel's own screen echo of typed
-/// characters on (`enabled != 0`) or off (`enabled == 0`) — see
-/// `task::keyboard::ECHO_ENABLED`. With echo off, `read` still delivers
-/// every key exactly as before; nothing appears on screen unless the
-/// caller writes it there itself. No pointer arguments, so nothing to
-/// validate, and no CR3 switch needed: the flag is a static in the kernel
-/// image, which every address space maps.
+/// set_echo(enabled) -> 0. Off puts the terminal in raw mode with no echo
+/// (the shell draws its own line); on restores the standard line-at-a-time
+/// mode with echo, for the programs it runs (see `tty::set_velora_echo`).
+/// No pointer arguments, so nothing to validate, and no CR3 switch needed:
+/// the terminal's state is a static in the kernel image, which every
+/// address space maps.
 fn sys_set_echo(enabled: u64) -> u64 {
-    crate::task::keyboard::set_echo(enabled != 0);
+    crate::tty::set_velora_echo(enabled != 0);
     0
 }
 
@@ -258,31 +258,10 @@ pub(crate) fn sys_read_stdin(ptr: u64, len: usize) -> u64 {
         scheduler::kill_current_thread("sys_read: destination pointer not mapped for write");
     }
 
+    // Never waits: nothing typed yet reads as 0 bytes. The terminal's
+    // state is a static, reachable under any page table.
     let mut staged = [0u8; 256];
-    let read_count = {
-        let (caller_page_table, flags) = Cr3::read();
-        let kernel_page_table = scheduler::kernel_page_table();
-        let needs_switch = caller_page_table != kernel_page_table;
-        if needs_switch {
-            unsafe { Cr3::write(kernel_page_table, flags) };
-        }
-
-        let mut count = 0;
-        while count < len {
-            match crate::task::keyboard::try_pop_input_byte() {
-                Some(byte) => {
-                    staged[count] = byte;
-                    count += 1;
-                }
-                None => break,
-            }
-        }
-
-        if needs_switch {
-            unsafe { Cr3::write(caller_page_table, flags) };
-        }
-        count
-    };
+    let read_count = crate::tty::read(&mut staged[..len]).unwrap_or(0);
 
     if read_count > 0 {
         copy_to_user(ptr, &staged[..read_count]);
@@ -446,6 +425,10 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> u64 
         unsafe { Cr3::write(caller_page_table, flags) };
     }
 
+    // The new program is what Ctrl+C should reach while it runs.
+    if let Some(pid) = pid {
+        crate::tty::set_foreground_group(pid);
+    }
     pid.unwrap_or(u64::MAX)
 }
 
@@ -455,11 +438,31 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> u64 
 /// switch out to the kernel's own address space and back, rather than the
 /// file lookup, the ELF parse, and the actual spawn each separately
 /// reasoning about which table needs to be active.
+/// Start the program at `path` as a new process (argv[0] is `path`, then
+/// each space-separated word of `args`), for kernel code such as the boot
+/// sequence's init loop. Must be called with the kernel's page table
+/// active. The new process becomes the terminal's foreground group.
+pub fn spawn_program(path: &str, args: &[u8]) -> Option<scheduler::Pid> {
+    let pid = x86_64::instructions::interrupts::without_interrupts(|| spawn_from_path(path, args))?;
+    crate::tty::set_foreground_group(pid);
+    Some(pid)
+}
+
+/// The environment a program started by Velora's own `spawn` gets: where
+/// to find programs, the home directory, and what kind of terminal this
+/// is (one that understands VT100 escape sequences).
+pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/", b"HOME=/", b"TERM=vt100", b"PWD=/"];
+
 pub(crate) fn spawn_from_path(path: &str, args: &[u8]) -> Option<scheduler::Pid> {
     let data = crate::fs::read_file(path)?;
     let physical_memory_offset = memory::physical_memory_offset();
+    // argv: the path, then each space-separated word of `args`.
+    let argv: Vec<&[u8]> = core::iter::once(path.as_bytes())
+        .chain(args.split(|&b| b == b' ').filter(|w| !w.is_empty()))
+        .collect();
+    let start = elf::StartInfo { argv: &argv, envp: DEFAULT_ENVIRONMENT };
     let (mut isolated_mapper, loaded) =
-        elf::load(&data, physical_memory_offset, &mut memory::GlobalFrameAllocator, path, args)?;
+        elf::load(&data, physical_memory_offset, &mut memory::GlobalFrameAllocator, args, &start)?;
 
     // No long-lived mapper of its own to reach for here, unlike
     // kernel_main — memory::current_mapper builds one fresh over whatever
@@ -476,7 +479,7 @@ pub(crate) fn spawn_from_path(path: &str, args: &[u8]) -> Option<scheduler::Pid>
         &mut kernel_mapper,
         &mut isolated_mapper,
         &mut memory::GlobalFrameAllocator,
-    );
+    )?;
     // Interrupts are off for the whole syscall, so the new process can't
     // run before this is set.
     scheduler::init_user_memory(pid, brk_start, crate::linux::MMAP_BASE);

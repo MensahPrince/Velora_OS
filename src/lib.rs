@@ -38,7 +38,10 @@ pub mod ata;
 pub mod fs;
 pub mod file;
 pub mod linux;
+pub mod process;
 pub mod time;
+pub mod tty;
+pub mod signal;
 use core::panic::PanicInfo;
 
 

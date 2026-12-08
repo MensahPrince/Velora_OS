@@ -145,12 +145,20 @@ fn read_u64(bytes: &[u8], base: usize, offset: usize) -> Option<u64> {
 /// never got far enough to have anything shared into it the way
 /// `scheduler::spawn_user` eventually would, so there's nothing to
 /// preserve.
+/// What a Linux program finds on its stack at startup: its arguments
+/// (`argv`, starting with the program's own name) and environment
+/// (`envp`, `NAME=value` strings).
+pub struct StartInfo<'a> {
+    pub argv: &'a [&'a [u8]],
+    pub envp: &'a [&'a [u8]],
+}
+
 pub fn load(
     bytes: &[u8],
     physical_memory_offset: VirtAddr,
     frame_allocator: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
-    path: &str,
     args: &[u8],
+    start: &StartInfo,
 ) -> Option<(OffsetPageTable<'static>, LoadedElf)> {
     if bytes.len() < 64 {
         return None;
@@ -165,7 +173,7 @@ pub fn load(
     let (l4_frame, mut mapper) =
         unsafe { memory::new_address_space(physical_memory_offset, frame_allocator) };
 
-    match load_segments_and_stack(bytes, &mut mapper, physical_memory_offset, frame_allocator, path, args) {
+    match load_segments_and_stack(bytes, &mut mapper, physical_memory_offset, frame_allocator, args, start) {
         Some((entry, stack_top, args_ptr, args_len, brk_start)) => Some((
             mapper,
             LoadedElf {
@@ -195,8 +203,8 @@ fn load_segments_and_stack(
     mapper: &mut OffsetPageTable<'_>,
     physical_memory_offset: VirtAddr,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
-    path: &str,
     args: &[u8],
+    start: &StartInfo,
 ) -> Option<(VirtAddr, VirtAddr, VirtAddr, u64, u64)> {
     let entry = read_u64(bytes, 0, 24)?;
     let phoff = read_u64(bytes, 0, 32)?;
@@ -268,7 +276,7 @@ fn load_segments_and_stack(
         (AT_SECURE, 0),
     ];
     let stack_top =
-        build_initial_stack(mapper, physical_memory_offset, stack_end, path, args, &auxv)?;
+        build_initial_stack(mapper, physical_memory_offset, stack_end, start, &auxv)?;
 
     Some((entry, stack_top, args_ptr, args.len() as u64, brk_start))
 }
@@ -291,20 +299,22 @@ fn build_initial_stack(
     mapper: &mut OffsetPageTable<'_>,
     physical_memory_offset: VirtAddr,
     stack_end: u64,
-    path: &str,
-    args: &[u8],
+    start: &StartInfo,
     auxv: &[(u64, u64)],
 ) -> Option<VirtAddr> {
     use alloc::vec::Vec;
 
-    // Strings first, at the very top: argv[0] is the path, then each
-    // space-separated word of `args`.
+    // Strings first, at the very top: the arguments, then the
+    // environment.
     let mut strings: Vec<u8> = Vec::new();
     let mut arg_offsets: Vec<usize> = Vec::new();
-    for word in core::iter::once(path.as_bytes()).chain(args.split(|&b| b == b' ').filter(|w| !w.is_empty())) {
-        arg_offsets.push(strings.len());
-        strings.extend_from_slice(word);
-        strings.push(0);
+    let mut env_offsets: Vec<usize> = Vec::new();
+    for (list, offsets) in [(start.argv, &mut arg_offsets), (start.envp, &mut env_offsets)] {
+        for word in list {
+            offsets.push(strings.len());
+            strings.extend_from_slice(word);
+            strings.push(0);
+        }
     }
     let random_offset = strings.len();
     strings.extend_from_slice(&random_bytes());
@@ -317,7 +327,10 @@ fn build_initial_stack(
         vector.push(strings_start + *offset as u64);
     }
     vector.push(0); // end of argv
-    vector.push(0); // end of envp (empty)
+    for offset in &env_offsets {
+        vector.push(strings_start + *offset as u64);
+    }
+    vector.push(0); // end of envp
     for &(key, value) in auxv {
         vector.push(key);
         vector.push(value);

@@ -22,7 +22,8 @@
 // ============================================================
 
 use crate::file::{self, EBADF, EINVAL, ENOENT};
-use crate::scheduler::{self, with_kernel_page_table};
+use crate::scheduler::{self, with_kernel_page_table, FORK_FRAME_WORDS};
+use crate::process;
 use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
 use core::arch::naked_asm;
 use x86_64::VirtAddr;
@@ -31,6 +32,38 @@ use x86_64::registers::rflags::RFlags;
 
 // Syscall numbers (arch/x86/entry/syscalls/syscall_64.tbl).
 const SYS_READ: u64 = 0;
+const SYS_PRCTL: u64 = 157;
+const SYS_POLL: u64 = 7;
+const SYS_RT_SIGRETURN: u64 = 15;
+const SYS_PREAD64: u64 = 17;
+const SYS_PIPE: u64 = 22;
+const SYS_MADVISE: u64 = 28;
+const SYS_DUP: u64 = 32;
+const SYS_DUP2: u64 = 33;
+const SYS_CLONE: u64 = 56;
+const SYS_FORK: u64 = 57;
+const SYS_VFORK: u64 = 58;
+const SYS_EXECVE: u64 = 59;
+const SYS_WAIT4: u64 = 61;
+const SYS_KILL: u64 = 62;
+const SYS_GETRLIMIT: u64 = 97;
+const SYS_SETUID: u64 = 105;
+const SYS_SETGID: u64 = 106;
+const SYS_SETPGID: u64 = 109;
+const SYS_GETPGRP: u64 = 111;
+const SYS_SETSID: u64 = 112;
+const SYS_GETGROUPS: u64 = 115;
+const SYS_GETRESUID: u64 = 118;
+const SYS_GETRESGID: u64 = 120;
+const SYS_GETPGID: u64 = 121;
+const SYS_GETSID: u64 = 124;
+const SYS_SIGALTSTACK: u64 = 131;
+const SYS_TKILL: u64 = 200;
+const SYS_TGKILL: u64 = 234;
+const SYS_PPOLL: u64 = 271;
+const SYS_DUP3: u64 = 292;
+const SYS_PIPE2: u64 = 293;
+const SYS_PRLIMIT64: u64 = 302;
 const SYS_WRITE: u64 = 1;
 const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
@@ -89,6 +122,7 @@ const SYS_UTIMENSAT: u64 = 280;
 const SYS_RENAMEAT2: u64 = 316;
 
 // errno values, returned negated. (File-related ones come from src/file.rs.)
+const EINTR: i64 = 4;
 const EFAULT: i64 = 14;
 const ENOTTY: i64 = 25;
 const ENAMETOOLONG: i64 = 36;
@@ -145,23 +179,72 @@ static mut USER_RSP_SCRATCH: u64 = 0;
 /// Every register the entry stub saves, in memory order (the stub pushes
 /// them in reverse). `linux_dispatch` gets a pointer to this.
 #[repr(C)]
-struct SyscallFrame {
-    r15: u64,
-    r14: u64,
-    r13: u64,
-    r12: u64,
-    rbx: u64,
-    rbp: u64,
-    r9: u64,
-    r8: u64,
-    r10: u64,
-    rdx: u64,
-    rsi: u64,
-    rdi: u64,
-    rax: u64,
-    r11: u64, // user RFLAGS, saved there by `syscall`
-    rcx: u64, // user RIP to return to, saved there by `syscall`
-    user_rsp: u64,
+#[derive(Clone, Copy)]
+pub struct SyscallFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub r10: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rax: u64,
+    pub r11: u64, // user RFLAGS, saved there by `syscall`
+    pub rcx: u64, // user RIP to return to, saved there by `syscall`
+    pub user_rsp: u64,
+}
+
+impl SyscallFrame {
+    // Positions in `to_words`' array.
+    pub const RAX: usize = 12;
+    pub const R11: usize = 13;
+    pub const USER_RSP: usize = 15;
+
+    /// The registers as an array, in memory order (`fork` keeps a copy).
+    pub fn to_words(&self) -> [u64; FORK_FRAME_WORDS] {
+        // SAFETY: SyscallFrame is repr(C) and exactly 16 u64s.
+        unsafe { core::mem::transmute(*self) }
+    }
+
+    pub fn from_words(words: [u64; FORK_FRAME_WORDS]) -> SyscallFrame {
+        unsafe { core::mem::transmute(words) }
+    }
+}
+
+/// Return to ring 3 with `registers` (a `SyscallFrame`'s words) loaded, as
+/// the end of `syscall_entry` does: where a `fork` child starts.
+pub fn return_to_user(registers: &[u64; FORK_FRAME_WORDS]) -> ! {
+    x86_64::instructions::interrupts::disable();
+    let frame = *registers; // onto this thread's own kernel stack
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {frame}",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbx",
+            "pop rbp",
+            "pop r9",
+            "pop r8",
+            "pop r10",
+            "pop rdx",
+            "pop rsi",
+            "pop rdi",
+            "pop rax",
+            "pop r11",
+            "pop rcx",
+            "pop rsp",
+            "sysretq",
+            frame = in(reg) frame.as_ptr(),
+            options(noreturn),
+        );
+    }
 }
 
 /// Where `syscall` lands (LSTAR). `syscall` switches CS/SS and puts the
@@ -230,7 +313,15 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_SENDFILE => linux_sendfile(a1, a2, a3, a4),
         SYS_OPEN => with_path(a1, |path| open(path, a2)),
         SYS_OPENAT => with_at_path(a1, a2, |path| open(path, a3)),
-        SYS_CLOSE => linux_close(a1),
+        SYS_CLOSE => kernel(|| file::close(a1).map(|_| 0)),
+        SYS_PIPE => process::pipe(a1, 0),
+        SYS_PIPE2 => process::pipe(a1, a2),
+        SYS_DUP => process::dup(a1, 0, false),
+        SYS_DUP2 => process::dup2(a1, a2, 0, false),
+        SYS_DUP3 => process::dup2(a1, a2, a3, true),
+        SYS_POLL => process::poll(a1, a2, a3 as i32 as i64),
+        SYS_PPOLL => linux_ppoll(a1, a2, a3),
+        SYS_PREAD64 => linux_pread(a1, a2, a3, a4),
         SYS_LSEEK => kernel(|| file::lseek(a1, a2 as i64, a3).map(|p| p as i64)),
         SYS_FSYNC | SYS_FDATASYNC => kernel(|| file::sync(a1).map(|_| 0)),
         SYS_GETDENTS64 => linux_getdents64(a1, a2, a3),
@@ -257,7 +348,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_CHDIR => with_path(a1, |path| kernel(|| file::chdir(path).map(|_| 0))),
         SYS_GETCWD => linux_getcwd(a1, a2),
         SYS_READLINK => -EINVAL, // no symbolic links on FAT
-        SYS_FCNTL => linux_fcntl(a1, a2),
+        SYS_FCNTL => linux_fcntl(a1, a2, a3),
         SYS_IOCTL => linux_ioctl(a1, a2, a3),
 
         // Memory.
@@ -268,25 +359,37 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         // asks to make writable, so there's nothing to change: succeed.
         SYS_MPROTECT => 0,
 
-        // Processes and identity. Everything runs as root (uid/gid 0);
-        // there's no parent process to report, so getppid gives 1, as for
-        // a process whose parent has gone.
+        SYS_MADVISE => 0, // advice only
+        SYS_PRCTL => linux_prctl(a1, a2),
+
+        // Processes (src/process.rs). Everything runs as root (uid/gid 0).
+        SYS_FORK | SYS_VFORK => process::fork(frame, 0, 0, 0),
+        SYS_CLONE => process::fork(frame, a1, a2, frame.r8),
+        SYS_EXECVE => process::execve(frame, a1, a2, a3),
+        SYS_WAIT4 => process::wait4(a1, a2, a3, a4),
+        SYS_KILL => process::kill(a1, a2),
+        SYS_TKILL => process::kill(a1, a2),
+        SYS_TGKILL => process::kill(a2, a3),
+        SYS_RT_SIGACTION => process::sigaction(a1, a2, a3),
+        SYS_RT_SIGPROCMASK => process::sigprocmask(a1, a2, a3),
+        SYS_RT_SIGRETURN => return process::sigreturn(frame),
+        SYS_SIGALTSTACK => 0, // accepted; handlers always run on the normal stack
+        SYS_SETPGID => process::setpgid(a1, a2),
+        SYS_GETPGID => process::getpgid(a1),
+        SYS_GETPGRP => process::getpgid(0),
+        SYS_SETSID => scheduler::set_sid() as i64,
+        SYS_GETSID => scheduler::current_sid() as i64,
         SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => scheduler::current_pid() as i64,
-        SYS_GETPPID => 1,
-        SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
+        SYS_GETPPID => scheduler::current_parent() as i64,
+        SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID | SYS_SETUID | SYS_SETGID => 0,
+        SYS_GETRESUID | SYS_GETRESGID => linux_getresid(a1, a2, a3),
+        SYS_GETGROUPS => 0,
+        SYS_GETRLIMIT => linux_getrlimit(a2),
+        SYS_PRLIMIT64 => if a3 == 0 { linux_getrlimit(a4) } else { 0 },
         SYS_UMASK => 0o022,
         SYS_ARCH_PRCTL => linux_arch_prctl(a1, a2),
         SYS_UNAME => linux_uname(a1),
-        SYS_EXIT | SYS_EXIT_GROUP => {
-            kernel(|| {
-                file::close_all();
-                Ok(0)
-            });
-            scheduler::exit_current_thread()
-        }
-        // No signals yet, so there's nothing to install or mask. Saying
-        // yes keeps programs that set handlers up at startup going.
-        SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK => 0,
+        SYS_EXIT | SYS_EXIT_GROUP => process::exit(a1),
 
         // Time.
         SYS_CLOCK_GETTIME => linux_clock_gettime(a1, a2),
@@ -327,12 +430,13 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
     // Interrupts must come back on in ring 3, whatever was in R11.
     frame.r11 |= RFlags::INTERRUPT_FLAG.bits();
 
-    result as u64
+    // Last stop before ring 3: any signal that arrived meanwhile.
+    process::deliver_signals(frame, result as u64)
 }
 
 /// Run a file operation under the kernel's page table and turn its result
 /// into a syscall return value (the value, or a negated errno).
-fn kernel(f: impl FnOnce() -> Result<i64, i64>) -> i64 {
+pub(crate) fn kernel(f: impl FnOnce() -> Result<i64, i64>) -> i64 {
     match with_kernel_page_table(f) {
         Ok(value) => value,
         Err(errno) => -errno,
@@ -341,7 +445,7 @@ fn kernel(f: impl FnOnce() -> Result<i64, i64>) -> i64 {
 
 /// Copy the NUL-terminated path at `ptr` in from the program, then call `f`
 /// with it.
-fn with_path(ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
+pub(crate) fn with_path(ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
     let mut buf = [0u8; 256];
     let len = match copy_c_string(ptr, &mut buf) {
         Ok(len) => len,
@@ -366,68 +470,113 @@ fn with_at_path(dirfd: u64, ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
     })
 }
 
-/// read(fd, buf, count). Stdin blocks until at least one byte is
-/// available, as on Linux: programs reading input expect to wait for it.
-/// It returns whatever's there once anything is (no line buffering yet, so
-/// keys arrive as typed, and Backspace as a 0x08 byte).
+/// read(fd, buf, count). Waits for data on a pipe or the terminal (unless
+/// the descriptor is non-blocking), giving up with EINTR if a signal
+/// arrives meanwhile.
 fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
     if count == 0 {
         return 0;
     }
-    if fd == 0 {
-        let count = count.min(256) as usize;
-        loop {
-            let read = crate::syscall::sys_read_stdin(buf, count);
-            if read > 0 {
-                return read as i64;
-            }
-            scheduler::yield_now();
-        }
-    }
-    if fd < scheduler::FIRST_FILE_FD {
-        return -EBADF;
+    if !user_range_ok(buf, count.min(4096) as usize, true) {
+        return -EFAULT;
     }
     // Read into a kernel buffer under the kernel's page table, then copy
     // out under the program's. At most a page per call: a short read is
     // allowed, and C libraries loop.
     let mut staged = [0u8; 4096];
     let count = (count as usize).min(staged.len());
-    match with_kernel_page_table(|| file::read(fd, &mut staged[..count])) {
-        Ok(read) => {
-            copy_to_user(buf, &staged[..read]);
-            read as i64
+    loop {
+        match with_kernel_page_table(|| file::read(fd, &mut staged[..count])) {
+            Ok(read) => {
+                copy_to_user(buf, &staged[..read]);
+                return read as i64;
+            }
+            Err(file::WOULD_BLOCK) => {
+                if with_kernel_page_table(|| file::nonblocking(fd)) {
+                    return -file::EAGAIN;
+                }
+                if process::interrupted() {
+                    return -EINTR;
+                }
+                // Wait outside the kernel's page table: whoever runs next
+                // switches to their own, and this thread comes back under
+                // its own.
+                scheduler::yield_now();
+            }
+            Err(errno) => return -errno,
         }
-        Err(errno) => -errno,
     }
 }
 
-/// write(fd, buf, count): stdout and stderr go to the screen; anything
-/// else is an open file.
+/// pread64(fd, buf, count, offset): read at `offset` without moving the
+/// file position.
+fn linux_pread(fd: u64, buf: u64, count: u64, offset: u64) -> i64 {
+    let saved = kernel(|| {
+        let current = file::lseek(fd, 0, 1)?;
+        file::lseek(fd, offset as i64, 0)?;
+        Ok(current as i64)
+    });
+    if saved < 0 {
+        return saved;
+    }
+    let result = linux_read(fd, buf, count);
+    kernel(|| file::lseek(fd, saved, 0).map(|_| 0));
+    result
+}
+
+/// write(fd, buf, count): to the screen for the console, otherwise into
+/// an open file or pipe.
 fn linux_write(fd: u64, buf: u64, count: u64) -> i64 {
     let mut written = 0u64;
     let mut staged = [0u8; 4096];
     while written < count {
         let chunk = (count - written).min(staged.len() as u64) as usize;
-        copy_from_user(buf + written, &mut staged[..chunk]);
-        if let Err(errno) = write_bytes(fd, &staged[..chunk]) {
-            return if written > 0 { written as i64 } else { -errno };
+        if !user_range_ok(buf + written, chunk, false) {
+            return if written > 0 { written as i64 } else { -EFAULT };
         }
-        written += chunk as u64;
+        copy_from_user(buf + written, &mut staged[..chunk]);
+        match write_bytes(fd, &staged[..chunk]) {
+            Ok(count) => written += count as u64,
+            Err(errno) => return if written > 0 { written as i64 } else { -errno },
+        }
     }
     written as i64
 }
 
-/// Write bytes already in kernel memory to `fd`: the screen for stdout and
-/// stderr, otherwise an open file.
-fn write_bytes(fd: u64, bytes: &[u8]) -> Result<(), i64> {
-    match fd {
-        1 | 2 => {
-            print_bytes(bytes);
-            Ok(())
+/// Write bytes already in kernel memory to `fd`, all of them unless an
+/// error stops it partway (then the count so far, or the error if none).
+/// Waits while a pipe is full; writing to a pipe nobody reads raises
+/// SIGPIPE, as on Linux.
+fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
+    let mut done = 0;
+    while done < bytes.len() {
+        match with_kernel_page_table(|| file::write(fd, &bytes[done..])) {
+            Ok(file::Written::ToConsole) => {
+                print_bytes(&bytes[done..]);
+                done = bytes.len();
+            }
+            Ok(file::Written::Count(count)) => done += count,
+            Err(file::WOULD_BLOCK) => {
+                if done > 0 {
+                    return Ok(done);
+                }
+                if with_kernel_page_table(|| file::nonblocking(fd)) {
+                    return Err(file::EAGAIN);
+                }
+                if process::interrupted() {
+                    return Err(EINTR);
+                }
+                scheduler::yield_now();
+            }
+            Err(errno) => {
+                if errno == file::EPIPE {
+                    scheduler::signal_pid(scheduler::current_pid(), crate::signal::SIGPIPE);
+                }
+                return if done > 0 { Ok(done) } else { Err(errno) };
+            }
         }
-        0 => Err(EBADF),
-        _ => with_kernel_page_table(|| file::write(fd, bytes)).map(|_| ()),
     }
+    Ok(done)
 }
 
 /// sendfile(out_fd, in_fd, offset, count): copy from an open file to
@@ -522,7 +671,7 @@ fn linux_writev(fd: u64, iov: u64, iovcnt: u64) -> i64 {
 /// Copy a NUL-terminated string in from user memory, a page at a time so a
 /// short string near the end of a mapped page doesn't trip over the
 /// (unmapped) page after it. At most 255 bytes, plus the NUL.
-fn copy_c_string(ptr: u64, out: &mut [u8; 256]) -> Result<usize, i64> {
+pub(crate) fn copy_c_string(ptr: u64, out: &mut [u8; 256]) -> Result<usize, i64> {
     let mut len = 0usize;
     while len < out.len() {
         let addr = ptr.checked_add(len as u64).ok_or(-EFAULT)?;
@@ -552,12 +701,6 @@ fn open(path: &str, flags: u64) -> i64 {
     kernel(|| file::open(path, flags).map(|fd| fd as i64))
 }
 
-fn linux_close(fd: u64) -> i64 {
-    match fd {
-        0..=2 => 0, // the console stays usable; closing it is a no-op
-        _ => kernel(|| file::close(fd).map(|_| 0)),
-    }
-}
 
 /// struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type;
 /// char d_name[]; }, each record padded to a multiple of 8 bytes.
@@ -611,22 +754,27 @@ fn linux_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
 /// is reported as owned by root and readable by everyone; programs (see
 /// `file::looks_executable`) and directories are executable too. Times are
 /// all zero (FAT timestamps aren't kept yet).
-fn write_stat(buf: u64, stat: &file::Stat, console: bool) -> i64 {
-    let mode: u32 = if console {
-        0o020620 // character device
-    } else if stat.is_dir {
-        0o040755
-    } else if stat.executable {
-        0o100755
-    } else {
-        0o100644
+fn write_stat(buf: u64, stat: &file::Stat) -> i64 {
+    if !user_range_ok(buf, 144, true) {
+        return -EFAULT;
+    }
+    let mode: u32 = match stat.kind {
+        file::Kind::Console => 0o020620, // character device
+        file::Kind::Pipe => 0o010600,    // FIFO
+        file::Kind::Dir => 0o040755,
+        file::Kind::File if stat.executable => 0o100755,
+        file::Kind::File => 0o100644,
     };
+    let device: u64 = if stat.kind == file::Kind::Console { 5 } else { 1 };
     let mut out = [0u8; 144];
-    out[0..8].copy_from_slice(&(if console { 5u64 } else { 1 }).to_le_bytes()); // st_dev
+    out[0..8].copy_from_slice(&device.to_le_bytes()); // st_dev
     out[8..16].copy_from_slice(&stat.inode.to_le_bytes()); // st_ino
-    out[16..24].copy_from_slice(&(if stat.is_dir { 2u64 } else { 1 }).to_le_bytes()); // st_nlink
+    out[16..24].copy_from_slice(&(if stat.kind == file::Kind::Dir { 2u64 } else { 1 }).to_le_bytes()); // st_nlink
     out[24..28].copy_from_slice(&mode.to_le_bytes()); // st_mode
-    // st_uid, st_gid, padding and st_rdev stay 0.
+    // st_uid, st_gid, padding stay 0.
+    if stat.kind == file::Kind::Console {
+        out[40..48].copy_from_slice(&((4u64 << 8) | 1).to_le_bytes()); // st_rdev: tty1
+    }
     out[48..56].copy_from_slice(&stat.size.to_le_bytes()); // st_size
     out[56..64].copy_from_slice(&512u64.to_le_bytes()); // st_blksize
     out[64..72].copy_from_slice(&stat.size.div_ceil(512).to_le_bytes()); // st_blocks
@@ -636,17 +784,14 @@ fn write_stat(buf: u64, stat: &file::Stat, console: bool) -> i64 {
 
 fn stat_path(path: &str, buf: u64) -> i64 {
     match with_kernel_page_table(|| file::stat(path)) {
-        Ok(stat) => write_stat(buf, &stat, false),
+        Ok(stat) => write_stat(buf, &stat),
         Err(errno) => -errno,
     }
 }
 
 fn linux_fstat(fd: u64, buf: u64) -> i64 {
-    if fd <= 2 {
-        return write_stat(buf, &file::Stat { is_dir: false, size: 0, inode: fd + 1, executable: false }, true);
-    }
     match with_kernel_page_table(|| file::fstat(fd)) {
-        Ok(stat) => write_stat(buf, &stat, false),
+        Ok(stat) => write_stat(buf, &stat),
         Err(errno) => -errno,
     }
 }
@@ -686,29 +831,83 @@ fn linux_getcwd(buf: u64, size: u64) -> i64 {
     len as i64 + 1
 }
 
-/// fcntl(fd, cmd): enough for C library startup and `fopen`. F_GETFD says
-/// no close-on-exec (there's no exec yet to close anything on); F_GETFL
-/// can't recover the open flags yet and says read/write; setting anything
-/// is accepted and ignored.
-fn linux_fcntl(fd: u64, cmd: u64) -> i64 {
-    if fd > 2 && with_kernel_page_table(|| file::fstat(fd)).is_err() {
-        return -EBADF;
-    }
+/// fcntl(fd, cmd, arg).
+fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
+    const F_DUPFD: u64 = 0;
+    const F_SETFD: u64 = 2;
+    const F_SETFL: u64 = 4;
+    const F_DUPFD_CLOEXEC: u64 = 1030;
+    const FD_CLOEXEC: u64 = 1;
     match cmd {
-        F_GETFD => 0,
-        F_GETFL => 2, // O_RDWR
-        _ => 0,
+        F_DUPFD => process::dup(fd, arg, false),
+        F_DUPFD_CLOEXEC => process::dup(fd, arg, true),
+        F_GETFD => match scheduler::fd_cloexec(fd) {
+            Some(cloexec) => cloexec as i64,
+            None => -EBADF,
+        },
+        F_SETFD => {
+            if scheduler::fd_set_cloexec(fd, arg & FD_CLOEXEC != 0) { 0 } else { -EBADF }
+        }
+        F_GETFL => kernel(|| file::get_flags(fd).map(|f| f as i64)),
+        F_SETFL => kernel(|| file::set_flags(fd, arg).map(|_| 0)),
+        // Record locks (F_GETLK etc.): nothing else could hold one.
+        5..=7 => 0,
+        _ => -EINVAL,
     }
 }
 
-/// ioctl(fd, request, arg). Only TIOCGWINSZ on the console, which is how a
-/// C library's `isatty` decides stdout is a terminal (and so should be
-/// line-buffered rather than flushed only at exit).
+/// ioctl(fd, request, arg): the terminal requests, on the console. Any
+/// ioctl on something else fails with ENOTTY, which is how `isatty` tells
+/// a terminal from a file or pipe.
 fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
-    if fd > 2 {
-        return if fd >= scheduler::FIRST_FILE_FD { -ENOTTY } else { -EBADF };
+    const TCGETS: u64 = 0x5401;
+    const TCSETS: u64 = 0x5402;
+    const TCSETSW: u64 = 0x5403;
+    const TCSETSF: u64 = 0x5404;
+    const TCFLSH: u64 = 0x540B;
+    const TIOCSCTTY: u64 = 0x540E;
+    const TIOCGPGRP: u64 = 0x540F;
+    const TIOCSPGRP: u64 = 0x5410;
+    const TIOCSWINSZ: u64 = 0x5414;
+    const TIOCNOTTY: u64 = 0x5422;
+    const FIONREAD: u64 = 0x541B;
+    const FIONBIO: u64 = 0x5421;
+
+    match with_kernel_page_table(|| file::is_console(fd)) {
+        Err(errno) => return -errno,
+        Ok(false) => return -ENOTTY,
+        Ok(true) => {}
+    }
+    let size = match request {
+        TCGETS | TCSETS | TCSETSW | TCSETSF => crate::tty::TERMIOS_SIZE,
+        TIOCGWINSZ | TIOCSWINSZ => 8,
+        TIOCGPGRP | TIOCSPGRP | FIONREAD | FIONBIO => 4,
+        _ => 0,
+    };
+    let writes = matches!(request, TCGETS | TIOCGWINSZ | TIOCGPGRP | FIONREAD);
+    if size > 0 && !user_range_ok(arg, size, writes) {
+        return -EFAULT;
     }
     match request {
+        TCGETS => {
+            copy_to_user(arg, &crate::tty::get_termios().to_bytes());
+            0
+        }
+        TCSETS | TCSETSW | TCSETSF => {
+            let mut raw = [0u8; crate::tty::TERMIOS_SIZE];
+            copy_from_user(arg, &mut raw);
+            if request == TCSETSF {
+                crate::tty::flush_input();
+            }
+            crate::tty::set_termios(crate::tty::Termios::from_bytes(&raw));
+            0
+        }
+        TCFLSH => {
+            if arg != 1 {
+                crate::tty::flush_input(); // TCIFLUSH or TCIOFLUSH
+            }
+            0
+        }
         TIOCGWINSZ => {
             // struct winsize { rows, cols, xpixel, ypixel }, all u16.
             let mut winsize = [0u8; 8];
@@ -717,8 +916,92 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             copy_to_user(arg, &winsize);
             0
         }
+        TIOCSWINSZ | TIOCSCTTY | TIOCNOTTY | FIONBIO => 0,
+        TIOCGPGRP => {
+            // No foreground group chosen yet: report the caller's own, so a
+            // shell checking "am I in the foreground?" gets yes.
+            let mut group = crate::tty::foreground_group();
+            if group == 0 {
+                group = scheduler::pgid_of(0).unwrap_or(0);
+            }
+            copy_to_user(arg, &(group as u32).to_le_bytes());
+            0
+        }
+        TIOCSPGRP => {
+            let mut raw = [0u8; 4];
+            copy_from_user(arg, &mut raw);
+            crate::tty::set_foreground_group(u32::from_le_bytes(raw) as u64);
+            0
+        }
+        FIONREAD => {
+            copy_to_user(arg, &(crate::tty::readable() as u32).to_le_bytes());
+            0
+        }
         _ => -ENOTTY,
     }
+}
+
+/// prctl(option, arg): only the process name (PR_SET_NAME / PR_GET_NAME),
+/// which isn't kept: setting it is accepted, reading it gives "velora".
+fn linux_prctl(option: u64, arg: u64) -> i64 {
+    const PR_SET_NAME: u64 = 15;
+    const PR_GET_NAME: u64 = 16;
+    match option {
+        PR_SET_NAME => 0,
+        PR_GET_NAME => {
+            if !user_range_ok(arg, 16, true) {
+                return -EFAULT;
+            }
+            let mut name = [0u8; 16];
+            name[..6].copy_from_slice(b"velora");
+            copy_to_user(arg, &name);
+            0
+        }
+        _ => -EINVAL,
+    }
+}
+
+/// ppoll(fds, nfds, timeout, sigmask): poll with a `struct timespec`
+/// timeout (NULL for none). The signal mask argument is ignored.
+fn linux_ppoll(fds: u64, count: u64, timeout: u64) -> i64 {
+    let timeout_ms = if timeout == 0 {
+        -1
+    } else {
+        if !user_range_ok(timeout, 16, false) {
+            return -EFAULT;
+        }
+        let mut ts = [0u8; 16];
+        copy_from_user(timeout, &mut ts);
+        let seconds = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+        let nanos = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+        seconds.saturating_mul(1000).saturating_add(nanos / 1_000_000)
+    };
+    process::poll(fds, count, timeout_ms)
+}
+
+/// getresuid / getresgid: real, effective and saved ids, all 0 (root).
+fn linux_getresid(a: u64, b: u64, c: u64) -> i64 {
+    for ptr in [a, b, c] {
+        if ptr != 0 && user_range_ok(ptr, 4, true) {
+            copy_to_user(ptr, &0u32.to_le_bytes());
+        }
+    }
+    0
+}
+
+/// getrlimit / prlimit64 reading a limit: everything is unlimited, except
+/// the stack, which is the fixed size the ELF loader gives it.
+fn linux_getrlimit(out: u64) -> i64 {
+    if out == 0 {
+        return 0;
+    }
+    if !user_range_ok(out, 16, true) {
+        return -EFAULT;
+    }
+    let mut limits = [0xFFu8; 16]; // RLIM_INFINITY for both soft and hard
+    limits[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    copy_to_user(out, &limits);
+    0
 }
 
 /// arch_prctl(code, addr): get or set the FS base, which C libraries point
@@ -789,8 +1072,7 @@ fn exists(path: &str) -> i64 {
 /// nanosleep(req, rem) and clock_nanosleep(clock, flags, req, rem): wait
 /// until the requested time has passed, letting other threads run
 /// meanwhile. With TIMER_ABSTIME in `flags`, `req` is a time on `clock` to
-/// wait until rather than a duration. Never interrupted (there are no
-/// signals yet), so `rem` is never written.
+/// wait until rather than a duration. A signal cuts it short with EINTR.
 fn linux_nanosleep(clock: u64, flags: u64, req: u64) -> i64 {
     const TIMER_ABSTIME: u64 = 1;
     let mut ts = [0u8; 16];
@@ -818,6 +1100,11 @@ fn linux_nanosleep(clock: u64, flags: u64, req: u64) -> i64 {
         crate::time::uptime_nanos().saturating_add(requested)
     };
     while crate::time::uptime_nanos() < deadline {
+        if process::interrupted() {
+            // Linux would also write the time left to `rem`; callers that
+            // care (sleep loops) just see EINTR and the signal's effect.
+            return -EINTR;
+        }
         scheduler::yield_now();
     }
     0

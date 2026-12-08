@@ -934,3 +934,101 @@ unsafe fn free_table(
     }
     unsafe { frame_allocator.deallocate_frame(frame) };
 }
+
+/// A mapper over the address space whose L4 table is `l4_frame`, whether
+/// or not it's the active one.
+///
+/// # Safety
+/// `l4_frame` must be a live L4 table, and nothing else may be changing it
+/// while the mapper is used.
+pub unsafe fn mapper_for(l4_frame: PhysFrame, physical_memory_offset: VirtAddr) -> OffsetPageTable<'static> {
+    unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) }
+}
+
+/// A copy of the address space `l4_frame` for `fork`: a new address space
+/// (`new_address_space`) with a private copy of every page the program
+/// itself can reach (every page mapped USER_ACCESSIBLE), at the same
+/// addresses with the same permissions. Kernel mappings — shared tables,
+/// and the thread's own kernel stack, which is kernel-only — aren't copied;
+/// the child gets its own stack mapped separately.
+///
+/// Every page is copied now (no copy-on-write yet), which costs a few
+/// hundred page copies for a typical BusyBox process.
+///
+/// Returns `None`, with nothing leaked, if physical memory runs out.
+pub fn copy_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageTable<'static>)> {
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags};
+
+    let offset = physical_memory_offset();
+    let (child_frame, mut child) = unsafe { new_address_space(offset, &mut GlobalFrameAllocator) };
+    let offset_p4_index = usize::from(offset.p4_index());
+
+    // Depth-first over the parent's tables, collecting (address, frame,
+    // flags) for every user leaf page, then copying each.
+    fn walk(
+        frame: PhysFrame,
+        level: u8,
+        base: u64,
+        offset: VirtAddr,
+        skip_index: usize,
+        visit: &mut dyn FnMut(u64, PhysFrame, PageTableFlags) -> bool,
+    ) -> bool {
+        let table = unsafe { table_at(frame, offset) };
+        let shift = 12 + 9 * (level as u32 - 1);
+        for (i, entry) in table.iter().enumerate() {
+            let flags = entry.flags();
+            if !flags.contains(PageTableFlags::PRESENT) || (level == 4 && i == skip_index) {
+                continue;
+            }
+            let mut addr = base | ((i as u64) << shift);
+            if level == 4 && i >= 256 {
+                addr |= 0xFFFF_0000_0000_0000; // sign-extend the upper half
+            }
+            if flags.contains(PageTableFlags::HUGE_PAGE) {
+                continue; // only the kernel's mappings use huge pages
+            }
+            let Ok(child) = entry.frame() else { continue };
+            if level == 1 {
+                if flags.contains(PageTableFlags::USER_ACCESSIBLE) && !visit(addr, child, flags) {
+                    return false;
+                }
+            } else if flags.contains(PageTableFlags::USER_ACCESSIBLE) || level == 4 {
+                // Only user-reachable subtrees can hold user pages (every
+                // table above a user page is marked USER_ACCESSIBLE too).
+                if !walk(child, level - 1, addr, offset, skip_index, visit) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    let ok = walk(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, parent_frame, flags| {
+        let Some(frame) = GlobalFrameAllocator.allocate_frame() else { return false };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (offset + parent_frame.start_address().as_u64()).as_ptr::<u8>(),
+                (offset + frame.start_address().as_u64()).as_mut_ptr::<u8>(),
+                4096,
+            );
+        }
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+        let keep = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
+        match unsafe { child.map_to(page, frame, flags & keep, &mut GlobalFrameAllocator) } {
+            Ok(flush) => {
+                flush.ignore();
+                true
+            }
+            Err(_) => {
+                unsafe { GlobalFrameAllocator.deallocate_frame(frame) };
+                false
+            }
+        }
+    });
+
+    if !ok {
+        unsafe { free_address_space(child_frame, offset, 0..0, &mut GlobalFrameAllocator) };
+        return None;
+    }
+    Some((child_frame, child))
+}

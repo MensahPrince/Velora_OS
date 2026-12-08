@@ -42,14 +42,18 @@ The project exists to develop a rigorous, from-scratch understanding of the mech
 
 - Statically linked Linux x86-64 programs run unmodified. `src/linux.rs` implements Linux's `syscall`-instruction interface (STAR/LSTAR/SFMASK, a naked entry stub that switches to the thread's kernel stack, saves every register Linux preserves, and returns with `sysretq`) using Linux's syscall numbers and register convention. It sits beside Velora's own `int 0x80` interface; the instruction a program uses decides which one it gets, so Velora's own programs are unaffected.
 - Implemented so far:
-  - **I/O:** `read` (blocking on stdin), `write`, `writev`, `sendfile`, `ioctl` (`TIOCGWINSZ` on the console).
-  - **Files and directories** (`src/file.rs`): `open`/`openat` (create, truncate, append), `close`, `lseek`, `fsync`, `fcntl`, `getdents64`, `stat`/`lstat`/`fstat`/`newfstatat`, `access`/`faccessat`, `mkdir`/`mkdirat`, `rmdir`, `unlink`/`unlinkat`, `rename`/`renameat`/`renameat2`, `chdir`/`getcwd`, and `utimensat` (accepted; FAT times aren't kept). Each process has its own current directory and 16 descriptors.
+  - **I/O:** `read` and `write` (blocking on pipes and the terminal, interrupted by signals), `pread64`, `writev`, `sendfile`, `poll`/`ppoll`.
+  - **Descriptors** (`src/file.rs`): each process has a table of 32 descriptors pointing at shared open-file descriptions (the console, a file, a directory or a pipe end), so `fork` and `dup` share file positions as on Linux. `pipe`/`pipe2`, `dup`/`dup2`/`dup3`, `fcntl` (`F_DUPFD`, close-on-exec, `O_NONBLOCK`/`O_APPEND`), and `/dev/tty`, `/dev/console` and `/dev/null`.
+  - **Files and directories:** `open`/`openat` (create, truncate, append), `close`, `lseek`, `fsync`, `getdents64`, `stat`/`lstat`/`fstat`/`newfstatat`, `access`/`faccessat`, `mkdir`/`mkdirat`, `rmdir`, `unlink`/`unlinkat`, `rename`/`renameat`/`renameat2`, `chdir`/`getcwd`, and `utimensat` (accepted; FAT times aren't kept). Each process has its own current directory.
+  - **Processes** (`src/process.rs`): `fork`, `vfork` and `clone` (a full copy of the address space; no threads), `execve` (with `#!` scripts), `wait4`, `exit`, `getppid`, process groups and sessions (`setpgid`, `getpgid`, `setsid`, ...).
+  - **Signals** (`src/signal.rs`): `rt_sigaction`, `rt_sigprocmask`, `kill`/`tkill`/`tgkill`, and delivery to handlers through a frame on the user stack and `rt_sigreturn`. Default actions end the process; SIGCHLD goes to the parent on exit; SIGPIPE on writing to a pipe nobody reads.
+  - **Terminal** (`src/tty.rs`): termios (`TCGETS`/`TCSETS`), canonical mode with echo and Backspace/Ctrl+U editing, raw mode for line editors, Ctrl+C sending SIGINT to the foreground process group (`TIOCSPGRP`), Ctrl+D for end of input, `TIOCGWINSZ`.
   - **Memory:** `brk`, anonymous `mmap`/`munmap`, `mprotect` (accepted, nothing to change yet).
-  - **Process and system:** `arch_prctl` (FS base, for thread-local storage), `getpid`/`gettid`/`set_tid_address`, `getuid` and friends (everything runs as root), `uname`, `sysinfo`, `exit`/`exit_group`.
+  - **System:** `arch_prctl` (FS base, for thread-local storage), `getpid`/`gettid`/`set_tid_address`, `getuid` and friends (everything runs as root), `uname`, `sysinfo`, `prctl` (process name), `getrlimit`/`prlimit64`.
   - **Time** (`src/time.rs`): `clock_gettime`, `gettimeofday`, `nanosleep`/`clock_nanosleep`. The date comes from the CMOS real-time clock at boot, and time is counted with the TSC, calibrated against the PIT.
   - Anything else returns `-ENOSYS` and is logged to serial, which shows what the next program needs.
-- **BusyBox.** `scripts/build-busybox.sh` downloads BusyBox 1.36.1 (checksum-verified), builds it statically with `musl-gcc`, and puts it at `disk/busybox`; `build.rs` then copies it onto `fs.img`. Applets run one at a time from Velora's shell, e.g. `busybox ls -l /`, `busybox cp`, `mv`, `rm -r`, `mkdir`, `touch`, `cat`, `grep`, `sed`, `awk`, `wc`, `md5sum`, `find`, `du`, `date`, `sleep`, `uptime`. The VGA writer understands the colour sequences `ls` uses (`ESC[...m`), tab stops, and `ESC[2J`.
-- Supporting changes: the ELF loader handles segments that aren't page-aligned and that share a page, and builds the Linux initial stack (argc, argv, an empty envp, and the auxiliary vector including `AT_PHDR` and `AT_RANDOM`); SSE is enabled, and each thread's x87/SSE state (`fxsave`/`fxrstor`) and FS base are saved and restored on every switch; each process gets private copies of the page tables covering low memory, so programs can load at the usual `0x400000` without writing into the kernel's shared tables; the GDT is ordered as `syscall`/`sysret` require.
+- **BusyBox.** `scripts/build-busybox.sh` downloads BusyBox 1.36.1 (checksum-verified), builds it statically with `musl-gcc`, and puts it at `disk/busybox`; `build.rs` then copies it onto `fs.img`. When it's there, Velora boots into BusyBox's `sh`: pipelines, redirection, `$?`, loops, scripts, background jobs (`&`, `jobs`, `wait`), `trap`, Ctrl+C, and line editing with history all work, and applets run by name (`ls`, `cp`, `grep`, `sed`, `awk`, ...) because BusyBox is built to re-execute itself from `/busybox`. A kernel thread plays init, starting a new shell whenever the last one exits. The VGA writer understands what these programs send: colours (`ESC[...m`), tab stops, carriage return, and `ESC[2J`.
+- Supporting changes: the ELF loader handles segments that aren't page-aligned and that share a page, and builds the Linux initial stack (argc, argv, envp, and the auxiliary vector including `AT_PHDR` and `AT_RANDOM`); SSE is enabled, and each thread's x87/SSE state (`fxsave`/`fxrstor`) and FS base are saved and restored on every switch; each process gets private copies of the page tables covering low memory, so programs can load at the usual `0x400000` without writing into the kernel's shared tables; the GDT is ordered as `syscall`/`sysret` require.
 - `build.rs` compiles the C programs in `disk/` (`hello.c`, `memtest.c`, `filetest.c`) with `musl-gcc`, statically linked against musl libc with musl's own headers. `hello` prints its argv and reads a file with `fopen`/`fgets`; `memtest` allocates, verifies and frees memory through musl's `malloc` (both `brk` and `mmap` paths) and prints floating-point results. `filetest` exercises the file syscalls (create, write, seek, stat, readdir, rename, unlink, mkdir/rmdir, chdir/getcwd) plus `uname` and the RTC-backed clock, and prints `filetest: OK` when every check passes.
 - Interface only: no Linux source code is used. The numbers and behaviors follow the documented ABI.
 
@@ -79,7 +83,10 @@ velora_os/
 │   ├── task/              Async executor and cooperative task infrastructure
 │   ├── syscall.rs         Velora's own system calls (int 0x80)
 │   ├── linux.rs           Linux system-call interface (syscall instruction)
-│   ├── file.rs            Open files and directories, as Linux programs see them
+│   ├── file.rs            Descriptors: files, directories, pipes and the console
+│   ├── process.rs         fork, execve, wait4, signals, pipes, dup, poll
+│   ├── signal.rs          Signal numbers, handlers and default actions
+│   ├── tty.rs             The console as a terminal: termios, line editing, Ctrl+C
 │   ├── time.rs            Wall clock (CMOS RTC) and uptime (TSC)
 │   ├── userspace.rs       Ring-3 demonstration payloads
 │   ├── elf.rs             ELF64 loader
@@ -137,19 +144,19 @@ cargo test    # execute the integration test suite (headless)
 | ELF64 loading | Implemented (static, non-PIE executables; unaligned segments; Linux initial stack) |
 | Disk I/O | Implemented (PIO sector reads and writes, primary + secondary drive) |
 | Filesystem | Implemented (FAT12/16/32 via `fatfs`: read, write, subdirectories, long filenames; Linux programs can create, write, list, rename and delete) |
-| Process lifecycle (spawn/exit) | Implemented (thread-table slot, kernel-stack, and — for isolated processes — full address-space reclamation on exit) |
-| Interactive shell | Implemented (`disk/shell.s` — reads a program name (and, after the first space, argument bytes passed through to it via `SYS_SPAWN`) from the keyboard, `spawn`s and `wait`s on it, then prompts again; Up/Down recall previous lines from a small in-memory history; Left/Right/Home/End move the cursor, typing inserts at it, and Backspace/Delete remove characters on either side of it) |
+| Process lifecycle | Implemented (`fork`/`execve`/`wait4`/`exit` with parents, exit status, process groups and signals; thread-table slot, kernel stack and full address-space reclamation on exit) |
+| Interactive shell | Implemented (BusyBox `sh` when BusyBox is on the disk; otherwise `disk/shell.s` — reads a program name (and, after the first space, argument bytes passed through to it via `SYS_SPAWN`) from the keyboard, `spawn`s and `wait`s on it, then prompts again; Up/Down recall previous lines from a small in-memory history; Left/Right/Home/End move the cursor, typing inserts at it, and Backspace/Delete remove characters on either side of it) |
 
 ## Known Limitations
 
 - **ELF loader constraints.** Only statically linked, non-PIE executables are supported; there is no relocation processing (so no static-PIE), dynamic linking, or section-header parsing.
-- **Linux interface gaps.** No `fork`/`execve`/`wait4`, pipes, signals, file-backed `mmap`, environment variables, `/proc` (so `df`, `free` and `ps` can't report), or terminal line editing on `read` (keys arrive as typed). The `*at` calls only resolve relative to the current directory. The console is the only terminal. Velora's shell has no quoting, globbing or redirection; those come with BusyBox `sh`.
+- **Linux interface gaps.** No threads (`clone` with `CLONE_THREAD`), file-backed `mmap`, `/proc` (so `df`, `free` and `ps` can't report), or stopping and resuming jobs (SIGTSTP/SIGCONT are ignored, so Ctrl+Z does nothing). `fork` copies every page up front rather than sharing them copy-on-write. Signal handlers run when a process returns from a syscall; a process looping in user mode without syscalls can still be killed by a signal's default action (Ctrl+C), but its handlers wait. The `*at` calls only resolve relative to the current directory. The console is the only terminal, and the VGA writer can't position the cursor on other rows, so full-screen programs like `vi` and `top` don't draw correctly.
 - **Filesystem constraints.** An open file's whole contents are held in memory and written back on close. Files have no timestamps (`fatfs` is built without a clock), and FAT has no permission bits, so files with no extension or `.elf` are reported executable and everything else as `0644`.
 - **No NX enforcement.** `EFER.NXE` is not enabled, so the page table's `NO_EXECUTE` bit is not currently meaningful.
 
 ## Future Work
 
-In approximate dependency order: `fork`/`clone`, `execve`, `wait4`, pipes, `dup2` and signals, so BusyBox `sh` can replace `disk/shell.s`; a minimal `/proc`; true `fork()` (copy-on-write address-space duplication — `SYS_SPAWN` deliberately doesn't attempt this, see its own doc comment); Ctrl+C in the shell, to kill a running program that never exits.
+In approximate dependency order: a minimal `/proc` (for `ps`, `free`, `df`); copy-on-write `fork`; full-screen terminal support (cursor positioning) for `vi`; job control (stopping and resuming); a page cache in place of whole-file buffering.
 
 ## References
 

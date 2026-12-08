@@ -374,34 +374,30 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     }
     serial_println!("[sched] 20 isolated address spaces spawned/exited and fully reclaimed OK");
 
-    // The interactive shell (disk/shell.s -> SHELL.ELF): reads a program
-    // name from the keyboard and spawns it (`syscall::SYS_SPAWN`), waiting
-    // for it to finish (`SYS_WAIT`) before prompting again — the first
-    // thing in this kernel that turns typed input into a *launched
-    // program*, rather than just an echo test or one fixed, hardcoded
-    // command the way every demo above is. `spawn_disk_elf_demo` is
-    // reused as-is here (it's already exactly "load these ELF bytes and
-    // run them" with nothing echo-specific about it) — this call is the
-    // real thing, not a demo, and unlike every demo above it's left
-    // running forever, never waited on: this *is* the interactive end
-    // state now, not `print_keypresses`'s own loop below, which keeps
-    // running underneath it purely to feed the keyboard queue `SYS_READ`
-    // pulls from (and to echo typed keys for programs that leave echo
-    // on; the shell turns it off and draws its own line — see
-    // disk/shell.s).
+    // The interactive shell. With BusyBox on the disk, that's its `sh`,
+    // run (and re-run whenever it exits) by `init_loop` below, a kernel
+    // thread playing the part of a Unix init process. Without BusyBox,
+    // Velora's own assembly shell (disk/shell.s -> SHELL.ELF) runs
+    // instead, as before. Either way `print_keypresses`, at the bottom of
+    // this function, keeps running underneath, feeding typed keys to the
+    // terminal (src/tty.rs).
     #[cfg(not(test))]
     {
-        match velora_os::fs::read_file("SHELL.ELF") {
-            Some(elf_bytes) => {
-                velora_os::userspace::spawn_disk_elf_demo(
-                    &elf_bytes,
-                    &mut mapper,
-                    phys_mem_offset,
-                    &mut frame_allocator,
-                    true,
-                );
+        if velora_os::fs::metadata("/busybox").is_some() {
+            velora_os::scheduler::spawn(init_loop);
+        } else {
+            match velora_os::fs::read_file("SHELL.ELF") {
+                Some(elf_bytes) => {
+                    velora_os::userspace::spawn_disk_elf_demo(
+                        &elf_bytes,
+                        &mut mapper,
+                        phys_mem_offset,
+                        &mut frame_allocator,
+                        true,
+                    );
+                }
+                None => serial_println!("[fs]    SHELL.ELF not found (was fs.img built? see build.rs)"),
             }
-            None => serial_println!("[fs]    SHELL.ELF not found (was fs.img built? see build.rs)"),
         }
     }
 
@@ -639,4 +635,29 @@ fn panic(info: &PanicInfo) -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     velora_os::test_panic_handler(info)
+}
+
+/// Keep a BusyBox shell running on the console: start `/busybox sh`, wait
+/// for it to exit, and start another. A kernel thread (it runs under the
+/// kernel's own page table, which starting a program needs).
+#[cfg(not(test))]
+fn init_loop() -> ! {
+    use velora_os::{println, scheduler};
+    println!("BusyBox shell. Type `help` for the built-in commands, `busybox` for the rest.");
+    loop {
+        match velora_os::syscall::spawn_program("/busybox", b"sh") {
+            Some(pid) => {
+                while scheduler::thread_alive(pid) {
+                    scheduler::yield_now();
+                }
+                println!("[init] the shell exited; starting a new one");
+            }
+            None => {
+                println!("[init] couldn't start /busybox sh");
+                loop {
+                    scheduler::yield_now();
+                }
+            }
+        }
+    }
 }
