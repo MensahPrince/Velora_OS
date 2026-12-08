@@ -41,7 +41,14 @@ The project exists to develop a rigorous, from-scratch understanding of the mech
 ### Linux System-Call Interface
 
 - Statically linked Linux x86-64 programs run unmodified. `src/linux.rs` implements Linux's `syscall`-instruction interface (STAR/LSTAR/SFMASK, a naked entry stub that switches to the thread's kernel stack, saves every register Linux preserves, and returns with `sysretq`) using Linux's syscall numbers and register convention. It sits beside Velora's own `int 0x80` interface; the instruction a program uses decides which one it gets, so Velora's own programs are unaffected.
-- Implemented so far: `read` (blocking on stdin), `write`, `writev`, `open`/`openat` (read-only), `close`, `ioctl` (`TIOCGWINSZ` on the console), `brk`, anonymous `mmap`/`munmap`, `mprotect` (accepted, nothing to change yet), `arch_prctl` (FS base, for thread-local storage), `getpid`/`gettid`/`set_tid_address`, and `exit`/`exit_group`. Anything else returns `-ENOSYS` and is logged to serial, which shows what the next program needs.
+- Implemented so far:
+  - **I/O:** `read` (blocking on stdin), `write`, `writev`, `sendfile`, `ioctl` (`TIOCGWINSZ` on the console).
+  - **Files and directories** (`src/file.rs`): `open`/`openat` (create, truncate, append), `close`, `lseek`, `fsync`, `fcntl`, `getdents64`, `stat`/`lstat`/`fstat`/`newfstatat`, `access`/`faccessat`, `mkdir`/`mkdirat`, `rmdir`, `unlink`/`unlinkat`, `rename`/`renameat`/`renameat2`, `chdir`/`getcwd`, and `utimensat` (accepted; FAT times aren't kept). Each process has its own current directory and 16 descriptors.
+  - **Memory:** `brk`, anonymous `mmap`/`munmap`, `mprotect` (accepted, nothing to change yet).
+  - **Process and system:** `arch_prctl` (FS base, for thread-local storage), `getpid`/`gettid`/`set_tid_address`, `getuid` and friends (everything runs as root), `uname`, `sysinfo`, `exit`/`exit_group`.
+  - **Time** (`src/time.rs`): `clock_gettime`, `gettimeofday`, `nanosleep`/`clock_nanosleep`. The date comes from the CMOS real-time clock at boot, and time is counted with the TSC, calibrated against the PIT.
+  - Anything else returns `-ENOSYS` and is logged to serial, which shows what the next program needs.
+- **BusyBox.** `scripts/build-busybox.sh` downloads BusyBox 1.36.1 (checksum-verified), builds it statically with `musl-gcc`, and puts it at `disk/busybox`; `build.rs` then copies it onto `fs.img`. Applets run one at a time from Velora's shell, e.g. `busybox ls -l /`, `busybox cp`, `mv`, `rm -r`, `mkdir`, `touch`, `cat`, `grep`, `sed`, `awk`, `wc`, `md5sum`, `find`, `du`, `date`, `sleep`, `uptime`. The VGA writer understands the colour sequences `ls` uses (`ESC[...m`), tab stops, and `ESC[2J`.
 - Supporting changes: the ELF loader handles segments that aren't page-aligned and that share a page, and builds the Linux initial stack (argc, argv, an empty envp, and the auxiliary vector including `AT_PHDR` and `AT_RANDOM`); SSE is enabled, and each thread's x87/SSE state (`fxsave`/`fxrstor`) and FS base are saved and restored on every switch; each process gets private copies of the page tables covering low memory, so programs can load at the usual `0x400000` without writing into the kernel's shared tables; the GDT is ordered as `syscall`/`sysret` require.
 - `build.rs` compiles the C programs in `disk/` (`hello.c`, `memtest.c`, `filetest.c`) with `musl-gcc`, statically linked against musl libc with musl's own headers. `hello` prints its argv and reads a file with `fopen`/`fgets`; `memtest` allocates, verifies and frees memory through musl's `malloc` (both `brk` and `mmap` paths) and prints floating-point results. `filetest` exercises the file syscalls (create, write, seek, stat, readdir, rename, unlink, mkdir/rmdir, chdir/getcwd) plus `uname` and the RTC-backed clock, and prints `filetest: OK` when every check passes.
 - Interface only: no Linux source code is used. The numbers and behaviors follow the documented ABI.
@@ -72,6 +79,8 @@ velora_os/
 │   ├── task/              Async executor and cooperative task infrastructure
 │   ├── syscall.rs         Velora's own system calls (int 0x80)
 │   ├── linux.rs           Linux system-call interface (syscall instruction)
+│   ├── file.rs            Open files and directories, as Linux programs see them
+│   ├── time.rs            Wall clock (CMOS RTC) and uptime (TSC)
 │   ├── userspace.rs       Ring-3 demonstration payloads
 │   ├── elf.rs             ELF64 loader
 │   ├── ata.rs             ATA PIO disk driver (primary + secondary drive)
@@ -82,7 +91,9 @@ velora_os/
 │   ├── shell.s              The real interactive shell (prompt, read a line, spawn/wait)
 │   ├── echo.s                Freestanding x86-64 ring-3 read/write echo loop
 │   ├── greet.s                 Prints a banner and exits — something to spawn and wait on
-│   └── link.ld                  Linker script forcing a single page-aligned PT_LOAD
+│   ├── link.ld                  Linker script forcing a single page-aligned PT_LOAD
+│   └── *.c                      Linux test programs (hello, memtest, filetest), built with musl-gcc
+├── scripts/build-busybox.sh  Builds a static BusyBox into disk/busybox
 ├── build.rs               Assembles every disk/*.s program and builds fs.img (FAT16 image)
 ├── tests/                 Integration tests (executed inside QEMU)
 ├── x86_64-velora_os.json  Custom bare-metal target specification
@@ -101,7 +112,7 @@ rustup component add rust-src llvm-tools-preview
 cargo install bootimage
 ```
 
-`qemu-system-x86_64` must be available on `PATH`. The Linux test programs (`disk/*.c`) need `musl-gcc` with musl's headers and static library (Fedora: `dnf install musl-gcc musl-devel musl-libc-static`); without it, they're skipped with a warning. Building the filesystem test image (`fs.img`, via `build.rs`) additionally needs `mkfs.fat`/`mcopy` (`dosfstools` + `mtools`); if they're missing, the build still succeeds (with a warning) and `cargo run` boots with a blank secondary disk instead — `fs::read_file` reports no filesystem found rather than panicking.
+`qemu-system-x86_64` must be available on `PATH`. The Linux test programs (`disk/*.c`) need `musl-gcc` with musl's headers and static library (Fedora: `dnf install musl-gcc musl-devel musl-libc-static`); without it, they're skipped with a warning. To add BusyBox to the image, run `scripts/build-busybox.sh` once (it needs network access and about a minute), then build as usual. Building the filesystem test image (`fs.img`, via `build.rs`) additionally needs `mkfs.fat`/`mcopy` (`dosfstools` + `mtools`); if they're missing, the build still succeeds (with a warning) and `cargo run` boots with a blank secondary disk instead — `fs::read_file` reports no filesystem found rather than panicking.
 
 ### Running
 
@@ -122,23 +133,23 @@ cargo test    # execute the integration test suite (headless)
 | Ring-3 execution | Implemented |
 | Isolated address spaces (per-process paging) | Implemented |
 | System-call interface | Implemented (Velora's own over `int 0x80`: `read`, `write`, `exit`, `open`, `close`, `spawn`, `wait`, `set_echo`) |
-| Linux system-call interface | Partial (enough for static musl C programs: I/O, files read-only, `brk`/`mmap` memory, TLS; see `src/linux.rs`) |
+| Linux system-call interface | Partial (enough for static musl programs and single BusyBox applets: I/O, files and directories, `brk`/`mmap` memory, TLS, time; see `src/linux.rs`) |
 | ELF64 loading | Implemented (static, non-PIE executables; unaligned segments; Linux initial stack) |
 | Disk I/O | Implemented (PIO sector reads and writes, primary + secondary drive) |
-| Filesystem | Implemented (FAT12/16/32 via `fatfs`: read, write, subdirectories, long filenames; kernel-side API, ring 3 can read only) |
+| Filesystem | Implemented (FAT12/16/32 via `fatfs`: read, write, subdirectories, long filenames; Linux programs can create, write, list, rename and delete) |
 | Process lifecycle (spawn/exit) | Implemented (thread-table slot, kernel-stack, and — for isolated processes — full address-space reclamation on exit) |
 | Interactive shell | Implemented (`disk/shell.s` — reads a program name (and, after the first space, argument bytes passed through to it via `SYS_SPAWN`) from the keyboard, `spawn`s and `wait`s on it, then prompts again; Up/Down recall previous lines from a small in-memory history; Left/Right/Home/End move the cursor, typing inserts at it, and Backspace/Delete remove characters on either side of it) |
 
 ## Known Limitations
 
 - **ELF loader constraints.** Only statically linked, non-PIE executables are supported; there is no relocation processing (so no static-PIE), dynamic linking, or section-header parsing.
-- **Linux interface gaps.** No `fork`/`execve`/`wait4`, signals, file writes or directory listing (`getdents64`), file-backed `mmap`, environment variables, or terminal line editing on `read` (keys arrive as typed). The console is the only terminal.
-- **Filesystem constraints.** Ring-3 programs can only read files so far (`open`/`read`); writing, creating directories and listing are kernel-side only until the syscall interface grows. Files have no timestamps (`fatfs` is built without a clock).
+- **Linux interface gaps.** No `fork`/`execve`/`wait4`, pipes, signals, file-backed `mmap`, environment variables, `/proc` (so `df`, `free` and `ps` can't report), or terminal line editing on `read` (keys arrive as typed). The `*at` calls only resolve relative to the current directory. The console is the only terminal. Velora's shell has no quoting, globbing or redirection; those come with BusyBox `sh`.
+- **Filesystem constraints.** An open file's whole contents are held in memory and written back on close. Files have no timestamps (`fatfs` is built without a clock), and FAT has no permission bits, so files with no extension or `.elf` are reported executable and everything else as `0644`.
 - **No NX enforcement.** `EFER.NXE` is not enabled, so the page table's `NO_EXECUTE` bit is not currently meaningful.
 
 ## Future Work
 
-In approximate dependency order: more of the Linux interface — file writes and `getdents64` (the filesystem already supports both kernel-side), then `execve`/`wait4` and a C shell to replace `disk/shell.s`, then BusyBox; true `fork()` (copy-on-write address-space duplication — `SYS_SPAWN` deliberately doesn't attempt this, see its own doc comment); Ctrl+C in the shell, to kill a running program that never exits.
+In approximate dependency order: `fork`/`clone`, `execve`, `wait4`, pipes, `dup2` and signals, so BusyBox `sh` can replace `disk/shell.s`; a minimal `/proc`; true `fork()` (copy-on-write address-space duplication — `SYS_SPAWN` deliberately doesn't attempt this, see its own doc comment); Ctrl+C in the shell, to kill a running program that never exits.
 
 ## References
 
@@ -147,7 +158,7 @@ In approximate dependency order: more of the Linux interface — file writes and
 - [`x86_64` crate](https://crates.io/crates/x86_64) — safe(r) abstractions over the structures above.
 - [`bootloader` crate](https://crates.io/crates/bootloader) — the BIOS bootloader used to enter long mode.
 - *AT Attachment (ATA/ATAPI) specification* — the legacy PIO command interface implemented in `src/ata.rs`.
-- *Microsoft FAT specification* — the on-disk BIOS Parameter Block, directory-entry, and cluster-chain layout implemented, read-only, in `src/fs.rs`.
+- *Microsoft FAT specification* — the on-disk BIOS Parameter Block, directory-entry, and cluster-chain layout handled by the `fatfs` crate behind `src/fs.rs`.
 - [*Executable and Linkable Format (ELF) specification*](https://refspecs.linuxfoundation.org/elf/elf.pdf) — the binary format implemented, as a subset, in `src/elf.rs`.
 
 ## License

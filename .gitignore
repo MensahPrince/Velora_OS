@@ -4,3 +4,6 @@
 # The FAT16 disk image build.rs assembles disk/echo.s onto (see src/fs.rs)
 # — a generated build artifact, not source; regenerated automatically.
 /fs.img
+
+# Built by scripts/build-busybox.sh, copied onto fs.img by build.rs.
+/disk/busybox

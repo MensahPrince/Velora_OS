@@ -140,6 +140,8 @@ pub struct Writer {
     buffer: &'static mut Buffer, // the whiteboard we're writing on (lives at 0xb8000)
                             // 'static means this reference is valid for the entire program runtime
     escape: EscapeState,    // how far into an ANSI escape sequence we are (see below)
+    csi: CsiParams,         // the parameters of that sequence so far
+    bold: bool,             // ESC [ 1 m is on: colours 30-37 show as their bright versions
     cursor_enabled: bool,   // whether the hardware cursor's shape has been set up yet
 }
 
@@ -150,16 +152,50 @@ pub struct Writer {
 //   ESC [ n D   cursor left n columns (default 1), stopping at column 0
 //   ESC [ n C   cursor right n columns (default 1), stopping at the line's end
 //   ESC [ K     erase from the cursor to the end of the line; cursor stays put
-// Like backspace, these only ever act on the current (bottom) line. Any
-// other sequence is consumed and ignored rather than printed as garbage.
+//   ESC [ 2 J   clear the whole screen (what `clear` sends)
+//   ESC [ ... m set colours (SGR): 0 reset, 1 bold (bright text), 22 not
+//               bold, 30-37 / 90-97 text colour, 39 default text colour,
+//               40-47 background, 49 default background. Several can be
+//               combined, as in ESC [ 1 ; 32 m, which `ls` uses.
+// Like backspace, the cursor movements only act on the current (bottom)
+// line. Any other sequence is consumed and ignored rather than printed as
+// garbage.
 // The state lives in the Writer, not a local, so a sequence split across
 // two separate writes still parses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EscapeState {
     Ground,             // not in a sequence: bytes are ordinary output
     Escape,             // just saw ESC (0x1B), expecting '['
-    Csi { param: usize }, // inside ESC [ ..., collecting a decimal parameter
+    Csi,                // inside ESC [ ..., collecting parameters into `csi`
 }
+
+/// The parameters of the escape sequence being parsed, e.g. [1, 32] for
+/// ESC [ 1 ; 32 m. A missing parameter is 0.
+#[derive(Debug, Clone, Copy)]
+struct CsiParams {
+    values: [u16; 8],
+    count: usize, // how many have been started (the last may still be growing)
+}
+
+impl CsiParams {
+    const EMPTY: CsiParams = CsiParams { values: [0; 8], count: 0 };
+
+    fn params(&self) -> &[u16] {
+        &self.values[..self.count]
+    }
+
+    /// The first parameter, or 0 if there isn't one.
+    fn first(&self) -> usize {
+        self.params().first().copied().unwrap_or(0) as usize
+    }
+}
+
+/// ANSI colour numbers (black, red, green, yellow, blue, magenta, cyan,
+/// white) to the VGA palette, which orders them differently.
+const ANSI_TO_VGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
+/// The colours text starts in, and goes back to on ESC [ 0 m.
+const DEFAULT_FOREGROUND: u8 = Color::Yellow as u8;
+const DEFAULT_BACKGROUND: u8 = Color::Black as u8;
 
 impl Writer {
     // write_byte — write a single character to the screen
@@ -168,21 +204,40 @@ impl Writer {
             EscapeState::Ground => {}
             EscapeState::Escape => {
                 self.escape = if byte == b'[' {
-                    EscapeState::Csi { param: 0 }
+                    self.csi = CsiParams::EMPTY;
+                    EscapeState::Csi
                 } else {
                     EscapeState::Ground // not a sequence we know; drop it
                 };
                 return;
             }
-            EscapeState::Csi { param } => {
-                if byte.is_ascii_digit() {
-                    // Capped so a long run of digits can't overflow; nothing
-                    // here needs a count anywhere near this big anyway.
-                    let param = (param * 10 + (byte - b'0') as usize).min(BUFFER_WIDTH);
-                    self.escape = EscapeState::Csi { param };
-                } else {
-                    self.escape = EscapeState::Ground;
-                    self.apply_csi(byte, param);
+            EscapeState::Csi => {
+                let csi = &mut self.csi;
+                match byte {
+                    b'0'..=b'9' => {
+                        if csi.count == 0 {
+                            csi.count = 1;
+                        }
+                        let slot = &mut csi.values[csi.count - 1];
+                        // Capped so a long run of digits can't overflow.
+                        *slot = (*slot * 10 + (byte - b'0') as u16).min(9999);
+                    }
+                    b';' => {
+                        if csi.count == 0 {
+                            csi.count = 1; // a leading ';' means an empty first parameter
+                        }
+                        if csi.count < csi.values.len() {
+                            csi.count += 1;
+                        }
+                    }
+                    // Other parameter and intermediate bytes (like the '?'
+                    // in ESC [ ? 25 l) don't change anything here.
+                    0x20..=0x3F => {}
+                    _ => {
+                        self.escape = EscapeState::Ground;
+                        let params = self.csi;
+                        self.apply_csi(byte, &params);
+                    }
                 }
                 return;
             }
@@ -193,6 +248,15 @@ impl Writer {
 
             // If the byte is a newline character, move to the next line
             b'\n' => self.new_line(),
+
+            // Tab: spaces up to the next multiple of 8 columns, as on a
+            // terminal (`du`, `wc` and friends line columns up with tabs).
+            b'\t' => {
+                let next_stop = (self.column_position / 8 + 1) * 8;
+                while self.column_position < next_stop.min(BUFFER_WIDTH) {
+                    self.write_byte(b' ');
+                }
+            }
 
             // Backspace: step the column back and blank the cell there.
             // Only handles the current line — there's no record of how long
@@ -238,9 +302,10 @@ impl Writer {
         }
     }
 
-    // apply_csi — act on a finished ESC [ <param> <final> sequence.
-    fn apply_csi(&mut self, final_byte: u8, param: usize) {
-        let count = param.max(1); // a missing parameter means 1, as in VT100
+    // apply_csi — act on a finished ESC [ <params> <final> sequence.
+    fn apply_csi(&mut self, final_byte: u8, csi: &CsiParams) {
+        let param = csi.first();
+        let count = param.clamp(1, BUFFER_WIDTH); // a missing parameter means 1, as in VT100
         match final_byte {
             b'D' => self.column_position = self.column_position.saturating_sub(count),
             b'C' => self.column_position = (self.column_position + count).min(BUFFER_WIDTH),
@@ -254,8 +319,48 @@ impl Writer {
                     self.buffer.chars[row][col].write(blank);
                 }
             }
+            b'J' if param == 2 => {
+                for _ in 0..BUFFER_HEIGHT {
+                    self.new_line();
+                }
+                self.column_position = 0;
+            }
+            b'm' => self.apply_sgr(csi.params()),
             _ => {} // unsupported sequence: swallowed, see EscapeState
         }
+    }
+
+    // apply_sgr — ESC [ ... m: change the colour of text written from now on.
+    fn apply_sgr(&mut self, params: &[u16]) {
+        let mut foreground = self.color_code.0 & 0x0F;
+        let mut background = (self.color_code.0 >> 4) & 0x07;
+        // With no parameters, ESC [ m means ESC [ 0 m.
+        for &param in if params.is_empty() { &[0][..] } else { params } {
+            match param {
+                0 => {
+                    self.bold = false;
+                    foreground = DEFAULT_FOREGROUND;
+                    background = DEFAULT_BACKGROUND;
+                }
+                1 => {
+                    self.bold = true;
+                    foreground |= 0x08;
+                }
+                22 => {
+                    self.bold = false;
+                    foreground &= 0x07;
+                }
+                30..=37 => {
+                    foreground = ANSI_TO_VGA[(param - 30) as usize] | if self.bold { 0x08 } else { 0 };
+                }
+                39 => foreground = DEFAULT_FOREGROUND,
+                40..=47 => background = ANSI_TO_VGA[(param - 40) as usize],
+                49 => background = DEFAULT_BACKGROUND,
+                90..=97 => foreground = ANSI_TO_VGA[(param - 90) as usize] | 0x08,
+                _ => {}
+            }
+        }
+        self.color_code = ColorCode((background << 4) | foreground);
     }
 
     // update_hardware_cursor — move the blinking VGA cursor to where the next
@@ -302,9 +407,9 @@ impl Writer {
         for c in s.chars() {
             match c {
                 // Only write printable ASCII characters (space=0x20 to tilde=0x7e), newlines,
-                // and backspace. VGA hardware only understands ASCII + code page 437.
+                // backspace and tab. VGA hardware only understands ASCII + code page 437.
                 // ESC is let through too, for the escape sequences above.
-                ' '..='~' | '\n' | '\u{8}' | '\u{1b}' => self.write_byte(c as u8),
+                ' '..='~' | '\n' | '\u{8}' | '\t' | '\u{1b}' => self.write_byte(c as u8),
 
                 // For anything outside that range (like non-ASCII characters),
                 // print ■ (0xfe) as a placeholder — VGA can't display them.
@@ -387,6 +492,8 @@ lazy_static! {
         // unsafe is required because we're telling Rust "trust me, this address is valid."
         buffer: unsafe { &mut *(0xb8000 as *mut Buffer) },
         escape: EscapeState::Ground,
+        csi: CsiParams::EMPTY,
+        bold: false,
         cursor_enabled: false,
     });
 }
@@ -523,5 +630,45 @@ fn test_println_output() {
             let screen_char = writer.buffer.chars[BUFFER_HEIGHT - 2][i].read();
             assert_eq!(char::from(screen_char.ascii_character), c);
         }
+    });
+}
+
+#[test_case]
+fn test_color_escape_sequences() {
+    use x86_64::instructions::interrupts;
+
+    interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        writer.new_line();
+        let row = BUFFER_HEIGHT - 1;
+        let cell = |writer: &Writer, col: usize| writer.buffer.chars[row][col].read();
+
+        // `ls` colours a directory as bold blue: ESC [ 1 ; 34 m.
+        writer.write_string("\x1b[1;34mD\x1b[0mf\x1b[31;42mr\x1b[m\x1b[?25lz");
+        let light_blue = ColorCode::new(Color::LightBlue, Color::Black);
+        assert_eq!(cell(&writer, 0).ascii_character, b'D');
+        assert_eq!(cell(&writer, 0).color_code, light_blue);
+        assert_eq!(cell(&writer, 1).ascii_character, b'f');
+        assert_eq!(cell(&writer, 1).color_code, ColorCode::new(Color::Yellow, Color::Black));
+        assert_eq!(cell(&writer, 2).color_code, ColorCode::new(Color::Red, Color::Green));
+        // ESC [ m resets; ESC [ ? 25 l (hide cursor) is swallowed whole.
+        assert_eq!(cell(&writer, 3).ascii_character, b'z');
+        assert_eq!(cell(&writer, 3).color_code, ColorCode::new(Color::Yellow, Color::Black));
+        assert_eq!(writer.column_position, 4);
+    });
+}
+
+#[test_case]
+fn test_tab_stops() {
+    use x86_64::instructions::interrupts;
+
+    interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        writer.new_line();
+        writer.write_string("1\tab\tc");
+        let row = BUFFER_HEIGHT - 1;
+        assert_eq!(writer.buffer.chars[row][8].read().ascii_character, b'a');
+        assert_eq!(writer.buffer.chars[row][16].read().ascii_character, b'c');
+        assert_eq!(writer.buffer.chars[row][1].read().ascii_character, b' ');
     });
 }

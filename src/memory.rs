@@ -411,7 +411,38 @@ impl FrameDeallocator<Size4KiB> for BootInfoFrameAllocator {
 /// plain local variable threaded through every call site (as `kernel_main`
 /// still does for the `OffsetPageTable` mapper) can't be reached from
 /// there.
+impl BootInfoFrameAllocator {
+    /// (total, free) usable physical memory in bytes: everything the
+    /// memory map called usable, and of that, what's never been handed out
+    /// plus what's been freed back.
+    fn stats(&self) -> (u64, u64) {
+        let usable = || {
+            self.memory_map
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.region_type == MemoryRegionType::Usable)
+        };
+        let total = usable().map(|(_, r)| r.range.end_addr() - r.range.start_addr()).sum();
+        let untouched: u64 = usable()
+            .filter(|(i, _)| *i >= self.region_index)
+            .map(|(i, r)| {
+                let start = if i == self.region_index { self.next_frame_addr } else { r.range.start_addr() };
+                r.range.end_addr().saturating_sub(start)
+            })
+            .sum();
+        let freed = self.free_list.as_ref().map_or(0, |list| list.len() as u64 * 4096);
+        (total, untouched + freed)
+    }
+}
+
 static FRAME_ALLOCATOR: Mutex<Option<BootInfoFrameAllocator>> = Mutex::new(None);
+
+/// (total, free) usable physical memory in bytes, for `sysinfo`.
+pub fn memory_stats() -> (u64, u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        FRAME_ALLOCATOR.lock().as_ref().map_or((0, 0), BootInfoFrameAllocator::stats)
+    })
+}
 
 /// Install the global frame allocator. Must be called exactly once, during
 /// boot, before anything calls `GlobalFrameAllocator` or `allocate_frame`/

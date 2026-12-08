@@ -103,12 +103,16 @@ pub fn read_sector(drive: Drive, lba: u32, buf: &mut [u8; SECTOR_SIZE]) {
         wait_for_data();
 
         // The data port is 16 bits wide; a 512-byte sector is 256 words.
-        let mut data_port = Port::<u16>::new(DATA);
-        for word_bytes in buf.chunks_exact_mut(2) {
-            let word = data_port.read();
-            word_bytes[0] = (word & 0xFF) as u8;
-            word_bytes[1] = (word >> 8) as u8;
-        }
+        // `rep insw` reads them all straight into `buf` in one instruction,
+        // which an emulator handles far faster than 256 separate reads.
+        // The words arrive little-endian, the order the bytes sit on disk.
+        core::arch::asm!(
+            "rep insw",
+            in("dx") DATA,
+            inout("rdi") buf.as_mut_ptr() => _,
+            inout("rcx") SECTOR_SIZE / 2 => _,
+            options(nostack, preserves_flags),
+        );
     }
 }
 
@@ -130,10 +134,14 @@ pub fn write_sector(drive: Drive, lba: u32, buf: &[u8; SECTOR_SIZE]) {
         // The drive raises DRQ when it's ready to accept the sector.
         wait_for_data();
 
-        let mut data_port = Port::<u16>::new(DATA);
-        for word_bytes in buf.chunks_exact(2) {
-            data_port.write(u16::from_le_bytes([word_bytes[0], word_bytes[1]]));
-        }
+        // All 256 words in one `rep outsw`, as `read_sector` does.
+        core::arch::asm!(
+            "rep outsw",
+            in("dx") DATA,
+            inout("rsi") buf.as_ptr() => _,
+            inout("rcx") SECTOR_SIZE / 2 => _,
+            options(nostack, preserves_flags, readonly),
+        );
 
         wait_until_not_busy();
         check_error();

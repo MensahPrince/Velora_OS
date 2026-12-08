@@ -75,6 +75,20 @@ pub struct Stat {
     pub size: u64,
     /// A stable number per path (FAT has no inode numbers of its own).
     pub inode: u64,
+    /// Whether to report it as executable. FAT has no permission bits, so
+    /// this goes by name: see `looks_executable`.
+    pub executable: bool,
+}
+
+/// FAT keeps no permission bits, so a file counts as executable if its
+/// name looks like a program's: no extension (`busybox`, `hello`) or
+/// `.elf`. Everything else (`.txt` and so on) is plain data.
+pub fn looks_executable(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        None => true,
+        Some((_, extension)) => extension.eq_ignore_ascii_case("elf"),
+    }
 }
 
 /// A read-only file over `data`, for Velora's own `open` syscall.
@@ -263,8 +277,13 @@ pub fn read_dir(fd: u64, mut fits: impl FnMut(&str) -> bool) -> Result<Vec<DirEn
 /// stat for an open descriptor.
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
     scheduler::with_open_file(fd, |file| match file {
-        OpenFile::File(f) => Stat { is_dir: false, size: f.data.len() as u64, inode: inode_of(&f.path) },
-        OpenFile::Dir(d) => Stat { is_dir: true, size: 0, inode: inode_of(&d.path) },
+        OpenFile::File(f) => Stat {
+            is_dir: false,
+            size: f.data.len() as u64,
+            inode: inode_of(&f.path),
+            executable: looks_executable(&f.path),
+        },
+        OpenFile::Dir(d) => Stat { is_dir: true, size: 0, inode: inode_of(&d.path), executable: true },
     })
     .ok_or(EBADF)
 }
@@ -273,7 +292,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
 pub fn stat(path: &str) -> Result<Stat, i64> {
     let path = resolve(path);
     let meta = fs::metadata(&path).ok_or(ENOENT)?;
-    Ok(Stat { is_dir: meta.is_dir, size: meta.size, inode: inode_of(&path) })
+    Ok(Stat { is_dir: meta.is_dir, size: meta.size, inode: inode_of(&path), executable: looks_executable(&path) })
 }
 
 /// Write a regular file's contents back to the disk if they've changed.

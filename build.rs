@@ -60,6 +60,11 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
 const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest")];
 
+/// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
+/// there. It isn't built here (that takes a download and a minute of
+/// compiling); `scripts/build-busybox.sh` builds it and puts it here.
+const BUSYBOX: &str = "disk/busybox";
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -91,6 +96,7 @@ fn main() {
         );
     }
     println!("cargo:rerun-if-changed={}", link_script.display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(BUSYBOX).display());
     println!("cargo:rerun-if-changed=build.rs");
 
     if let Err(reason) = build_fs_image(&manifest_dir, &link_script, &out_dir, &fs_image) {
@@ -185,6 +191,11 @@ fn build_fs_image(
              Install musl's gcc wrapper, headers and static library to get them \
              (Fedora: `dnf install musl-gcc musl-devel musl-libc-static`)."
         ),
+    }
+
+    let busybox = manifest_dir.join(BUSYBOX);
+    if busybox.exists() {
+        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&busybox).arg("::busybox"))?;
     }
 
     Ok(())

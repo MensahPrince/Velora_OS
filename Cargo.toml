@@ -48,3 +48,13 @@ test-timeout =  300
 [[test]]
 name = "stack_overflow"
 harness = false
+
+# Light optimization even in dev builds. Unoptimized, every byte the disk
+# driver and fatfs copy goes through several function calls, and loading
+# BusyBox (1.2 MB) off the disk took about 2 seconds. Debug info and
+# overflow checks are unaffected.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

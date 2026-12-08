@@ -47,7 +47,9 @@ const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_IOCTL: u64 = 16;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
+const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
+const SYS_SENDFILE: u64 = 40;
 const SYS_EXIT: u64 = 60;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
@@ -62,6 +64,7 @@ const SYS_UNLINK: u64 = 87;
 const SYS_READLINK: u64 = 89;
 const SYS_UMASK: u64 = 95;
 const SYS_GETTIMEOFDAY: u64 = 96;
+const SYS_SYSINFO: u64 = 99;
 const SYS_GETUID: u64 = 102;
 const SYS_GETGID: u64 = 104;
 const SYS_GETEUID: u64 = 107;
@@ -72,13 +75,17 @@ const SYS_GETTID: u64 = 186;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_UTIMES: u64 = 235;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_UNLINKAT: u64 = 263;
 const SYS_RENAMEAT: u64 = 264;
+const SYS_FUTIMESAT: u64 = 261;
 const SYS_FACCESSAT: u64 = 269;
+const SYS_UTIMENSAT: u64 = 280;
 const SYS_RENAMEAT2: u64 = 316;
 
 // errno values, returned negated. (File-related ones come from src/file.rs.)
@@ -220,6 +227,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_READ => linux_read(a1, a2, a3),
         SYS_WRITE => linux_write(a1, a2, a3),
         SYS_WRITEV => linux_writev(a1, a2, a3),
+        SYS_SENDFILE => linux_sendfile(a1, a2, a3, a4),
         SYS_OPEN => with_path(a1, |path| open(path, a2)),
         SYS_OPENAT => with_at_path(a1, a2, |path| open(path, a3)),
         SYS_CLOSE => linux_close(a1),
@@ -283,6 +291,21 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         // Time.
         SYS_CLOCK_GETTIME => linux_clock_gettime(a1, a2),
         SYS_GETTIMEOFDAY => linux_gettimeofday(a1),
+        SYS_NANOSLEEP => linux_nanosleep(0, 0, a1),
+        SYS_CLOCK_NANOSLEEP => linux_nanosleep(a1, a2, a3),
+        SYS_SYSINFO => linux_sysinfo(a1),
+        // File times aren't kept (FAT's are coarse, and nothing reads them
+        // back yet), so setting them only has to check the file exists.
+        // `touch` creates a missing file itself, with open(O_CREAT).
+        SYS_UTIMES => with_path(a1, exists),
+        SYS_FUTIMESAT => with_at_path(a1, a2, exists),
+        SYS_UTIMENSAT => {
+            if a2 == 0 {
+                kernel(|| file::fstat(a1).map(|_| 0)) // futimens(fd)
+            } else {
+                with_at_path(a1, a2, exists)
+            }
+        }
 
         number => {
             crate::serial_println!(
@@ -386,18 +409,78 @@ fn linux_write(fd: u64, buf: u64, count: u64) -> i64 {
     while written < count {
         let chunk = (count - written).min(staged.len() as u64) as usize;
         copy_from_user(buf + written, &mut staged[..chunk]);
-        match fd {
-            1 | 2 => print_bytes(&staged[..chunk]),
-            0 => return -EBADF,
-            _ => {
-                if let Err(errno) = with_kernel_page_table(|| file::write(fd, &staged[..chunk])) {
-                    return if written > 0 { written as i64 } else { -errno };
-                }
-            }
+        if let Err(errno) = write_bytes(fd, &staged[..chunk]) {
+            return if written > 0 { written as i64 } else { -errno };
         }
         written += chunk as u64;
     }
     written as i64
+}
+
+/// Write bytes already in kernel memory to `fd`: the screen for stdout and
+/// stderr, otherwise an open file.
+fn write_bytes(fd: u64, bytes: &[u8]) -> Result<(), i64> {
+    match fd {
+        1 | 2 => {
+            print_bytes(bytes);
+            Ok(())
+        }
+        0 => Err(EBADF),
+        _ => with_kernel_page_table(|| file::write(fd, bytes)).map(|_| ()),
+    }
+}
+
+/// sendfile(out_fd, in_fd, offset, count): copy from an open file to
+/// another descriptor without passing through the program (`cat` and `cp`
+/// use it). With a non-NULL `offset`, reads start there and the file's own
+/// position is left alone, as on Linux.
+fn linux_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
+    let saved_position = if offset_ptr != 0 {
+        let mut offset = [0u8; 8];
+        if !user_range_ok(offset_ptr, 8, true) {
+            return -EFAULT;
+        }
+        copy_from_user(offset_ptr, &mut offset);
+        let start = i64::from_le_bytes(offset);
+        match kernel(|| {
+            let current = file::lseek(in_fd, 0, 1)?;
+            file::lseek(in_fd, start, 0)?;
+            Ok(current as i64)
+        }) {
+            errno if errno < 0 => return errno,
+            current => Some(current),
+        }
+    } else {
+        None
+    };
+
+    // At most 64 KiB per call: a short count is allowed, and callers loop.
+    let mut total = 0u64;
+    let mut staged = [0u8; 4096];
+    let mut result = 0i64;
+    while total < count.min(64 * 1024) {
+        let want = (count - total).min(staged.len() as u64) as usize;
+        let read = match with_kernel_page_table(|| file::read(in_fd, &mut staged[..want])) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(errno) => {
+                result = -errno;
+                break;
+            }
+        };
+        if let Err(errno) = write_bytes(out_fd, &staged[..read]) {
+            result = -errno;
+            break;
+        }
+        total += read as u64;
+    }
+
+    if let Some(saved) = saved_position {
+        let end = kernel(|| file::lseek(in_fd, 0, 1).map(|p| p as i64));
+        copy_to_user(offset_ptr, &end.to_le_bytes());
+        kernel(|| file::lseek(in_fd, saved, 0).map(|_| 0));
+    }
+    if total > 0 { total as i64 } else { result }
 }
 
 /// Print raw bytes. Linux writes bytes, not text, so invalid UTF-8 can't
@@ -525,16 +608,18 @@ fn linux_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
 }
 
 /// Fill in a `struct stat` (x86-64 layout, 144 bytes) at `buf`. Every file
-/// is reported as owned by root, readable and executable by everyone, so
-/// programs can be run from anywhere; times are all zero (FAT timestamps
-/// aren't kept yet).
+/// is reported as owned by root and readable by everyone; programs (see
+/// `file::looks_executable`) and directories are executable too. Times are
+/// all zero (FAT timestamps aren't kept yet).
 fn write_stat(buf: u64, stat: &file::Stat, console: bool) -> i64 {
     let mode: u32 = if console {
         0o020620 // character device
     } else if stat.is_dir {
         0o040755
-    } else {
+    } else if stat.executable {
         0o100755
+    } else {
+        0o100644
     };
     let mut out = [0u8; 144];
     out[0..8].copy_from_slice(&(if console { 5u64 } else { 1 }).to_le_bytes()); // st_dev
@@ -558,7 +643,7 @@ fn stat_path(path: &str, buf: u64) -> i64 {
 
 fn linux_fstat(fd: u64, buf: u64) -> i64 {
     if fd <= 2 {
-        return write_stat(buf, &file::Stat { is_dir: false, size: 0, inode: fd + 1 }, true);
+        return write_stat(buf, &file::Stat { is_dir: false, size: 0, inode: fd + 1, executable: false }, true);
     }
     match with_kernel_page_table(|| file::fstat(fd)) {
         Ok(stat) => write_stat(buf, &stat, false),
@@ -658,7 +743,8 @@ fn linux_arch_prctl(code: u64, addr: u64) -> i64 {
 
 /// uname(buf): struct utsname is six 65-byte strings.
 fn linux_uname(buf: u64) -> i64 {
-    let fields = ["Velora", "velora", "0.1.0", env!("CARGO_PKG_VERSION"), "x86_64", "(none)"];
+    // sysname, nodename (hostname), release, version, machine, domainname.
+    let fields = ["Velora", "velora", env!("CARGO_PKG_VERSION"), "#1", "x86_64", "(none)"];
     let mut out = [0u8; 6 * 65];
     for (i, field) in fields.iter().enumerate() {
         out[i * 65..i * 65 + field.len()].copy_from_slice(field.as_bytes());
@@ -692,6 +778,66 @@ fn linux_gettimeofday(tv: u64) -> i64 {
         out[8..16].copy_from_slice(&(nanos / 1000).to_le_bytes());
         copy_to_user(tv, &out);
     }
+    0
+}
+
+/// 0 if `path` exists, -ENOENT if not.
+fn exists(path: &str) -> i64 {
+    kernel(|| file::stat(path).map(|_| 0))
+}
+
+/// nanosleep(req, rem) and clock_nanosleep(clock, flags, req, rem): wait
+/// until the requested time has passed, letting other threads run
+/// meanwhile. With TIMER_ABSTIME in `flags`, `req` is a time on `clock` to
+/// wait until rather than a duration. Never interrupted (there are no
+/// signals yet), so `rem` is never written.
+fn linux_nanosleep(clock: u64, flags: u64, req: u64) -> i64 {
+    const TIMER_ABSTIME: u64 = 1;
+    let mut ts = [0u8; 16];
+    if !user_range_ok(req, 16, false) {
+        return -EFAULT;
+    }
+    copy_from_user(req, &mut ts);
+    let seconds = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+    let nanos = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+    if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+        return -EINVAL;
+    }
+    let requested = (seconds as u64).saturating_mul(1_000_000_000).saturating_add(nanos as u64);
+
+    let deadline = if flags & TIMER_ABSTIME != 0 {
+        // Convert a time on `clock` into one on the uptime clock.
+        let now_on_clock = if clock == 0 {
+            let (s, n) = crate::time::now();
+            s * 1_000_000_000 + n
+        } else {
+            crate::time::uptime_nanos()
+        };
+        crate::time::uptime_nanos() + requested.saturating_sub(now_on_clock)
+    } else {
+        crate::time::uptime_nanos().saturating_add(requested)
+    };
+    while crate::time::uptime_nanos() < deadline {
+        scheduler::yield_now();
+    }
+    0
+}
+
+/// sysinfo(info): uptime, memory and process count. struct sysinfo on
+/// x86-64: uptime (i64), loads[3] (u64), totalram, freeram, sharedram,
+/// bufferram, totalswap, freeswap (u64 each), procs (u16), padding,
+/// totalhigh, freehigh (u64), mem_unit (u32): 112 bytes in all.
+fn linux_sysinfo(info: u64) -> i64 {
+    // The memory map and free list live in kernel-only memory.
+    let (total, free) = with_kernel_page_table(crate::memory::memory_stats);
+    let mut out = [0u8; 112];
+    out[0..8].copy_from_slice(&(crate::time::uptime_nanos() / 1_000_000_000).to_le_bytes());
+    // loads stay 0: no load average is kept.
+    out[32..40].copy_from_slice(&total.to_le_bytes());
+    out[40..48].copy_from_slice(&free.to_le_bytes());
+    out[80..82].copy_from_slice(&1u16.to_le_bytes()); // procs: no process list to count yet
+    out[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit: sizes are in bytes
+    copy_to_user(info, &out);
     0
 }
 

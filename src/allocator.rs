@@ -35,7 +35,10 @@ pub const HEAP_START: u64 = 0x4444_4444_0000;
 // new size could theoretically approach 1 MiB on their own, before anything
 // else this kernel puts on the heap. 4 MiB is still tiny next to real RAM
 // and leaves real headroom for more threads later.
-pub const HEAP_SIZE: u64 = 4 * 1024 * 1024; // 4 MiB
+// Bumped again, from 4 MiB: loading a program reads its whole file onto
+// the heap first, and BusyBox alone is over 1 MiB (more, briefly, while
+// the Vec holding it grows).
+pub const HEAP_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB
 
 // in src/allocator.rs
 
