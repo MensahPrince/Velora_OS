@@ -18,6 +18,7 @@
 
 mod context;
 
+use alloc::string::String;
 use x86_64::registers::model_specific::FsBase;
 use crate::gdt;
 use crate::memory;
@@ -214,6 +215,9 @@ struct Thread {
     /// forced back to the shared kernel table (see that function), so the
     /// heap these `Vec`s are backed by is guaranteed mapped.
     open_files: [Option<OpenFile>; MAX_OPEN_FILES],
+    /// Current working directory, as an absolute path; empty means the
+    /// root. Relative paths resolve against it (`file::resolve`).
+    cwd: String,
     /// For a thread meant to drop into ring 3 via the shared
     /// `ring3_trampoline` (`spawn_user`, below) — the user-mode entry
     /// point, initial stack pointer, and argument block (where it lives in
@@ -229,20 +233,13 @@ struct Thread {
     user_entry: Option<(VirtAddr, VirtAddr, VirtAddr, u64)>,
 }
 
-/// A file `syscall::SYS_OPEN` has already read in full from `fs::read_file`
-/// — this kernel's filesystem driver has no partial/streaming read of its
-/// own, so the whole thing is buffered up front, and `SYS_READ` just slices
-/// out of it, advancing `offset` as it goes.
-struct OpenFile {
-    data: Vec<u8>,
-    offset: usize,
-}
+/// What an open descriptor refers to: see src/file.rs.
+use crate::file::OpenFile;
 
-/// How many files a single thread can have open at once — small and fixed,
-/// same reasoning as `MAX_THREADS`: nothing here needs to grow, so nothing
-/// here needs to allocate a resizable container just to hold a handful of
-/// slots.
-pub const MAX_OPEN_FILES: usize = 4;
+/// How many files a single thread can have open at once — fixed, same
+/// reasoning as `MAX_THREADS`: nothing here needs to grow, so nothing here
+/// needs to allocate a resizable container just to hold the slots.
+pub const MAX_OPEN_FILES: usize = 16;
 
 /// The lowest fd `syscall::SYS_OPEN` will ever hand back — 0, 1 and 2 stay
 /// permanently reserved for stdin/stdout/stderr, so a real open file's fd
@@ -370,6 +367,7 @@ pub fn init() {
                 fpu_state: FpuState::new(),
                 user_memory: UserMemory::EMPTY,
                 open_files: core::array::from_fn(|_| None),
+                cwd: String::new(),
                 user_entry: None,
             })
         } else {
@@ -468,55 +466,89 @@ pub fn set_current_fs_base(base: VirtAddr) {
     })
 }
 
-/// Buffer `data` — the full contents of a file `fs::read_file` already
-/// read — as a newly open file in the *currently running* thread's own
-/// descriptor table, and return the fd assigned to it, or `None` if that
-/// table (`MAX_OPEN_FILES`) is already full. Reached from
-/// `syscall::sys_open`, once `fs::read_file` has already done the actual
-/// disk work; this just takes ownership of the result and hands back a
-/// handle a ring-3 caller can pass to later `read`/`close` calls.
-pub fn open_file(data: Vec<u8>) -> Option<u64> {
+/// Put `file` in the running thread's lowest free descriptor slot and
+/// return that descriptor, or `None` if all `MAX_OPEN_FILES` are in use.
+pub fn insert_open_file(file: OpenFile) -> Option<u64> {
     with_current_thread(|thread| {
         let slot = thread.open_files.iter().position(Option::is_none)?;
-        thread.open_files[slot] = Some(OpenFile { data, offset: 0 });
+        thread.open_files[slot] = Some(file);
         Some(slot as u64 + FIRST_FILE_FD)
     })
 }
 
-/// Copy up to `buf.len()` bytes out of the currently running thread's open
-/// file `fd`, starting wherever the last `read_open_file` call for this
-/// same fd left off, and advance that position by however much was
-/// actually copied. Returns the number of bytes copied (0 once the file is
-/// exhausted — this never blocks, there's nothing left to wait for), or
-/// `None` if `fd` isn't a file this thread currently has open.
-pub fn read_open_file(fd: u64, buf: &mut [u8]) -> Option<usize> {
+/// Run `f` on the running thread's open file `fd`, or return `None` if
+/// there's no such descriptor. The scheduler's lock is held while `f`
+/// runs, so `f` must be quick and must not call back into the scheduler.
+pub fn with_open_file<R>(fd: u64, f: impl FnOnce(&mut OpenFile) -> R) -> Option<R> {
     with_current_thread(|thread| {
         let slot = fd.checked_sub(FIRST_FILE_FD)? as usize;
-        let file = thread.open_files.get_mut(slot)?.as_mut()?;
-        let remaining = &file.data[file.offset..];
-        let count = remaining.len().min(buf.len());
-        buf[..count].copy_from_slice(&remaining[..count]);
-        file.offset += count;
-        Some(count)
+        thread.open_files.get_mut(slot)?.as_mut().map(f)
     })
 }
 
-/// Close the currently running thread's open file `fd`, freeing its
-/// buffered contents immediately rather than waiting for the thread to
-/// exit. Returns whether `fd` was actually an open file to begin with.
-pub fn close_file(fd: u64) -> bool {
+/// Remove open file `fd` from the running thread's table and hand it back.
+pub fn take_open_file(fd: u64) -> Option<OpenFile> {
     with_current_thread(|thread| {
-        let Some(slot) = fd.checked_sub(FIRST_FILE_FD) else {
-            return false;
-        };
-        match thread.open_files.get_mut(slot as usize) {
-            Some(entry @ Some(_)) => {
-                *entry = None;
-                true
-            }
-            _ => false,
+        let slot = fd.checked_sub(FIRST_FILE_FD)? as usize;
+        thread.open_files.get_mut(slot)?.take()
+    })
+}
+
+/// Put `file` back at descriptor `fd` (after `take_open_file`).
+pub fn put_open_file(fd: u64, file: OpenFile) {
+    with_current_thread(|thread| {
+        if let Some(slot) = fd.checked_sub(FIRST_FILE_FD).and_then(|s| thread.open_files.get_mut(s as usize)) {
+            *slot = Some(file);
         }
     })
+}
+
+/// Remove and return every file the running thread has open.
+pub fn take_all_open_files() -> Vec<OpenFile> {
+    with_current_thread(|thread| thread.open_files.iter_mut().filter_map(Option::take).collect())
+}
+
+/// The running thread's current directory, as an absolute path.
+pub fn current_cwd() -> String {
+    with_current_thread(|thread| if thread.cwd.is_empty() { String::from("/") } else { thread.cwd.clone() })
+}
+
+/// Change the running thread's current directory to absolute path `path`.
+pub fn set_current_cwd(path: String) {
+    with_current_thread(|thread| thread.cwd = path);
+}
+
+/// Run `f` with the kernel's own page table active, then switch back to
+/// whatever was active before. Anything that touches the kernel heap (file
+/// contents, the filesystem) needs this when called from a syscall, since a
+/// process's own page table doesn't map the heap.
+pub fn with_kernel_page_table<T>(f: impl FnOnce() -> T) -> T {
+    let (caller, flags) = Cr3::read();
+    let kernel = kernel_page_table();
+    if caller != kernel {
+        unsafe { Cr3::write(kernel, flags) };
+    }
+    let result = f();
+    if caller != kernel {
+        unsafe { Cr3::write(caller, flags) };
+    }
+    result
+}
+
+/// Velora's own `open`: `data` becomes a new read-only open file.
+pub fn open_file(data: Vec<u8>) -> Option<u64> {
+    with_kernel_page_table(|| insert_open_file(crate::file::read_only(data)))
+}
+
+/// Velora's own `read` on an open file. `None` for a bad descriptor.
+pub fn read_open_file(fd: u64, buf: &mut [u8]) -> Option<usize> {
+    crate::file::read(fd, buf).ok()
+}
+
+/// Velora's own `close`. False for a bad descriptor. The file's buffer is
+/// freed here, which needs the kernel's page table.
+pub fn close_file(fd: u64) -> bool {
+    with_kernel_page_table(|| crate::file::close(fd).is_ok())
 }
 
 /// Spawn a new kernel thread running `entry` (which must never return —
@@ -557,6 +589,7 @@ pub fn spawn(entry: fn() -> !) {
             fpu_state: FpuState::new(),
             user_memory: UserMemory::EMPTY,
             open_files: core::array::from_fn(|_| None),
+            cwd: String::new(),
             user_entry: None,
         });
         state.ready_queue.push_back(id);
@@ -692,6 +725,7 @@ fn spawn_isolated_inner(
             fpu_state: FpuState::new(),
             user_memory: UserMemory::EMPTY,
             open_files: core::array::from_fn(|_| None),
+            cwd: String::new(),
             user_entry,
         });
         state.ready_queue.push_back(id);
@@ -845,6 +879,9 @@ pub fn yield_now() {
 /// already relies on.
 pub fn kill_current_thread(reason: impl core::fmt::Display) -> ! {
     crate::println!("[proc]  thread killed: {}", reason);
+    // Whatever it wrote to files so far still reaches the disk, as it
+    // would on Linux (where it's already in the page cache).
+    with_kernel_page_table(crate::file::close_all);
     exit_current_thread()
 }
 

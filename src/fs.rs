@@ -252,3 +252,47 @@ pub fn list_dir(path: &str) -> Option<Vec<DirEntry>> {
         Some(entries)
     })
 }
+
+/// What `metadata` reports about a path.
+#[derive(Debug, Clone, Copy)]
+pub struct Metadata {
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// Whether `path` exists, and if so whether it's a directory and how big it
+/// is. The root directory always exists.
+pub fn metadata(path: &str) -> Option<Metadata> {
+    let path = relative(path).trim_end_matches('/');
+    if path.is_empty() {
+        return Some(Metadata { is_dir: true, size: 0 });
+    }
+    let (parent, name) = match path.rfind('/') {
+        Some(i) => (&path[..i], &path[i + 1..]),
+        None => ("", path),
+    };
+    with_root_dir(|root| {
+        let opened;
+        let dir = if parent.is_empty() {
+            root
+        } else {
+            opened = root.open_dir(parent).ok()?;
+            &opened
+        };
+        for entry in dir.iter() {
+            let entry = entry.ok()?;
+            // FAT names are case-insensitive, and a file can be looked up
+            // by either its long name or its 8.3 short name.
+            if entry.file_name().eq_ignore_ascii_case(name) || entry.short_file_name().eq_ignore_ascii_case(name) {
+                return Some(Metadata { is_dir: entry.is_dir(), size: entry.len() });
+            }
+        }
+        None
+    })
+}
+
+/// Move or rename the file or directory at `from` to `to`. `to` must not
+/// already exist (FAT can't replace an entry in place).
+pub fn rename(from: &str, to: &str) -> Option<()> {
+    with_root_dir(|root| root.rename(relative(from), root, relative(to)).ok())
+}

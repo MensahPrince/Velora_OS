@@ -36,7 +36,9 @@ pub mod syscall;
 pub mod elf;
 pub mod ata;
 pub mod fs;
+pub mod file;
 pub mod linux;
+pub mod time;
 use core::panic::PanicInfo;
 
 
@@ -163,6 +165,7 @@ pub fn exit_qemu(exit_code: QemuExitCode) {
 pub fn init() {
     gdt::init();
     enable_sse();
+    time::init();
     linux::init();
     interrupts::init_idt();
     unsafe {

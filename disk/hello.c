@@ -1,13 +1,14 @@
 /*
- * hello.c — a real Linux program: C, linked statically against real musl
- * libc, built with the host's gcc (see build.rs). Nothing in it knows
+ * hello.c — a real Linux program: C, linked statically against musl libc
+ * with musl-gcc (see build.rs). Nothing in it knows
  * about Velora: it runs here because the kernel implements the Linux
  * syscall interface (src/linux.rs).
  *
  * It exercises printf (writev), stderr, argv from the initial stack, and
  * reading a file from the FAT disk through fopen/fgets (open/read/close).
  */
-#include "libc.h"
+#include <stdio.h>
+#include <unistd.h>
 
 int main(int argc, char **argv) {
     printf("hello from a real Linux binary (musl libc), pid %d\n", getpid());

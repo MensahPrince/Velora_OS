@@ -4,7 +4,11 @@
  * reallocates, and prints floating-point results (SSE, so per-thread FPU
  * state has to work). Prints "memtest: OK" only if every check passed.
  */
-#include "libc.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <math.h>
 
 #define BLOCKS 64
 

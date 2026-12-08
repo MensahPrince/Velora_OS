@@ -21,12 +21,11 @@
 // and the individual man pages).
 // ============================================================
 
-use crate::fs;
-use crate::scheduler;
+use crate::file::{self, EBADF, EINVAL, ENOENT};
+use crate::scheduler::{self, with_kernel_page_table};
 use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
 use core::arch::naked_asm;
 use x86_64::VirtAddr;
-use x86_64::registers::control::Cr3;
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 
@@ -35,28 +34,56 @@ const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
+const SYS_STAT: u64 = 4;
+const SYS_FSTAT: u64 = 5;
+const SYS_LSTAT: u64 = 6;
+const SYS_LSEEK: u64 = 8;
 const SYS_MMAP: u64 = 9;
 const SYS_MPROTECT: u64 = 10;
 const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
+const SYS_RT_SIGACTION: u64 = 13;
+const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_IOCTL: u64 = 16;
 const SYS_WRITEV: u64 = 20;
+const SYS_ACCESS: u64 = 21;
 const SYS_GETPID: u64 = 39;
 const SYS_EXIT: u64 = 60;
+const SYS_UNAME: u64 = 63;
+const SYS_FCNTL: u64 = 72;
+const SYS_FSYNC: u64 = 74;
+const SYS_FDATASYNC: u64 = 75;
+const SYS_GETCWD: u64 = 79;
+const SYS_CHDIR: u64 = 80;
+const SYS_RENAME: u64 = 82;
+const SYS_MKDIR: u64 = 83;
+const SYS_RMDIR: u64 = 84;
+const SYS_UNLINK: u64 = 87;
+const SYS_READLINK: u64 = 89;
+const SYS_UMASK: u64 = 95;
+const SYS_GETTIMEOFDAY: u64 = 96;
+const SYS_GETUID: u64 = 102;
+const SYS_GETGID: u64 = 104;
+const SYS_GETEUID: u64 = 107;
+const SYS_GETEGID: u64 = 108;
+const SYS_GETPPID: u64 = 110;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
+const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
+const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
+const SYS_MKDIRAT: u64 = 258;
+const SYS_NEWFSTATAT: u64 = 262;
+const SYS_UNLINKAT: u64 = 263;
+const SYS_RENAMEAT: u64 = 264;
+const SYS_FACCESSAT: u64 = 269;
+const SYS_RENAMEAT2: u64 = 316;
 
-// errno values, returned negated.
-const ENOENT: i64 = 2;
-const EBADF: i64 = 9;
+// errno values, returned negated. (File-related ones come from src/file.rs.)
 const EFAULT: i64 = 14;
-const EINVAL: i64 = 22;
-const EMFILE: i64 = 24;
 const ENOTTY: i64 = 25;
-const EROFS: i64 = 30;
 const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
 const ENOMEM: i64 = 12;
@@ -66,9 +93,10 @@ const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 const TIOCGWINSZ: u64 = 0x5413;
 const AT_FDCWD: i64 = -100;
-const O_ACCMODE: u64 = 3;
-const O_CREAT: u64 = 0o100;
-const O_TRUNC: u64 = 0o1000;
+const AT_REMOVEDIR: u64 = 0x200;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const F_GETFD: u64 = 1;
+const F_GETFL: u64 = 3;
 const MAP_PRIVATE: u64 = 0x02;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
@@ -186,30 +214,76 @@ unsafe extern "C" fn syscall_entry() {
 }
 
 extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
-    let (a1, a2, a3) = (frame.rdi, frame.rsi, frame.rdx);
+    let (a1, a2, a3, a4) = (frame.rdi, frame.rsi, frame.rdx, frame.r10);
     let result: i64 = match frame.rax {
+        // Files and directories.
         SYS_READ => linux_read(a1, a2, a3),
         SYS_WRITE => linux_write(a1, a2, a3),
-        SYS_OPEN => linux_open(a1, a2),
-        SYS_OPENAT => {
-            if a1 as i64 != AT_FDCWD && !path_is_absolute(a2) {
-                -ENOSYS // relative to a directory fd: no directory fds yet
+        SYS_WRITEV => linux_writev(a1, a2, a3),
+        SYS_OPEN => with_path(a1, |path| open(path, a2)),
+        SYS_OPENAT => with_at_path(a1, a2, |path| open(path, a3)),
+        SYS_CLOSE => linux_close(a1),
+        SYS_LSEEK => kernel(|| file::lseek(a1, a2 as i64, a3).map(|p| p as i64)),
+        SYS_FSYNC | SYS_FDATASYNC => kernel(|| file::sync(a1).map(|_| 0)),
+        SYS_GETDENTS64 => linux_getdents64(a1, a2, a3),
+        SYS_STAT | SYS_LSTAT => with_path(a1, |path| stat_path(path, a2)),
+        SYS_FSTAT => linux_fstat(a1, a2),
+        SYS_NEWFSTATAT => {
+            if a4 & AT_EMPTY_PATH != 0 && c_string_is_empty(a2) {
+                linux_fstat(a1, a3)
             } else {
-                linux_open(a2, a3)
+                with_at_path(a1, a2, |path| stat_path(path, a3))
             }
         }
-        SYS_CLOSE => linux_close(a1),
+        SYS_ACCESS => with_path(a1, |path| kernel(|| file::stat(path).map(|_| 0))),
+        SYS_FACCESSAT => with_at_path(a1, a2, |path| kernel(|| file::stat(path).map(|_| 0))),
+        SYS_MKDIR => with_path(a1, |path| kernel(|| file::mkdir(path).map(|_| 0))),
+        SYS_MKDIRAT => with_at_path(a1, a2, |path| kernel(|| file::mkdir(path).map(|_| 0))),
+        SYS_RMDIR => with_path(a1, |path| kernel(|| file::remove(path, true).map(|_| 0))),
+        SYS_UNLINK => with_path(a1, |path| kernel(|| file::remove(path, false).map(|_| 0))),
+        SYS_UNLINKAT => {
+            with_at_path(a1, a2, |path| kernel(|| file::remove(path, a3 & AT_REMOVEDIR != 0).map(|_| 0)))
+        }
+        SYS_RENAME => linux_rename(AT_FDCWD as u64, a1, AT_FDCWD as u64, a2),
+        SYS_RENAMEAT | SYS_RENAMEAT2 => linux_rename(a1, a2, a3, a4),
+        SYS_CHDIR => with_path(a1, |path| kernel(|| file::chdir(path).map(|_| 0))),
+        SYS_GETCWD => linux_getcwd(a1, a2),
+        SYS_READLINK => -EINVAL, // no symbolic links on FAT
+        SYS_FCNTL => linux_fcntl(a1, a2),
+        SYS_IOCTL => linux_ioctl(a1, a2, a3),
+
+        // Memory.
         SYS_BRK => linux_brk(a1),
         SYS_MMAP => linux_mmap(a1, a2, a3, frame.r10, frame.r8, frame.r9),
         SYS_MUNMAP => linux_munmap(a1, a2),
         // No NX yet, and nothing maps pages read-only that a program later
         // asks to make writable, so there's nothing to change: succeed.
         SYS_MPROTECT => 0,
-        SYS_IOCTL => linux_ioctl(a1, a2, a3),
-        SYS_WRITEV => linux_writev(a1, a2, a3),
+
+        // Processes and identity. Everything runs as root (uid/gid 0);
+        // there's no parent process to report, so getppid gives 1, as for
+        // a process whose parent has gone.
         SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => scheduler::current_pid() as i64,
+        SYS_GETPPID => 1,
+        SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
+        SYS_UMASK => 0o022,
         SYS_ARCH_PRCTL => linux_arch_prctl(a1, a2),
-        SYS_EXIT | SYS_EXIT_GROUP => scheduler::exit_current_thread(),
+        SYS_UNAME => linux_uname(a1),
+        SYS_EXIT | SYS_EXIT_GROUP => {
+            kernel(|| {
+                file::close_all();
+                Ok(0)
+            });
+            scheduler::exit_current_thread()
+        }
+        // No signals yet, so there's nothing to install or mask. Saying
+        // yes keeps programs that set handlers up at startup going.
+        SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK => 0,
+
+        // Time.
+        SYS_CLOCK_GETTIME => linux_clock_gettime(a1, a2),
+        SYS_GETTIMEOFDAY => linux_gettimeofday(a1),
+
         number => {
             crate::serial_println!(
                 "[linux] unimplemented syscall {} (args {:#x}, {:#x}, {:#x})",
@@ -233,59 +307,94 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
     result as u64
 }
 
-/// Run `f` with the kernel's own page table active, then switch back.
-/// Needed for anything touching the kernel heap (the filesystem, open-file
-/// buffers), which a process's own page table doesn't map.
-fn with_kernel_page_table<T>(f: impl FnOnce() -> T) -> T {
-    let (caller, flags) = Cr3::read();
-    let kernel = scheduler::kernel_page_table();
-    if caller != kernel {
-        unsafe { Cr3::write(kernel, flags) };
+/// Run a file operation under the kernel's page table and turn its result
+/// into a syscall return value (the value, or a negated errno).
+fn kernel(f: impl FnOnce() -> Result<i64, i64>) -> i64 {
+    match with_kernel_page_table(f) {
+        Ok(value) => value,
+        Err(errno) => -errno,
     }
-    let result = f();
-    if caller != kernel {
-        unsafe { Cr3::write(caller, flags) };
-    }
-    result
 }
 
-/// read(fd, buf, count). Unlike Velora's own `read`, this blocks until at
-/// least one byte is available on stdin, as Linux's does: programs reading
-/// input expect to wait for it. Returns whatever's there once anything is
-/// (no line buffering yet, so `fgets` and friends see keys as typed, and
-/// Backspace arrives as a 0x08 byte rather than editing the line).
+/// Copy the NUL-terminated path at `ptr` in from the program, then call `f`
+/// with it.
+fn with_path(ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
+    let mut buf = [0u8; 256];
+    let len = match copy_c_string(ptr, &mut buf) {
+        Ok(len) => len,
+        Err(errno) => return errno,
+    };
+    match core::str::from_utf8(&buf[..len]) {
+        Ok(path) => f(path),
+        Err(_) => -ENOENT,
+    }
+}
+
+/// `with_path` for the `*at` syscalls. Only AT_FDCWD (or an absolute path,
+/// which ignores `dirfd`) is supported: there are no directory-relative
+/// lookups yet.
+fn with_at_path(dirfd: u64, ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
+    with_path(ptr, |path| {
+        if dirfd as i64 == AT_FDCWD || path.starts_with('/') {
+            f(path)
+        } else {
+            -ENOSYS
+        }
+    })
+}
+
+/// read(fd, buf, count). Stdin blocks until at least one byte is
+/// available, as on Linux: programs reading input expect to wait for it.
+/// It returns whatever's there once anything is (no line buffering yet, so
+/// keys arrive as typed, and Backspace as a 0x08 byte).
 fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
-    let count = count.min(256) as usize;
     if count == 0 {
         return 0;
     }
-    match fd {
-        0 => loop {
+    if fd == 0 {
+        let count = count.min(256) as usize;
+        loop {
             let read = crate::syscall::sys_read_stdin(buf, count);
             if read > 0 {
                 return read as i64;
             }
             scheduler::yield_now();
-        },
-        fd if fd >= scheduler::FIRST_FILE_FD => match crate::syscall::sys_read_file(fd, buf, count) {
-            u64::MAX => -EBADF,
-            read => read as i64,
-        },
-        _ => -EBADF,
+        }
+    }
+    if fd < scheduler::FIRST_FILE_FD {
+        return -EBADF;
+    }
+    // Read into a kernel buffer under the kernel's page table, then copy
+    // out under the program's. At most a page per call: a short read is
+    // allowed, and C libraries loop.
+    let mut staged = [0u8; 4096];
+    let count = (count as usize).min(staged.len());
+    match with_kernel_page_table(|| file::read(fd, &mut staged[..count])) {
+        Ok(read) => {
+            copy_to_user(buf, &staged[..read]);
+            read as i64
+        }
+        Err(errno) => -errno,
     }
 }
 
-/// write(fd, buf, count): stdout and stderr both go to the screen.
+/// write(fd, buf, count): stdout and stderr go to the screen; anything
+/// else is an open file.
 fn linux_write(fd: u64, buf: u64, count: u64) -> i64 {
-    if fd != 1 && fd != 2 {
-        return -EBADF;
-    }
     let mut written = 0u64;
-    let mut staged = [0u8; 512];
+    let mut staged = [0u8; 4096];
     while written < count {
         let chunk = (count - written).min(staged.len() as u64) as usize;
         copy_from_user(buf + written, &mut staged[..chunk]);
-        print_bytes(&staged[..chunk]);
+        match fd {
+            1 | 2 => print_bytes(&staged[..chunk]),
+            0 => return -EBADF,
+            _ => {
+                if let Err(errno) = with_kernel_page_table(|| file::write(fd, &staged[..chunk])) {
+                    return if written > 0 { written as i64 } else { -errno };
+                }
+            }
+        }
         written += chunk as u64;
     }
     written as i64
@@ -348,44 +457,162 @@ fn copy_c_string(ptr: u64, out: &mut [u8; 256]) -> Result<usize, i64> {
     Err(-ENAMETOOLONG)
 }
 
-fn path_is_absolute(ptr: u64) -> bool {
+fn c_string_is_empty(ptr: u64) -> bool {
     let mut first = [0u8; 1];
     user_range_ok(ptr, 1, false) && {
         copy_from_user(ptr, &mut first);
-        first[0] == b'/'
+        first[0] == 0
     }
 }
 
-/// open(path, flags). Read-only for now: the whole file is read in and
-/// buffered, as Velora's own `open` does. Opening for writing returns
-/// -EROFS until per-descriptor write support exists. There's no current
-/// directory yet, so relative paths are taken from the root.
-fn linux_open(path_ptr: u64, flags: u64) -> i64 {
-    if flags & O_ACCMODE != 0 || flags & (O_CREAT | O_TRUNC) != 0 {
-        return -EROFS;
-    }
-    let mut path_buf = [0u8; 256];
-    let len = match copy_c_string(path_ptr, &mut path_buf) {
-        Ok(len) => len,
-        Err(errno) => return errno,
-    };
-    let Ok(path) = core::str::from_utf8(&path_buf[..len]) else {
-        return -ENOENT;
-    };
-    let Some(data) = with_kernel_page_table(|| fs::read_file(path)) else {
-        return -ENOENT;
-    };
-    match scheduler::open_file(data) {
-        Some(fd) => fd as i64,
-        None => -EMFILE,
-    }
+fn open(path: &str, flags: u64) -> i64 {
+    kernel(|| file::open(path, flags).map(|fd| fd as i64))
 }
 
 fn linux_close(fd: u64) -> i64 {
     match fd {
         0..=2 => 0, // the console stays usable; closing it is a no-op
-        _ if crate::syscall::sys_close(fd) == 0 => 0,
-        _ => -EBADF,
+        _ => kernel(|| file::close(fd).map(|_| 0)),
+    }
+}
+
+/// struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type;
+/// char d_name[]; }, each record padded to a multiple of 8 bytes.
+///
+/// The records are built entirely under the kernel's page table: the
+/// entries' names are heap strings, which the program's own page table
+/// doesn't map. Only the finished buffer is copied out under the program's.
+fn linux_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
+    const DT_DIR: u8 = 4;
+    const DT_REG: u8 = 8;
+    let record_len = |name: &str| (19 + name.len() + 1 + 7) & !7;
+    let capacity = (count as usize).min(4096);
+    let mut out = [0u8; 4096];
+
+    let filled = with_kernel_page_table(|| {
+        let mut used = 0usize;
+        let entries = file::read_dir(fd, |name| {
+            let len = record_len(name);
+            if used + len > capacity {
+                return false;
+            }
+            used += len;
+            true
+        })?;
+        let mut offset = 0usize;
+        for entry in &entries {
+            let len = record_len(&entry.name);
+            let record = &mut out[offset..offset + len];
+            record[0..8].copy_from_slice(&entry.inode.to_le_bytes());
+            record[8..16].copy_from_slice(&((offset + len) as i64).to_le_bytes());
+            record[16..18].copy_from_slice(&(len as u16).to_le_bytes());
+            record[18] = if entry.is_dir { DT_DIR } else { DT_REG };
+            record[19..19 + entry.name.len()].copy_from_slice(entry.name.as_bytes());
+            offset += len;
+        }
+        Ok::<usize, i64>(offset)
+    });
+
+    match filled {
+        // 0 means the end of the directory (or that not even one entry
+        // fits in `count`, which Linux reports as EINVAL; close enough).
+        Ok(len) => {
+            copy_to_user(buf, &out[..len]);
+            len as i64
+        }
+        Err(errno) => -errno,
+    }
+}
+
+/// Fill in a `struct stat` (x86-64 layout, 144 bytes) at `buf`. Every file
+/// is reported as owned by root, readable and executable by everyone, so
+/// programs can be run from anywhere; times are all zero (FAT timestamps
+/// aren't kept yet).
+fn write_stat(buf: u64, stat: &file::Stat, console: bool) -> i64 {
+    let mode: u32 = if console {
+        0o020620 // character device
+    } else if stat.is_dir {
+        0o040755
+    } else {
+        0o100755
+    };
+    let mut out = [0u8; 144];
+    out[0..8].copy_from_slice(&(if console { 5u64 } else { 1 }).to_le_bytes()); // st_dev
+    out[8..16].copy_from_slice(&stat.inode.to_le_bytes()); // st_ino
+    out[16..24].copy_from_slice(&(if stat.is_dir { 2u64 } else { 1 }).to_le_bytes()); // st_nlink
+    out[24..28].copy_from_slice(&mode.to_le_bytes()); // st_mode
+    // st_uid, st_gid, padding and st_rdev stay 0.
+    out[48..56].copy_from_slice(&stat.size.to_le_bytes()); // st_size
+    out[56..64].copy_from_slice(&512u64.to_le_bytes()); // st_blksize
+    out[64..72].copy_from_slice(&stat.size.div_ceil(512).to_le_bytes()); // st_blocks
+    copy_to_user(buf, &out);
+    0
+}
+
+fn stat_path(path: &str, buf: u64) -> i64 {
+    match with_kernel_page_table(|| file::stat(path)) {
+        Ok(stat) => write_stat(buf, &stat, false),
+        Err(errno) => -errno,
+    }
+}
+
+fn linux_fstat(fd: u64, buf: u64) -> i64 {
+    if fd <= 2 {
+        return write_stat(buf, &file::Stat { is_dir: false, size: 0, inode: fd + 1 }, true);
+    }
+    match with_kernel_page_table(|| file::fstat(fd)) {
+        Ok(stat) => write_stat(buf, &stat, false),
+        Err(errno) => -errno,
+    }
+}
+
+fn linux_rename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64) -> i64 {
+    with_at_path(old_dirfd, old_ptr, |from| {
+        let from = stack_copy(from);
+        with_at_path(new_dirfd, new_ptr, |to| {
+            let from = core::str::from_utf8(&from.0[..from.1]).unwrap_or("");
+            kernel(|| file::rename(from, to).map(|_| 0))
+        })
+    })
+}
+
+/// A copy of a short string on the stack, for holding one path while
+/// another is read in.
+fn stack_copy(s: &str) -> ([u8; 256], usize) {
+    let mut buf = [0u8; 256];
+    buf[..s.len()].copy_from_slice(s.as_bytes());
+    (buf, s.len())
+}
+
+/// getcwd(buf, size): returns the length including the NUL, as the raw
+/// syscall does.
+fn linux_getcwd(buf: u64, size: u64) -> i64 {
+    let mut out = [0u8; 256];
+    let len = with_kernel_page_table(|| {
+        let cwd = scheduler::current_cwd();
+        let len = cwd.len().min(255);
+        out[..len].copy_from_slice(&cwd.as_bytes()[..len]);
+        len
+    });
+    if size < len as u64 + 1 {
+        return -34; // ERANGE
+    }
+    copy_to_user(buf, &out[..len + 1]);
+    len as i64 + 1
+}
+
+/// fcntl(fd, cmd): enough for C library startup and `fopen`. F_GETFD says
+/// no close-on-exec (there's no exec yet to close anything on); F_GETFL
+/// can't recover the open flags yet and says read/write; setting anything
+/// is accepted and ignored.
+fn linux_fcntl(fd: u64, cmd: u64) -> i64 {
+    if fd > 2 && with_kernel_page_table(|| file::fstat(fd)).is_err() {
+        return -EBADF;
+    }
+    match cmd {
+        F_GETFD => 0,
+        F_GETFL => 2, // O_RDWR
+        _ => 0,
     }
 }
 
@@ -427,6 +654,45 @@ fn linux_arch_prctl(code: u64, addr: u64) -> i64 {
         }
         _ => -EINVAL,
     }
+}
+
+/// uname(buf): struct utsname is six 65-byte strings.
+fn linux_uname(buf: u64) -> i64 {
+    let fields = ["Velora", "velora", "0.1.0", env!("CARGO_PKG_VERSION"), "x86_64", "(none)"];
+    let mut out = [0u8; 6 * 65];
+    for (i, field) in fields.iter().enumerate() {
+        out[i * 65..i * 65 + field.len()].copy_from_slice(field.as_bytes());
+    }
+    copy_to_user(buf, &out);
+    0
+}
+
+/// clock_gettime(clock, ts): CLOCK_REALTIME (0) is the wall clock; every
+/// other clock (MONOTONIC, BOOTTIME, ...) is time since boot.
+fn linux_clock_gettime(clock: u64, ts: u64) -> i64 {
+    let (seconds, nanos) = if clock == 0 {
+        crate::time::now()
+    } else {
+        let uptime = crate::time::uptime_nanos();
+        (uptime / 1_000_000_000, uptime % 1_000_000_000)
+    };
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&seconds.to_le_bytes());
+    out[8..16].copy_from_slice(&nanos.to_le_bytes());
+    copy_to_user(ts, &out);
+    0
+}
+
+/// gettimeofday(tv, tz): the wall clock in seconds and microseconds.
+fn linux_gettimeofday(tv: u64) -> i64 {
+    if tv != 0 {
+        let (seconds, nanos) = crate::time::now();
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&seconds.to_le_bytes());
+        out[8..16].copy_from_slice(&(nanos / 1000).to_le_bytes());
+        copy_to_user(tv, &out);
+    }
+    0
 }
 
 fn page_align_up(value: u64) -> Option<u64> {
