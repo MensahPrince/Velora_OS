@@ -649,9 +649,7 @@ fn init_loop() -> ! {
     loop {
         match velora_os::syscall::spawn_program("/busybox", "sh", b"") {
             Some(pid) => {
-                while scheduler::thread_alive(pid) {
-                    scheduler::wait_yield();
-                }
+                scheduler::wait_for_exit(pid);
                 println!("[init] the shell exited; starting a new one");
             }
             None => {

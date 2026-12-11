@@ -446,6 +446,7 @@ pub fn input(byte: u8) {
     let column = crate::vga_buffer::cursor_column();
     let mut echo = Echo { bytes: [0; 4 * LINE_CAPACITY], len: 0 };
     let action = without_interrupts(|| TTY.lock().receive(byte, column, &mut echo));
+    crate::scheduler::wake(crate::scheduler::tty_channel());
     if echo.len > 0 {
         print_raw(&echo.bytes[..echo.len]);
     }
@@ -528,7 +529,9 @@ pub fn set_termios(termios: Termios) {
             }
             tty.line_len = 0;
         }
-    })
+    });
+    // Leaving canonical mode can make a half-typed line, or VMIN, ready.
+    crate::scheduler::wake(crate::scheduler::tty_channel());
 }
 
 /// Velora's own `set_echo` syscall, for its shell (disk/shell.s): off means

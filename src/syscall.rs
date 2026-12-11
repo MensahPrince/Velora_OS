@@ -499,17 +499,11 @@ pub(crate) fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<sc
 /// now" — a real Unix `wait`'s exit-code/signal reporting is deliberately
 /// out of scope for this first pass.
 ///
-/// No real blocking/wait-queue primitive exists yet, so this just polls
-/// `scheduler::thread_alive` in a loop, yielding this thread's own turn
-/// between checks — from a ring-3 caller's own perspective this still
-/// looks like an ordinary blocking call, since nothing about the polling
-/// is visible outside this one syscall.
+/// The caller sleeps until the thread exits (`scheduler::wait_for_exit`).
 fn sys_wait(pid: u64) -> u64 {
     if !scheduler::thread_alive(pid) {
         return u64::MAX;
     }
-    while scheduler::thread_alive(pid) {
-        scheduler::wait_yield();
-    }
+    scheduler::wait_for_exit(pid);
     0
 }

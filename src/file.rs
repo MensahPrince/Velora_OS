@@ -149,14 +149,26 @@ struct PipeEnd {
     reader: bool,
 }
 
+impl PipeEnd {
+    /// What a process waiting on this pipe (either end) sleeps on.
+    fn channel(&self) -> scheduler::Channel {
+        Arc::as_ptr(&self.pipe) as scheduler::Channel
+    }
+}
+
 impl Drop for PipeEnd {
     fn drop(&mut self) {
-        let mut buffer = self.pipe.buffer.lock();
-        if self.reader {
-            buffer.readers -= 1;
-        } else {
-            buffer.writers -= 1;
+        {
+            let mut buffer = self.pipe.buffer.lock();
+            if self.reader {
+                buffer.readers -= 1;
+            } else {
+                buffer.writers -= 1;
+            }
         }
+        // A reader waiting for data now sees end of file, or a writer
+        // waiting for room sees EPIPE.
+        scheduler::wake(self.channel());
     }
 }
 
@@ -355,17 +367,21 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
         Object::File(_) | Object::PipeWrite(_) => Err(EBADF),
         Object::Dir(_) => Err(EISDIR),
         Object::PipeRead(end) => {
-            let mut pipe = end.pipe.buffer.lock();
-            if pipe.len == 0 {
-                // Empty: end of data once every writer has gone.
-                return if pipe.writers == 0 { Ok(0) } else { Err(WOULD_BLOCK) };
-            }
-            let count = pipe.len.min(buf.len());
-            for byte in buf.iter_mut().take(count) {
-                *byte = pipe.bytes[pipe.head];
-                pipe.head = (pipe.head + 1) % PIPE_CAPACITY;
-                pipe.len -= 1;
-            }
+            let count = {
+                let mut pipe = end.pipe.buffer.lock();
+                if pipe.len == 0 {
+                    // Empty: end of data once every writer has gone.
+                    return if pipe.writers == 0 { Ok(0) } else { Err(WOULD_BLOCK) };
+                }
+                let count = pipe.len.min(buf.len());
+                for byte in buf.iter_mut().take(count) {
+                    *byte = pipe.bytes[pipe.head];
+                    pipe.head = (pipe.head + 1) % PIPE_CAPACITY;
+                    pipe.len -= 1;
+                }
+                count
+            };
+            scheduler::wake(end.channel()); // room for a waiting writer
             Ok(count)
         }
     }
@@ -421,6 +437,8 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
                 pipe.bytes[index] = byte;
                 pipe.len += 1;
             }
+            drop(pipe);
+            scheduler::wake(end.channel()); // data for a waiting reader
             Ok(Written::Count(count))
         }
         _ => Err(EBADF),
@@ -516,6 +534,19 @@ pub fn poll_status(fd: u64) -> Option<(bool, bool, bool)> {
             (false, pipe.readers == 0 || pipe.len < PIPE_CAPACITY, pipe.readers == 0)
         }
     })
+}
+
+/// What a process waiting to read or write `fd` sleeps on: the terminal's
+/// input, or the pipe. `None` for files and directories, which never make
+/// anyone wait, and for a descriptor that isn't open.
+pub fn wait_channel(fd: u64) -> Option<scheduler::Channel> {
+    let handle = scheduler::fd_get(fd)?;
+    let object = handle.object.lock();
+    match &*object {
+        Object::Console => Some(scheduler::tty_channel()),
+        Object::PipeRead(end) | Object::PipeWrite(end) => Some(end.channel()),
+        Object::File(_) | Object::Dir(_) => None,
+    }
 }
 
 /// Whether `fd` is the console (for `isatty`, i.e. the terminal ioctls).

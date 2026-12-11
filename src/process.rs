@@ -227,6 +227,7 @@ pub fn exit(code: u64) -> ! {
 /// `scheduler::wait_child` for what `pid` selects), store its status, and
 /// return its pid. With WNOHANG, returns 0 instead of waiting.
 pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
+    let mut wait: Option<scheduler::Wait> = None;
     loop {
         match scheduler::wait_child(pid as i64) {
             WaitResult::Exited(child, status) => {
@@ -247,7 +248,14 @@ pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
                 if interrupted() {
                     return -EINTR;
                 }
-                scheduler::wait_yield();
+                // Armed, then one more look, then sleep until a child exits.
+                match &wait {
+                    Some(wait) => wait.sleep(),
+                    None => {
+                        let me = scheduler::current_pid();
+                        wait = Some(scheduler::Wait::new(&[scheduler::child_exit_channel(me)], None));
+                    }
+                }
             }
         }
     }
@@ -381,12 +389,15 @@ pub fn sigsuspend(mask_ptr: u64, size: u64) -> i64 {
     copy_from_user(mask_ptr, &mut raw);
     let unblockable = signal::bit(signal::SIGKILL) | signal::bit(signal::SIGSTOP);
     let mask = u64::from_le_bytes(raw) & !unblockable;
+    // Armed before the new mask can let a signal through: sending one
+    // wakes the thread whatever it's waiting on.
+    let wait = scheduler::Wait::new(&[], None);
     scheduler::with_signals(|signals| {
         signals.saved_mask = Some(signals.blocked);
         signals.blocked = mask;
     });
     while !interrupted() {
-        scheduler::wait_yield();
+        wait.sleep();
     }
     -crate::linux::EINTR
 }
@@ -646,6 +657,23 @@ pub fn poll(fds_ptr: u64, count: u64, timeout_ms: i64) -> i64 {
     copy_from_user(fds_ptr, &mut entries[..count * 8]);
     let deadline = (timeout_ms >= 0).then(|| crate::time::uptime_nanos() + timeout_ms as u64 * 1_000_000);
 
+    // Watch every pipe and the terminal named, each once. Kept on the
+    // stack: the heap isn't mapped under the program's page table. One
+    // more than a wait can watch means "too many" (see `Wait`).
+    let mut channels = [0 as scheduler::Channel; scheduler::MAX_WAIT_CHANNELS + 1];
+    let mut watched = 0;
+    with_kernel_page_table(|| {
+        for entry in entries[..count * 8].chunks_exact(8) {
+            let fd = i32::from_le_bytes(entry[0..4].try_into().unwrap());
+            let Some(channel) = (fd >= 0).then(|| file::wait_channel(fd as u64)).flatten() else { continue };
+            if !channels[..watched].contains(&channel) && watched < channels.len() {
+                channels[watched] = channel;
+                watched += 1;
+            }
+        }
+    });
+    let wait = scheduler::Wait::new(&channels[..watched], deadline);
+
     loop {
         let mut ready = 0;
         with_kernel_page_table(|| {
@@ -683,6 +711,6 @@ pub fn poll(fds_ptr: u64, count: u64, timeout_ms: i64) -> i64 {
         if interrupted() {
             return -EINTR;
         }
-        scheduler::wait_yield();
+        wait.sleep();
     }
 }

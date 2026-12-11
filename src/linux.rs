@@ -497,6 +497,7 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
     // allowed, and C libraries loop.
     let mut staged = [0u8; 4096];
     let count = (count as usize).min(staged.len());
+    let mut wait = None;
     loop {
         match with_kernel_page_table(|| file::read(fd, &mut staged[..count])) {
             Ok(read) => {
@@ -510,10 +511,10 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
                 if process::interrupted() {
                     return -EINTR;
                 }
-                // Wait outside the kernel's page table: whoever runs next
+                // Sleep outside the kernel's page table: whoever runs next
                 // switches to their own, and this thread comes back under
                 // its own.
-                scheduler::wait_yield();
+                sleep_on_fd(fd, &mut wait);
             }
             Err(errno) => return -errno,
         }
@@ -592,12 +593,27 @@ fn linux_write(fd: u64, buf: u64, count: u64) -> i64 {
     written as i64
 }
 
+/// After `fd` said it would block: the first time, arm a wait on it and
+/// return so the caller tries once more (anything that happened before
+/// the wait was armed would otherwise be missed); after that, sleep until
+/// it's woken.
+fn sleep_on_fd(fd: u64, wait: &mut Option<scheduler::Wait>) {
+    match wait {
+        Some(wait) => wait.sleep(),
+        None => {
+            let channel = with_kernel_page_table(|| file::wait_channel(fd));
+            *wait = Some(scheduler::Wait::new(channel.as_slice(), None));
+        }
+    }
+}
+
 /// Write bytes already in kernel memory to `fd`, all of them unless an
 /// error stops it partway (then the count so far, or the error if none).
 /// Waits while a pipe is full; writing to a pipe nobody reads raises
 /// SIGPIPE, as on Linux.
 fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
     let mut done = 0;
+    let mut wait = None;
     while done < bytes.len() {
         match with_kernel_page_table(|| file::write(fd, &bytes[done..])) {
             Ok(file::Written::ToConsole) => {
@@ -615,7 +631,7 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
                 if process::interrupted() {
                     return Err(EINTR);
                 }
-                scheduler::wait_yield();
+                sleep_on_fd(fd, &mut wait);
             }
             Err(errno) => {
                 if errno == file::EPIPE {
@@ -1208,13 +1224,14 @@ fn linux_nanosleep(clock: u64, flags: u64, req: u64) -> i64 {
     } else {
         crate::time::uptime_nanos().saturating_add(requested)
     };
+    let wait = scheduler::Wait::new(&[], Some(deadline));
     while crate::time::uptime_nanos() < deadline {
         if process::interrupted() {
             // Linux would also write the time left to `rem`; callers that
             // care (sleep loops) just see EINTR and the signal's effect.
             return -EINTR;
         }
-        scheduler::wait_yield();
+        wait.sleep();
     }
     0
 }

@@ -238,9 +238,22 @@ struct Thread {
     cpu_cycles: u64,
     /// When it started, in nanoseconds since boot.
     started_nanos: u64,
-    /// In a blocking wait (`wait_yield`): shown as sleeping rather than
-    /// running.
+    /// Asleep in a blocking wait (`Wait::sleep`): shown as sleeping (S)
+    /// rather than running, and its time counts as idle.
     waiting: bool,
+    /// Armed for a wait (see `Wait`): set before the thread checks whether
+    /// it can go on, cleared by whatever wakes it. A thread that finds this
+    /// already cleared when it goes to sleep was woken while checking, and
+    /// checks again instead of sleeping.
+    armed: bool,
+    /// Asleep: off the ready queue until something wakes it.
+    blocked: bool,
+    /// What it's waiting for (see `Channel`); the first
+    /// `wait_channel_count` entries count.
+    wait_channels: [Channel; MAX_WAIT_CHANNELS],
+    wait_channel_count: usize,
+    /// When to wake it regardless, in nanoseconds since boot; 0 for never.
+    wake_at: u64,
     /// For a thread meant to drop into ring 3 via the shared
     /// `ring3_trampoline` (`spawn_user`, below) — the user-mode entry
     /// point, initial stack pointer, and argument block (where it lives in
@@ -360,6 +373,11 @@ impl Thread {
             cpu_cycles: 0,
             started_nanos: crate::time::uptime_nanos(),
             waiting: false,
+            armed: false,
+            blocked: false,
+            wait_channels: [0; MAX_WAIT_CHANNELS],
+            wait_channel_count: 0,
+            wake_at: 0,
             user_entry,
         }
     }
@@ -1004,25 +1022,39 @@ fn ring3_trampoline() -> ! {
 }
 
 /// Whether `pid` (from `spawn_isolated`/`spawn_user`) still refers to a
-/// thread that hasn't finished yet — `syscall::sys_wait` polls this in a
-/// loop (`yield_now`-ing between checks) to implement "block until the
-/// child exits" without any real blocking/wait-queue primitive. Checks the
-/// slot's *generation* against the one packed into `pid`, not just whether
-/// the slot is occupied — see `Pid`'s own doc comment for why.
+/// thread that hasn't finished yet. Checks the slot's *generation* against
+/// the one packed into `pid`, not just whether the slot is occupied — see
+/// `Pid`'s own doc comment for why. A thread that has exited but whose
+/// slot hasn't been reaped yet (the pending zombie) counts as finished:
+/// its exit is what wakes `wait_for_exit`, which has to see it gone.
 pub fn thread_alive(pid: Pid) -> bool {
     let (slot, generation) = unpack_pid(pid);
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref().expect("scheduler not initialized");
-        slot < MAX_THREADS && state.threads[slot].is_some() && state.slot_generations[slot] == generation
+        slot < MAX_THREADS
+            && state.threads[slot].is_some()
+            && state.slot_generations[slot] == generation
+            && state.zombie != Some(slot)
     })
+}
+
+/// Block until thread `pid` has exited (returns at once if it already
+/// has). For kernel code and Velora's own `wait`, which wait on any
+/// thread, not only a child.
+pub fn wait_for_exit(pid: Pid) {
+    let wait = Wait::new(&[exit_channel(pid)], None);
+    while thread_alive(pid) {
+        wait.sleep();
+    }
 }
 
 /// Called from the timer interrupt handler. Rotates to the next ready
 /// thread, if there is one to switch to.
 pub fn tick() {
     sample_load();
-    schedule();
+    wake_expired();
+    schedule(Switch::Preempt);
 }
 
 /// Every 5 seconds, fold the number of processes that want the CPU into
@@ -1059,7 +1091,194 @@ fn sample_load() {
 /// Voluntarily give up the rest of this thread's turn. Unlike `tick()`,
 /// this can be called from ordinary (non-interrupt) code.
 pub fn yield_now() {
-    schedule();
+    schedule(Switch::Yield);
+}
+
+/// Why `schedule()` was called.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    /// The timer interrupt: the running thread stays runnable, even if
+    /// it's armed for a wait (see `Wait`).
+    Preempt,
+    /// `yield_now`: likewise.
+    Yield,
+    /// `Wait::sleep`: leave the ready queue until woken, unless already
+    /// woken while checking.
+    Block,
+}
+
+// ------------------------------------------------------------------
+// Waiting: sleep until woken, instead of polling.
+// ------------------------------------------------------------------
+
+/// Something a thread can wait for, as in Unix's sleep/wakeup: an opaque
+/// key that the thing being waited on and its waiters agree on. A pipe is
+/// its buffer's address; the others are built by the functions below.
+/// Wakeups can be spurious (two things sharing a key, a signal that turns
+/// out to be ignored), so a woken thread always checks again.
+pub type Channel = u64;
+
+/// How many channels one wait can watch. `poll` on more distinct things
+/// than this checks again every `FALLBACK_POLL_NANOS` instead.
+pub const MAX_WAIT_CHANNELS: usize = 8;
+
+/// How often a wait with too many channels to watch checks again.
+const FALLBACK_POLL_NANOS: u64 = 10_000_000;
+
+const CHANNEL_TTY: Channel = 0x7717 << 48;
+const CHANNEL_EXIT: Channel = 0xE1 << 56;
+const CHANNEL_CHILD_EXIT: Channel = 0xC1 << 56;
+
+/// Keyboard input arriving on the terminal.
+pub fn tty_channel() -> Channel {
+    CHANNEL_TTY
+}
+
+/// Thread `pid` exiting.
+pub fn exit_channel(pid: Pid) -> Channel {
+    CHANNEL_EXIT | pid
+}
+
+/// Any child of process `parent` exiting (`wait4`).
+pub fn child_exit_channel(parent: Pid) -> Channel {
+    CHANNEL_CHILD_EXIT | parent
+}
+
+/// A wait in progress, for the running thread. The pattern, which no
+/// wakeup can slip through:
+///
+/// ```ignore
+/// let wait = Wait::new(&[channel], deadline);
+/// loop {
+///     if let Some(done) = try_it() { return done; } // dropping `wait` ends it
+///     if process::interrupted() { return -EINTR; }
+///     wait.sleep();
+/// }
+/// ```
+///
+/// The wait is armed before the first check and again after each wakeup,
+/// so a wakeup that lands while the thread is checking (from an interrupt,
+/// or from another thread it was preempted for) disarms it, and `sleep`
+/// then returns at once instead of sleeping through it. Being preempted
+/// while armed doesn't put the thread to sleep: it may hold a lock its
+/// waker needs. Signals sent to the thread always wake it.
+pub struct Wait {
+    /// Too many channels to watch: wake up every `FALLBACK_POLL_NANOS`.
+    fallback: bool,
+    deadline: Option<u64>,
+    /// Not `Send`: it belongs to the running thread.
+    _thread: core::marker::PhantomData<*const ()>,
+}
+
+impl Wait {
+    /// Arm a wait on `channels` (anything waking one of them wakes this
+    /// thread), and until `deadline` (nanoseconds since boot) if given.
+    pub fn new(channels: &[Channel], deadline: Option<u64>) -> Wait {
+        let wait = Wait { fallback: channels.len() > MAX_WAIT_CHANNELS, deadline, _thread: core::marker::PhantomData };
+        with_running(|thread| {
+            if wait.fallback {
+                thread.wait_channel_count = 0;
+            } else {
+                thread.wait_channels[..channels.len()].copy_from_slice(channels);
+                thread.wait_channel_count = channels.len();
+            }
+        });
+        wait.arm();
+        wait
+    }
+
+    fn arm(&self) {
+        let mut wake_at = self.deadline.unwrap_or(0);
+        if self.fallback {
+            let soon = crate::time::uptime_nanos() + FALLBACK_POLL_NANOS;
+            wake_at = if wake_at == 0 { soon } else { wake_at.min(soon) };
+        }
+        with_running(|thread| {
+            thread.wake_at = wake_at;
+            thread.armed = true;
+        });
+    }
+
+    /// Sleep until woken: by one of the channels, the deadline, or a
+    /// signal. Returns at once if that already happened since the wait was
+    /// armed. Re-arms it before returning, ready for the next check.
+    pub fn sleep(&self) {
+        schedule(Switch::Block);
+        with_running(|thread| thread.waiting = false);
+        self.arm();
+    }
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        with_running(|thread| {
+            thread.armed = false;
+            thread.wait_channel_count = 0;
+            thread.wake_at = 0;
+        });
+    }
+}
+
+/// Run `f` on the running thread's wait state. Unlike `with_current_thread`
+/// this leaves CR3 alone: it only touches fields stored inline in the
+/// scheduler's static table, mapped in every address space.
+fn with_running<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let current = state.current;
+        f(state.threads[current].as_mut().expect("current thread missing from thread table"))
+    })
+}
+
+/// Wake every thread waiting on `channel`. Callable from anywhere,
+/// interrupt handlers included, under any address space.
+pub fn wake(channel: Channel) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        if let Some(state) = guard.as_mut() {
+            wake_channel(state, channel);
+        }
+    })
+}
+
+fn wake_channel(state: &mut SchedulerState, channel: Channel) {
+    for slot in 0..MAX_THREADS {
+        let watching = state.threads[slot].as_ref().is_some_and(|thread| {
+            thread.armed && thread.wait_channels[..thread.wait_channel_count].contains(&channel)
+        });
+        if watching {
+            wake_slot(state, slot);
+        }
+    }
+}
+
+/// Disarm thread `slot`'s wait, and put it back in the ready queue if it
+/// was asleep.
+fn wake_slot(state: &mut SchedulerState, slot: ThreadId) {
+    let Some(thread) = state.threads[slot].as_mut() else { return };
+    thread.armed = false;
+    if thread.blocked {
+        thread.blocked = false;
+        state.ready_queue.push_back(slot);
+    }
+}
+
+/// From the timer interrupt: wake the threads whose deadlines have passed.
+fn wake_expired() {
+    let now = crate::time::uptime_nanos();
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(state) = guard.as_mut() else { return };
+        for slot in 0..MAX_THREADS {
+            let due = state.threads[slot]
+                .as_ref()
+                .is_some_and(|thread| thread.armed && thread.wake_at != 0 && now >= thread.wake_at);
+            if due {
+                wake_slot(state, slot);
+            }
+        }
+    })
 }
 
 /// Terminate the calling thread involuntarily — a fault, not a clean
@@ -1260,7 +1479,7 @@ fn reap_zombie() {
 /// function doesn't actually return to its caller until this same thread
 /// is scheduled back in, possibly much later, so the restore has to happen
 /// *after* that point — see the comment below `switch_to` for why.
-fn schedule() {
+fn schedule(how: Switch) {
     reap_zombie();
 
     let interrupts_were_enabled = interrupts::are_enabled();
@@ -1280,10 +1499,29 @@ fn schedule() {
         }
     };
 
+    let previous = state.current;
+    // The boot thread is the idle loop and never sleeps, which is what
+    // guarantees a sleeping thread always has something to switch to.
+    let blocking = how == Switch::Block && previous != 0 && {
+        let thread = state.threads[previous].as_ref().expect("current thread missing from thread table");
+        // Woken (or its deadline passed) while it was still checking
+        // whether it needed to sleep: it goes round and checks again.
+        thread.armed && !(thread.wake_at != 0 && crate::time::uptime_nanos() >= thread.wake_at)
+    };
+    if how == Switch::Block && !blocking {
+        drop(guard);
+        if interrupts_were_enabled {
+            interrupts::enable();
+        }
+        return;
+    }
+
     let next = match state.ready_queue.pop_front() {
         Some(id) => id,
         None => {
-            // No other thread wants to run right now.
+            // No other thread wants to run right now. (A thread trying to
+            // sleep always finds one: the boot thread never sleeps, so
+            // it's in the queue whenever anything else is running.)
             drop(guard);
             if interrupts_were_enabled {
                 interrupts::enable();
@@ -1291,8 +1529,12 @@ fn schedule() {
             return;
         }
     };
-    let previous = state.current;
-    state.ready_queue.push_back(previous);
+    if !blocking {
+        // A thread preempted while armed stays in the queue: it may be
+        // holding a lock its waker needs, and only its own `Wait::sleep`
+        // takes it off.
+        state.ready_queue.push_back(previous);
+    }
     state.current = next;
 
     let old_stack_slot = {
@@ -1303,9 +1545,9 @@ fn schedule() {
         previous_thread.fpu_state.save();
         let now = unsafe { core::arch::x86_64::_rdtsc() };
         let ran = now.wrapping_sub(state.switched_in);
-        // A waiting thread only ran to check whether it can stop waiting:
-        // that's idle time, not its own.
-        let kind = if previous_thread.waiting || previous == 0 {
+        // The boot thread's time is idle time: it halts the CPU when
+        // nothing else wants it. (A sleeping thread doesn't run at all.)
+        let kind = if previous == 0 {
             2
         } else if previous_thread.page_table.is_some() {
             0
@@ -1318,6 +1560,10 @@ fn schedule() {
         state.cpu_totals[kind] += ran;
         state.switched_in = now;
         state.switches += 1;
+        if blocking {
+            previous_thread.blocked = true;
+            previous_thread.waiting = true;
+        }
         &mut previous_thread.stack_pointer as *mut u64
     };
     let next_thread = state.threads[next]
@@ -1401,6 +1647,7 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
             *record = None;
         }
     }
+    wake_channel(state, exit_channel(me));
     if parent == 0 {
         return;
     }
@@ -1411,6 +1658,9 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
         if let Some(parent_thread) = state.threads[parent_slot].as_mut() {
             parent_thread.signals.pending |= crate::signal::bit(crate::signal::SIGCHLD);
         }
+        wake_channel(state, child_exit_channel(parent));
+        // SIGCHLD, for a parent in rt_sigsuspend or any other wait.
+        wake_slot(state, parent_slot);
     }
 }
 
@@ -1482,6 +1732,9 @@ pub fn signal_pid(pid: Pid, signal: u8) -> bool {
         if let Some(thread) = state.threads[slot].as_mut() {
             thread.signals.pending |= crate::signal::bit(signal);
         }
+        // Whatever it's waiting for, it has to look at the signal: one it
+        // ignores just sends it back to sleep.
+        wake_slot(state, slot);
         true
     })
 }
@@ -1493,10 +1746,12 @@ pub fn signal_group(group: Pid, signal: u8) -> usize {
         let mut guard = SCHEDULER.lock();
         let Some(state) = guard.as_mut() else { return 0 };
         let mut count = 0;
-        for thread in state.threads.iter_mut().flatten() {
+        for slot in 0..MAX_THREADS {
+            let Some(thread) = state.threads[slot].as_mut() else { continue };
             if thread.pgid == group && thread.page_table.is_some() {
                 thread.signals.pending |= crate::signal::bit(signal);
                 count += 1;
+                wake_slot(state, slot);
             }
         }
         count
@@ -1698,14 +1953,6 @@ pub fn set_fs_base_of(pid: Pid, base: u64) {
     })
 }
 
-/// Block for a moment: yield, showing as sleeping (S) rather than running
-/// meanwhile. For the polling loops that wait on input, children and
-/// time.
-pub fn wait_yield() {
-    with_current_thread(|thread| thread.waiting = true);
-    yield_now();
-    with_current_thread(|thread| thread.waiting = false);
-}
 
 /// Give the running process a new identity (`execve`, Velora's spawn).
 pub fn set_current_identity(identity: Identity) {
@@ -1817,14 +2064,12 @@ pub fn load_averages() -> [u64; 3] {
     })
 }
 
-/// Whether any thread other than the boot thread (the idle loop) wants
-/// the CPU: one that isn't waiting for something.
+/// Whether any thread other than the running one wants the CPU. The boot
+/// thread (the idle loop) asks this before halting: everything in the
+/// ready queue is runnable, since a sleeping thread is taken off it.
 pub fn has_runnable_thread() -> bool {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
-        let Some(state) = guard.as_ref() else { return false };
-        state.threads.iter().enumerate().any(|(slot, thread)| {
-            slot != 0 && state.zombie != Some(slot) && thread.as_ref().is_some_and(|t| !t.waiting)
-        })
+        guard.as_ref().is_some_and(|state| state.ready_queue.len > 0)
     })
 }
