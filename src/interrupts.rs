@@ -132,6 +132,15 @@ extern "x86-interrupt" fn page_fault_handler(
 ) {
     use x86_64::registers::control::Cr2;
 
+    // A write to a page shared copy-on-write after a fork, by the program
+    // or by the kernel on its behalf: give the writer its own copy and
+    // carry on, as if nothing had happened.
+    let write_to_present_page =
+        error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE | PageFaultErrorCode::PROTECTION_VIOLATION);
+    if write_to_present_page && crate::memory::resolve_copy_on_write(Cr2::read()) {
+        return;
+    }
+
     user_fault_or_panic(
         &stack_frame,
         format_args!("page fault accessing {:#x} ({:?})", Cr2::read().as_u64(), error_code),

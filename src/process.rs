@@ -61,7 +61,7 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, tls: u64) -> i64
     let parent_table = scheduler::current_page_table();
 
     let child = kernel(|| {
-        let (child_table, mut child_mapper) = memory::copy_address_space(parent_table).ok_or(ENOMEM)?;
+        let (child_table, mut child_mapper) = memory::fork_address_space(parent_table).ok_or(ENOMEM)?;
         let physical_memory_offset = memory::physical_memory_offset();
         let mut kernel_mapper = unsafe { memory::mapper_for(scheduler::kernel_page_table(), physical_memory_offset) };
         match scheduler::fork_current(

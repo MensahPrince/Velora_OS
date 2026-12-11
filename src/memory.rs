@@ -241,13 +241,16 @@ fn page_accessible(physical_memory_offset: VirtAddr, addr: VirtAddr, need_write:
     let table_indexes = [addr.p4_index(), addr.p3_index(), addr.p2_index(), addr.p1_index()];
     let mut frame = level_4_table_frame;
 
-    for &index in &table_indexes {
+    for (level, &index) in table_indexes.iter().enumerate() {
         let virt = physical_memory_offset + frame.start_address().as_u64();
         let table: &PageTable = unsafe { &*virt.as_ptr::<PageTable>() };
         let entry = &table[index];
 
         if !entry.flags().contains(required) {
-            return false;
+            // A copy-on-write page isn't writable until it's copied: do
+            // that now, before the kernel writes to it.
+            let cow = level == 3 && need_write && entry.flags().contains(COPY_ON_WRITE | (required - PageTableFlags::WRITABLE));
+            return cow && resolve_copy_on_write(addr);
         }
 
         frame = match entry.frame() {
@@ -301,6 +304,8 @@ use bootloader::bootinfo::MemoryRegionType;
 use alloc::vec::Vec;
 use spin::Mutex;
 use x86_64::structures::paging::FrameDeallocator;
+use x86_64::structures::paging::page_table::PageTableEntry;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 /// A FrameAllocator that returns usable frames from the bootloader's memory
 /// map, and can also take previously allocated frames back for reuse.
@@ -393,6 +398,11 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
 
 impl FrameDeallocator<Size4KiB> for BootInfoFrameAllocator {
     unsafe fn deallocate_frame(&mut self, frame: PhysFrame) {
+        // A frame still mapped copy-on-write by another address space
+        // just loses this one's reference (see `SHARES`).
+        if !unshare_frame(frame) {
+            return;
+        }
         self.free_list.get_or_insert_with(Vec::new).push(frame);
     }
 }
@@ -945,21 +955,24 @@ pub unsafe fn mapper_for(l4_frame: PhysFrame, physical_memory_offset: VirtAddr) 
     unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) }
 }
 
-/// Depth-first over an address space's tables, calling `visit` with
-/// (address, frame, flags) for every user-accessible 4 KiB page, until it
-/// returns false. Skips L4 entry `skip_index` (the physical-memory map).
+/// Depth-first over an address space's tables, calling `visit` with the
+/// address and page-table entry of every user-accessible 4 KiB page, until
+/// it returns false. Skips L4 entry `skip_index` (the physical-memory map).
+/// Only descends into tables marked USER_ACCESSIBLE (and every L4 entry):
+/// user pages only ever live in tables built for them, never in the
+/// kernel's shared ones (see `new_address_space`).
 fn walk_user_pages(
     frame: PhysFrame,
     level: u8,
     base: u64,
     offset: VirtAddr,
     skip_index: usize,
-    visit: &mut dyn FnMut(u64, PhysFrame, x86_64::structures::paging::PageTableFlags) -> bool,
+    visit: &mut dyn FnMut(u64, &mut PageTableEntry) -> bool,
 ) -> bool {
     use x86_64::structures::paging::PageTableFlags;
     let table = unsafe { table_at(frame, offset) };
     let shift = 12 + 9 * (level as u32 - 1);
-    for (i, entry) in table.iter().enumerate() {
+    for (i, entry) in table.iter_mut().enumerate() {
         let flags = entry.flags();
         if !flags.contains(PageTableFlags::PRESENT) || (level == 4 && i == skip_index) {
             continue;
@@ -971,14 +984,12 @@ fn walk_user_pages(
         if flags.contains(PageTableFlags::HUGE_PAGE) {
             continue; // only the kernel's mappings use huge pages
         }
-        let Ok(child) = entry.frame() else { continue };
         if level == 1 {
-            if flags.contains(PageTableFlags::USER_ACCESSIBLE) && !visit(addr, child, flags) {
+            if flags.contains(PageTableFlags::USER_ACCESSIBLE) && !visit(addr, entry) {
                 return false;
             }
         } else if flags.contains(PageTableFlags::USER_ACCESSIBLE) || level == 4 {
-            // Only user-reachable subtrees can hold user pages (every
-            // table above a user page is marked USER_ACCESSIBLE too).
+            let Ok(child) = entry.frame() else { continue };
             if !walk_user_pages(child, level - 1, addr, offset, skip_index, visit) {
                 return false;
             }
@@ -988,52 +999,139 @@ fn walk_user_pages(
 }
 
 /// How many user pages address space `l4_frame` has mapped (its
-/// resident size: everything is resident, nothing is swapped).
+/// resident size: everything is resident, nothing is swapped). A page
+/// shared copy-on-write with another process counts in both, as Linux's
+/// RSS does.
 pub fn count_user_pages(l4_frame: PhysFrame) -> u64 {
     let offset = physical_memory_offset();
     let mut count = 0;
-    walk_user_pages(l4_frame, 4, 0, offset, usize::from(offset.p4_index()), &mut |_, _, _| {
+    walk_user_pages(l4_frame, 4, 0, offset, usize::from(offset.p4_index()), &mut |_, _| {
         count += 1;
         true
     });
     count
 }
 
-/// A copy of the address space `l4_frame` for `fork`: a new address space
-/// (`new_address_space`) with a private copy of every page the program
-/// itself can reach (every page mapped USER_ACCESSIBLE), at the same
-/// addresses with the same permissions. Kernel mappings — shared tables,
-/// and the thread's own kernel stack, which is kernel-only — aren't copied;
-/// the child gets its own stack mapped separately.
+// ------------------------------------------------------------------
+// Copy-on-write: fork shares pages instead of copying them.
+// ------------------------------------------------------------------
+
+/// Marks a page table entry as copy-on-write: the page is shared with
+/// another address space (or was, until it exited), mapped read-only, and
+/// gets a private writable copy the first time it's written to. One of
+/// the bits the CPU leaves to the operating system.
+pub const COPY_ON_WRITE: x86_64::structures::paging::PageTableFlags =
+    x86_64::structures::paging::PageTableFlags::BIT_9;
+
+/// How many physical frames `SHARES` covers: 4 GiB worth. A frame above
+/// that can't be shared, so `fork` copies it instead.
+const TRACKED_FRAMES: usize = 1 << 20;
+
+/// For each physical frame, how many address spaces map it *besides* the
+/// first: 0 (the default for every frame, so allocating needs no
+/// bookkeeping) means one owner. `fork` adds one per page it shares,
+/// freeing a frame takes one off and only really frees it at 0, and a
+/// copy-on-write fault on a frame at 0 just makes it writable again,
+/// since nobody else has it any more.
 ///
-/// Every page is copied now (no copy-on-write yet), which costs a few
-/// hundred page copies for a typical BusyBox process.
+/// A static, not a heap table: the page-fault handler reads it while a
+/// process's page table, which doesn't map the heap, is active. One byte
+/// per frame is plenty: at most `MAX_THREADS` (16) address spaces exist.
+static SHARES: [AtomicU8; TRACKED_FRAMES] = [const { AtomicU8::new(0) }; TRACKED_FRAMES];
+
+fn shares_of(frame: PhysFrame) -> Option<&'static AtomicU8> {
+    SHARES.get((frame.start_address().as_u64() / 4096) as usize)
+}
+
+/// Record one more address space mapping `frame`. False if it can't be
+/// shared (beyond the table, or the count is full): copy it instead.
+fn share_frame(frame: PhysFrame) -> bool {
+    shares_of(frame).is_some_and(|count| {
+        count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).is_ok()
+    })
+}
+
+/// One address space lets go of `frame`. True if it was the last one, and
+/// the frame should really be freed.
+fn unshare_frame(frame: PhysFrame) -> bool {
+    shares_of(frame).is_none_or(|count| {
+        count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
+    })
+}
+
+/// The table flags for every page table `fork` builds: always writable
+/// and user-accessible, so that a leaf's own flags alone decide what's
+/// allowed. (`map_to` would copy the leaf's flags up instead, and a table
+/// first created for a read-only page would then stop its other pages
+/// ever being made writable.)
+fn user_table_flags() -> x86_64::structures::paging::PageTableFlags {
+    use x86_64::structures::paging::PageTableFlags;
+    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE
+}
+
+/// The address space for a `fork` child: a new address space
+/// (`new_address_space`) mapping every page the parent program can reach
+/// (every page mapped USER_ACCESSIBLE) at the same address, sharing the
+/// parent's physical frames rather than copying them. Writable pages
+/// become read-only and copy-on-write in both, so whichever process
+/// writes to one first gets its own copy then (`resolve_copy_on_write`);
+/// pages nobody writes, like program code, stay shared for good. Kernel
+/// mappings — shared tables, and the thread's own kernel stack, which is
+/// kernel-only — aren't involved; the child gets its own stack mapped
+/// separately.
 ///
-/// Returns `None`, with nothing leaked, if physical memory runs out.
-pub fn copy_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageTable<'static>)> {
+/// Changes the parent's page table: call with a different one active (or
+/// reload CR3 after), so no stale writable TLB entry survives.
+///
+/// Returns `None`, with nothing leaked, if physical memory runs out. Pages
+/// already marked copy-on-write in the parent stay that way, which is
+/// harmless: the first write finds nobody sharing and just makes the page
+/// writable again.
+pub fn fork_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageTable<'static>)> {
     use x86_64::structures::paging::{Mapper, Page, PageTableFlags};
 
     let offset = physical_memory_offset();
     let (child_frame, mut child) = unsafe { new_address_space(offset, &mut GlobalFrameAllocator) };
     let offset_p4_index = usize::from(offset.p4_index());
+    let keep = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE
+        | COPY_ON_WRITE;
 
-    let ok = walk_user_pages(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, parent_frame, flags| {
-        let Some(frame) = GlobalFrameAllocator.allocate_frame() else { return false };
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                (offset + parent_frame.start_address().as_u64()).as_ptr::<u8>(),
-                (offset + frame.start_address().as_u64()).as_mut_ptr::<u8>(),
-                4096,
-            );
-        }
+    let ok = walk_user_pages(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, entry| {
+        let Ok(parent_frame) = entry.frame() else { return false };
+        let mut flags = entry.flags() & keep;
+        let shared = share_frame(parent_frame);
+        let frame = if shared {
+            if flags.intersects(PageTableFlags::WRITABLE | COPY_ON_WRITE) {
+                flags = (flags - PageTableFlags::WRITABLE) | COPY_ON_WRITE;
+                entry.set_flags(flags | (entry.flags() - keep));
+            }
+            parent_frame
+        } else {
+            // Can't be shared: an ordinary copy, as fork used to make.
+            let Some(frame) = GlobalFrameAllocator.allocate_frame() else { return false };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (offset + parent_frame.start_address().as_u64()).as_ptr::<u8>(),
+                    (offset + frame.start_address().as_u64()).as_mut_ptr::<u8>(),
+                    4096,
+                );
+            }
+            frame
+        };
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
-        let keep = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
-        match unsafe { child.map_to(page, frame, flags & keep, &mut GlobalFrameAllocator) } {
+        let mapped = unsafe {
+            child.map_to_with_table_flags(page, frame, flags, user_table_flags(), &mut GlobalFrameAllocator)
+        };
+        match mapped {
             Ok(flush) => {
                 flush.ignore();
                 true
             }
             Err(_) => {
+                // Gives the share back, or frees the copy.
                 unsafe { GlobalFrameAllocator.deallocate_frame(frame) };
                 false
             }
@@ -1045,4 +1143,80 @@ pub fn copy_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
         return None;
     }
     Some((child_frame, child))
+}
+
+/// The leaf entry mapping `addr` in the active address space, if every
+/// level down to it is present and user-accessible.
+fn user_leaf_entry(addr: VirtAddr, offset: VirtAddr) -> Option<&'static mut PageTableEntry> {
+    use x86_64::registers::control::Cr3;
+    use x86_64::structures::paging::PageTableFlags;
+
+    let (mut frame, _) = Cr3::read();
+    let indexes = [addr.p4_index(), addr.p3_index(), addr.p2_index(), addr.p1_index()];
+    for (level, &index) in indexes.iter().enumerate() {
+        let entry = &mut unsafe { table_at(frame, offset) }[index];
+        let flags = entry.flags();
+        if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || flags.contains(PageTableFlags::HUGE_PAGE)
+        {
+            return None;
+        }
+        if level == 3 {
+            return Some(entry);
+        }
+        frame = entry.frame().ok()?;
+    }
+    None
+}
+
+/// If `addr` is in a copy-on-write page of the active address space, make
+/// it writable for this process: in place if nobody else shares the frame
+/// any more, otherwise by copying it to a new frame of its own. Returns
+/// false if it isn't a copy-on-write page (a real fault), or if there's no
+/// memory left for the copy.
+///
+/// Called from the page-fault handler, for a write by the program or by
+/// the kernel on its behalf, and by `user_range_mapped` before the kernel
+/// writes into a program's memory. Runs with interrupts off, so a page's
+/// sharers can't change under it.
+pub fn resolve_copy_on_write(addr: VirtAddr) -> bool {
+    use x86_64::instructions::tlb;
+    use x86_64::registers::control::Cr3;
+    use x86_64::structures::paging::PageTableFlags;
+
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let offset = physical_memory_offset();
+        let Some(entry) = user_leaf_entry(addr, offset) else { return false };
+        let flags = entry.flags();
+        if !flags.contains(COPY_ON_WRITE) {
+            return false;
+        }
+        let Ok(frame) = entry.frame() else { return false };
+        let writable = (flags - COPY_ON_WRITE) | PageTableFlags::WRITABLE;
+        let exclusive = shares_of(frame).is_none_or(|count| count.load(Ordering::Relaxed) == 0);
+        if exclusive {
+            entry.set_flags(writable);
+        } else {
+            // The frame allocator's free list lives on the heap, which the
+            // program's page table doesn't map: allocate under the kernel's.
+            // (The kernel stack this runs on is mapped in both.)
+            let (active, cr3_flags) = Cr3::read();
+            unsafe { Cr3::write(kernel_l4_frame(), cr3_flags) };
+            let copy = GlobalFrameAllocator.allocate_frame();
+            unsafe { Cr3::write(active, cr3_flags) };
+            let Some(copy) = copy else { return false };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (offset + frame.start_address().as_u64()).as_ptr::<u8>(),
+                    (offset + copy.start_address().as_u64()).as_mut_ptr::<u8>(),
+                    4096,
+                );
+            }
+            entry.set_addr(copy.start_address(), writable);
+            // Others still have it, so this never frees it.
+            unshare_frame(frame);
+        }
+        tlb::flush(addr);
+        true
+    })
 }

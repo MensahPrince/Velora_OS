@@ -169,12 +169,21 @@ pub fn exit_qemu(exit_code: QemuExitCode) {
 pub fn init() {
     gdt::init();
     enable_sse();
+    enable_write_protect();
     time::init();
     linux::init();
     interrupts::init_idt();
     unsafe {
         interrupts::PICS.lock().initialize();
     }
+}
+
+/// Make the kernel fault on writing to a read-only page, as programs do
+/// (CR0.WP), so it can never write into a page shared copy-on-write
+/// without copying it first (see `memory::resolve_copy_on_write`).
+fn enable_write_protect() {
+    use x86_64::registers::control::{Cr0, Cr0Flags};
+    unsafe { Cr0::update(|flags| flags.insert(Cr0Flags::WRITE_PROTECT)) };
 }
 
 /// Let user programs use x87 and SSE instructions. The kernel itself is
