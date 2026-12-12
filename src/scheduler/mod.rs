@@ -253,6 +253,13 @@ struct Thread {
     /// syscall preempted inside `with_kernel_page_table` must resume under
     /// the kernel's. `None` until it first is switched away from.
     resume_cr3: Option<PhysFrame>,
+    /// Stopped by this signal (SIGTSTP, SIGSTOP, ...) until SIGCONT; 0 when
+    /// not stopped (see `stop_current`).
+    stopped: u8,
+    /// Its parent hasn't yet been told, by `wait4` with WUNTRACED, that it
+    /// stopped; or, with WCONTINUED, that it was continued.
+    stop_unreported: bool,
+    continue_unreported: bool,
     /// What it's waiting for (see `Channel`); the first
     /// `wait_channel_count` entries count.
     wait_channels: [Channel; MAX_WAIT_CHANNELS],
@@ -381,6 +388,9 @@ impl Thread {
             armed: false,
             blocked: false,
             resume_cr3: None,
+            stopped: 0,
+            stop_unreported: false,
+            continue_unreported: false,
             wait_channels: [0; MAX_WAIT_CHANNELS],
             wait_channel_count: 0,
             wake_at: 0,
@@ -1145,8 +1155,9 @@ pub fn exit_channel(pid: Pid) -> Channel {
     CHANNEL_EXIT | pid
 }
 
-/// Any child of process `parent` exiting (`wait4`).
-pub fn child_exit_channel(parent: Pid) -> Channel {
+/// Any child of process `parent` exiting, stopping or being continued
+/// (`wait4`).
+pub fn child_change_channel(parent: Pid) -> Channel {
     CHANNEL_CHILD_EXIT | parent
 }
 
@@ -1168,10 +1179,19 @@ pub fn child_exit_channel(parent: Pid) -> Channel {
 /// then returns at once instead of sleeping through it. Being preempted
 /// while armed doesn't put the thread to sleep: it may hold a lock its
 /// waker needs. Signals sent to the thread always wake it.
+///
+/// Waits can nest (a blocking syscall's signal check can stop the process,
+/// which waits for SIGCONT): the inner one puts the outer one's channels
+/// back when it ends, marked woken, so the outer one checks again rather
+/// than sleeping through something that happened meanwhile.
 pub struct Wait {
     /// Too many channels to watch: wake up every `FALLBACK_POLL_NANOS`.
     fallback: bool,
     deadline: Option<u64>,
+    /// The wait this one is nested in, if any, to restore.
+    outer_channels: [Channel; MAX_WAIT_CHANNELS],
+    outer_channel_count: usize,
+    outer_wake_at: u64,
     /// Not `Send`: it belongs to the running thread.
     _thread: core::marker::PhantomData<*const ()>,
 }
@@ -1180,8 +1200,18 @@ impl Wait {
     /// Arm a wait on `channels` (anything waking one of them wakes this
     /// thread), and until `deadline` (nanoseconds since boot) if given.
     pub fn new(channels: &[Channel], deadline: Option<u64>) -> Wait {
-        let wait = Wait { fallback: channels.len() > MAX_WAIT_CHANNELS, deadline, _thread: core::marker::PhantomData };
+        let mut wait = Wait {
+            fallback: channels.len() > MAX_WAIT_CHANNELS,
+            deadline,
+            outer_channels: [0; MAX_WAIT_CHANNELS],
+            outer_channel_count: 0,
+            outer_wake_at: 0,
+            _thread: core::marker::PhantomData,
+        };
         with_running(|thread| {
+            wait.outer_channels = thread.wait_channels;
+            wait.outer_channel_count = thread.wait_channel_count;
+            wait.outer_wake_at = thread.wake_at;
             if wait.fallback {
                 thread.wait_channel_count = 0;
             } else {
@@ -1219,8 +1249,9 @@ impl Drop for Wait {
     fn drop(&mut self) {
         with_running(|thread| {
             thread.armed = false;
-            thread.wait_channel_count = 0;
-            thread.wake_at = 0;
+            thread.wait_channels = self.outer_channels;
+            thread.wait_channel_count = self.outer_channel_count;
+            thread.wake_at = self.outer_wake_at;
         });
     }
 }
@@ -1681,7 +1712,7 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
         if let Some(parent_thread) = state.threads[parent_slot].as_mut() {
             parent_thread.signals.pending |= crate::signal::bit(crate::signal::SIGCHLD);
         }
-        wake_channel(state, child_exit_channel(parent));
+        wake_channel(state, child_change_channel(parent));
         // SIGCHLD, for a parent in rt_sigsuspend or any other wait.
         wake_slot(state, parent_slot);
     }
@@ -1752,12 +1783,7 @@ pub fn signal_pid(pid: Pid, signal: u8) -> bool {
         let mut guard = SCHEDULER.lock();
         let Some(state) = guard.as_mut() else { return false };
         let Some(slot) = slot_of(state, pid) else { return false };
-        if let Some(thread) = state.threads[slot].as_mut() {
-            thread.signals.pending |= crate::signal::bit(signal);
-        }
-        // Whatever it's waiting for, it has to look at the signal: one it
-        // ignores just sends it back to sleep.
-        wake_slot(state, slot);
+        post_signal(state, slot, signal);
         true
     })
 }
@@ -1772,13 +1798,78 @@ pub fn signal_group(group: Pid, signal: u8) -> usize {
         for slot in 0..MAX_THREADS {
             let Some(thread) = state.threads[slot].as_mut() else { continue };
             if thread.pgid == group && thread.page_table.is_some() {
-                thread.signals.pending |= crate::signal::bit(signal);
                 count += 1;
-                wake_slot(state, slot);
+                post_signal(state, slot, signal);
             }
         }
         count
     })
+}
+
+/// Mark `signal` pending for thread `slot`, with the effects sending it
+/// has straight away, whether or not it's blocked or handled (signal(7)):
+/// SIGCONT resumes a stopped process and discards pending stop signals; a
+/// stop signal discards a pending SIGCONT; SIGKILL ends a stop so the
+/// process can go and die.
+fn post_signal(state: &mut SchedulerState, slot: ThreadId, signal: u8) {
+    use crate::signal::{bit, SIGCONT, SIGKILL};
+    let Some(thread) = state.threads[slot].as_mut() else { return };
+    let mut continued = false;
+    if signal == SIGCONT {
+        thread.signals.pending &= !crate::signal::STOP_SIGNALS;
+        if thread.stopped != 0 {
+            thread.stopped = 0;
+            thread.stop_unreported = false;
+            thread.continue_unreported = true;
+            continued = true;
+        }
+    } else if signal == SIGKILL {
+        thread.stopped = 0;
+    } else if bit(signal) & crate::signal::STOP_SIGNALS != 0 {
+        thread.signals.pending &= !bit(SIGCONT);
+    }
+    thread.signals.pending |= bit(signal);
+    if continued {
+        notify_parent(state, slot);
+    }
+    // Whatever it's waiting for, it has to look at the signal: one it
+    // ignores just sends it back to sleep.
+    wake_slot(state, slot);
+}
+
+/// Thread `slot` stopped or was continued: wake its parent's `wait4`, and
+/// send it SIGCHLD unless it asked not to hear of stops (SA_NOCLDSTOP).
+fn notify_parent(state: &mut SchedulerState, slot: ThreadId) {
+    use crate::signal::{bit, SA_NOCLDSTOP, SIGCHLD};
+    let Some(parent) = state.threads[slot].as_ref().map(|t| t.parent) else { return };
+    let Some(parent_slot) = slot_of(state, parent) else { return };
+    wake_channel(state, child_change_channel(parent));
+    let Some(parent_thread) = state.threads[parent_slot].as_mut() else { return };
+    if parent_thread.signals.actions[SIGCHLD as usize - 1].flags & SA_NOCLDSTOP == 0 {
+        parent_thread.signals.pending |= bit(SIGCHLD);
+        wake_slot(state, parent_slot);
+    }
+}
+
+/// Stop the running process with stop signal `signal`: it's marked
+/// stopped and its parent told; `process::stop` then sleeps until it's
+/// continued.
+pub fn stop_current(signal: u8) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let current = state.current;
+        let thread = state.threads[current].as_mut().expect("current thread missing");
+        thread.stopped = signal;
+        thread.stop_unreported = true;
+        thread.continue_unreported = false;
+        notify_parent(state, current);
+    })
+}
+
+/// Whether the running process is stopped.
+pub fn current_stopped() -> bool {
+    with_running(|thread| thread.stopped != 0)
 }
 
 /// Run `f` on the running process's signal state.
@@ -1800,6 +1891,10 @@ pub fn signal_pending() -> bool {
 pub enum WaitResult {
     /// A child exited: its pid and status.
     Exited(Pid, u32),
+    /// A child stopped (reported with WUNTRACED): its pid and the signal.
+    Stopped(Pid, u8),
+    /// A stopped child was continued (reported with WCONTINUED).
+    Continued(Pid),
     /// Matching children exist but none has exited yet.
     NotYet,
     /// No child matches at all (ECHILD).
@@ -1808,8 +1903,10 @@ pub enum WaitResult {
 
 /// `wait4`'s search: `filter` > 0 waits for that pid, -1 for any child, 0
 /// for any child in the caller's process group, < -1 for any child in
-/// group -filter. Claims (removes) the exit record it returns.
-pub fn wait_child(filter: i64) -> WaitResult {
+/// group -filter. Claims (removes) the exit record it returns. Also
+/// reports a child that stopped if `stops`, and one that was continued if
+/// `continues`, each once.
+pub fn wait_child(filter: i64, stops: bool, continues: bool) -> WaitResult {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
@@ -1829,11 +1926,23 @@ pub fn wait_child(filter: i64) -> WaitResult {
                 }
             }
         }
-        let living = state.threads.iter().enumerate().any(|(slot, thread)| {
-            thread.as_ref().is_some_and(|t| {
-                t.parent == me && matches(pack_pid(slot, state.slot_generations[slot]), t.pgid)
-            })
-        });
+        let mut living = false;
+        for slot in 0..MAX_THREADS {
+            let pid = pack_pid(slot, state.slot_generations[slot]);
+            let Some(t) = state.threads[slot].as_mut() else { continue };
+            if t.parent != me || !matches(pid, t.pgid) || state.zombie == Some(slot) {
+                continue;
+            }
+            living = true;
+            if stops && t.stopped != 0 && t.stop_unreported {
+                t.stop_unreported = false;
+                return WaitResult::Stopped(pid, t.stopped);
+            }
+            if continues && t.continue_unreported {
+                t.continue_unreported = false;
+                return WaitResult::Continued(pid);
+            }
+        }
         if living { WaitResult::NotYet } else { WaitResult::NoChildren }
     })
 }
@@ -2061,7 +2170,13 @@ pub fn processes() -> Vec<ProcessInfo> {
                 pgid: thread.pgid,
                 sid: thread.sid,
                 identity: thread.identity,
-                state: if thread.waiting && slot != state.current { b'S' } else { b'R' },
+                state: if thread.stopped != 0 {
+                    b'T'
+                } else if thread.waiting && slot != state.current {
+                    b'S'
+                } else {
+                    b'R'
+                },
                 cpu_nanos: crate::time::cycles_to_nanos(cycles),
                 started_nanos: thread.started_nanos,
                 page_table: thread.page_table,

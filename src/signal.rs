@@ -41,6 +41,8 @@ pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
 
 // sa_flags bits.
+/// Don't send the parent SIGCHLD when a child stops or continues.
+pub const SA_NOCLDSTOP: u64 = 0x1;
 pub const SA_SIGINFO: u64 = 0x4;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_ONSTACK: u64 = 0x0800_0000;
@@ -116,13 +118,15 @@ pub const fn bit(signal: u8) -> u64 {
     1 << (signal - 1)
 }
 
+/// The signals whose default action stops a process.
+pub const STOP_SIGNALS: u64 = bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU);
+
 /// What happens to a signal with no handler.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DefaultAction {
     Terminate,
     Ignore,
-    /// Stop until SIGCONT. There's no job control to resume a stopped
-    /// process yet, so these are treated as ignored for now.
+    /// Stop until SIGCONT (`process::stop`).
     Stop,
 }
 

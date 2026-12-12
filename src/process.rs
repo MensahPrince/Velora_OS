@@ -35,6 +35,8 @@ const CLONE_VM: u64 = 0x100;
 const CLONE_THREAD: u64 = 0x10000;
 const CLONE_SETTLS: u64 = 0x80000;
 const WNOHANG: u64 = 1;
+const WUNTRACED: u64 = 2;
+const WCONTINUED: u64 = 8;
 
 // ------------------------------------------------------------------
 // fork, execve, exit, wait4
@@ -224,11 +226,20 @@ pub fn exit(code: u64) -> ! {
 
 /// wait4(pid, status, options, rusage): wait for a child to exit (see
 /// `scheduler::wait_child` for what `pid` selects), store its status, and
-/// return its pid. With WNOHANG, returns 0 instead of waiting.
+/// return its pid. With WNOHANG, returns 0 instead of waiting. With
+/// WUNTRACED it also reports a child that stopped, and with WCONTINUED
+/// one that was continued, as job control needs.
 pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
     let mut wait: Option<scheduler::Wait> = None;
     loop {
-        match scheduler::wait_child(pid as i64) {
+        let found = match scheduler::wait_child(pid as i64, options & WUNTRACED != 0, options & WCONTINUED != 0) {
+            // wait(2)'s encodings: stopped is the signal << 8 | 0x7f,
+            // continued is 0xffff.
+            WaitResult::Stopped(child, signal) => WaitResult::Exited(child, (signal as u32) << 8 | 0x7f),
+            WaitResult::Continued(child) => WaitResult::Exited(child, 0xffff),
+            other => other,
+        };
+        match found {
             WaitResult::Exited(child, status) => {
                 if status_ptr != 0 {
                     if !user_range_ok(status_ptr, 4, true) {
@@ -242,6 +253,7 @@ pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
                 return child as i64;
             }
             WaitResult::NoChildren => return -ECHILD,
+            WaitResult::Stopped(..) | WaitResult::Continued(..) => unreachable!("converted above"),
             WaitResult::NotYet if options & WNOHANG != 0 => return 0,
             WaitResult::NotYet => {
                 if interrupted() {
@@ -252,7 +264,7 @@ pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
                     Some(wait) => wait.sleep(),
                     None => {
                         let me = scheduler::current_pid();
-                        wait = Some(scheduler::Wait::new(&[scheduler::child_exit_channel(me)], None));
+                        wait = Some(scheduler::Wait::new(&[scheduler::child_change_channel(me)], None));
                     }
                 }
             }
@@ -401,19 +413,46 @@ pub fn sigsuspend(mask_ptr: u64, size: u64) -> i64 {
     -crate::linux::EINTR
 }
 
+///
+/// A stop signal (Ctrl+Z) stops the process right here, and once it's
+/// continued the syscall carries on waiting, as on Linux, rather than
+/// failing with EINTR.
 pub fn interrupted() -> bool {
-    scheduler::with_signals(|signals| {
-        while let Some(sig) = signals.next_deliverable() {
-            let action = signals.actions[sig as usize - 1];
-            let ignored = action.handler == SIG_IGN
-                || (action.handler == SIG_DFL && signal::default_action(sig) != signal::DefaultAction::Terminate);
-            if !ignored {
-                return true;
+    enum Next {
+        Interrupt,
+        Stop(u8),
+    }
+    loop {
+        let next = scheduler::with_signals(|signals| {
+            while let Some(sig) = signals.next_deliverable() {
+                let action = signals.actions[sig as usize - 1];
+                let default = signal::default_action(sig);
+                if action.handler != SIG_IGN && (action.handler != SIG_DFL || default == signal::DefaultAction::Terminate) {
+                    return Some(Next::Interrupt);
+                }
+                signals.pending &= !signal::bit(sig);
+                if action.handler == SIG_DFL && default == signal::DefaultAction::Stop {
+                    return Some(Next::Stop(sig));
+                }
             }
-            signals.pending &= !signal::bit(sig);
+            None
+        });
+        match next {
+            None => return false,
+            Some(Next::Interrupt) => return true,
+            Some(Next::Stop(sig)) => stop(sig),
         }
-        false
-    })
+    }
+}
+
+/// Stop the running process with stop signal `sig` (its parent is told),
+/// and sleep until it's continued: by SIGCONT, or by SIGKILL so it can die.
+pub fn stop(sig: u8) {
+    let wait = scheduler::Wait::new(&[], None);
+    scheduler::stop_current(sig);
+    while scheduler::current_stopped() {
+        wait.sleep();
+    }
 }
 
 /// The layout of the frame a handler runs on, from its (16-aligned) base:
@@ -454,7 +493,8 @@ pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
             SIG_IGN => continue,
             SIG_DFL => match signal::default_action(sig) {
                 signal::DefaultAction::Terminate => scheduler::exit_with_status(sig as u32),
-                _ => continue,
+                signal::DefaultAction::Stop => stop(sig),
+                signal::DefaultAction::Ignore => continue,
             },
             handler => {
                 if action.flags & SA_RESTORER == 0 {
@@ -548,19 +588,30 @@ pub fn sigreturn(frame: &mut SyscallFrame) -> u64 {
 }
 
 /// Called from the timer interrupt when it interrupted ring 3: a process
-/// stuck in a loop with no syscalls still has to die on Ctrl+C. Only
-/// signals whose effect is to end the process are acted on here; handlers
-/// run at the next syscall.
+/// stuck in a loop with no syscalls still has to die on Ctrl+C, and stop
+/// on Ctrl+Z. Only signals whose default action ends or stops the process
+/// are acted on here; handlers run at the next syscall. Stopping sleeps
+/// right here in the interrupt, like being preempted, until continued.
 pub fn check_fatal_signal() {
-    let fatal = scheduler::with_signals(|signals| {
-        let sig = signals.next_deliverable()?;
-        let action = signals.actions[sig as usize - 1];
-        let terminates = sig == signal::SIGKILL
-            || (action.handler == SIG_DFL && signal::default_action(sig) == signal::DefaultAction::Terminate);
-        terminates.then_some(sig)
-    });
-    if let Some(sig) = fatal {
-        scheduler::exit_with_status(sig as u32);
+    loop {
+        let next = scheduler::with_signals(|signals| {
+            let sig = signals.next_deliverable()?;
+            let action = signals.actions[sig as usize - 1];
+            let default = signal::default_action(sig);
+            if sig == signal::SIGKILL || (action.handler == SIG_DFL && default == signal::DefaultAction::Terminate) {
+                Some((sig, true))
+            } else if action.handler == SIG_DFL && default == signal::DefaultAction::Stop {
+                signals.pending &= !signal::bit(sig);
+                Some((sig, false))
+            } else {
+                None
+            }
+        });
+        match next {
+            Some((sig, true)) => scheduler::exit_with_status(sig as u32),
+            Some((sig, false)) => stop(sig),
+            None => return,
+        }
     }
 }
 
