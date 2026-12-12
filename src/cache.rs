@@ -5,7 +5,11 @@
 // next open (or the next `execve` of BusyBox) doesn't go back to the disk.
 //
 // Each file on the disk that's been opened has an `Inode` here, found by
-// its absolute path (lower-cased, since FAT names are case-insensitive).
+// its canonical path (`fs::Metadata::canonical`: every part's 8.3 short
+// name), which is the same however the file is named. FAT matches names
+// regardless of case and accepts a short alias for a long name, so a path
+// as typed isn't enough: two spellings would get two inodes, each with its
+// own copy of the file. Every path this module takes is canonical.
 // Its pages are loaded when first read, a run of up to `READ_AHEAD` at a
 // time; a write changes the pages and marks them dirty. Dirty pages go
 // back to the disk (`fs::write_back`) when the file is fsync'ed, when a
@@ -62,7 +66,8 @@ pub struct Inode {
 }
 
 struct State {
-    /// Where the file is on the disk. `None` once it's been unlinked: its
+    /// Where the file is on the disk (canonical). `None` once it's been
+    /// unlinked: its
     /// contents are all in `pages` then, and nothing is written back.
     path: Option<String>,
     /// The file's length, as programs see it.
@@ -84,7 +89,7 @@ struct Page {
     used: u64,
 }
 
-/// Every cached file, by lower-cased absolute path.
+/// Every cached file, by canonical path.
 static INODES: Mutex<BTreeMap<String, Arc<Inode>>> = Mutex::new(BTreeMap::new());
 /// How many pages the cache holds, across every inode.
 static CACHED_PAGES: AtomicUsize = AtomicUsize::new(0);
@@ -102,7 +107,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn key(path: &str) -> String {
-    path.to_ascii_lowercase()
+    path.to_ascii_uppercase()
 }
 
 fn tick() -> u64 {
@@ -285,7 +290,7 @@ fn prune() {
     });
 }
 
-/// The inode for the file at `path` (absolute, and already known to be a
+/// The inode for the file at canonical path `path` (already known to be a
 /// file on the disk, of `size` bytes), from the table if it's there.
 pub fn open(path: &str, size: u64) -> Arc<Inode> {
     let mut table = lock(&INODES);
@@ -310,21 +315,17 @@ fn find(path: &str) -> Option<Arc<Inode>> {
     lock(&INODES).get(&key(path)).cloned()
 }
 
-/// The length of the file at `path` as the cache sees it (which can be
+/// The length of the file at canonical path `path` as the cache sees it (which can be
 /// ahead of the disk), if it's cached.
 pub fn size_of(path: &str) -> Option<u64> {
     Some(lock(&find(path)?.state).size)
 }
 
-/// The whole file at `path`, through the cache. For `execve`.
+/// The whole file at `path` (any spelling), through the cache. For
+/// `execve`.
 pub fn read_whole(path: &str) -> Option<Vec<u8>> {
-    let inode = match find(path) {
-        Some(inode) => inode,
-        None => {
-            let meta = fs::metadata(path).filter(|m| !m.is_dir)?;
-            open(path, meta.size)
-        }
-    };
+    let meta = fs::metadata(path).filter(|m| !m.is_dir)?;
+    let inode = open(&meta.canonical, meta.size);
     let mut data = alloc::vec![0u8; inode.size() as usize];
     let count = inode.read(0, &mut data).ok()?;
     data.truncate(count);
@@ -408,7 +409,7 @@ impl Inode {
     }
 }
 
-/// The file at `path` is about to be deleted. If anyone has it open, read
+/// The file at canonical path `path` is about to be deleted. If anyone has it open, read
 /// the rest of it in so they can keep using it, and stop it being written
 /// back; either way, it leaves the table.
 pub fn unlink(path: &str) -> Result<(), i64> {
@@ -429,12 +430,12 @@ pub fn unlink(path: &str) -> Result<(), i64> {
     Ok(())
 }
 
-/// Rename the file or directory at `from` to `to` on the disk with
-/// `rename`, keeping the cache in step: every cached file at or under
-/// `from` moves to the matching path under `to`. The inodes are held
-/// locked across the rename, so none of them is written back under a
-/// path that no longer exists.
-pub fn rename(from: &str, to: &str, rename: impl FnOnce() -> Option<()>) -> Option<()> {
+/// Rename the file or directory at canonical path `from` on the disk with
+/// `rename`, which returns the new canonical path, keeping the cache in
+/// step: every cached file at or under `from` moves to the matching path
+/// under the new one. The inodes are held locked across the rename, so
+/// none of them is written back under a path that no longer exists.
+pub fn rename(from: &str, rename: impl FnOnce() -> Option<String>) -> Option<()> {
     let (from_key, prefix) = (key(from), key(from) + "/");
     let moving: Vec<(String, Arc<Inode>)> = lock(&INODES)
         .iter()
@@ -443,11 +444,11 @@ pub fn rename(from: &str, to: &str, rename: impl FnOnce() -> Option<()>) -> Opti
         .collect();
     // In key order, so two renames can't each hold what the other wants.
     let mut guards: Vec<MutexGuard<'_, State>> = moving.iter().map(|(_, i)| lock(&i.state)).collect();
-    rename()?;
+    let to = rename()?;
     let mut table = lock(&INODES);
     for ((old_key, inode), state) in moving.iter().zip(guards.iter_mut()) {
         if let Some(path) = &state.path {
-            let mut new_path = String::from(to);
+            let mut new_path = to.clone();
             new_path.push_str(&path[from.len()..]);
             state.path = Some(new_path.clone());
             table.remove(old_key);

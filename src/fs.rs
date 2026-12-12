@@ -350,38 +350,44 @@ pub fn list_dir(path: &str) -> Option<Vec<DirEntry>> {
 }
 
 /// What `metadata` reports about a path.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Metadata {
     pub is_dir: bool,
     pub size: u64,
+    /// The path spelled with each part's 8.3 short name, in capitals
+    /// (`/DOCS/LONGFI~1.TXT`): the same for every way of naming the file.
+    /// FAT matches names regardless of case and accepts either a long
+    /// name or its short alias, so `/docs/LongFileName.txt` and
+    /// `/DOCS/LONGFI~1.TXT` are one file. The page cache keys files by
+    /// this, and `rename` compares it to tell whether two paths are the
+    /// same file.
+    pub canonical: String,
 }
 
-/// Whether `path` exists, and if so whether it's a directory and how big it
-/// is. The root directory always exists.
+/// Whether `path` exists, and if so whether it's a directory, how big it
+/// is, and its canonical spelling. The root directory always exists.
 pub fn metadata(path: &str) -> Option<Metadata> {
     let path = relative(path).trim_end_matches('/');
     if path.is_empty() {
-        return Some(Metadata { is_dir: true, size: 0 });
+        return Some(Metadata { is_dir: true, size: 0, canonical: String::from("/") });
     }
-    let (parent, name) = match path.rfind('/') {
-        Some(i) => (&path[..i], &path[i + 1..]),
-        None => ("", path),
-    };
     with_root_dir(|root| {
-        let opened;
-        let dir = if parent.is_empty() {
-            root
-        } else {
-            opened = root.open_dir(parent).ok()?;
-            &opened
-        };
-        for entry in dir.iter() {
-            let entry = entry.ok()?;
-            // FAT names are case-insensitive, and a file can be looked up
-            // by either its long name or its 8.3 short name.
-            if entry.file_name().eq_ignore_ascii_case(name) || entry.short_file_name().eq_ignore_ascii_case(name) {
-                return Some(Metadata { is_dir: entry.is_dir(), size: entry.len() });
+        let mut dir = root.clone();
+        let mut canonical = String::new();
+        let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
+        while let Some(name) = parts.next() {
+            let entry = dir.iter().filter_map(|e| e.ok()).find(|entry| {
+                entry.file_name().eq_ignore_ascii_case(name) || entry.short_file_name().eq_ignore_ascii_case(name)
+            })?;
+            canonical.push('/');
+            canonical.push_str(&entry.short_file_name().to_ascii_uppercase());
+            if parts.peek().is_none() {
+                return Some(Metadata { is_dir: entry.is_dir(), size: entry.len(), canonical });
             }
+            if !entry.is_dir() {
+                return None;
+            }
+            dir = entry.to_dir();
         }
         None
     })

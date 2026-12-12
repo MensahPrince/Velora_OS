@@ -45,6 +45,7 @@ pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
 pub const EACCES: i64 = 13;
 pub const EBADF: i64 = 9;
+pub const EBUSY: i64 = 16;
 pub const ENOMEM: i64 = 12;
 pub const EAGAIN: i64 = 11;
 pub const EEXIST: i64 = 17;
@@ -348,7 +349,7 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
         Some(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
         Some(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(EEXIST),
         Some(meta) => {
-            let inode = cache::open(&path, meta.size);
+            let inode = cache::open(&meta.canonical, meta.size);
             if writable && flags & O_TRUNC != 0 {
                 inode.set_size(0)?;
             }
@@ -358,7 +359,8 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
             // Create it now, so it exists (and shows up in listings) even
             // before the first write-back.
             fs::write_file(&path, &[]).ok_or(ENOENT)?;
-            let inode = cache::open(&path, 0);
+            let meta = fs::metadata(&path).ok_or(EIO)?;
+            let inode = cache::open(&meta.canonical, 0);
             Object::File(RegularFile { path, contents: Contents::Cached(inode), offset: 0, readable: access != O_WRONLY, writable })
         }
         None => return Err(ENOENT),
@@ -604,7 +606,7 @@ pub fn stat(path: &str) -> Result<Stat, i64> {
         return Ok(Stat { kind: if is_dir { Kind::Dir } else { Kind::File }, size: 0, inode: inode_of(&path), executable: is_dir });
     }
     let meta = fs::metadata(&path).ok_or(ENOENT)?;
-    let size = if meta.is_dir { 0 } else { cache::size_of(&path).unwrap_or(meta.size) };
+    let size = if meta.is_dir { 0 } else { cache::size_of(&meta.canonical).unwrap_or(meta.size) };
     Ok(Stat {
         kind: if meta.is_dir { Kind::Dir } else { Kind::File },
         size,
@@ -698,7 +700,7 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
         _ => {}
     }
     if !dir {
-        cache::unlink(&path)?;
+        cache::unlink(&meta.canonical)?;
     }
     fs::remove(&path).ok_or(if dir { ENOTEMPTY } else { EIO })
 }
@@ -706,47 +708,62 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
 /// rename(from, to). Replaces an existing file at `to`, as Linux does
 /// (FAT itself can't, so it's removed first).
 ///
-/// FAT names are case-insensitive, so `from` and `to` can name the same
-/// file (`mv notes NOTES`). Then nothing may be removed, since that would
-/// delete the file itself: renaming a path to itself does nothing, as on
-/// Linux, and a change of case goes through a temporary name, because FAT
+/// FAT names are case-insensitive, and a long name has a short alias, so
+/// `from` and `to` can name the same file (`mv notes NOTES`, or
+/// `mv LONGFI~1.TXT longfilename.txt`): their canonical paths match. Then
+/// nothing may be removed, since that would delete the file itself. As on
+/// Linux, renaming a file to another name for itself does nothing, except
+/// that a change of case only is made, through a temporary name, since FAT
 /// sees the new name as already taken.
 pub fn rename(from: &str, to: &str) -> Result<(), i64> {
     let (from, to) = (resolve(from), resolve(to));
     let source = fs::metadata(&from).ok_or(ENOENT)?;
+    if from == "/" {
+        return Err(EBUSY);
+    }
     // A directory can't go inside itself: FAT would let it, and it would
     // be cut off from the root, contents and all.
-    let inside = to.len() > from.len() && to.as_bytes()[from.len()] == b'/' && to[..from.len()].eq_ignore_ascii_case(&from);
-    if source.is_dir && (inside || from == "/") {
-        return Err(EINVAL);
-    }
-    if from.eq_ignore_ascii_case(&to) {
-        if from == to {
-            return Ok(());
+    if source.is_dir {
+        let parent = &to[..to.rfind('/').unwrap_or(0)];
+        let parent = fs::metadata(if parent.is_empty() { "/" } else { parent }).ok_or(ENOENT)?;
+        let inside = parent.canonical == source.canonical
+            || parent.canonical.starts_with(&(source.canonical.clone() + "/"));
+        if inside {
+            return Err(EINVAL);
         }
-        let temporary = (0..100)
-            .map(|n| alloc::format!("{to}.~mv{n}"))
-            .find(|candidate| fs::metadata(candidate).is_none())
-            .ok_or(EEXIST)?;
-        return cache::rename(&from, &to, || {
-            fs::rename(&from, &temporary)?;
-            fs::rename(&temporary, &to).or_else(|| {
-                let _ = fs::rename(&temporary, &from); // put it back
-                None
+    }
+    let new_canonical = || fs::metadata(&to).map(|m| m.canonical);
+    match fs::metadata(&to) {
+        Some(target) if target.canonical == source.canonical => {
+            if from == to || !from.eq_ignore_ascii_case(&to) {
+                return Ok(());
+            }
+            let temporary = (0..100)
+                .map(|n| alloc::format!("{to}.~mv{n}"))
+                .find(|candidate| fs::metadata(candidate).is_none())
+                .ok_or(EEXIST)?;
+            cache::rename(&source.canonical, || {
+                fs::rename(&from, &temporary)?;
+                if fs::rename(&temporary, &to).is_none() {
+                    let _ = fs::rename(&temporary, &from); // put it back
+                    return None;
+                }
+                new_canonical()
             })
-        })
-        .ok_or(EIO);
-    }
-    if let Some(target) = fs::metadata(&to) {
-        if target.is_dir != source.is_dir {
-            return Err(if target.is_dir { EISDIR } else { ENOTDIR });
+            .ok_or(EIO)
         }
-        if !target.is_dir {
-            cache::unlink(&to)?;
+        Some(target) => {
+            if target.is_dir != source.is_dir {
+                return Err(if target.is_dir { EISDIR } else { ENOTDIR });
+            }
+            if !target.is_dir {
+                cache::unlink(&target.canonical)?;
+            }
+            fs::remove(&to).ok_or(ENOTEMPTY)?;
+            cache::rename(&source.canonical, || fs::rename(&from, &to).and_then(|_| new_canonical())).ok_or(EIO)
         }
-        fs::remove(&to).ok_or(ENOTEMPTY)?;
+        None => cache::rename(&source.canonical, || fs::rename(&from, &to).and_then(|_| new_canonical())).ok_or(EIO),
     }
-    cache::rename(&from, &to, || fs::rename(&from, &to)).ok_or(EIO)
 }
 
 /// chdir(path).
