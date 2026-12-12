@@ -5,11 +5,15 @@
 // sigreturn, process groups), plus the descriptor plumbing a shell needs
 // to connect them (pipe, dup, poll). src/linux.rs dispatches to these.
 //
-// The model, briefly: a process is one scheduler thread with its own
-// address space (memory.rs), descriptor table (file.rs) and signal state
-// (signal.rs). `fork` copies all three; `execve` replaces the address
-// space in place and keeps the descriptors; `exit` leaves a small record
-// behind for the parent's `wait4` (scheduler::ExitRecord).
+// The model, briefly: a process is one or more scheduler threads sharing
+// an address space (memory.rs), descriptor table (file.rs) and signal
+// handlers (signal.rs); each thread has its own registers, stack, signal
+// mask and pending signals. `fork` copies the process, with one thread;
+// `clone` with CLONE_THREAD adds a thread to it; `execve` replaces the
+// address space in place, ending the other threads, and keeps the
+// descriptors; `exit` ends a thread and `exit_group` the process, whose
+// last thread leaves a small record behind for the parent's `wait4`
+// (scheduler::ExitRecord).
 // ============================================================
 
 use crate::file::{self, EAGAIN, EBADF, EINVAL};
@@ -29,11 +33,14 @@ const ENOEXEC: i64 = 8;
 const ECHILD: i64 = 10;
 const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
-const ENOSYS: i64 = 38;
 
 const CLONE_VM: u64 = 0x100;
+const CLONE_SIGHAND: u64 = 0x800;
 const CLONE_THREAD: u64 = 0x10000;
 const CLONE_SETTLS: u64 = 0x80000;
+const CLONE_PARENT_SETTID: u64 = 0x100000;
+const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+const CLONE_CHILD_SETTID: u64 = 0x1000000;
 const WNOHANG: u64 = 1;
 const WUNTRACED: u64 = 2;
 const WCONTINUED: u64 = 8;
@@ -49,10 +56,11 @@ const WCONTINUED: u64 = 8;
 /// are meant to share memory with the parent until the child calls
 /// `execve`. Here they get a copy instead, which behaves the same for
 /// everything that follows the rules (the child only calls `execve` or
-/// `_exit`). Real threads (CLONE_THREAD) aren't supported.
-pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, tls: u64) -> i64 {
+/// `_exit`). `clone` with CLONE_THREAD makes a thread instead
+/// (`new_thread`).
+pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
     if flags & CLONE_THREAD != 0 {
-        return -ENOSYS;
+        return new_thread(frame, flags, child_stack, parent_tid, child_tid, tls);
     }
     let mut registers = frame.to_words();
     registers[SyscallFrame::RAX] = 0; // what the child sees fork() return
@@ -85,6 +93,45 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, tls: u64) -> i64
         }
     });
     child
+}
+
+/// `clone` with CLONE_THREAD (`pthread_create`): a new thread of this
+/// process, starting on `child_stack` with this thread's registers and 0
+/// in RAX. Linux requires CLONE_VM and CLONE_SIGHAND with it. The new
+/// thread's id is written to `parent_tid` (CLONE_PARENT_SETTID) and
+/// `child_tid` (CLONE_CHILD_SETTID) before it can run, and `child_tid` is
+/// cleared and woken when it exits (CLONE_CHILD_CLEARTID).
+fn new_thread(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
+    if flags & (CLONE_VM | CLONE_SIGHAND) != CLONE_VM | CLONE_SIGHAND || child_stack == 0 {
+        return -EINVAL;
+    }
+    let mut registers = frame.to_words();
+    registers[SyscallFrame::RAX] = 0;
+    registers[SyscallFrame::R11] |= RFlags::INTERRUPT_FLAG.bits();
+    registers[SyscallFrame::USER_RSP] = child_stack;
+    let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
+    let clear = if flags & CLONE_CHILD_CLEARTID != 0 { child_tid } else { 0 };
+    let table = scheduler::current_page_table();
+    // Interrupts off until the ids are written, so the thread can't run
+    // and read them first.
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let tid = kernel(|| {
+            let offset = memory::physical_memory_offset();
+            let mut kernel_mapper = unsafe { memory::mapper_for(scheduler::kernel_page_table(), offset) };
+            let mut mapper = unsafe { memory::mapper_for(table, offset) };
+            scheduler::spawn_thread(registers, tls, clear, &mut kernel_mapper, &mut mapper, &mut memory::GlobalFrameAllocator)
+                .map(|tid| tid as i64)
+                .ok_or(EAGAIN)
+        });
+        if tid > 0 {
+            for (flag, address) in [(CLONE_PARENT_SETTID, parent_tid), (CLONE_CHILD_SETTID, child_tid)] {
+                if flags & flag != 0 && user_range_ok(address, 4, true) {
+                    copy_to_user(address, &(tid as u32).to_le_bytes());
+                }
+            }
+        }
+        tid
+    })
 }
 
 /// The most argument and environment bytes `execve` accepts in total.
@@ -150,6 +197,25 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         Ok(loaded) => loaded,
         Err(errno) => return -errno,
     };
+
+    // The other threads go first (as Linux's execve does): they run in the
+    // address space about to be freed. Wait until they're gone entirely,
+    // freed too, not just told.
+    if scheduler::sibling_threads_remain() {
+        scheduler::zap_siblings(None);
+        while scheduler::sibling_threads_remain() {
+            if scheduler::current_zapped() {
+                // Another thread ended the process meanwhile.
+                let stack = scheduler::current_kernel_stack();
+                with_kernel_page_table(|| unsafe {
+                    memory::free_address_space(new_table, memory::physical_memory_offset(), stack, &mut memory::GlobalFrameAllocator)
+                });
+                scheduler::exit_thread(None);
+            }
+            let wait = scheduler::Wait::new(&[], Some(crate::time::uptime_nanos() + 1_000_000));
+            wait.sleep();
+        }
+    }
 
     // Past the point of no return: the old program is gone from here on.
     with_kernel_page_table(|| drop(scheduler::fd_take_cloexec()));
@@ -227,6 +293,37 @@ pub fn exit(code: u64) -> ! {
     scheduler::exit_with_status(((code & 0xFF) as u32) << 8)
 }
 
+/// exit(code): end just this thread. If it's the process's last, that's
+/// `exit_group(code)`. Otherwise its `clear_child_tid` word is cleared and
+/// woken, which is how `pthread_join` hears of it.
+pub fn exit_thread(code: u64) -> ! {
+    let status = ((code & 0xFF) as u32) << 8;
+    if !scheduler::has_sibling_threads() {
+        scheduler::exit_with_status(status);
+    }
+    let address = scheduler::take_clear_child_tid();
+    if address != 0 && user_range_ok(address, 4, true) {
+        copy_to_user(address, &0u32.to_le_bytes());
+        crate::futex::wake(address, 1);
+    }
+    scheduler::exit_thread(Some(status))
+}
+
+/// tkill(tid, signal) and tgkill(tgid, tid, signal): a signal for one
+/// thread (`pthread_kill`, and `raise` in a C library). `tgid` 0 for
+/// tkill, which doesn't check the process.
+pub fn tkill(tgid: u64, tid: u64, signal: u64) -> i64 {
+    if signal > signal::NSIG as u64 {
+        return -EINVAL;
+    }
+    let found = if signal == 0 {
+        scheduler::thread_alive(tid)
+    } else {
+        scheduler::signal_thread(tgid, tid, signal as u8)
+    };
+    if found { 0 } else { -ESRCH }
+}
+
 /// wait4(pid, status, options, rusage): wait for a child to exit (see
 /// `scheduler::wait_child` for what `pid` selects), store its status, and
 /// return its pid. With WNOHANG, returns 0 instead of waiting. With
@@ -266,7 +363,7 @@ pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
                 match &wait {
                     Some(wait) => wait.sleep(),
                     None => {
-                        let me = scheduler::current_pid();
+                        let me = scheduler::current_tgid();
                         wait = Some(scheduler::Wait::new(&[scheduler::child_change_channel(me)], None));
                     }
                 }
@@ -421,6 +518,9 @@ pub fn sigsuspend(mask_ptr: u64, size: u64) -> i64 {
 /// continued the syscall carries on waiting, as on Linux, rather than
 /// failing with EINTR.
 pub fn interrupted() -> bool {
+    if scheduler::current_zapped() {
+        return true; // another thread ended the process: stop waiting
+    }
     enum Next {
         Interrupt,
         Stop(u8),
@@ -448,6 +548,16 @@ pub fn interrupted() -> bool {
     }
 }
 
+/// pause(): sleep until a signal arrives that runs a handler or ends the
+/// process. Always EINTR, once it returns.
+pub fn pause() -> i64 {
+    let wait = scheduler::Wait::new(&[], None);
+    while !interrupted() {
+        wait.sleep();
+    }
+    -EINTR
+}
+
 /// Stop the running process with stop signal `sig` (its parent is told),
 /// and sleep until it's continued: by SIGCONT, or by SIGKILL so it can die.
 ///
@@ -459,6 +569,18 @@ pub fn stop(sig: u8) {
     }
     let wait = scheduler::Wait::new(&[], None);
     scheduler::stop_current(sig);
+    while scheduler::current_stopped() {
+        wait.sleep();
+    }
+}
+
+/// Another thread stopped the process (a stop signal stops all of its
+/// threads): sleep until it's continued.
+pub fn wait_while_stopped() {
+    if !scheduler::current_stopped() {
+        return;
+    }
+    let wait = scheduler::Wait::new(&[], None);
     while scheduler::current_stopped() {
         wait.sleep();
     }
@@ -483,6 +605,10 @@ struct FxArea([u8; 512]);
 /// `result` is the syscall's return value, which the handler's frame
 /// preserves. Returns what RAX should hold.
 pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
+    if scheduler::current_zapped() {
+        scheduler::exit_thread(None);
+    }
+    wait_while_stopped();
     loop {
         let next = scheduler::with_signals(|signals| {
             let sig = signals.next_deliverable()?;
@@ -602,6 +728,10 @@ pub fn sigreturn(frame: &mut SyscallFrame) -> u64 {
 /// are acted on here; handlers run at the next syscall. Stopping sleeps
 /// right here in the interrupt, like being preempted, until continued.
 pub fn check_fatal_signal() {
+    if scheduler::current_zapped() {
+        scheduler::exit_thread(None);
+    }
+    wait_while_stopped();
     loop {
         let next = scheduler::with_signals(|signals| {
             let sig = signals.next_deliverable()?;

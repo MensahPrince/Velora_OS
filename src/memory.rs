@@ -758,6 +758,27 @@ pub fn map_user_frame(
     }
 }
 
+/// Unmap the pages covering `range` from the address space rooted at
+/// `l4_frame` without freeing their frames, which belong to someone else:
+/// an exited thread's kernel stack (heap memory), mapped into an address
+/// space other threads of its process still use. The page tables stay;
+/// they go with the address space. Touches nothing but page tables, so
+/// it's safe from the timer interrupt.
+pub fn unmap_borrowed(l4_frame: PhysFrame, range: core::ops::Range<u64>, physical_memory_offset: VirtAddr) {
+    use x86_64::structures::paging::{Mapper, Page};
+
+    let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
+    let mut addr = range.start & !0xfff;
+    while addr < range.end {
+        if let Ok(virt) = VirtAddr::try_new(addr) {
+            if let Ok((_, flush)) = mapper.unmap(Page::<Size4KiB>::containing_address(virt)) {
+                flush.flush();
+            }
+        }
+        addr += 4096;
+    }
+}
+
 /// Unmap whatever's mapped among the `count` pages from page-aligned
 /// `start` in the address space rooted at `l4_frame`, and free their
 /// frames (for a shared frame, a page-cache page included, that just
@@ -1232,6 +1253,19 @@ fn user_leaf_entry(addr: VirtAddr, offset: VirtAddr) -> Option<&'static mut Page
         frame = entry.frame().ok()?;
     }
     None
+}
+
+/// The physical address of `addr` in the active address space, if it's in
+/// a shared mapping (`SHARED_MAPPING`): where processes sharing that
+/// memory all see the same word, for `futex`.
+pub fn shared_physical_address(addr: VirtAddr) -> Option<u64> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let entry = user_leaf_entry(addr, physical_memory_offset())?;
+        if !entry.flags().contains(SHARED_MAPPING) {
+            return None;
+        }
+        Some(entry.frame().ok()?.start_address().as_u64() + (addr.as_u64() & 0xfff))
+    })
 }
 
 /// If `addr` is in a copy-on-write page of the active address space, make

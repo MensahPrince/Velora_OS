@@ -1,0 +1,174 @@
+// ============================================================
+// futex.rs
+// futex(2): sleeping until a word of user memory changes, which is all a
+// C library needs to build mutexes, condition variables, `pthread_join`
+// and the rest on top of atomic instructions. Waiters sleep on a wait
+// channel (src/scheduler) made from the word's address.
+//
+// Which waiters a wake reaches is decided by the channel, so it has to be
+// the same for every thread that means the same word:
+// - Usually that's (address space, virtual address): threads of one
+//   process share the address space. Not the physical address, because
+//   after `fork` the page is copy-on-write, and the first write (the one
+//   about to wake a waiter) moves it to a new frame, so a waiter keyed by
+//   the old frame would never be found.
+// - In a shared mapping (`MAP_SHARED`), it's the physical address, so
+//   separate processes sharing the memory meet. Those pages never move.
+// Two different words that happen to give the same channel only cause
+// a spurious wakeup, which futex callers already allow for.
+//
+// Waking more threads than asked is also allowed, but this wakes exactly
+// as many as asked, and FUTEX_REQUEUE really moves waiters to the other
+// word's channel rather than waking them all.
+// ============================================================
+
+use crate::process;
+use crate::scheduler::{self, Channel};
+use crate::syscall::{copy_from_user, user_range_ok};
+use x86_64::VirtAddr;
+
+const FUTEX_WAIT: u64 = 0;
+const FUTEX_WAKE: u64 = 1;
+const FUTEX_REQUEUE: u64 = 3;
+const FUTEX_CMP_REQUEUE: u64 = 4;
+const FUTEX_WAIT_BITSET: u64 = 9;
+const FUTEX_WAKE_BITSET: u64 = 10;
+/// Only this process uses the word: the default here anyway.
+const FUTEX_PRIVATE_FLAG: u64 = 128;
+/// FUTEX_WAIT_BITSET's deadline is on the real-time clock, not the
+/// monotonic one.
+const FUTEX_CLOCK_REALTIME: u64 = 256;
+
+const EINTR: i64 = 4;
+const EAGAIN: i64 = 11;
+const EFAULT: i64 = 14;
+const EINVAL: i64 = 22;
+const ENOSYS: i64 = 38;
+const ETIMEDOUT: i64 = 110;
+
+/// A futex channel: a tag in the top byte, the key hashed below it.
+const CHANNEL_FUTEX: Channel = 0xF7 << 56;
+
+/// The channel waiters on the word at `addr` sleep on (see the top of this
+/// file).
+fn channel(addr: u64) -> Channel {
+    let key = match crate::memory::shared_physical_address(VirtAddr::new_truncate(addr)) {
+        Some(physical) => physical ^ 0x5348_4152_4544, // "SHARED": apart from private keys
+        None => scheduler::current_page_table().start_address().as_u64().rotate_left(23) ^ addr,
+    };
+    // Mix the bits so nearby keys don't line up, then keep 56 of them.
+    let mixed = (key ^ (key >> 31)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    CHANNEL_FUTEX | (mixed >> 8)
+}
+
+/// futex(uaddr, op, val, timeout or val2, uaddr2, val3).
+pub fn futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> i64 {
+    if uaddr % 4 != 0 {
+        return -EINVAL;
+    }
+    match op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME) {
+        FUTEX_WAIT => wait(uaddr, val as u32, timeout, Deadline::Relative),
+        FUTEX_WAIT_BITSET => {
+            let clock = if op & FUTEX_CLOCK_REALTIME != 0 { Deadline::Realtime } else { Deadline::Monotonic };
+            wait(uaddr, val as u32, timeout, clock)
+        }
+        // A bitset narrows which waiters a wake reaches; waking any of
+        // them is still correct, so it's ignored.
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => scheduler::wake_some(channel(uaddr), val as usize) as i64,
+        op @ (FUTEX_REQUEUE | FUTEX_CMP_REQUEUE) => {
+            if uaddr2 % 4 != 0 {
+                return -EINVAL;
+            }
+            if op == FUTEX_CMP_REQUEUE {
+                match read_word(uaddr) {
+                    Ok(word) if word == val3 as u32 => {}
+                    Ok(_) => return -EAGAIN,
+                    Err(errno) => return -errno,
+                }
+            }
+            // For these, the "timeout" argument is the most to requeue.
+            let woken = scheduler::wake_some(channel(uaddr), val as usize);
+            let moved = scheduler::requeue(channel(uaddr), channel(uaddr2), timeout as usize);
+            (woken + moved) as i64
+        }
+        _ => -ENOSYS,
+    }
+}
+
+/// Wake at most `count` threads waiting on the word at `addr`. For a
+/// thread's exit (its `clear_child_tid`).
+pub fn wake(addr: u64, count: usize) -> usize {
+    scheduler::wake_some(channel(addr), count)
+}
+
+/// How a wait's timeout is given.
+#[derive(Clone, Copy)]
+enum Deadline {
+    /// A duration from now (FUTEX_WAIT).
+    Relative,
+    /// A time on the monotonic clock (FUTEX_WAIT_BITSET).
+    Monotonic,
+    /// A time on the real-time clock (FUTEX_WAIT_BITSET with
+    /// FUTEX_CLOCK_REALTIME).
+    Realtime,
+}
+
+fn read_word(addr: u64) -> Result<u32, i64> {
+    if !user_range_ok(addr, 4, false) {
+        return Err(EFAULT);
+    }
+    let mut word = [0u8; 4];
+    copy_from_user(addr, &mut word);
+    Ok(u32::from_le_bytes(word))
+}
+
+/// FUTEX_WAIT: if the word at `addr` still holds `expected`, sleep until
+/// woken, a signal, or the timeout.
+fn wait(addr: u64, expected: u32, timeout: u64, kind: Deadline) -> i64 {
+    let deadline = if timeout == 0 {
+        None
+    } else {
+        if !user_range_ok(timeout, 16, false) {
+            return -EFAULT;
+        }
+        let mut spec = [0u8; 16];
+        copy_from_user(timeout, &mut spec);
+        let seconds = i64::from_le_bytes(spec[..8].try_into().unwrap());
+        let nanos = i64::from_le_bytes(spec[8..].try_into().unwrap());
+        if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+            return -EINVAL;
+        }
+        let given = (seconds as u64).saturating_mul(1_000_000_000).saturating_add(nanos as u64);
+        let now = crate::time::uptime_nanos();
+        Some(match kind {
+            Deadline::Relative => now.saturating_add(given),
+            Deadline::Monotonic => given,
+            Deadline::Realtime => {
+                let (epoch_seconds, epoch_nanos) = crate::time::now();
+                let real_now = epoch_seconds * 1_000_000_000 + epoch_nanos;
+                now.saturating_add(given.saturating_sub(real_now))
+            }
+        })
+    };
+    // Armed before the word is read, so a wake that comes between reading
+    // it and going to sleep isn't missed: it disarms the wait, and the
+    // sleep returns at once.
+    let wait = scheduler::Wait::new(&[channel(addr)], deadline);
+    match read_word(addr) {
+        Ok(word) if word == expected => {}
+        Ok(_) => return -EAGAIN,
+        Err(errno) => return -errno,
+    }
+    if process::interrupted() {
+        return -EINTR;
+    }
+    wait.sleep();
+    drop(wait);
+    if deadline.is_some_and(|d| crate::time::uptime_nanos() >= d) {
+        return -ETIMEDOUT;
+    }
+    if process::interrupted() {
+        return -EINTR;
+    }
+    0 // woken (or spuriously: callers check the word again)
+}

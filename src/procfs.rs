@@ -84,7 +84,7 @@ pub fn lookup(path: &str) -> Option<Node> {
 /// A pid directory's name: digits, or `self` for the caller.
 fn parse_pid(name: &str) -> Option<Pid> {
     if name == "self" {
-        return Some(scheduler::current_pid());
+        return Some(scheduler::current_tgid());
     }
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -180,7 +180,7 @@ fn process_status(p: &ProcessInfo) -> String {
         let _ = write!(text, "VmSize:\t{kb:8} kB\nVmRSS:\t{kb:8} kB\n");
     }
     let cwd = if p.cwd.is_empty() { "/" } else { &p.cwd };
-    let _ = write!(text, "Threads:\t1\nCwd:\t{cwd}\n");
+    let _ = write!(text, "Threads:\t{}\nCwd:\t{cwd}\n", p.threads);
     text
 }
 

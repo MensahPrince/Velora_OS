@@ -62,6 +62,8 @@ const SYS_GETSID: u64 = 124;
 const SYS_SIGALTSTACK: u64 = 131;
 const SYS_TKILL: u64 = 200;
 const SYS_TGKILL: u64 = 234;
+const SYS_FUTEX: u64 = 202;
+const SYS_PAUSE: u64 = 34;
 const SYS_PPOLL: u64 = 271;
 const SYS_DUP3: u64 = 292;
 const SYS_PIPE2: u64 = 293;
@@ -400,15 +402,18 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_PRCTL => linux_prctl(a1, a2),
 
         // Processes (src/process.rs). Everything runs as root (uid/gid 0).
-        SYS_FORK | SYS_VFORK => process::fork(frame, 0, 0, 0),
-        SYS_CLONE => process::fork(frame, a1, a2, frame.r8),
+        SYS_FORK | SYS_VFORK => process::fork(frame, 0, 0, 0, 0, 0),
+        // clone(flags, stack, parent_tid, child_tid, tls)
+        SYS_CLONE => process::fork(frame, a1, a2, a3, frame.r10, frame.r8),
         SYS_EXECVE => process::execve(frame, a1, a2, a3),
         SYS_WAIT4 => process::wait4(a1, a2, a3, a4),
         SYS_KILL => process::kill(a1, a2),
-        SYS_TKILL => process::kill(a1, a2),
-        SYS_TGKILL => process::kill(a2, a3),
+        SYS_TKILL => process::tkill(0, a1, a2),
+        SYS_TGKILL => process::tkill(a1, a2, a3),
+        SYS_FUTEX => crate::futex::futex(a1, a2, a3, frame.r10, frame.r8, frame.r9),
         SYS_RT_SIGACTION => process::sigaction(a1, a2, a3),
         SYS_RT_SIGPROCMASK => process::sigprocmask(a1, a2, a3),
+        SYS_PAUSE => process::pause(),
         SYS_RT_SIGSUSPEND => process::sigsuspend(a1, a2),
         SYS_RT_SIGRETURN => return process::sigreturn(frame),
         SYS_SIGALTSTACK => 0, // accepted; handlers always run on the normal stack
@@ -417,7 +422,12 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_GETPGRP => process::getpgid(0),
         SYS_SETSID => scheduler::set_sid() as i64,
         SYS_GETSID => scheduler::current_sid() as i64,
-        SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => scheduler::current_pid() as i64,
+        SYS_GETPID => scheduler::current_tgid() as i64,
+        SYS_GETTID => scheduler::current_pid() as i64,
+        SYS_SET_TID_ADDRESS => {
+            scheduler::set_clear_child_tid(a1);
+            scheduler::current_pid() as i64
+        }
         SYS_GETPPID => scheduler::current_parent() as i64,
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID | SYS_SETUID | SYS_SETGID => 0,
         SYS_GETRESUID | SYS_GETRESGID => linux_getresid(a1, a2, a3),
@@ -427,7 +437,8 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_UMASK => 0o022,
         SYS_ARCH_PRCTL => linux_arch_prctl(a1, a2),
         SYS_UNAME => linux_uname(a1),
-        SYS_EXIT | SYS_EXIT_GROUP => process::exit(a1),
+        SYS_EXIT => process::exit_thread(a1),
+        SYS_EXIT_GROUP => process::exit(a1),
 
         // Time.
         SYS_CLOCK_GETTIME => linux_clock_gettime(a1, a2),
@@ -715,7 +726,7 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
             }
             Err(errno) => {
                 if errno == file::EPIPE {
-                    scheduler::signal_pid(scheduler::current_pid(), crate::signal::SIGPIPE);
+                    scheduler::signal_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE);
                 }
                 return if done > 0 { Ok(done) } else { Err(errno) };
             }
@@ -1413,15 +1424,9 @@ fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
         }
     };
     let Some(length) = page_align_up(length) else { return -ENOMEM };
-    let mut memory = scheduler::current_user_memory();
-    if memory.mmap_next == 0 {
-        return -ENOMEM; // not a process with a user heap layout
-    }
-    let start = memory.mmap_next;
-    match start.checked_add(length) {
-        Some(end) if end <= MMAP_LIMIT => {}
-        _ => return -ENOMEM,
-    }
+    // Claimed in one step: another thread may be mapping too. If the
+    // mapping fails, these addresses just go unused.
+    let Some(start) = scheduler::reserve_mmap(length, MMAP_LIMIT) else { return -ENOMEM };
     let table = scheduler::current_page_table();
     let physical = crate::memory::physical_memory_offset();
     let pages = length / PAGE_SIZE;
@@ -1462,8 +1467,6 @@ fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
     if let Err(errno) = mapped {
         return -errno;
     }
-    memory.mmap_next = start + length;
-    scheduler::set_current_user_memory(memory);
     start as i64
 }
 
