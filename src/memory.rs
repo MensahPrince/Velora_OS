@@ -685,10 +685,22 @@ pub fn kernel_uses_region(addr: u64, physical_memory_offset: VirtAddr) -> bool {
 /// The kernel's own page table must be active: the frame allocator keeps
 /// its state on the kernel heap.
 pub fn map_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_memory_offset: VirtAddr) -> bool {
+    map_user_pages_with(l4_frame, start, count, physical_memory_offset, x86_64::structures::paging::PageTableFlags::empty())
+}
+
+/// `map_user_pages`, with `extra` added to every page's flags
+/// (`SHARED_MAPPING`, for shared anonymous memory).
+pub fn map_user_pages_with(
+    l4_frame: PhysFrame,
+    start: u64,
+    count: u64,
+    physical_memory_offset: VirtAddr,
+    extra: x86_64::structures::paging::PageTableFlags,
+) -> bool {
     use x86_64::structures::paging::{Mapper, Page, PageTableFlags};
 
     let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
-    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE | extra;
     for i in 0..count {
         let addr = start + i * 4096;
         let mapped = (|| {
@@ -712,9 +724,44 @@ pub fn map_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_memo
     true
 }
 
+/// Map `frame`, which someone else owns (a page-cache page: see
+/// src/cache.rs), at page-aligned `addr` in the address space rooted at
+/// `l4_frame`, with `flags` plus PRESENT and USER_ACCESSIBLE. The caller
+/// must already have counted this mapping as one more sharer
+/// (`share_frame`), so that unmapping it later just drops that share.
+/// False if `addr` is already mapped or the kernel uses it; then nothing
+/// is mapped and the share is still the caller's to give back.
+///
+/// The kernel's own page table must be active, as for `map_user_pages`.
+pub fn map_user_frame(
+    l4_frame: PhysFrame,
+    addr: u64,
+    frame: PhysFrame,
+    flags: x86_64::structures::paging::PageTableFlags,
+    physical_memory_offset: VirtAddr,
+) -> bool {
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags};
+
+    let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
+    let Ok(virt) = VirtAddr::try_new(addr) else { return false };
+    let Ok(page) = Page::<Size4KiB>::from_start_address(virt) else { return false };
+    if kernel_uses_region(addr, physical_memory_offset) || mapper.translate_page(page).is_ok() {
+        return false;
+    }
+    let flags = flags | PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    match unsafe { mapper.map_to_with_table_flags(page, frame, flags, user_table_flags(), &mut GlobalFrameAllocator) } {
+        Ok(flush) => {
+            flush.ignore();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Unmap whatever's mapped among the `count` pages from page-aligned
 /// `start` in the address space rooted at `l4_frame`, and free their
-/// frames. Only for memory `map_user_pages` handed out. Same precondition
+/// frames (for a shared frame, a page-cache page included, that just
+/// drops this mapping's share). Only for memory `mmap` handed out. Same precondition
 /// as `map_user_pages`; the caller's CR3 reload flushes the TLB.
 pub fn unmap_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_memory_offset: VirtAddr) {
     use x86_64::structures::paging::{Mapper, Page};
@@ -1023,6 +1070,13 @@ pub fn count_user_pages(l4_frame: PhysFrame) -> u64 {
 pub const COPY_ON_WRITE: x86_64::structures::paging::PageTableFlags =
     x86_64::structures::paging::PageTableFlags::BIT_9;
 
+/// Another spare bit: the page belongs to a shared mapping (`MAP_SHARED`,
+/// of a file or anonymous memory), so `fork` gives the child the same
+/// frame with the same permissions instead of making it copy-on-write:
+/// writes by either process are seen by both, and by the file.
+pub const SHARED_MAPPING: x86_64::structures::paging::PageTableFlags =
+    x86_64::structures::paging::PageTableFlags::BIT_10;
+
 /// How many physical frames `SHARES` covers: 4 GiB worth. A frame above
 /// that can't be shared, so `fork` copies it instead.
 const TRACKED_FRAMES: usize = 1 << 20;
@@ -1045,10 +1099,16 @@ fn shares_of(frame: PhysFrame) -> Option<&'static AtomicU8> {
 
 /// Record one more address space mapping `frame`. False if it can't be
 /// shared (beyond the table, or the count is full): copy it instead.
-fn share_frame(frame: PhysFrame) -> bool {
+pub fn share_frame(frame: PhysFrame) -> bool {
     shares_of(frame).is_some_and(|count| {
         count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).is_ok()
     })
+}
+
+/// Whether `frame` has sharers besides its owner: for a page-cache page,
+/// whether some program has it mapped (src/cache.rs won't evict it then).
+pub fn frame_is_shared(frame: PhysFrame) -> bool {
+    shares_of(frame).is_some_and(|count| count.load(Ordering::Relaxed) > 0)
 }
 
 /// One address space lets go of `frame`. True if it was the last one, and
@@ -1097,13 +1157,18 @@ pub fn fork_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
         | PageTableFlags::WRITABLE
         | PageTableFlags::USER_ACCESSIBLE
         | PageTableFlags::NO_EXECUTE
-        | COPY_ON_WRITE;
+        | COPY_ON_WRITE
+        | SHARED_MAPPING;
 
     let ok = walk_user_pages(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, entry| {
         let Ok(parent_frame) = entry.frame() else { return false };
         let mut flags = entry.flags() & keep;
         let shared = share_frame(parent_frame);
-        let frame = if shared {
+        let frame = if shared && flags.contains(SHARED_MAPPING) {
+            parent_frame // both keep writing to the same memory
+        } else if flags.contains(SHARED_MAPPING) {
+            return false; // can't be shared, and a copy would break the sharing
+        } else if shared {
             if flags.intersects(PageTableFlags::WRITABLE | COPY_ON_WRITE) {
                 flags = (flags - PageTableFlags::WRITABLE) | COPY_ON_WRITE;
                 entry.set_flags(flags | (entry.flags() - keep));

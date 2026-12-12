@@ -43,12 +43,14 @@ use spin::Mutex;
 // errno values (negated when returned to Linux programs).
 pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
+pub const ENXIO: i64 = 6;
 pub const EACCES: i64 = 13;
 pub const EBADF: i64 = 9;
 pub const EBUSY: i64 = 16;
 pub const ENOMEM: i64 = 12;
 pub const EAGAIN: i64 = 11;
 pub const EEXIST: i64 = 17;
+pub const ENODEV: i64 = 19;
 pub const ENOTDIR: i64 = 20;
 pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
@@ -587,6 +589,12 @@ pub fn wait_channel(fd: u64) -> Option<scheduler::Channel> {
     }
 }
 
+/// Whether `fd` is a regular file (one whose reads never wait, and are
+/// never short before the end).
+pub fn is_regular_file(fd: u64) -> bool {
+    scheduler::fd_get(fd).is_some_and(|h| matches!(&*h.object.lock(), Object::File(_)))
+}
+
 /// Whether `fd` is the console (for `isatty`, i.e. the terminal ioctls).
 pub fn is_console(fd: u64) -> Result<bool, i64> {
     let handle = handle(fd)?;
@@ -675,10 +683,39 @@ pub fn close(fd: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Close every descriptor the running process has open. Called on exit
-/// and when a process is killed.
+/// Close every descriptor the running process has open, and write back
+/// what its shared mappings changed. Called on exit and when a process is
+/// killed.
 pub fn close_all() {
     drop(scheduler::fd_take_all());
+    cache::sync_shared();
+}
+
+/// What `mmap` can map from descriptor `fd`.
+pub enum MmapSource {
+    /// A file on the disk, through the page cache, and whether the
+    /// descriptor is open for writing (a shared, writable mapping needs it).
+    File(Arc<cache::Inode>, bool),
+    /// /dev/zero: the same as anonymous memory.
+    Zero,
+}
+
+/// The file behind `fd`, for `mmap`. EACCES if it isn't open for reading,
+/// ENODEV for things that can't be mapped (pipes, the terminal,
+/// directories, /proc files).
+pub fn mmap_source(fd: u64) -> Result<MmapSource, i64> {
+    let handle = handle(fd)?;
+    let access = *handle.flags.lock() & O_ACCMODE;
+    let object = handle.object.lock();
+    match &*object {
+        Object::File(f) => match &f.contents {
+            _ if access == O_WRONLY => Err(EACCES),
+            Contents::Cached(inode) => Ok(MmapSource::File(inode.clone(), access == O_RDWR)),
+            Contents::Zero => Ok(MmapSource::Zero),
+            _ => Err(ENODEV),
+        },
+        _ => Err(ENODEV),
+    }
 }
 
 /// mkdir(path).

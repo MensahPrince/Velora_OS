@@ -23,6 +23,18 @@
 // allocator runs out, the least recently used clean pages are dropped,
 // after writing their file back if needed (`evict`).
 //
+// `mmap` maps cache pages straight into programs (`Inode::map_page`). A
+// mapped page counts one more sharer of its frame (`memory::share_frame`,
+// the counts copy-on-write `fork` uses), so unmapping it, or the program
+// exiting, just drops that share, and the cache never evicts a page whose
+// frame has sharers. A private mapping is copy-on-write: the program's
+// first write gives it its own copy. A shared, writable one maps the page
+// writable, and the cache can't see those writes, so such a page counts as
+// dirty from then on (`shared_writable`), and is written back with the
+// rest; once nothing maps it any more, after that write-back, it's an
+// ordinary page again. `sync_shared` writes those pages back, on `munmap`,
+// `msync`, `execve` and exit.
+//
 // A file that's unlinked while still open keeps its contents, as on
 // Linux: the rest of it is read in, and the inode leaves the table, so its
 // pages live until the last descriptor closes and are never written back.
@@ -85,6 +97,9 @@ struct State {
 struct Page {
     frame: PhysFrame,
     dirty: bool,
+    /// Mapped writable into a program by a shared `mmap`: it may have
+    /// changed at any time, so it's written back whenever its file is.
+    shared_writable: bool,
     /// `CLOCK` when it was last used, for evicting the oldest first.
     used: u64,
 }
@@ -93,6 +108,9 @@ struct Page {
 static INODES: Mutex<BTreeMap<String, Arc<Inode>>> = Mutex::new(BTreeMap::new());
 /// How many pages the cache holds, across every inode.
 static CACHED_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// How many pages are `shared_writable`, so `sync_shared` has nothing to
+/// do (and nothing to lock) when it's 0.
+static SHARED_WRITABLE: AtomicUsize = AtomicUsize::new(0);
 /// Counts page uses, for least-recently-used eviction.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 
@@ -125,11 +143,29 @@ unsafe fn frame_bytes<'a>(frame: PhysFrame) -> &'a mut [u8; PAGE_SIZE] {
 }
 
 impl Page {
+    /// Nothing to write back, and nothing maps it: it can be dropped.
+    fn evictable(&self) -> bool {
+        !self.dirty && !self.shared_writable && !memory::frame_is_shared(self.frame)
+    }
+
+    fn needs_writing(&self) -> bool {
+        self.dirty || self.shared_writable
+    }
+
     fn bytes(&mut self) -> &mut [u8; PAGE_SIZE] {
         // Safety: the page owns its frame, and `&mut self` makes this the
         // only reference.
         unsafe { frame_bytes(self.frame) }
     }
+}
+
+/// Give a page's frame back (or, if a program still maps it, just the
+/// cache's share of it).
+fn free_page(page: Page) {
+    if page.shared_writable {
+        SHARED_WRITABLE.fetch_sub(1, Ordering::Relaxed);
+    }
+    free_frame(page.frame);
 }
 
 fn free_frame(frame: PhysFrame) {
@@ -151,7 +187,7 @@ pub fn cached_bytes() -> u64 {
 impl Drop for State {
     fn drop(&mut self) {
         for (_, page) in core::mem::take(&mut self.pages) {
-            free_frame(page.frame);
+            free_page(page);
         }
     }
 }
@@ -206,7 +242,7 @@ impl State {
             }
             let now = tick();
             for (i, frame) in frames.into_iter().enumerate() {
-                self.pages.insert(index + i as u64, Page { frame, dirty: false, used: now });
+                self.pages.insert(index + i as u64, Page { frame, dirty: false, shared_writable: false, used: now });
             }
         }
         let page = self.pages.get_mut(&index).unwrap();
@@ -220,7 +256,7 @@ impl State {
         let Some(path) = &self.path else { return Ok(()) };
         let size = self.size;
         let mut pieces: Vec<(u64, &[u8])> = Vec::new();
-        for (&index, page) in self.pages.iter().filter(|(_, p)| p.dirty) {
+        for (&index, page) in self.pages.iter().filter(|(_, p)| p.needs_writing()) {
             let offset = index * PAGE_SIZE as u64;
             let length = (size - offset).min(PAGE_SIZE as u64) as usize;
             // Safety: read-only views, while `self` is borrowed.
@@ -232,7 +268,13 @@ impl State {
         }
         fs::write_back(path, self.backed, &pieces, size).ok_or(crate::file::EIO)?;
         drop(pieces);
-        self.pages.values_mut().for_each(|p| p.dirty = false);
+        for page in self.pages.values_mut() {
+            page.dirty = false;
+            if page.shared_writable && !memory::frame_is_shared(page.frame) {
+                page.shared_writable = false; // unmapped: it can't change now
+                SHARED_WRITABLE.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         self.backed = size;
         self.on_disk = size;
         Ok(())
@@ -240,7 +282,7 @@ impl State {
 
     fn free_pages_from(&mut self, first: u64) {
         for (_, page) in self.pages.split_off(&first) {
-            free_frame(page.frame);
+            free_page(page);
         }
     }
 }
@@ -257,14 +299,14 @@ fn evict(own: &mut State, count: usize) {
     states.push(own);
     states.retain(|s| s.path.is_some());
 
-    let clean = |states: &[&mut State]| states.iter().flat_map(|s| s.pages.values()).filter(|p| !p.dirty).count();
+    let clean = |states: &[&mut State]| states.iter().flat_map(|s| s.pages.values()).filter(|p| p.evictable()).count();
     if clean(&states) < count {
         for state in states.iter_mut() {
             let _ = state.write_back();
         }
     }
 
-    let mut ages: Vec<u64> = states.iter().flat_map(|s| s.pages.values()).filter(|p| !p.dirty).map(|p| p.used).collect();
+    let mut ages: Vec<u64> = states.iter().flat_map(|s| s.pages.values()).filter(|p| p.evictable()).map(|p| p.used).collect();
     if ages.is_empty() {
         return;
     }
@@ -272,9 +314,9 @@ fn evict(own: &mut State, count: usize) {
     let threshold = *ages.select_nth_unstable(nth).1;
     for state in states.iter_mut() {
         let old: Vec<u64> =
-            state.pages.iter().filter(|(_, p)| !p.dirty && p.used <= threshold).map(|(&i, _)| i).collect();
+            state.pages.iter().filter(|(_, p)| p.evictable() && p.used <= threshold).map(|(&i, _)| i).collect();
         for index in old {
-            free_frame(state.pages.remove(&index).unwrap().frame);
+            free_page(state.pages.remove(&index).unwrap());
         }
     }
     drop(states);
@@ -370,7 +412,7 @@ impl Inode {
             let page = if count == PAGE_SIZE && !state.pages.contains_key(&index) {
                 // Every byte gets replaced: no need to read it first.
                 let frame = state.new_frame().ok_or(crate::file::ENOMEM)?;
-                state.pages.entry(index).or_insert(Page { frame, dirty: false, used: tick() })
+                state.pages.entry(index).or_insert(Page { frame, dirty: false, shared_writable: false, used: tick() })
             } else {
                 state.page(index)?
             };
@@ -406,6 +448,51 @@ impl Inode {
     /// Write the file's changes back to the disk now.
     pub fn flush(&self) -> Result<(), i64> {
         lock(&self.state).write_back()
+    }
+
+    /// Page `index` of the file, for `mmap` to map into a program, with
+    /// that mapping already counted as a sharer of its frame (so it can't
+    /// be evicted from under it, and unmapping it drops the share).
+    /// `shared_writable` for a shared, writable mapping, whose writes
+    /// reach the file. ENXIO if the page starts past the end of the file.
+    pub fn map_page(&self, index: u64, shared_writable: bool) -> Result<PhysFrame, i64> {
+        let mut state = lock(&self.state);
+        if index * PAGE_SIZE as u64 >= state.size {
+            return Err(crate::file::ENXIO);
+        }
+        let page = state.page(index)?;
+        if !memory::share_frame(page.frame) {
+            return Err(crate::file::ENOMEM);
+        }
+        if shared_writable && !page.shared_writable {
+            page.shared_writable = true;
+            SHARED_WRITABLE.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(page.frame)
+    }
+}
+
+/// Write back every file with pages a shared mapping may have changed.
+/// Called on `munmap`, `msync`, `execve` and exit; does nothing unless a
+/// shared writable mapping has been made.
+pub fn sync_shared() {
+    if SHARED_WRITABLE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let inodes: Vec<Arc<Inode>> = lock(&INODES).values().cloned().collect();
+    for inode in inodes {
+        let mut state = lock(&inode.state);
+        if state.pages.values().any(|p| p.shared_writable) {
+            let _ = state.write_back();
+        }
+    }
+}
+
+/// Write back every cached file: `sync`.
+pub fn sync_all() {
+    let inodes: Vec<Arc<Inode>> = lock(&INODES).values().cloned().collect();
+    for inode in inodes {
+        let _ = inode.flush();
     }
 }
 

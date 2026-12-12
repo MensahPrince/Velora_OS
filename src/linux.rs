@@ -27,6 +27,7 @@ use crate::process;
 use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
 use core::arch::naked_asm;
 use x86_64::VirtAddr;
+use x86_64::structures::paging::{FrameDeallocator, PageTableFlags};
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 
@@ -36,6 +37,7 @@ const SYS_PRCTL: u64 = 157;
 const SYS_POLL: u64 = 7;
 const SYS_RT_SIGRETURN: u64 = 15;
 const SYS_PREAD64: u64 = 17;
+const SYS_PWRITE64: u64 = 18;
 const SYS_PIPE: u64 = 22;
 const SYS_MADVISE: u64 = 28;
 const SYS_DUP: u64 = 32;
@@ -89,6 +91,8 @@ const SYS_EXIT: u64 = 60;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
 const SYS_FSYNC: u64 = 74;
+const SYS_MSYNC: u64 = 26;
+const SYS_SYNC: u64 = 162;
 const SYS_FDATASYNC: u64 = 75;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
@@ -134,7 +138,6 @@ const ENOTTY: i64 = 25;
 const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
 const ENOMEM: i64 = 12;
-const ENODEV: i64 = 19;
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
@@ -144,7 +147,12 @@ const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const F_GETFD: u64 = 1;
 const F_GETFL: u64 = 3;
+const MAP_SHARED: u64 = 0x01;
 const MAP_PRIVATE: u64 = 0x02;
+/// MAP_SHARED, but failing on flags the kernel doesn't know: the same here.
+const MAP_SHARED_VALIDATE: u64 = 0x03;
+const MAP_TYPE: u64 = 0x0f;
+const PROT_WRITE: u64 = 0x2;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
 
@@ -336,8 +344,19 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_POLL => process::poll(a1, a2, a3 as i32 as i64),
         SYS_PPOLL => linux_ppoll(a1, a2, a3),
         SYS_PREAD64 => linux_pread(a1, a2, a3, a4),
+        SYS_PWRITE64 => linux_pwrite(a1, a2, a3, a4),
         SYS_LSEEK => kernel(|| file::lseek(a1, a2 as i64, a3).map(|p| p as i64)),
         SYS_FSYNC | SYS_FDATASYNC => kernel(|| file::sync(a1).map(|_| 0)),
+        // Which file a range maps isn't recorded, so every file with
+        // shared writable pages is written back.
+        SYS_MSYNC => kernel(|| {
+            crate::cache::sync_shared();
+            Ok(0)
+        }),
+        SYS_SYNC => kernel(|| {
+            crate::cache::sync_all();
+            Ok(0)
+        }),
         SYS_GETDENTS64 => linux_getdents64(a1, a2, a3),
         SYS_STAT | SYS_LSTAT => with_path(a1, |path| stat_path(path, a2)),
         SYS_FSTAT => linux_fstat(a1, a2),
@@ -500,8 +519,11 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
         return -EFAULT;
     }
     // Read into a kernel buffer under the kernel's page table, then copy
-    // out under the program's. At most a page per call: a short read is
-    // allowed, and C libraries loop.
+    // out under the program's, a page at a time. From a pipe or the
+    // terminal, one page at most, of whatever is there; from a regular
+    // file, as much as was asked for, up to the end of the file, as Linux
+    // does (programs rely on it, though a short read is allowed).
+    let total = count;
     let mut staged = [0u8; 4096];
     let count = (count as usize).min(staged.len());
     if with_kernel_page_table(|| file::is_console(fd)) == Ok(true) {
@@ -515,7 +537,10 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
         match with_kernel_page_table(|| file::read(fd, &mut staged[..count])) {
             Ok(read) => {
                 copy_to_user(buf, &staged[..read]);
-                return read as i64;
+                if read < count || total as usize == read || !with_kernel_page_table(|| file::is_regular_file(fd)) {
+                    return read as i64;
+                }
+                return read as i64 + read_rest_of_file(fd, buf + read as u64, total - read as u64);
             }
             Err(file::WOULD_BLOCK) => {
                 if with_kernel_page_table(|| file::nonblocking(fd)) {
@@ -532,6 +557,27 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
             Err(errno) => return -errno,
         }
     }
+}
+
+/// The rest of a regular-file `read` after its first page: keep reading
+/// until `count` bytes are in or the file ends. Returns how many more were
+/// read (never an error: the first page already succeeded).
+fn read_rest_of_file(fd: u64, buf: u64, count: u64) -> i64 {
+    let mut staged = [0u8; 4096];
+    let mut done = 0u64;
+    while done < count {
+        let chunk = (count - done).min(staged.len() as u64) as usize;
+        if !user_range_ok(buf + done, chunk, true) {
+            break;
+        }
+        let Ok(read) = with_kernel_page_table(|| file::read(fd, &mut staged[..chunk])) else { break };
+        copy_to_user(buf + done, &staged[..read]);
+        done += read as u64;
+        if read < chunk {
+            break;
+        }
+    }
+    done as i64
 }
 
 /// readv(fd, iov, iovcnt): `read` into each `struct iovec` in turn (musl's
@@ -583,6 +629,23 @@ fn linux_pread(fd: u64, buf: u64, count: u64, offset: u64) -> i64 {
         return saved;
     }
     let result = linux_read(fd, buf, count);
+    kernel(|| file::lseek(fd, saved, 0).map(|_| 0));
+    result
+}
+
+/// pwrite64(fd, buf, count, offset): write at `offset`, leaving the
+/// descriptor's position where it was. As `linux_pread`, by seeking there
+/// and back (ESPIPE for a pipe or the terminal).
+fn linux_pwrite(fd: u64, buf: u64, count: u64, offset: u64) -> i64 {
+    let saved = kernel(|| {
+        let current = file::lseek(fd, 0, 1)?;
+        file::lseek(fd, offset as i64, 0)?;
+        Ok(current as i64)
+    });
+    if saved < 0 {
+        return saved;
+    }
+    let result = linux_write(fd, buf, count);
     kernel(|| file::lseek(fd, saved, 0).map(|_| 0));
     result
 }
@@ -1312,17 +1375,43 @@ fn linux_brk(addr: u64) -> i64 {
     addr as i64
 }
 
-/// mmap(addr, length, prot, flags, fd, offset): private anonymous memory
-/// only, which is what C library allocators ask for. Zeroed pages are
-/// handed out upward from `MMAP_BASE`; the address hint is ignored, as
-/// Linux is allowed to. File mappings and MAP_FIXED aren't supported yet.
-fn linux_mmap(_addr: u64, length: u64, _prot: u64, flags: u64, _fd: u64, _offset: u64) -> i64 {
-    if flags & MAP_ANONYMOUS == 0 {
-        return -ENODEV;
-    }
-    if flags & MAP_FIXED != 0 || flags & MAP_PRIVATE == 0 || length == 0 {
+/// mmap(addr, length, prot, flags, fd, offset). Pages are handed out
+/// upward from `MMAP_BASE`; the address hint is ignored, as Linux is
+/// allowed to, and MAP_FIXED isn't supported.
+///
+/// - Anonymous memory (or /dev/zero) is zeroed pages. Shared, it's marked
+///   `SHARED_MAPPING`, so a `fork` child shares it rather than copying it.
+/// - A file is mapped straight from the page cache (src/cache.rs), each
+///   page counted as one more sharer of its frame. Private, it's mapped
+///   copy-on-write, so the program's first write to a page gives it its own
+///   copy and the file never changes. Shared, a writable mapping writes the
+///   cache's page itself, and so the file (written back on `msync`,
+///   `munmap`, exit, or whenever the file is), and other processes mapping
+///   or reading it see the change at once.
+///
+/// Prot bits other than PROT_WRITE are ignored: every mapped page can be
+/// read, and NX isn't enabled. Pages that start past the end of the file
+/// are left unmapped, so touching them faults, as Linux's SIGBUS does.
+fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
+    if flags & MAP_FIXED != 0 || length == 0 {
         return -EINVAL;
     }
+    let shared = match flags & MAP_TYPE {
+        MAP_PRIVATE => false,
+        MAP_SHARED | MAP_SHARED_VALIDATE => true,
+        _ => return -EINVAL,
+    };
+    let source = if flags & MAP_ANONYMOUS != 0 {
+        file::MmapSource::Zero
+    } else {
+        if offset % PAGE_SIZE != 0 {
+            return -EINVAL;
+        }
+        match with_kernel_page_table(|| file::mmap_source(fd)) {
+            Ok(source) => source,
+            Err(errno) => return -errno,
+        }
+    };
     let Some(length) = page_align_up(length) else { return -ENOMEM };
     let mut memory = scheduler::current_user_memory();
     if memory.mmap_next == 0 {
@@ -1334,9 +1423,44 @@ fn linux_mmap(_addr: u64, length: u64, _prot: u64, flags: u64, _fd: u64, _offset
         _ => return -ENOMEM,
     }
     let table = scheduler::current_page_table();
-    let offset = crate::memory::physical_memory_offset();
-    if !with_kernel_page_table(|| crate::memory::map_user_pages(table, start, length / PAGE_SIZE, offset)) {
-        return -ENOMEM;
+    let physical = crate::memory::physical_memory_offset();
+    let pages = length / PAGE_SIZE;
+    let mapped = with_kernel_page_table(|| match source {
+        file::MmapSource::Zero => {
+            let extra = if shared { crate::memory::SHARED_MAPPING } else { PageTableFlags::empty() };
+            if crate::memory::map_user_pages_with(table, start, pages, physical, extra) { Ok(()) } else { Err(ENOMEM) }
+        }
+        file::MmapSource::File(inode, writable_fd) => {
+            let write = prot & PROT_WRITE != 0;
+            if shared && write && !writable_fd {
+                return Err(file::EACCES);
+            }
+            let flags = match (shared, write) {
+                (true, true) => crate::memory::SHARED_MAPPING | PageTableFlags::WRITABLE,
+                (true, false) => crate::memory::SHARED_MAPPING,
+                (false, true) => crate::memory::COPY_ON_WRITE,
+                (false, false) => PageTableFlags::empty(),
+            };
+            for i in 0..pages {
+                let frame = match inode.map_page(offset / PAGE_SIZE + i, shared && write) {
+                    Ok(frame) => frame,
+                    Err(file::ENXIO) => break, // past the end of the file
+                    Err(errno) => {
+                        crate::memory::unmap_user_pages(table, start, i, physical);
+                        return Err(errno);
+                    }
+                };
+                if !crate::memory::map_user_frame(table, start + i * PAGE_SIZE, frame, flags, physical) {
+                    unsafe { crate::memory::GlobalFrameAllocator.deallocate_frame(frame) }; // the share
+                    crate::memory::unmap_user_pages(table, start, i, physical);
+                    return Err(ENOMEM);
+                }
+            }
+            Ok(())
+        }
+    });
+    if let Err(errno) = mapped {
+        return -errno;
     }
     memory.mmap_next = start + length;
     scheduler::set_current_user_memory(memory);
@@ -1358,6 +1482,9 @@ fn linux_munmap(addr: u64, length: u64) -> i64 {
     }
     let table = scheduler::current_page_table();
     let offset = crate::memory::physical_memory_offset();
-    with_kernel_page_table(|| crate::memory::unmap_user_pages(table, addr, length / PAGE_SIZE, offset));
+    with_kernel_page_table(|| {
+        crate::memory::unmap_user_pages(table, addr, length / PAGE_SIZE, offset);
+        crate::cache::sync_shared(); // what a shared file mapping wrote
+    });
     0
 }

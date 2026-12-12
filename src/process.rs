@@ -158,8 +158,11 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     scheduler::set_current_identity(identity);
     if let Some(old_table) = old_table {
         let stack = scheduler::current_kernel_stack();
-        with_kernel_page_table(|| unsafe {
-            memory::free_address_space(old_table, memory::physical_memory_offset(), stack, &mut memory::GlobalFrameAllocator)
+        with_kernel_page_table(|| {
+            unsafe {
+                memory::free_address_space(old_table, memory::physical_memory_offset(), stack, &mut memory::GlobalFrameAllocator)
+            };
+            crate::cache::sync_shared(); // what the old program's shared mappings wrote
         });
     }
 
