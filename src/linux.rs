@@ -98,6 +98,8 @@ const SYS_SYNC: u64 = 162;
 const SYS_FDATASYNC: u64 = 75;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
+const SYS_FCHDIR: u64 = 81;
+const SYS_READLINKAT: u64 = 267;
 const SYS_RENAME: u64 = 82;
 const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
@@ -428,8 +430,11 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_RENAME => linux_rename(AT_FDCWD as u64, a1, AT_FDCWD as u64, a2),
         SYS_RENAMEAT | SYS_RENAMEAT2 => linux_rename(a1, a2, a3, a4),
         SYS_CHDIR => with_path(a1, |path| kernel(|| file::chdir(path).map(|_| 0))),
+        SYS_FCHDIR => kernel(|| file::directory_path(a1).and_then(|path| file::chdir(&path)).map(|_| 0)),
         SYS_GETCWD => linux_getcwd(a1, a2),
-        SYS_READLINK => -EINVAL, // no symbolic links on FAT
+        // No symbolic links on FAT: anything that exists isn't one.
+        SYS_READLINK => with_path(a1, not_a_link),
+        SYS_READLINKAT => with_at_path(a1, a2, not_a_link),
         SYS_FCNTL => linux_fcntl(a1, a2, a3),
         SYS_IOCTL => linux_ioctl(a1, a2, a3),
 
@@ -549,17 +554,57 @@ pub(crate) fn with_path(ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
     }
 }
 
-/// `with_path` for the `*at` syscalls. Only AT_FDCWD (or an absolute path,
-/// which ignores `dirfd`) is supported: there are no directory-relative
-/// lookups yet.
+/// `with_path` for the `*at` syscalls: a relative path is looked up from
+/// the directory open as `dirfd`, or from the current directory for
+/// AT_FDCWD; an absolute one ignores `dirfd`. `f` gets a path that means
+/// the same from anywhere (absolute, unless `dirfd` was AT_FDCWD). An empty
+/// path is ENOENT, as on Linux; callers that take AT_EMPTY_PATH check for
+/// it first.
 fn with_at_path(dirfd: u64, ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
     with_path(ptr, |path| {
-        if dirfd as i64 == AT_FDCWD || path.starts_with('/') {
-            f(path)
-        } else {
-            -ENOSYS
+        if path.is_empty() {
+            return -ENOENT;
         }
+        if dirfd as i64 == AT_FDCWD || path.starts_with('/') {
+            return f(path);
+        }
+        // Descriptor numbers are ints: a dirfd that doesn't fit in one
+        // (negative, other than AT_FDCWD) can't name anything.
+        if dirfd > i32::MAX as u64 {
+            return -EBADF;
+        }
+        // Joined on the stack: `f` may run under the program's page
+        // table, which doesn't map the kernel heap, so it mustn't be
+        // handed (or drop) a `String`. The directory's path is only
+        // touched under the kernel's table.
+        let mut joined = [0u8; 512];
+        let len = match with_kernel_page_table(|| {
+            let dir = file::directory_path(dirfd)?;
+            let dir = dir.trim_end_matches('/');
+            let len = dir.len() + 1 + path.len();
+            if len > joined.len() {
+                return Err(ENAMETOOLONG);
+            }
+            joined[..dir.len()].copy_from_slice(dir.as_bytes());
+            joined[dir.len()] = b'/';
+            joined[dir.len() + 1..len].copy_from_slice(path.as_bytes());
+            Ok(len)
+        }) {
+            Ok(len) => len,
+            Err(errno) => return -errno,
+        };
+        // Both halves were UTF-8, so the whole is.
+        f(core::str::from_utf8(&joined[..len]).unwrap_or("/"))
     })
+}
+
+/// readlink() on a filesystem without symbolic links: EINVAL ("not a
+/// link") for anything that exists, ENOENT otherwise.
+fn not_a_link(path: &str) -> i64 {
+    match kernel(|| file::stat(path).map(|_| 0)) {
+        0 => -EINVAL,
+        errno => errno,
+    }
 }
 
 /// read(fd, buf, count). Waits for data on a pipe or the terminal (unless

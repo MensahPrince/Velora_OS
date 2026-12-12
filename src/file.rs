@@ -536,6 +536,19 @@ pub fn read_dir(fd: u64, mut fits: impl FnMut(&str) -> bool) -> Result<Vec<DirEn
 }
 
 /// stat for an open descriptor.
+/// The absolute path of the directory open as `fd`, for the `*at` calls
+/// and `fchdir`. ENOTDIR for any other kind of descriptor. It's the path
+/// the directory was opened by: renaming the directory while it's open
+/// leaves this pointing at the old name.
+pub fn directory_path(fd: u64) -> Result<String, i64> {
+    let handle = handle(fd)?;
+    let object = handle.object.lock();
+    match &*object {
+        Object::Dir(d) => Ok(d.path.clone()),
+        _ => Err(ENOTDIR),
+    }
+}
+
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
     let handle = handle(fd)?;
     let object = handle.object.lock();

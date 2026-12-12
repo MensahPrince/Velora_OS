@@ -6,6 +6,7 @@
  * and cleans up after itself either way.
  */
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -78,6 +79,45 @@ int main(void) {
     CHECK(chdir("..") == 0);
     CHECK(rmdir("/ftest") == 0);
     CHECK(stat("/ftest", &st) != 0);
+
+    /* The *at calls, relative to an open directory rather than the cwd. */
+    CHECK(mkdir("/atdir", 0755) == 0);
+    CHECK(mkdir("/atdir/sub", 0755) == 0);
+    int dfd = open("/atdir", O_RDONLY | O_DIRECTORY);
+    CHECK(dfd >= 0);
+    int afd = openat(dfd, "a.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(afd >= 0 && write(afd, "at!", 3) == 3 && close(afd) == 0);
+    CHECK(stat("/atdir/a.txt", &st) == 0 && st.st_size == 3);
+    CHECK(fstatat(dfd, "a.txt", &st, 0) == 0 && st.st_size == 3);
+    CHECK(faccessat(dfd, "a.txt", R_OK, 0) == 0);
+    CHECK(faccessat(dfd, "missing", R_OK, 0) != 0 && errno == ENOENT);
+    CHECK(mkdirat(dfd, "made", 0755) == 0 && stat("/atdir/made", &st) == 0 && S_ISDIR(st.st_mode));
+    int sfd = openat(dfd, "sub", O_RDONLY | O_DIRECTORY);
+    CHECK(sfd >= 0);
+    CHECK(renameat(dfd, "a.txt", sfd, "b.txt") == 0); /* across two dirfds */
+    CHECK(stat("/atdir/sub/b.txt", &st) == 0 && stat("/atdir/a.txt", &st) != 0);
+    CHECK(fstatat(sfd, "../sub/b.txt", &st, 0) == 0 && st.st_size == 3); /* .. from a dirfd */
+    CHECK(fstatat(sfd, "/atdir/made", &st, 0) == 0); /* absolute ignores dirfd */
+    CHECK(fstatat(dfd, "", &st, 0) != 0 && errno == ENOENT);
+    CHECK(fstatat(dfd, "", &st, AT_EMPTY_PATH) == 0 && S_ISDIR(st.st_mode));
+    char link[16];
+    CHECK(readlinkat(sfd, "b.txt", link, sizeof link) < 0 && errno == EINVAL);
+    CHECK(readlinkat(sfd, "nope", link, sizeof link) < 0 && errno == ENOENT);
+    int ffd = openat(sfd, "b.txt", O_RDONLY);
+    CHECK(ffd >= 0 && openat(ffd, "x", O_RDONLY) < 0 && errno == ENOTDIR); /* a file isn't a dirfd */
+    CHECK(openat(999, "x", O_RDONLY) < 0 && errno == EBADF);
+    CHECK(fchdir(ffd) != 0 && errno == ENOTDIR);
+    close(ffd);
+    char cwd[64];
+    CHECK(fchdir(sfd) == 0 && getcwd(cwd, sizeof cwd) && strcmp(cwd, "/atdir/sub") == 0);
+    CHECK(chdir("/") == 0);
+    CHECK(unlinkat(sfd, "b.txt", 0) == 0 && stat("/atdir/sub/b.txt", &st) != 0);
+    CHECK(unlinkat(dfd, "made", 0) != 0); /* a directory needs AT_REMOVEDIR */
+    CHECK(unlinkat(dfd, "made", AT_REMOVEDIR) == 0);
+    CHECK(unlinkat(dfd, "sub", AT_REMOVEDIR) == 0);
+    close(sfd);
+    close(dfd);
+    CHECK(rmdir("/atdir") == 0);
 
     struct utsname u;
     CHECK(uname(&u) == 0 && strcmp(u.sysname, "Velora") == 0);
