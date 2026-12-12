@@ -15,11 +15,12 @@
 // last descriptor for it is closed, which for a pipe end is what tells the
 // other side "no more data" (or "nobody's reading").
 //
-// A regular file's whole contents are held in memory while it's open:
-// read in when it's opened, changed in place by writes, and written back
-// to the disk (src/fs.rs) when it's fsync'ed or its last descriptor is
-// closed. Simple, and fine for the small files this system deals with; a
-// page cache would be the next step up.
+// A regular file on the disk is read and written through the page cache
+// (src/cache.rs), which every description of the same file shares, so a
+// write through one descriptor is seen at once through any other. Changes
+// reach the disk when the file is fsync'ed or a descriptor for it closes.
+// /proc files and Velora's own read-only opens hold their contents in
+// memory instead.
 //
 // Every function here must run with the kernel's page table active (all
 // of this lives on the kernel heap); callers copy to and from user memory
@@ -29,6 +30,7 @@
 // the kernel's page table, and tries again.
 // ============================================================
 
+use crate::cache;
 use crate::fs;
 use crate::procfs;
 use crate::scheduler;
@@ -43,6 +45,7 @@ pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
 pub const EACCES: i64 = 13;
 pub const EBADF: i64 = 9;
+pub const ENOMEM: i64 = 12;
 pub const EAGAIN: i64 = 11;
 pub const EEXIST: i64 = 17;
 pub const ENOTDIR: i64 = 20;
@@ -90,32 +93,48 @@ enum Object {
 }
 
 struct RegularFile {
-    /// Absolute path, for writing the contents back. Empty for a file
-    /// opened through Velora's own read-only `open`, which never writes.
+    /// Absolute path, for `stat`'s inode number and executable bit. Empty
+    /// for a file opened through Velora's own read-only `open`.
     path: String,
-    data: Vec<u8>,
+    contents: Contents,
     offset: usize,
     readable: bool,
     writable: bool,
-    /// Changed since it was read in or last written back.
-    dirty: bool,
+}
+
+/// Where a regular file's bytes are.
+enum Contents {
+    /// A file on the disk, through the page cache.
+    Cached(Arc<cache::Inode>),
+    /// Made in memory when opened: a /proc file, or a file opened through
+    /// Velora's own read-only `open`.
+    Memory(Vec<u8>),
+    /// /dev/null: reads see end-of-file, writes vanish.
+    Null,
 }
 
 impl Drop for RegularFile {
-    /// The last descriptor is gone (closed, or its process exited):
-    /// changes reach the disk now.
+    /// The description is gone (its last descriptor closed, or its process
+    /// exited): changes reach the disk now.
     fn drop(&mut self) {
-        let _ = self.write_back();
+        let _ = self.flush();
     }
 }
 
 impl RegularFile {
-    fn write_back(&mut self) -> Result<(), i64> {
-        if self.dirty && !self.path.is_empty() {
-            fs::write_file(&self.path, &self.data).ok_or(EIO)?;
-            self.dirty = false;
+    fn flush(&self) -> Result<(), i64> {
+        match &self.contents {
+            Contents::Cached(inode) if self.writable => inode.flush(),
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    fn size(&self) -> usize {
+        match &self.contents {
+            Contents::Cached(inode) => inode.size() as usize,
+            Contents::Memory(data) => data.len(),
+            Contents::Null => 0,
+        }
     }
 }
 
@@ -227,7 +246,13 @@ pub fn pipe(flags: u64) -> (Handle, Handle) {
 /// A read-only file over `data`, for Velora's own `open` syscall.
 pub fn read_only(data: Vec<u8>) -> Handle {
     new_handle(
-        Object::File(RegularFile { path: String::new(), data, offset: 0, readable: true, writable: false, dirty: false }),
+        Object::File(RegularFile {
+            path: String::new(),
+            contents: Contents::Memory(data),
+            offset: 0,
+            readable: true,
+            writable: false,
+        }),
         O_RDONLY,
     )
 }
@@ -292,14 +317,14 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
             procfs::Node::Dir(entries) => Ok(new_handle(Object::Dir(Directory { path, entries, next: 0 }), kept_flags)),
             procfs::Node::File(_) if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
             procfs::Node::File(data) => Ok(new_handle(
-                Object::File(RegularFile { path, data, offset: 0, readable: true, writable: false, dirty: false }),
+                Object::File(RegularFile { path, contents: Contents::Memory(data), offset: 0, readable: true, writable: false }),
                 kept_flags,
             )),
         };
     }
     if path == "/dev/null" {
         // Reads see end-of-file, writes vanish: an empty file nobody saves.
-        let null = RegularFile { path: String::new(), data: Vec::new(), offset: 0, readable: true, writable, dirty: false };
+        let null = RegularFile { path: String::new(), contents: Contents::Null, offset: 0, readable: true, writable };
         return Ok(new_handle(Object::File(null), kept_flags));
     }
 
@@ -316,23 +341,19 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
         }
         Some(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
         Some(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(EEXIST),
-        Some(_) => {
-            let truncate = writable && flags & O_TRUNC != 0;
-            let data = if truncate { Vec::new() } else { fs::read_file(&path).ok_or(EIO)? };
-            Object::File(RegularFile { path, data, offset: 0, readable: access != O_WRONLY, writable, dirty: truncate })
+        Some(meta) => {
+            let inode = cache::open(&path, meta.size);
+            if writable && flags & O_TRUNC != 0 {
+                inode.set_size(0)?;
+            }
+            Object::File(RegularFile { path, contents: Contents::Cached(inode), offset: 0, readable: access != O_WRONLY, writable })
         }
         None if flags & O_CREAT != 0 => {
             // Create it now, so it exists (and shows up in listings) even
             // before the first write-back.
             fs::write_file(&path, &[]).ok_or(ENOENT)?;
-            Object::File(RegularFile {
-                path,
-                data: Vec::new(),
-                offset: 0,
-                readable: access != O_WRONLY,
-                writable,
-                dirty: false,
-            })
+            let inode = cache::open(&path, 0);
+            Object::File(RegularFile { path, contents: Contents::Cached(inode), offset: 0, readable: access != O_WRONLY, writable })
         }
         None => return Err(ENOENT),
     };
@@ -358,10 +379,17 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
         _ if access == O_WRONLY => Err(EBADF),
         Object::Console => tty::read(buf).ok_or(WOULD_BLOCK),
         Object::File(f) if f.readable => {
-            let start = f.offset.min(f.data.len());
-            let count = (f.data.len() - start).min(buf.len());
-            buf[..count].copy_from_slice(&f.data[start..start + count]);
-            f.offset = start + count;
+            let count = match &f.contents {
+                Contents::Cached(inode) => inode.read(f.offset as u64, buf)?,
+                Contents::Memory(data) => {
+                    let start = f.offset.min(data.len());
+                    let count = (data.len() - start).min(buf.len());
+                    buf[..count].copy_from_slice(&data[start..start + count]);
+                    count
+                }
+                Contents::Null => 0,
+            };
+            f.offset += count;
             Ok(count)
         }
         Object::File(_) | Object::PipeWrite(_) => Err(EBADF),
@@ -407,19 +435,14 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
     match &mut *object {
         Object::Console => Ok(Written::ToConsole),
         Object::File(f) if f.writable => {
-            if f.path.is_empty() {
+            let Contents::Cached(inode) = &f.contents else {
                 return Ok(Written::Count(data.len())); // /dev/null
-            }
+            };
             if flags & O_APPEND != 0 {
-                f.offset = f.data.len();
+                f.offset = inode.size() as usize;
             }
-            let end = f.offset + data.len();
-            if f.data.len() < end {
-                f.data.resize(end, 0); // a gap left by seeking past the end reads as zeros
-            }
-            f.data[f.offset..end].copy_from_slice(data);
-            f.offset = end;
-            f.dirty = true;
+            inode.write(f.offset as u64, data)?;
+            f.offset += data.len();
             Ok(Written::Count(data.len()))
         }
         Object::PipeWrite(end) => {
@@ -450,7 +473,10 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
     let handle = handle(fd)?;
     let mut object = handle.object.lock();
     let (position, length) = match &mut *object {
-        Object::File(f) => (&mut f.offset, f.data.len()),
+        Object::File(f) => {
+            let size = f.size();
+            (&mut f.offset, size)
+        }
         Object::Dir(d) => (&mut d.next, d.entries.len()),
         _ => return Err(ESPIPE),
     };
@@ -502,7 +528,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     Ok(match &*object {
         Object::File(f) => Stat {
             kind: Kind::File,
-            size: f.data.len() as u64,
+            size: f.size() as u64,
             inode: inode_of(&f.path),
             executable: looks_executable(&f.path),
         },
@@ -568,9 +594,10 @@ pub fn stat(path: &str) -> Result<Stat, i64> {
         return Ok(Stat { kind: if is_dir { Kind::Dir } else { Kind::File }, size: 0, inode: inode_of(&path), executable: is_dir });
     }
     let meta = fs::metadata(&path).ok_or(ENOENT)?;
+    let size = if meta.is_dir { 0 } else { cache::size_of(&path).unwrap_or(meta.size) };
     Ok(Stat {
         kind: if meta.is_dir { Kind::Dir } else { Kind::File },
-        size: meta.size,
+        size,
         inode: inode_of(&path),
         executable: looks_executable(&path),
     })
@@ -582,12 +609,10 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
     let handle = handle(fd)?;
     let mut object = handle.object.lock();
     match &mut *object {
-        Object::File(f) if f.writable => {
-            let length = usize::try_from(length).map_err(|_| EINVAL)?;
-            f.data.resize(length, 0);
-            f.dirty = true;
-            Ok(())
-        }
+        Object::File(f) if f.writable => match &f.contents {
+            Contents::Cached(inode) => inode.set_size(length),
+            _ => Ok(()), // /dev/null
+        },
         Object::Dir(_) => Err(EISDIR),
         _ => Err(EINVAL),
     }
@@ -598,12 +623,11 @@ pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
     let handle = open_handle(path, O_WRONLY)?;
     let mut object = handle.object.lock();
     match &mut *object {
-        Object::File(f) => {
-            let length = usize::try_from(length).map_err(|_| EINVAL)?;
-            f.data.resize(length, 0);
-            f.dirty = true;
-            f.write_back()
+        Object::File(RegularFile { contents: Contents::Cached(inode), .. }) => {
+            inode.set_size(length)?;
+            inode.flush()
         }
+        Object::File(_) => Ok(()),
         _ => Err(EISDIR),
     }
 }
@@ -613,7 +637,7 @@ pub fn sync(fd: u64) -> Result<(), i64> {
     let handle = handle(fd)?;
     let mut object = handle.object.lock();
     match &mut *object {
-        Object::File(f) => f.write_back(),
+        Object::File(f) => f.flush(),
         _ => Ok(()),
     }
 }
@@ -663,6 +687,9 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
         (false, true) => return Err(ENOTDIR),
         _ => {}
     }
+    if !dir {
+        cache::unlink(&path)?;
+    }
     fs::remove(&path).ok_or(if dir { ENOTEMPTY } else { EIO })
 }
 
@@ -675,9 +702,12 @@ pub fn rename(from: &str, to: &str) -> Result<(), i64> {
         if target.is_dir != source.is_dir {
             return Err(if target.is_dir { EISDIR } else { ENOTDIR });
         }
+        if !target.is_dir {
+            cache::unlink(&to)?;
+        }
         fs::remove(&to).ok_or(ENOTEMPTY)?;
     }
-    fs::rename(&from, &to).ok_or(EIO)
+    cache::rename(&from, &to, || fs::rename(&from, &to)).ok_or(EIO)
 }
 
 /// chdir(path).

@@ -181,7 +181,7 @@ fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result
     if meta.is_dir {
         return Err(13); // EACCES
     }
-    let mut data = crate::fs::read_file(&resolved).ok_or(ENOENT)?;
+    let mut data = crate::cache::read_whole(&resolved).ok_or(ENOENT)?;
 
     if data.starts_with(b"#!") {
         let line_end = data.iter().position(|&b| b == b'\n').unwrap_or(data.len()).min(256);
@@ -200,7 +200,7 @@ fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result
         new_argv.extend(argv.drain(..).skip(1));
         *argv = new_argv;
         let interpreter = file::resolve(interpreter);
-        data = crate::fs::read_file(&interpreter).ok_or(ENOENT)?;
+        data = crate::cache::read_whole(&interpreter).ok_or(ENOENT)?;
     }
 
     let argv_refs: Vec<&[u8]> = argv.iter().map(|a| a.as_slice()).collect();

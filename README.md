@@ -72,6 +72,7 @@ The project exists to develop a rigorous, from-scratch understanding of the mech
 
 - `ata::read_sector`/`write_sector` (plus `flush_cache`) implement polling-mode Programmed I/O against the legacy primary ATA interface (I/O ports `0x1F0`-`0x1F7`), sufficient to read and write arbitrary LBA28 sectors on either drive on that bus (`ata::Drive::Primary`/`Secondary`, selected via the drive-select bit — no second bus's worth of ports needed).
 - `fs.rs` is a thin layer over the [`fatfs`](https://github.com/rafalh/rust-fatfs) crate (MIT, pinned to a commit on its main branch, whose `no_std` support doesn't depend on the abandoned `core_io` crate the crates.io release needs). The kernel supplies `AtaDisk`, a seekable byte stream over raw sectors with a one-sector cache, and exposes a path-based API: `read_file`, `write_file`, `create_dir`, `remove`, `list_dir`. That brings FAT12/16/32, subdirectories, long filenames and writes. Every call mounts, works, and unmounts under one lock, so no filesystem state outlives a call. Interrupts stay on throughout; a thread that finds the lock taken gives up its turn until it's free. The volume lives on the secondary drive, independent of the boot disk, and is built by real host tooling (`mkfs.fat`, `mtools`) — see `build.rs`. A boot self-check reads a long-named file from a subdirectory that mtools wrote, then does a mkdir/write/read/list/remove round trip. Under QEMU, writes land in `fs.img` on the host.
+- `cache.rs` is the page cache that open files and `execve` read and write through. Each file that's been opened gets one entry, found by its lower-cased absolute path and shared by every descriptor for it, so a write through one is seen at once through the others. Its contents are 4 KiB pages, each a physical frame from the frame allocator (reached through the map of physical memory, so the cache isn't limited by the 16 MiB heap). A miss reads the page and up to 15 uncached pages after it in one disk read. Writes change pages in memory and mark them dirty; the file is written back (dirty pages, any gap as zeros, then its exact length) on `fsync`, when a descriptor for it closes, or when its pages are needed. Entries stay after the last close, so running another BusyBox applet doesn't read 1.2 MB off the disk again: `cat /busybox` went from 0.67 s to 0.02 s. The cache is held to a quarter of physical memory, dropping the least recently used clean pages first, and `/proc/meminfo` reports it as `Cached`. Truncating and growing a file again reads zeros where it was cut. A file unlinked while open is read in whole and kept for its holders but never written back, as on Linux; renaming a file or directory moves its cached entries with it.
 - `build.rs` assembles every real userspace program under `disk/` (each, e.g. `disk/echo.s`, linked via the shared `disk/link.ld` into a static, non-PIE ELF64 executable using the host's own `as`/`ld`) and copies them onto a freshly formatted FAT16 image (`fs.img`) as `ECHO.ELF`, `GREET.ELF`, `FAULT.ELF`, and `SHELL.ELF`, attached to QEMU as the secondary drive. `SHELL.ELF` is what `main.rs` actually runs at boot now (via `fs::read_file` and the real ELF loader, `elf::load`): a real interactive shell — prompt, read a line, `syscall::SYS_SPAWN` whatever program it names, `SYS_WAIT` for it to finish, prompt again — the first thing in this kernel that turns typed input into a *launched program* rather than a fixed, hardcoded demo. `GREET.ELF` exists purely as something for the shell (or another program, via `SYS_SPAWN`) to launch that actually exits, and — by printing back whatever argument bytes it was given — as proof that `SYS_SPAWN`'s argument passing actually reaches a spawned program; `ECHO.ELF`'s own read/write echo loop never does, so it stays useful only as something to launch by hand and watch, the same way it always was.
 
 ## Project Structure
@@ -90,6 +91,7 @@ velora_os/
 │   ├── syscall.rs         Velora's own system calls (int 0x80)
 │   ├── linux.rs           Linux system-call interface (syscall instruction)
 │   ├── file.rs            Descriptors: files, directories, pipes and the console
+│   ├── cache.rs           Page cache: file contents in 4 KiB pages, shared and kept
 │   ├── procfs.rs          /proc: processes, memory, CPU time, load, mounts
 │   ├── process.rs         fork, execve, wait4, signals, pipes, dup, poll
 │   ├── signal.rs          Signal numbers, handlers and default actions
@@ -150,7 +152,7 @@ cargo test    # execute the integration test suite (headless)
 | Linux system-call interface | Partial (enough for static musl programs and single BusyBox applets: I/O, files and directories, `brk`/`mmap` memory, TLS, time; see `src/linux.rs`) |
 | ELF64 loading | Implemented (static, non-PIE executables; unaligned segments; Linux initial stack) |
 | Disk I/O | Implemented (PIO sector reads and writes, primary + secondary drive) |
-| Filesystem | Implemented (FAT12/16/32 via `fatfs`: read, write, subdirectories, long filenames; Linux programs can create, write, list, rename and delete) |
+| Filesystem | Implemented (FAT12/16/32 via `fatfs`: read, write, subdirectories, long filenames; Linux programs can create, write, list, rename and delete; a shared page cache in front of it) |
 | Process lifecycle | Implemented (`fork`/`execve`/`wait4`/`exit` with parents, exit status, process groups and signals; thread-table slot, kernel stack and full address-space reclamation on exit) |
 | Interactive shell | Implemented (BusyBox `sh` when BusyBox is on the disk; otherwise `disk/shell.s` — reads a program name (and, after the first space, argument bytes passed through to it via `SYS_SPAWN`) from the keyboard, `spawn`s and `wait`s on it, then prompts again; Up/Down recall previous lines from a small in-memory history; Left/Right/Home/End move the cursor, typing inserts at it, and Backspace/Delete remove characters on either side of it) |
 
@@ -158,12 +160,12 @@ cargo test    # execute the integration test suite (headless)
 
 - **ELF loader constraints.** Only statically linked, non-PIE executables are supported; there is no relocation processing (so no static-PIE), dynamic linking, or section-header parsing.
 - **Linux interface gaps.** No threads (`clone` with `CLONE_THREAD`) or file-backed `mmap`. Signal handlers run when a process returns from a syscall; a process looping in user mode without syscalls can still be killed by a signal's default action (Ctrl+C), but its handlers wait. The `*at` calls only resolve relative to the current directory. The console is the only terminal, 80x25 with VGA's 16 colours and no underline.
-- **Filesystem constraints.** An open file's whole contents are held in memory and written back on close. Files have no timestamps (`fatfs` is built without a clock), and FAT has no permission bits, so files with no extension or `.elf` are reported executable and everything else as `0644`.
+- **Filesystem constraints.** Changes reach the disk on `fsync`, on close or when evicted, with no periodic write-back, so a file kept open and written without `fsync` is lost if the machine stops. Each disk read mounts the volume and looks the file up again; read-ahead makes up for that on sequential reads. Files have no timestamps (`fatfs` is built without a clock), and FAT has no permission bits, so files with no extension or `.elf` are reported executable and everything else as `0644`.
 - **No NX enforcement.** `EFER.NXE` is not enabled, so the page table's `NO_EXECUTE` bit is not currently meaningful.
 
 ## Future Work
 
-In approximate dependency order: a page cache in place of whole-file buffering.
+In approximate dependency order: file-backed `mmap`, mapping page-cache frames into programs (and loading programs that way instead of copying them), then periodic write-back of dirty pages.
 
 ## References
 

@@ -36,6 +36,7 @@ pub mod syscall;
 pub mod elf;
 pub mod ata;
 pub mod fs;
+pub mod cache;
 pub mod file;
 pub mod linux;
 pub mod process;

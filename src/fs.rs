@@ -9,7 +9,8 @@
 // This file only provides what `fatfs` needs from the kernel, a seekable
 // byte stream over raw disk sectors (`AtaDisk`), plus a small path-based
 // API on top (`read_file`, `write_file`, `create_dir`, `remove`,
-// `list_dir`) so the rest of the kernel never touches `fatfs` types.
+// `list_dir`, and `read_at`/`write_back` for the page cache in
+// src/cache.rs) so the rest of the kernel never touches `fatfs` types.
 //
 // The disk image itself is still built by real host tooling (`mkfs.fat`,
 // `mtools` — see build.rs), so reads are checked against an independent
@@ -217,6 +218,81 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
             data.extend_from_slice(&chunk[..count]);
         }
     })
+}
+
+/// Read up to `limit` bytes of the file at `path`, starting `offset` bytes
+/// in, into `buffers` one after another (the page cache's pages: see
+/// src/cache.rs). Returns how many bytes were read, which is short at the
+/// end of the file or of `limit`.
+pub fn read_at(path: &str, offset: u64, limit: u64, buffers: &mut [&mut [u8]]) -> Option<usize> {
+    with_root_dir(|root| {
+        let mut file = root.open_file(relative(path)).ok()?;
+        if file.seek(SeekFrom::Start(offset)).ok()? != offset {
+            return Some(0); // starts past the end
+        }
+        let mut total = 0usize;
+        for buffer in buffers.iter_mut() {
+            let mut filled = 0;
+            while filled < buffer.len() && ((total + filled) as u64) < limit {
+                let want = (buffer.len() - filled).min((limit - (total + filled) as u64) as usize);
+                let count = file.read(&mut buffer[filled..filled + want]).ok()?;
+                if count == 0 {
+                    return Some(total + filled);
+                }
+                filled += count;
+            }
+            total += filled;
+            if filled < buffer.len() {
+                break;
+            }
+        }
+        Some(total)
+    })
+}
+
+/// Bring the file at `path` up to date with the page cache's copy, in one
+/// mount: cut off whatever is on the disk past its first `keep` bytes (a
+/// stale tail, after the file was shortened in the cache), write each
+/// `(offset, bytes)` piece, filling any gap before it with zeros, then make
+/// the file exactly `size` bytes long, again with zeros if it grows.
+pub fn write_back(path: &str, keep: u64, pieces: &[(u64, &[u8])], size: u64) -> Option<()> {
+    with_root_dir(|root| {
+        let mut file = root.open_file(relative(path)).ok()?;
+        let mut length = file.seek(SeekFrom::End(0)).ok()?;
+        if length > keep {
+            file.seek(SeekFrom::Start(keep)).ok()?;
+            file.truncate().ok()?;
+            length = keep;
+        }
+        for &(offset, bytes) in pieces {
+            if offset > length {
+                file.seek(SeekFrom::Start(length)).ok()?;
+                write_zeros(&mut file, offset - length)?;
+            } else {
+                file.seek(SeekFrom::Start(offset)).ok()?;
+            }
+            file.write_all(bytes).ok()?;
+            length = length.max(offset + bytes.len() as u64);
+        }
+        if length < size {
+            file.seek(SeekFrom::Start(length)).ok()?;
+            write_zeros(&mut file, size - length)?;
+        } else if length > size {
+            file.seek(SeekFrom::Start(size)).ok()?;
+            file.truncate().ok()?;
+        }
+        file.flush().ok()
+    })
+}
+
+fn write_zeros(file: &mut impl Write, mut count: u64) -> Option<()> {
+    let zeros = [0u8; SECTOR_SIZE];
+    while count > 0 {
+        let n = count.min(SECTOR_SIZE as u64) as usize;
+        file.write_all(&zeros[..n]).ok()?;
+        count -= n as u64;
+    }
+    Some(())
 }
 
 /// Create the file at `path` (its parent directory must already exist), or

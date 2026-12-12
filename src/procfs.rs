@@ -186,14 +186,17 @@ fn process_status(p: &ProcessInfo) -> String {
 
 fn meminfo() -> String {
     let (total, free) = crate::memory::memory_stats();
+    // The page cache gives memory back when it's needed, so it counts as
+    // available, as on Linux.
+    let cached = crate::cache::cached_bytes() / 1024;
     let (total, free) = (total / 1024, free / 1024);
     let mut text = String::new();
     for (name, value) in [
         ("MemTotal", total),
         ("MemFree", free),
-        ("MemAvailable", free),
+        ("MemAvailable", free + cached),
         ("Buffers", 0),
-        ("Cached", 0),
+        ("Cached", cached),
         ("SwapCached", 0),
         ("SwapTotal", 0),
         ("SwapFree", 0),
