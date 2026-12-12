@@ -447,7 +447,13 @@ pub fn interrupted() -> bool {
 
 /// Stop the running process with stop signal `sig` (its parent is told),
 /// and sleep until it's continued: by SIGCONT, or by SIGKILL so it can die.
+///
+/// In an orphaned process group, only SIGSTOP stops: SIGTSTP, SIGTTIN and
+/// SIGTTOU are dropped, as on Linux, since no shell is left to continue it.
 pub fn stop(sig: u8) {
+    if sig != signal::SIGSTOP && scheduler::current_group_orphaned() {
+        return;
+    }
     let wait = scheduler::Wait::new(&[], None);
     scheduler::stop_current(sig);
     while scheduler::current_stopped() {
@@ -618,6 +624,56 @@ pub fn check_fatal_signal() {
 // ------------------------------------------------------------------
 // Process groups and sessions
 // ------------------------------------------------------------------
+
+/// How a process is using the terminal, for `terminal_access`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TerminalUse {
+    Read,
+    Write,
+    /// Changing its settings: termios, the foreground group, a flush.
+    Configure,
+}
+
+/// Job control at the terminal: may the running process `kind` it now?
+///
+/// The foreground group always may. A background group reading is sent
+/// SIGTTIN; one changing settings, or writing while TOSTOP is set, is sent
+/// SIGTTOU. The signal goes to its whole group, the process stops here
+/// with it, and once continued (`fg`) asks again. If the process handles
+/// the signal instead, the call fails with EINTR.
+///
+/// When stopping isn't possible, as on Linux: a read gets EIO if SIGTTIN
+/// is ignored or blocked, while a write or change just goes ahead if
+/// SIGTTOU is; and in an orphaned group, where nobody could continue it,
+/// it's EIO.
+pub fn terminal_access(kind: TerminalUse) -> Result<(), i64> {
+    loop {
+        let foreground = crate::tty::foreground_group();
+        let group = scheduler::pgid_of(0).unwrap_or(0);
+        if foreground == 0 || group == foreground {
+            return Ok(());
+        }
+        let sig = match kind {
+            TerminalUse::Read => signal::SIGTTIN,
+            TerminalUse::Write if crate::tty::get_termios().lflag & crate::tty::TOSTOP == 0 => return Ok(()),
+            TerminalUse::Write | TerminalUse::Configure => signal::SIGTTOU,
+        };
+        let refused = scheduler::with_signals(|signals| {
+            signals.actions[sig as usize - 1].handler == SIG_IGN || signals.blocked & signal::bit(sig) != 0
+        });
+        if refused {
+            return if kind == TerminalUse::Read { Err(crate::file::EIO) } else { Ok(()) };
+        }
+        if scheduler::current_group_orphaned() {
+            return Err(crate::file::EIO);
+        }
+        scheduler::signal_group(group, sig);
+        // Stops here until continued, unless the signal is handled.
+        if interrupted() {
+            return Err(EINTR);
+        }
+    }
+}
 
 pub fn setpgid(pid: u64, pgid: u64) -> i64 {
     match scheduler::set_pgid(pid, pgid) {

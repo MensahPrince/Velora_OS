@@ -504,6 +504,12 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
     // allowed, and C libraries loop.
     let mut staged = [0u8; 4096];
     let count = (count as usize).min(staged.len());
+    if with_kernel_page_table(|| file::is_console(fd)) == Ok(true) {
+        // A background job reading the terminal stops (SIGTTIN) until `fg`.
+        if let Err(errno) = process::terminal_access(process::TerminalUse::Read) {
+            return -errno;
+        }
+    }
     let mut wait = None;
     loop {
         match with_kernel_page_table(|| file::read(fd, &mut staged[..count])) {
@@ -624,6 +630,10 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
     while done < bytes.len() {
         match with_kernel_page_table(|| file::write(fd, &bytes[done..])) {
             Ok(file::Written::ToConsole) => {
+                // With TOSTOP set, a background job writing stops (SIGTTOU).
+                if let Err(errno) = process::terminal_access(process::TerminalUse::Write) {
+                    return if done > 0 { Ok(done) } else { Err(errno) };
+                }
                 print_bytes(&bytes[done..]);
                 done = bytes.len();
             }
@@ -656,6 +666,11 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
 /// use it). With a non-NULL `offset`, reads start there and the file's own
 /// position is left alone, as on Linux.
 fn linux_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
+    // Not from the terminal, as on Linux: callers fall back to read(),
+    // which waits for input and applies job control.
+    if with_kernel_page_table(|| file::is_console(in_fd)) == Ok(true) {
+        return -EINVAL;
+    }
     let saved_position = if offset_ptr != 0 {
         let mut offset = [0u8; 8];
         if !user_range_ok(offset_ptr, 8, true) {
@@ -1012,6 +1027,12 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     let writes = matches!(request, TCGETS | TIOCGWINSZ | TIOCGPGRP | FIONREAD);
     if size > 0 && !user_range_ok(arg, size, writes) {
         return -EFAULT;
+    }
+    // A background job changing the terminal's settings stops (SIGTTOU).
+    if matches!(request, TCSETS | TCSETSW | TCSETSF | TCFLSH | TIOCSPGRP) {
+        if let Err(errno) = process::terminal_access(process::TerminalUse::Configure) {
+            return -errno;
+        }
     }
     match request {
         TCGETS => {

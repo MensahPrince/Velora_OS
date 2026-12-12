@@ -1691,9 +1691,24 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
         let thread = state.threads[id].as_ref().expect("exiting thread missing");
         (thread.parent, thread.pgid, thread.exit_status)
     };
+    // Groups this exit might orphan (see `hang_up_orphaned`): its own and
+    // its children's, noting which were orphaned already.
+    let mut groups = [(0 as Pid, false); MAX_THREADS + 1];
+    let mut group_count = 0;
+    for group in core::iter::once(pgid).chain(state.threads.iter().flatten().filter(|t| t.parent == me).map(|t| t.pgid)) {
+        if !groups[..group_count].iter().any(|&(g, _)| g == group) {
+            groups[group_count] = (group, group_orphaned(state, group, None));
+            group_count += 1;
+        }
+    }
     for thread in state.threads.iter_mut().flatten() {
         if thread.parent == me {
             thread.parent = 0;
+        }
+    }
+    for &(group, was_orphaned) in &groups[..group_count] {
+        if !was_orphaned {
+            hang_up_orphaned(state, group, id);
         }
     }
     for record in state.exited.iter_mut() {
@@ -1804,6 +1819,60 @@ pub fn signal_group(group: Pid, signal: u8) -> usize {
         }
         count
     })
+}
+
+/// Whether process group `group` is orphaned (POSIX): no member has a
+/// parent in another group of the same session, so no shell is left that
+/// could continue it. `exiting` is a thread on its way out, counted as
+/// gone already. A group with no members counts as orphaned.
+fn group_orphaned(state: &SchedulerState, group: Pid, exiting: Option<ThreadId>) -> bool {
+    let gone = |slot: ThreadId| Some(slot) == exiting || state.zombie == Some(slot);
+    for slot in 0..MAX_THREADS {
+        let Some(member) = state.threads[slot].as_ref() else { continue };
+        if member.pgid != group || member.page_table.is_none() || gone(slot) {
+            continue;
+        }
+        let Some(parent_slot) = slot_of(state, member.parent) else { continue };
+        if gone(parent_slot) {
+            continue;
+        }
+        let Some(parent) = state.threads[parent_slot].as_ref() else { continue };
+        if parent.pgid != group && parent.sid == member.sid {
+            return false;
+        }
+    }
+    true
+}
+
+/// `group_orphaned` for the running process's own group.
+pub fn current_group_orphaned() -> bool {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref().expect("scheduler not initialized");
+        let group = state.threads[state.current].as_ref().map_or(0, |t| t.pgid);
+        group_orphaned(state, group, None)
+    })
+}
+
+/// Thread `exiting` is leaving, and `group` wasn't orphaned before: if
+/// it is now, while some of it is stopped, send the group SIGHUP then SIGCONT, as POSIX requires.
+/// Nobody is left to continue it otherwise, so it would stay stopped for
+/// good.
+fn hang_up_orphaned(state: &mut SchedulerState, group: Pid, exiting: ThreadId) {
+    let member = |state: &SchedulerState, slot: ThreadId| {
+        slot != exiting && state.threads[slot].as_ref().is_some_and(|t| t.pgid == group && t.page_table.is_some())
+    };
+    let any_stopped = (0..MAX_THREADS).any(|slot| member(state, slot) && state.threads[slot].as_ref().is_some_and(|t| t.stopped != 0));
+    if !any_stopped || !group_orphaned(state, group, Some(exiting)) {
+        return;
+    }
+    for signal in [crate::signal::SIGHUP, crate::signal::SIGCONT] {
+        for slot in 0..MAX_THREADS {
+            if member(state, slot) {
+                post_signal(state, slot, signal);
+            }
+        }
+    }
 }
 
 /// Mark `signal` pending for thread `slot`, with the effects sending it
