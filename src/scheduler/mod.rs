@@ -248,6 +248,11 @@ struct Thread {
     armed: bool,
     /// Asleep: off the ready queue until something wakes it.
     blocked: bool,
+    /// The address space that was live when it was last switched away
+    /// from, to come back to. Usually its own (`page_table`), but a
+    /// syscall preempted inside `with_kernel_page_table` must resume under
+    /// the kernel's. `None` until it first is switched away from.
+    resume_cr3: Option<PhysFrame>,
     /// What it's waiting for (see `Channel`); the first
     /// `wait_channel_count` entries count.
     wait_channels: [Channel; MAX_WAIT_CHANNELS],
@@ -375,6 +380,7 @@ impl Thread {
             waiting: false,
             armed: false,
             blocked: false,
+            resume_cr3: None,
             wait_channels: [0; MAX_WAIT_CHANNELS],
             wait_channel_count: 0,
             wake_at: 0,
@@ -1373,7 +1379,8 @@ pub fn exit_current_thread() -> ! {
         .expect("next thread missing from thread table");
     let new_stack = next_thread.stack_pointer;
     let new_page_table = next_thread
-        .page_table
+        .resume_cr3
+        .or(next_thread.page_table)
         .unwrap_or(state.kernel_page_table)
         .start_address()
         .as_u64();
@@ -1443,8 +1450,17 @@ fn reap_zombie() {
     // builds (`scheduler::spawn_isolated` maps it in specifically so this
     // kind of switch is always safe), so nothing about the code or stack
     // still executing right here becomes unreachable.
-    unsafe { Cr3::write(kernel_page_table, Cr3::read().1) };
+    let (caller_page_table, cr3_flags) = Cr3::read();
+    unsafe { Cr3::write(kernel_page_table, cr3_flags) };
+    free_zombie(thread);
+    // Put back whatever the caller was running under: `schedule` can
+    // return without switching (nothing else to run, or a wait that was
+    // already woken), and its caller may be about to touch user memory.
+    unsafe { Cr3::write(caller_page_table, cr3_flags) };
+}
 
+/// The freeing half of `reap_zombie`, under the kernel's page table.
+fn free_zombie(thread: Thread) {
     // Computed before the stack itself is freed below, purely as a range of
     // *addresses* — nothing here dereferences it. Passed on to
     // `memory::free_address_space` so it can recognize (and skip) the leaf
@@ -1480,7 +1496,12 @@ fn reap_zombie() {
 /// is scheduled back in, possibly much later, so the restore has to happen
 /// *after* that point — see the comment below `switch_to` for why.
 fn schedule(how: Switch) {
-    reap_zombie();
+    // Not from the timer interrupt: freeing takes the heap's lock, which
+    // the interrupted code (a syscall, now that they run with interrupts
+    // on) might be holding.
+    if how != Switch::Preempt {
+        reap_zombie();
+    }
 
     let interrupts_were_enabled = interrupts::are_enabled();
     interrupts::disable();
@@ -1564,6 +1585,7 @@ fn schedule(how: Switch) {
             previous_thread.blocked = true;
             previous_thread.waiting = true;
         }
+        previous_thread.resume_cr3 = Some(Cr3::read().0);
         &mut previous_thread.stack_pointer as *mut u64
     };
     let next_thread = state.threads[next]
@@ -1571,7 +1593,8 @@ fn schedule(how: Switch) {
         .expect("next thread missing from thread table");
     let new_stack = next_thread.stack_pointer;
     let new_page_table = next_thread
-        .page_table
+        .resume_cr3
+        .or(next_thread.page_table)
         .unwrap_or(state.kernel_page_table)
         .start_address()
         .as_u64();
@@ -1848,40 +1871,55 @@ pub fn map_current_kernel_stack(
 
 /// `execve`'s switch: the running process now runs in `page_table`, with
 /// a fresh FS base, FPU state, heap/mmap bookkeeping and signal handlers.
-/// Returns the old page table for the caller to free. Call with
-/// interrupts off; CR3 is switched here.
+/// Returns the old page table for the caller to free. CR3 is switched
+/// here, with interrupts off so the thread's record and the live registers
+/// change together.
 pub fn replace_current_image(page_table: PhysFrame, memory: UserMemory) -> Option<PhysFrame> {
-    let old = with_current_thread(|thread| {
-        let old = thread.page_table.replace(page_table);
-        thread.fs_base = 0;
-        thread.fpu_state = FpuState::new();
-        thread.user_memory = memory;
-        thread.signals = thread.signals.for_exec();
+    interrupts::without_interrupts(|| {
+        let old = with_current_thread(|thread| {
+            let old = thread.page_table.replace(page_table);
+            thread.fs_base = 0;
+            thread.fpu_state = FpuState::new();
+            thread.user_memory = memory;
+            thread.signals = thread.signals.for_exec();
+            old
+        });
+        FsBase::write(VirtAddr::new(0));
+        FpuState::new().restore();
+        unsafe { Cr3::write(page_table, Cr3::read().1) };
         old
-    });
-    FsBase::write(VirtAddr::new(0));
-    FpuState::new().restore();
-    unsafe { Cr3::write(page_table, Cr3::read().1) };
-    old
+    })
+}
+
+/// Free the thread that last exited, if that hasn't happened yet. For the
+/// idle loop, before it halts: the timer doesn't do it (see `schedule`).
+pub fn reap_exited() {
+    reap_zombie();
 }
 
 /// Start a copy of the running process (`fork`): a new thread running in
 /// `page_table` (already a copy of the caller's memory, with its kernel
 /// stack mapped by `spawn_isolated_inner`), with copies of the caller's
 /// descriptors, directory, signal handlers and FS base, which returns to
-/// ring 3 with `frame`'s registers. Returns the child's pid, or `None` if
-/// the thread table is full.
+/// ring 3 with `frame`'s registers, and with FS base `tls` if given
+/// (`clone`'s CLONE_SETTLS) or else the caller's. Returns the child's pid,
+/// or `None` if the thread table is full.
+///
+/// Interrupts stay off from creating the child until it's fully set up:
+/// it's runnable from the moment it exists, and running it any earlier
+/// would find no registers to return with.
 pub fn fork_current(
     frame: [u64; FORK_FRAME_WORDS],
     page_table: PhysFrame,
+    tls: Option<u64>,
     kernel_mapper: &mut OffsetPageTable,
     child_mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Option<Pid> {
-    let child = spawn_isolated_inner(fork_trampoline, None, page_table, kernel_mapper, child_mapper, frame_allocator)?;
-    let parent = current_pid();
-    let fs_base = FsBase::read().as_u64();
     interrupts::without_interrupts(|| {
+        let child = spawn_isolated_inner(fork_trampoline, None, page_table, kernel_mapper, child_mapper, frame_allocator)?;
+        let parent = current_pid();
+        let fs_base = tls.unwrap_or_else(|| FsBase::read().as_u64());
         let (caller_page_table, flags) = Cr3::read();
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
@@ -1905,8 +1943,8 @@ pub fn fork_current(
         thread.fpu_state.save(); // the caller's live SSE registers
         thread.fork_frame = Some(frame);
         unsafe { Cr3::write(caller_page_table, flags) };
-    });
-    Some(child)
+        Some(child)
+    })
 }
 
 /// Where a `fork` child starts: back to ring 3 with its parent's

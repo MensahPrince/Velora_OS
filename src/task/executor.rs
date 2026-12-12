@@ -121,6 +121,7 @@ impl Executor {
     fn sleep_if_idle(&self) {
         use x86_64::instructions::interrupts::{self, enable_and_hlt};
 
+        crate::scheduler::reap_exited();
         interrupts::disable();
         if !self.task_queue.is_empty() {
             interrupts::enable();

@@ -473,21 +473,24 @@ pub(crate) fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<sc
     // kernel's own, per sys_spawn's CR3 switch above).
     let mut kernel_mapper = unsafe { memory::current_mapper(physical_memory_offset) };
     let brk_start = loaded.brk_start;
-    let pid = scheduler::spawn_user(
-        loaded.entry,
-        loaded.stack_top,
-        loaded.args_ptr,
-        loaded.args_len,
-        loaded.page_table,
-        &mut kernel_mapper,
-        &mut isolated_mapper,
-        &mut memory::GlobalFrameAllocator,
-    )?;
-    // Interrupts are off for the whole syscall, so the new process can't
-    // run before this is set.
-    scheduler::init_user_memory(pid, brk_start, crate::linux::MMAP_BASE);
-    scheduler::set_identity_of(pid, scheduler::Identity::new(path.as_bytes(), &argv));
-    Some(pid)
+    // Interrupts off from starting the process until it's set up, so it
+    // can't run before then. (Velora's own syscalls already run with them
+    // off, but the init thread calls this with them on.)
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let pid = scheduler::spawn_user(
+            loaded.entry,
+            loaded.stack_top,
+            loaded.args_ptr,
+            loaded.args_len,
+            loaded.page_table,
+            &mut kernel_mapper,
+            &mut isolated_mapper,
+            &mut memory::GlobalFrameAllocator,
+        )?;
+        scheduler::init_user_memory(pid, brk_start, crate::linux::MMAP_BASE);
+        scheduler::set_identity_of(pid, scheduler::Identity::new(path.as_bytes(), &argv));
+        Some(pid)
+    })
 }
 
 /// wait(pid) -> 0 once the thread `pid` refers to (from `sys_spawn`'s

@@ -64,9 +64,11 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, tls: u64) -> i64
         let (child_table, mut child_mapper) = memory::fork_address_space(parent_table).ok_or(ENOMEM)?;
         let physical_memory_offset = memory::physical_memory_offset();
         let mut kernel_mapper = unsafe { memory::mapper_for(scheduler::kernel_page_table(), physical_memory_offset) };
+        let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
         match scheduler::fork_current(
             registers,
             child_table,
+            tls,
             &mut kernel_mapper,
             &mut child_mapper,
             &mut memory::GlobalFrameAllocator,
@@ -80,9 +82,6 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, tls: u64) -> i64
             }
         }
     });
-    if child > 0 && flags & CLONE_SETTLS != 0 {
-        scheduler::set_fs_base_of(child as u64, tls);
-    }
     child
 }
 

@@ -285,7 +285,14 @@ unsafe extern "C" fn syscall_entry() {
         // 16 pushes onto a 16-aligned stack top: still 16-aligned here, as
         // the call below requires.
         "mov rdi, rsp",
+        // On the kernel stack now: let interrupts in for the syscall
+        // itself, as Linux does. With them off, a long one (execve reading
+        // a 1 MB program off the disk) made the keyboard drop keys.
+        "sti",
         "call {dispatch}",
+        // Off again before the pops: the last one puts RSP back on the
+        // user's stack, where no interrupt may land in ring 0.
+        "cli",
         "pop r15",
         "pop r14",
         "pop r13",

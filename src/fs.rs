@@ -25,7 +25,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use fatfs::{IoBase, Read, Seek, SeekFrom, Write};
 use spin::Mutex;
-use x86_64::instructions::interrupts;
 
 /// The whole filesystem lives on the secondary drive — the boot disk
 /// (`Drive::Primary`) is left untouched, still just the bootloader/kernel
@@ -151,40 +150,46 @@ type Dir<'a> = fatfs::Dir<'a, AtaDisk, fatfs::NullTimeProvider, fatfs::LossyOemC
 /// filesystem state outlives a call, the same trade the old driver made by
 /// re-reading the boot sector on every lookup.
 ///
-/// Interrupts stay off throughout: callers include syscalls (which already
-/// run with interrupts off) and ordinary kernel threads. If a kernel thread
-/// were preempted while holding `FS_LOCK`, a syscall that then tried to
-/// take it would spin forever with interrupts off, never letting that
-/// thread run again to release it. ATA PIO here is pure polling, so it
+/// Interrupts stay on: reading a large program takes long enough that the
+/// keyboard would drop keys otherwise. The holder of `FS_LOCK` can be
+/// preempted, so a caller that finds it taken gives up its turn until it's
+/// free (`lock_fs`) rather than spinning, which with interrupts off would
+/// never let the holder run again. ATA PIO here is pure polling, so it
 /// needs no interrupts itself.
 ///
 /// Returns `None` if the drive holds no FAT volume `fatfs` recognizes (for
 /// example a blank placeholder image, when build.rs couldn't run
 /// `mkfs.fat`), or if `f` does.
 fn with_root_dir<T>(f: impl FnOnce(&Dir<'_>) -> Option<T>) -> Option<T> {
-    interrupts::without_interrupts(|| {
-        let _guard = FS_LOCK.lock();
-        let disk = AtaDisk { drive: FS_DRIVE, position: 0, cache: None };
-        let fs = FileSystem::new(disk, fatfs::FsOptions::new()).ok()?;
-        let result = f(&fs.root_dir());
-        let unmounted = fs.unmount().is_ok();
-        if unmounted { result } else { None }
-    })
+    let _guard = lock_fs();
+    let disk = AtaDisk { drive: FS_DRIVE, position: 0, cache: None };
+    let fs = FileSystem::new(disk, fatfs::FsOptions::new()).ok()?;
+    let result = f(&fs.root_dir());
+    let unmounted = fs.unmount().is_ok();
+    if unmounted { result } else { None }
+}
+
+/// Take `FS_LOCK`, letting other threads run while someone else has it.
+fn lock_fs() -> spin::MutexGuard<'static, ()> {
+    loop {
+        if let Some(guard) = FS_LOCK.try_lock() {
+            return guard;
+        }
+        crate::scheduler::yield_now();
+    }
 }
 
 /// The volume's size and free space, for `statfs` (`df`): (cluster size in
 /// bytes, total clusters, free clusters). Counting the free clusters reads
 /// the whole FAT.
 pub fn usage() -> Option<(u64, u64, u64)> {
-    interrupts::without_interrupts(|| {
-        let _guard = FS_LOCK.lock();
-        let disk = AtaDisk { drive: FS_DRIVE, position: 0, cache: None };
-        let fs = FileSystem::new(disk, fatfs::FsOptions::new()).ok()?;
-        let stats = fs.stats().ok()?;
-        let usage = (stats.cluster_size() as u64, stats.total_clusters() as u64, stats.free_clusters() as u64);
-        fs.unmount().ok()?;
-        Some(usage)
-    })
+    let _guard = lock_fs();
+    let disk = AtaDisk { drive: FS_DRIVE, position: 0, cache: None };
+    let fs = FileSystem::new(disk, fatfs::FsOptions::new()).ok()?;
+    let stats = fs.stats().ok()?;
+    let usage = (stats.cluster_size() as u64, stats.total_clusters() as u64, stats.free_clusters() as u64);
+    fs.unmount().ok()?;
+    Some(usage)
 }
 
 /// `fatfs` paths are relative to the directory they're looked up in, so

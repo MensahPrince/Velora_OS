@@ -6,9 +6,9 @@
 // at a fixed rate. That's enough for `clock_gettime` (src/linux.rs), so
 // programs like `date` and `ls -l` show real values.
 //
-// Counting timer interrupts instead would lose time: disk work runs with
-// interrupts off, and every tick that arrives meanwhile is dropped. The
-// TSC keeps counting regardless. Its rate isn't reported anywhere simple,
+// Counting timer interrupts instead would lose time: any stretch the
+// kernel spends with interrupts off drops the ticks that arrive meanwhile.
+// The TSC keeps counting regardless. Its rate isn't reported anywhere simple,
 // so it's measured at boot against a known delay on the 8254 PIT's
 // channel 2 (the one wired to the PC speaker, so using it disturbs
 // nothing else). The RTC is assumed to hold UTC, which is what QEMU gives
