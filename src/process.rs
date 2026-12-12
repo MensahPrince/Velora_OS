@@ -17,6 +17,7 @@
 // ============================================================
 
 use crate::file::{self, EAGAIN, EBADF, EINVAL};
+use crate::interrupts::TrapFrame;
 use crate::linux::{copy_c_string, kernel, SyscallFrame, MMAP_BASE};
 use crate::memory;
 use crate::scheduler::{self, with_kernel_page_table, UserMemory, WaitResult, FORK_FRAME_WORDS};
@@ -586,29 +587,117 @@ pub fn wait_while_stopped() {
     }
 }
 
+/// A program's registers where a signal handler interrupts it: all fifteen
+/// general-purpose registers (in `SyscallFrame` order: r15 ... rax, r11,
+/// rcx), then RIP, RSP and RFLAGS. Whether the signal arrives at a syscall
+/// or at a timer interrupt, this is what the handler's frame saves and
+/// `rt_sigreturn` restores, exactly.
+#[derive(Clone, Copy)]
+struct UserContext {
+    registers: [u64; 15],
+    rip: u64,
+    rsp: u64,
+    rflags: u64,
+}
+
+const CONTEXT_WORDS: usize = 18;
+// Positions in `UserContext::registers`.
+const REG_RDX: usize = 9;
+const REG_RSI: usize = 10;
+const REG_RDI: usize = 11;
+const REG_RAX: usize = 12;
+
+impl UserContext {
+    /// At a syscall, about to return `result`. `syscall` itself put RIP in
+    /// RCX and RFLAGS in R11, which is what those hold on return anyway.
+    fn from_syscall(frame: &SyscallFrame, result: u64) -> UserContext {
+        let words = frame.to_words();
+        let mut registers = [0; 15];
+        registers.copy_from_slice(&words[..15]);
+        registers[REG_RAX] = result;
+        UserContext { registers, rip: frame.rcx, rsp: frame.user_rsp, rflags: frame.r11 }
+    }
+
+    /// Return from the syscall into this context. `sysret` takes RIP from
+    /// RCX and RFLAGS from R11, so those two don't keep their own values;
+    /// that's only used to start a handler, which expects nothing in them.
+    fn to_syscall(&self, frame: &mut SyscallFrame) {
+        let mut words = [0; FORK_FRAME_WORDS];
+        words[..15].copy_from_slice(&self.registers);
+        let mut new = SyscallFrame::from_words(words);
+        new.rcx = self.rip;
+        new.r11 = self.rflags;
+        new.user_rsp = self.rsp;
+        *frame = new;
+    }
+
+    fn from_trap(frame: &TrapFrame) -> UserContext {
+        let registers = [
+            frame.r15, frame.r14, frame.r13, frame.r12, frame.rbx, frame.rbp, frame.r9, frame.r8, frame.r10,
+            frame.rdx, frame.rsi, frame.rdi, frame.rax, frame.r11, frame.rcx,
+        ];
+        UserContext { registers, rip: frame.rip, rsp: frame.rsp, rflags: frame.rflags }
+    }
+
+    fn to_trap(&self, frame: &mut TrapFrame) {
+        let r = &self.registers;
+        (frame.r15, frame.r14, frame.r13, frame.r12, frame.rbx, frame.rbp, frame.r9, frame.r8) =
+            (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        (frame.r10, frame.rdx, frame.rsi, frame.rdi, frame.rax, frame.r11, frame.rcx) =
+            (r[8], r[9], r[10], r[11], r[12], r[13], r[14]);
+        frame.rip = self.rip;
+        frame.rsp = self.rsp;
+        frame.rflags = self.rflags;
+    }
+
+    fn to_words(&self) -> [u64; CONTEXT_WORDS] {
+        let mut words = [0; CONTEXT_WORDS];
+        words[..15].copy_from_slice(&self.registers);
+        words[15] = self.rip;
+        words[16] = self.rsp;
+        words[17] = self.rflags;
+        words
+    }
+
+    fn from_words(words: &[u64; CONTEXT_WORDS]) -> UserContext {
+        let mut registers = [0; 15];
+        registers.copy_from_slice(&words[..15]);
+        UserContext { registers, rip: words[15], rsp: words[16], rflags: words[17] }
+    }
+}
+
+/// The RFLAGS bits a program may set for itself (through `rt_sigreturn`):
+/// CF, PF, AF, ZF, SF, DF, OF, AC and ID. Not TF: single-stepping raises
+/// debug exceptions, which this kernel has no handler for.
+const USER_RFLAGS: u64 = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x400 | 0x800 | 0x4_0000 | 0x20_0000;
+
+/// Whether `address` is somewhere a program can run or keep its stack: in
+/// the lower, user half of the address space. Returning to anything else
+/// would fault in the kernel, or worse.
+fn user_address(address: u64) -> bool {
+    address < 0x0000_8000_0000_0000
+}
+
 /// The layout of the frame a handler runs on, from its (16-aligned) base:
-/// the saved SSE state, the saved registers, the mask to restore, then
+/// the saved SSE state, the saved context, the mask to restore, then
 /// siginfo. The handler's return address (the C library's restorer, which
 /// calls `rt_sigreturn`) sits just below the base.
 const FRAME_FPU: u64 = 0;
 const FRAME_REGISTERS: u64 = 512;
-const FRAME_MASK: u64 = FRAME_REGISTERS + 8 * FORK_FRAME_WORDS as u64;
+const FRAME_MASK: u64 = FRAME_REGISTERS + 8 * CONTEXT_WORDS as u64;
 const FRAME_SIGINFO: u64 = FRAME_MASK + 8;
 const FRAME_SIZE: u64 = FRAME_SIGINFO + 128;
 
 #[repr(C, align(16))]
 struct FxArea([u8; 512]);
 
-/// On the way back to ring 3 from a syscall: act on any pending signal.
-/// The default action ends the process; a handler gets a frame pushed on
-/// the user stack and runs next, returning through `rt_sigreturn`.
-/// `result` is the syscall's return value, which the handler's frame
-/// preserves. Returns what RAX should hold.
-pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
-    if scheduler::current_zapped() {
-        scheduler::exit_thread(None);
-    }
-    wait_while_stopped();
+/// Act on the running thread's pending signals, about to return to ring 3
+/// with `context`: the default action ends or stops the process, an
+/// ignored signal goes, and for one with a handler, a frame saving
+/// `context` is pushed on the user stack and `context` changed to start
+/// the handler, which returns through `rt_sigreturn`. True if `context`
+/// changed (a handler is to run).
+fn deliver_pending(context: &mut UserContext) -> bool {
     loop {
         let next = scheduler::with_signals(|signals| {
             let sig = signals.next_deliverable()?;
@@ -622,7 +711,7 @@ pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
                     signals.blocked = mask;
                 }
             });
-            return result;
+            return false;
         };
         match action.handler {
             SIG_IGN => continue,
@@ -632,8 +721,8 @@ pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
                 signal::DefaultAction::Ignore => continue,
             },
             handler => {
-                if action.flags & SA_RESTORER == 0 {
-                    // No way back from the handler: treat as fatal.
+                if action.flags & SA_RESTORER == 0 || !user_address(handler) || !user_address(action.restorer) {
+                    // No way back from the handler, or nowhere to go: fatal.
                     scheduler::exit_with_status(sig as u32);
                 }
                 let old_mask = scheduler::with_signals(|signals| {
@@ -650,17 +739,18 @@ pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
                     old
                 });
 
-                let base = (frame.user_rsp.wrapping_sub(128 + FRAME_SIZE)) & !15;
-                let return_slot = base - 8;
-                if !user_range_ok(return_slot, (FRAME_SIZE + 8) as usize, true) {
+                // Below the red zone, the 128 bytes under RSP that code may
+                // use without moving RSP: a handler interrupting it mid-way
+                // mustn't land on them.
+                let base = (context.rsp.wrapping_sub(128 + FRAME_SIZE)) & !15;
+                let return_slot = base.wrapping_sub(8);
+                if !user_address(base) || !user_range_ok(return_slot, (FRAME_SIZE + 8) as usize, true) {
                     scheduler::exit_with_status(signal::SIGSEGV as u32);
                 }
                 let mut fpu = FxArea([0; 512]);
                 unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fpu.0.as_mut_ptr(), options(nostack)) };
-                let mut registers = frame.to_words();
-                registers[SyscallFrame::RAX] = result;
-                let mut saved = [0u8; 8 * FORK_FRAME_WORDS];
-                for (i, word) in registers.iter().enumerate() {
+                let mut saved = [0u8; 8 * CONTEXT_WORDS];
+                for (i, word) in context.to_words().iter().enumerate() {
                     saved[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
                 }
                 let mut siginfo = [0u8; 128];
@@ -673,24 +763,60 @@ pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
                 copy_to_user(base + FRAME_SIGINFO, &siginfo);
                 copy_to_user(return_slot, &action.restorer.to_le_bytes());
 
-                frame.rdi = sig as u64;
-                frame.rsi = base + FRAME_SIGINFO;
-                frame.rdx = base + FRAME_REGISTERS;
-                frame.rax = 0;
-                frame.rcx = handler;
-                frame.user_rsp = return_slot;
+                context.registers[REG_RDI] = sig as u64;
+                context.registers[REG_RSI] = base + FRAME_SIGINFO;
+                context.registers[REG_RDX] = base + FRAME_REGISTERS;
+                context.registers[REG_RAX] = 0;
+                context.rip = handler;
+                context.rsp = return_slot;
                 // The direction flag must be clear on entry to a function.
-                frame.r11 &= !RFlags::DIRECTION_FLAG.bits();
-                return 0;
+                context.rflags &= !RFlags::DIRECTION_FLAG.bits();
+                return true;
             }
         }
     }
 }
 
-/// rt_sigreturn(): undo `deliver_signals` once the handler returns,
-/// restoring the registers, SSE state and signal mask it saved. Returns the
-/// original syscall's result (which goes back into RAX).
-pub fn sigreturn(frame: &mut SyscallFrame) -> u64 {
+/// On the way back to ring 3 from a syscall: act on any pending signal
+/// (`deliver_pending`). `result` is the syscall's return value, which a
+/// handler's frame preserves. Returns what RAX should hold.
+pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
+    if scheduler::current_zapped() {
+        scheduler::exit_thread(None);
+    }
+    wait_while_stopped();
+    let mut context = UserContext::from_syscall(frame, result);
+    if !deliver_pending(&mut context) {
+        return result;
+    }
+    context.to_syscall(frame);
+    context.registers[REG_RAX]
+}
+
+/// From the timer interrupt, when it interrupted ring 3: a program busy in
+/// a loop with no syscalls still has to act on its signals. Ending or
+/// stopping it happens here (stopping sleeps right here in the interrupt,
+/// like being preempted, until it's continued); a handler starts when the
+/// interrupt returns, with everything the program had in its registers
+/// saved for `rt_sigreturn` to put back.
+pub fn signals_at_interrupt(frame: &mut TrapFrame) {
+    if scheduler::current_zapped() {
+        scheduler::exit_thread(None);
+    }
+    wait_while_stopped();
+    let mut context = UserContext::from_trap(frame);
+    if deliver_pending(&mut context) {
+        context.to_trap(frame);
+    }
+}
+
+/// rt_sigreturn(): undo `deliver_pending` once the handler returns,
+/// restoring the context, SSE state and signal mask it saved, then return
+/// to that context. That's done with `iretq`, which restores every
+/// register (`sysret` would lose RCX and R11, which the interrupted code
+/// may have been using if the signal came at a timer interrupt). Any
+/// signal the restored mask lets through is delivered first.
+pub fn sigreturn(frame: &mut SyscallFrame) -> ! {
     // The restorer was "returned to", popping its address: the frame base
     // is right at the stack pointer now.
     let base = frame.user_rsp;
@@ -702,56 +828,31 @@ pub fn sigreturn(frame: &mut SyscallFrame) -> u64 {
     // MXCSR's reserved bits must be zero, or fxrstor faults.
     let mxcsr = u32::from_le_bytes(fpu.0[24..28].try_into().unwrap()) & 0xFFFF;
     fpu.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
-    let mut saved = [0u8; 8 * FORK_FRAME_WORDS];
+    let mut saved = [0u8; 8 * CONTEXT_WORDS];
     copy_from_user(base + FRAME_REGISTERS, &mut saved);
     let mut mask = [0u8; 8];
     copy_from_user(base + FRAME_MASK, &mut mask);
 
-    let mut registers = [0u64; FORK_FRAME_WORDS];
-    for (i, word) in registers.iter_mut().enumerate() {
+    let mut words = [0u64; CONTEXT_WORDS];
+    for (i, word) in words.iter_mut().enumerate() {
         *word = u64::from_le_bytes(saved[i * 8..i * 8 + 8].try_into().unwrap());
     }
-    let result = registers[SyscallFrame::RAX];
-    *frame = SyscallFrame::from_words(registers);
-    // Returning to ring 3 with the handler's choice of RFLAGS is fine,
-    // except interrupts must stay on.
-    frame.r11 = (frame.r11 | RFlags::INTERRUPT_FLAG.bits()) & !(RFlags::IOPL_LOW.bits() | RFlags::IOPL_HIGH.bits());
+    let mut context = UserContext::from_words(&words);
+    // The frame is the program's to change: only what's safe goes back.
+    if !user_address(context.rip) || !user_address(context.rsp) {
+        scheduler::exit_with_status(signal::SIGSEGV as u32);
+    }
+    context.rflags = (context.rflags & USER_RFLAGS) | RFlags::INTERRUPT_FLAG.bits() | 0x2;
     let unblockable = signal::bit(signal::SIGKILL) | signal::bit(signal::SIGSTOP);
     scheduler::with_signals(|signals| signals.blocked = u64::from_le_bytes(mask) & !unblockable);
     unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fpu.0.as_ptr(), options(nostack)) };
-    result
-}
 
-/// Called from the timer interrupt when it interrupted ring 3: a process
-/// stuck in a loop with no syscalls still has to die on Ctrl+C, and stop
-/// on Ctrl+Z. Only signals whose default action ends or stops the process
-/// are acted on here; handlers run at the next syscall. Stopping sleeps
-/// right here in the interrupt, like being preempted, until continued.
-pub fn check_fatal_signal() {
     if scheduler::current_zapped() {
         scheduler::exit_thread(None);
     }
     wait_while_stopped();
-    loop {
-        let next = scheduler::with_signals(|signals| {
-            let sig = signals.next_deliverable()?;
-            let action = signals.actions[sig as usize - 1];
-            let default = signal::default_action(sig);
-            if sig == signal::SIGKILL || (action.handler == SIG_DFL && default == signal::DefaultAction::Terminate) {
-                Some((sig, true))
-            } else if action.handler == SIG_DFL && default == signal::DefaultAction::Stop {
-                signals.pending &= !signal::bit(sig);
-                Some((sig, false))
-            } else {
-                None
-            }
-        });
-        match next {
-            Some((sig, true)) => scheduler::exit_with_status(sig as u32),
-            Some((sig, false)) => stop(sig),
-            None => return,
-        }
-    }
+    deliver_pending(&mut context);
+    crate::linux::return_to_user_context(&context.to_words())
 }
 
 // ------------------------------------------------------------------

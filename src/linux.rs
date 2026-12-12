@@ -263,6 +263,49 @@ pub fn return_to_user(registers: &[u64; FORK_FRAME_WORDS]) -> ! {
     }
 }
 
+/// Return to ring 3 with every register as in `context` (fifteen
+/// general-purpose registers in `SyscallFrame` order, then RIP, RSP and
+/// RFLAGS), by `iretq`, which unlike `sysretq` restores RCX and R11 too:
+/// how `rt_sigreturn` goes back to code a signal interrupted anywhere. The
+/// caller has checked RIP and RSP are user addresses and RFLAGS is safe.
+/// Leaves whatever kernel stack frames led here behind: the next entry
+/// into the kernel starts again from the top of this thread's stack.
+pub fn return_to_user_context(context: &[u64; 18]) -> ! {
+    x86_64::instructions::interrupts::disable();
+    let (user_code, user_data, _, _) = crate::gdt::syscall_selectors();
+    // What `iretq` pops, after the registers: RIP, CS, RFLAGS, RSP, SS.
+    let mut frame = [0u64; 20];
+    frame[..15].copy_from_slice(&context[..15]);
+    frame[15] = context[15];
+    frame[16] = user_code.0 as u64;
+    frame[17] = context[17];
+    frame[18] = context[16];
+    frame[19] = user_data.0 as u64;
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {frame}",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbx",
+            "pop rbp",
+            "pop r9",
+            "pop r8",
+            "pop r10",
+            "pop rdx",
+            "pop rsi",
+            "pop rdi",
+            "pop rax",
+            "pop r11",
+            "pop rcx",
+            "iretq",
+            frame = in(reg) frame.as_ptr(),
+            options(noreturn),
+        );
+    }
+}
+
 /// Where `syscall` lands (LSTAR). `syscall` switches CS/SS and puts the
 /// return address in RCX and RFLAGS in R11, but doesn't touch RSP, so the
 /// first job is getting onto this thread's kernel stack (the same RSP0 the
@@ -415,7 +458,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_RT_SIGPROCMASK => process::sigprocmask(a1, a2, a3),
         SYS_PAUSE => process::pause(),
         SYS_RT_SIGSUSPEND => process::sigsuspend(a1, a2),
-        SYS_RT_SIGRETURN => return process::sigreturn(frame),
+        SYS_RT_SIGRETURN => process::sigreturn(frame),
         SYS_SIGALTSTACK => 0, // accepted; handlers always run on the normal stack
         SYS_SETPGID => process::setpgid(a1, a2),
         SYS_GETPGID => process::getpgid(a1),

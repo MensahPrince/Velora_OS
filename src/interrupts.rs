@@ -33,7 +33,13 @@ lazy_static! {
         idt.x87_floating_point.set_handler_fn(x87_floating_point_handler);
         idt.alignment_check.set_handler_fn(alignment_check_handler);
         idt.simd_floating_point.set_handler_fn(simd_floating_point_handler);
-        idt[InterruptIndex::Timer.as_usize()].set_handler_fn(timer_interrupt_handler);
+        // A hand-written entry stub rather than an `x86-interrupt`
+        // function: it saves every register, so a signal handler can be
+        // started from here (see `timer_entry`).
+        unsafe {
+            idt[InterruptIndex::Timer.as_usize()]
+                .set_handler_addr(x86_64::VirtAddr::new(timer_entry as *const () as u64));
+        }
         idt[InterruptIndex::Keyboard.as_usize()].set_handler_fn(keyboard_interrupt_handler);
 
         // Every other PIC line (spurious IRQ7/IRQ15, RTC, a second serial
@@ -275,22 +281,101 @@ unhandled_pic_interrupt!(irq13_handler, PIC_2_OFFSET + 5);
 unhandled_pic_interrupt!(irq14_handler, PIC_2_OFFSET + 6);
 unhandled_pic_interrupt!(irq15_handler, PIC_2_OFFSET + 7);
 
+/// Every register of the code a timer interrupt interrupted: the
+/// general-purpose ones `timer_entry` pushes (in the same order as
+/// `linux::SyscallFrame`'s first fifteen), then what the CPU pushed. Rust
+/// code can change any of them, and `timer_entry` returns with what's here.
+#[repr(C)]
+pub struct TrapFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub r10: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rax: u64,
+    pub r11: u64,
+    pub rcx: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+/// The timer interrupt's entry. An `x86-interrupt` function only saves
+/// the registers it uses, and can change only RIP, RSP and RFLAGS of the
+/// code it returns to; starting a signal handler in a program that's busy
+/// in a loop needs all of them, both to save in the handler's frame (for
+/// `rt_sigreturn` to restore exactly) and to set its arguments. So this
+/// pushes every general-purpose register into a `TrapFrame` and returns
+/// with whatever `timer_interrupt` left there.
+///
+/// Stack alignment: from ring 3 or ring 0, the CPU aligns RSP to 16 before
+/// pushing its five words; fifteen more make 160 bytes, so RSP is 16-byte
+/// aligned at the `call`, as the C ABI wants.
+#[unsafe(naked)]
+unsafe extern "C" fn timer_entry() {
+    core::arch::naked_asm!(
+        "push rcx",
+        "push r11",
+        "push rax",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push r10",
+        "push r8",
+        "push r9",
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov rdi, rsp",
+        "cld", // the interrupted code may have left the direction flag set
+        "call {body}",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "pop r9",
+        "pop r8",
+        "pop r10",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "pop rax",
+        "pop r11",
+        "pop rcx",
+        "iretq",
+        body = sym timer_interrupt,
+    );
+}
+
 // The EOI must happen before scheduler::tick(): tick() may switch to a
 // different thread's stack, in which case this specific call doesn't
 // "return" here again until that thread is scheduled back in — possibly a
 // long time from now. Acknowledging the interrupt has to happen right
 // away regardless, or the PIC would never deliver another timer interrupt.
-extern "x86-interrupt" fn timer_interrupt_handler(
-    stack_frame: InterruptStackFrame)
-{
+extern "C" fn timer_interrupt(frame: &mut TrapFrame) {
     unsafe {
         PICS.lock()
             .notify_end_of_interrupt(InterruptIndex::Timer.as_u8());
     }
-    // A program interrupted in ring 3 may have been sent a signal that
-    // ends it (Ctrl+C) while it never makes a syscall, so check here too.
-    if stack_frame.code_segment & 3 == 3 {
-        crate::process::check_fatal_signal();
+    // A program interrupted in ring 3 may have a signal to act on while it
+    // never makes a syscall: ended by Ctrl+C, stopped by Ctrl+Z, or a
+    // handler to run, which starts as this interrupt returns.
+    if frame.cs & 3 == 3 {
+        crate::process::signals_at_interrupt(frame);
     }
     crate::scheduler::tick();
 }
