@@ -111,6 +111,8 @@ enum Contents {
     Memory(Vec<u8>),
     /// /dev/null: reads see end-of-file, writes vanish.
     Null,
+    /// /dev/zero: reads fill the buffer with zeros, writes vanish.
+    Zero,
 }
 
 impl Drop for RegularFile {
@@ -133,7 +135,7 @@ impl RegularFile {
         match &self.contents {
             Contents::Cached(inode) => inode.size() as usize,
             Contents::Memory(data) => data.len(),
-            Contents::Null => 0,
+            Contents::Null | Contents::Zero => 0,
         }
     }
 }
@@ -322,6 +324,10 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
             )),
         };
     }
+    if path == "/dev/zero" {
+        let zero = RegularFile { path: String::new(), contents: Contents::Zero, offset: 0, readable: true, writable };
+        return Ok(new_handle(Object::File(zero), kept_flags));
+    }
     if path == "/dev/null" {
         // Reads see end-of-file, writes vanish: an empty file nobody saves.
         let null = RegularFile { path: String::new(), contents: Contents::Null, offset: 0, readable: true, writable };
@@ -388,6 +394,10 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
                     count
                 }
                 Contents::Null => 0,
+                Contents::Zero => {
+                    buf.fill(0);
+                    buf.len()
+                }
             };
             f.offset += count;
             Ok(count)
@@ -436,7 +446,7 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
         Object::Console => Ok(Written::ToConsole),
         Object::File(f) if f.writable => {
             let Contents::Cached(inode) = &f.contents else {
-                return Ok(Written::Count(data.len())); // /dev/null
+                return Ok(Written::Count(data.len())); // /dev/null, /dev/zero
             };
             if flags & O_APPEND != 0 {
                 f.offset = inode.size() as usize;
@@ -585,7 +595,7 @@ pub fn is_console(fd: u64) -> Result<bool, i64> {
 /// stat for a path.
 pub fn stat(path: &str) -> Result<Stat, i64> {
     let path = resolve(path);
-    if is_console_path(&path) || path == "/dev/null" {
+    if is_console_path(&path) || path == "/dev/null" || path == "/dev/zero" {
         return Ok(Stat { kind: Kind::Console, size: 0, inode: inode_of(&path), executable: false });
     }
     if procfs::is_proc_path(&path) {
@@ -611,7 +621,7 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
     match &mut *object {
         Object::File(f) if f.writable => match &f.contents {
             Contents::Cached(inode) => inode.set_size(length),
-            _ => Ok(()), // /dev/null
+            _ => Ok(()), // /dev/null, /dev/zero
         },
         Object::Dir(_) => Err(EISDIR),
         _ => Err(EINVAL),
@@ -695,9 +705,38 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
 
 /// rename(from, to). Replaces an existing file at `to`, as Linux does
 /// (FAT itself can't, so it's removed first).
+///
+/// FAT names are case-insensitive, so `from` and `to` can name the same
+/// file (`mv notes NOTES`). Then nothing may be removed, since that would
+/// delete the file itself: renaming a path to itself does nothing, as on
+/// Linux, and a change of case goes through a temporary name, because FAT
+/// sees the new name as already taken.
 pub fn rename(from: &str, to: &str) -> Result<(), i64> {
     let (from, to) = (resolve(from), resolve(to));
     let source = fs::metadata(&from).ok_or(ENOENT)?;
+    // A directory can't go inside itself: FAT would let it, and it would
+    // be cut off from the root, contents and all.
+    let inside = to.len() > from.len() && to.as_bytes()[from.len()] == b'/' && to[..from.len()].eq_ignore_ascii_case(&from);
+    if source.is_dir && (inside || from == "/") {
+        return Err(EINVAL);
+    }
+    if from.eq_ignore_ascii_case(&to) {
+        if from == to {
+            return Ok(());
+        }
+        let temporary = (0..100)
+            .map(|n| alloc::format!("{to}.~mv{n}"))
+            .find(|candidate| fs::metadata(candidate).is_none())
+            .ok_or(EEXIST)?;
+        return cache::rename(&from, &to, || {
+            fs::rename(&from, &temporary)?;
+            fs::rename(&temporary, &to).or_else(|| {
+                let _ = fs::rename(&temporary, &from); // put it back
+                None
+            })
+        })
+        .ok_or(EIO);
+    }
     if let Some(target) = fs::metadata(&to) {
         if target.is_dir != source.is_dir {
             return Err(if target.is_dir { EISDIR } else { ENOTDIR });
