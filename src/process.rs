@@ -273,12 +273,25 @@ fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result
         data = crate::cache::read_whole(&interpreter).ok_or(ENOENT)?;
     }
 
+    // A dynamically linked program names its interpreter (musl's dynamic
+    // linker), which is loaded alongside it and runs first.
+    let interpreter = match crate::elf::interpreter_path(&data) {
+        Some(name) => Some(crate::cache::read_whole(&file::resolve(name)).ok_or(ENOENT)?),
+        None => None,
+    };
+
     let argv_refs: Vec<&[u8]> = argv.iter().map(|a| a.as_slice()).collect();
     let envp_refs: Vec<&[u8]> = envp.iter().map(|e| e.as_slice()).collect();
     let start = crate::elf::StartInfo { argv: &argv_refs, envp: &envp_refs };
-    let (mut mapper, loaded) =
-        crate::elf::load(&data, memory::physical_memory_offset(), &mut memory::GlobalFrameAllocator, &[], &start)
-            .ok_or(ENOEXEC)?;
+    let (mut mapper, loaded) = crate::elf::load(
+        &data,
+        interpreter.as_deref(),
+        memory::physical_memory_offset(),
+        &mut memory::GlobalFrameAllocator,
+        &[],
+        &start,
+    )
+    .ok_or(ENOEXEC)?;
     if !scheduler::map_current_kernel_stack(&mut mapper, &mut memory::GlobalFrameAllocator) {
         let stack = scheduler::current_kernel_stack();
         unsafe {

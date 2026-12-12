@@ -769,7 +769,7 @@ fn spawn_loaded_elf_demo(
     // hands `elf::load` an arbitrary ring-3-named path and has to handle
     // `None` for real.
     let (mut isolated_mapper, loaded) =
-        elf::load(elf_bytes, physical_memory_offset, frame_allocator, &[], &elf::StartInfo { argv: &[b"demo"], envp: &[] })
+        elf::load(elf_bytes, None, physical_memory_offset, frame_allocator, &[], &elf::StartInfo { argv: &[b"demo"], envp: &[] })
             .expect("elf::load: kernel's own or build.rs's ECHO.ELF should always be well-formed");
 
     crate::serial_println!(

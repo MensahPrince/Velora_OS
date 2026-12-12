@@ -17,8 +17,10 @@
 // Segments without PF_X are mapped no-execute, and so is the stack,
 // unless PT_GNU_STACK asks for an executable one (or there is no
 // PT_GNU_STACK, which on Linux means the program predates it and may run
-// code on its stack). Still no dynamic linking, no relocations (so no
-// PIE), and no section headers.
+// code on its stack). Position-independent programs (ET_DYN) load at
+// PIE_BASE, and a program's PT_INTERP interpreter (musl's dynamic linker)
+// at INTERPRETER_BASE; neither is relocated here: static-PIE startup code
+// and the dynamic linker relocate themselves. No section headers.
 // ============================================================
 
 use crate::memory;
@@ -34,8 +36,10 @@ const EI_MAG: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 0x3e;
 const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
 const PF_W: u32 = 0x2;
 const PF_X: u32 = 0x1;
@@ -53,6 +57,21 @@ const STACK_END: u64 = 0x0000_7FFF_FFFF_0000;
 /// Lowest address a program's segments may reach: everything from here up
 /// to the stack is left for its heap and `mmap` regions (src/linux.rs).
 const PROGRAM_LIMIT: u64 = 0x0000_7F80_0000_0000;
+/// One past the highest address a program can map anything at: the top of
+/// the user half (the stack and argument page included).
+pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+
+/// Where a position-independent program (ET_DYN: static-PIE, or PIE with
+/// an interpreter) is loaded, as Linux's 0x5555_5555_4000 without its
+/// randomisation: well above the kernel heap, below the `mmap` region
+/// (src/linux.rs), with room for its heap to grow between.
+const PIE_BASE: u64 = 0x0000_5555_5555_0000;
+/// Where a dynamic program's interpreter (PT_INTERP, musl's
+/// `ld-musl-x86_64.so.1`) is loaded: above the `mmap` region, below the
+/// stack. The program itself must end below it.
+pub const INTERPRETER_BASE: u64 = 0x0000_7F40_0000_0000;
+/// The most an interpreter may span. musl's is under 1 MiB.
+const INTERPRETER_SPAN: u64 = 0x10_0000_0000;
 
 // Auxiliary vector keys (see `getauxval(3)`), the ones a static C program's
 // startup code looks at.
@@ -61,6 +80,8 @@ const AT_PHDR: u64 = 3;
 const AT_PHENT: u64 = 4;
 const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
+const AT_FLAGS: u64 = 8;
 const AT_ENTRY: u64 = 9;
 const AT_UID: u64 = 11;
 const AT_EUID: u64 = 12;
@@ -157,27 +178,62 @@ pub struct StartInfo<'a> {
     pub envp: &'a [&'a [u8]],
 }
 
+/// The ELF type (ET_EXEC or ET_DYN) of an x86-64 ELF64 file this loader
+/// accepts, or `None`.
+fn elf_type(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 64 || bytes[0..4] != EI_MAG || bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
+        return None;
+    }
+    let kind = read_u16(bytes, 0, 16)?;
+    if (kind != ET_EXEC && kind != ET_DYN) || read_u16(bytes, 0, 18)? != EM_X86_64 {
+        return None;
+    }
+    Some(kind)
+}
+
+/// The interpreter a dynamically linked program names (its PT_INTERP
+/// segment, e.g. `/lib/ld-musl-x86_64.so.1`), for the caller to read and
+/// hand to `load`. `None` for a static program, or a malformed name.
+pub fn interpreter_path(bytes: &[u8]) -> Option<&str> {
+    elf_type(bytes)?;
+    let phoff = read_u64(bytes, 0, 32)? as usize;
+    let phentsize = read_u16(bytes, 0, 54)? as usize;
+    let phnum = read_u16(bytes, 0, 56)? as usize;
+    for i in 0..phnum {
+        let ph = phoff.checked_add(i.checked_mul(phentsize)?)?;
+        if read_u32(bytes, ph, 0)? != PT_INTERP {
+            continue;
+        }
+        let offset = read_u64(bytes, ph, 8)? as usize;
+        let size = read_u64(bytes, ph, 32)? as usize;
+        let name = bytes.get(offset..offset.checked_add(size)?)?;
+        let name = name.split(|&b| b == 0).next()?;
+        return core::str::from_utf8(name).ok().filter(|n| !n.is_empty() && n.len() < 256);
+    }
+    None
+}
+
 pub fn load(
     bytes: &[u8],
+    interpreter: Option<&[u8]>,
     physical_memory_offset: VirtAddr,
     frame_allocator: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     args: &[u8],
     start: &StartInfo,
 ) -> Option<(OffsetPageTable<'static>, LoadedElf)> {
-    if bytes.len() < 64 {
-        return None;
-    }
-    if bytes[0..4] != EI_MAG || bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
-        return None;
-    }
-    if read_u16(bytes, 0, 16)? != ET_EXEC || read_u16(bytes, 0, 18)? != EM_X86_64 {
-        return None;
+    elf_type(bytes)?;
+    // An interpreter is a shared object (musl's is its libc.so), loaded at
+    // its own base; one that names an interpreter itself isn't supported.
+    if let Some(interpreter) = interpreter {
+        if elf_type(interpreter)? != ET_DYN || interpreter_path(interpreter).is_some() {
+            return None;
+        }
     }
 
     let (l4_frame, mut mapper) =
         unsafe { memory::new_address_space(physical_memory_offset, frame_allocator) };
 
-    match load_segments_and_stack(bytes, &mut mapper, physical_memory_offset, frame_allocator, args, start) {
+    match load_segments_and_stack(bytes, interpreter, &mut mapper, physical_memory_offset, frame_allocator, args, start) {
         Some((entry, stack_top, args_ptr, args_len, brk_start)) => Some((
             mapper,
             LoadedElf {
@@ -204,61 +260,38 @@ pub fn load(
 /// leaking it.
 fn load_segments_and_stack(
     bytes: &[u8],
+    interpreter: Option<&[u8]>,
     mapper: &mut OffsetPageTable<'_>,
     physical_memory_offset: VirtAddr,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
     args: &[u8],
     start: &StartInfo,
 ) -> Option<(VirtAddr, VirtAddr, VirtAddr, u64, u64)> {
-    let entry = read_u64(bytes, 0, 24)?;
-    let phoff = read_u64(bytes, 0, 32)?;
-    let phentsize = read_u16(bytes, 0, 54)? as usize;
-    let phnum = read_u16(bytes, 0, 56)? as usize;
-
-    let mut highest_mapped = 0u64;
-    // Where the program headers themselves end up in memory, for AT_PHDR:
-    // from PT_PHDR if there is one, otherwise worked out from whichever
-    // PT_LOAD segment's file range covers them.
-    let mut phdr_vaddr = None;
-    let mut executable_stack = true; // until a PT_GNU_STACK says otherwise
-
-    for i in 0..phnum {
-        let ph = (phoff as usize).checked_add(i.checked_mul(phentsize)?)?;
-        let p_type = read_u32(bytes, ph, 0)?;
-        let p_offset = read_u64(bytes, ph, 8)?;
-        let p_vaddr = read_u64(bytes, ph, 16)?;
-        if p_type == PT_PHDR {
-            phdr_vaddr = Some(p_vaddr);
+    // A position-independent program goes at PIE_BASE; a fixed-address
+    // one where it says. Either must end below the interpreter, if any.
+    let base = if elf_type(bytes)? == ET_DYN { PIE_BASE } else { 0 };
+    let limit = if interpreter.is_some() { INTERPRETER_BASE } else { PROGRAM_LIMIT };
+    let program = map_image(bytes, base, limit, mapper, physical_memory_offset, frame_allocator)?;
+    let (entry, interpreter_base) = match interpreter {
+        Some(interpreter) => {
+            let image = map_image(
+                interpreter,
+                INTERPRETER_BASE,
+                INTERPRETER_BASE + INTERPRETER_SPAN,
+                mapper,
+                physical_memory_offset,
+                frame_allocator,
+            )?;
+            (image.entry, INTERPRETER_BASE)
         }
-        if p_type == PT_GNU_STACK {
-            executable_stack = read_u32(bytes, ph, 4)? & PF_X != 0;
-        }
-        if p_type != PT_LOAD {
-            continue;
-        }
-        let p_flags = read_u32(bytes, ph, 4)?;
-        let p_filesz = read_u64(bytes, ph, 32)?;
-        let p_memsz = read_u64(bytes, ph, 40)?;
-        if p_filesz > p_memsz {
-            return None;
-        }
-
-        let writable = p_flags & PF_W != 0;
-        let executable = p_flags & PF_X != 0;
-        let file_end = (p_offset as usize).checked_add(p_filesz as usize)?;
-        let file_bytes = bytes.get(p_offset as usize..file_end)?;
-        map_segment(mapper, physical_memory_offset, frame_allocator, file_bytes, p_vaddr, p_memsz, writable, executable)?;
-
-        if phdr_vaddr.is_none() && p_offset <= phoff && phoff < p_offset + p_filesz {
-            phdr_vaddr = Some(p_vaddr + (phoff - p_offset));
-        }
-        highest_mapped = highest_mapped.max(p_vaddr.checked_add(p_memsz)?);
-    }
-
-    if highest_mapped > PROGRAM_LIMIT {
-        return None;
-    }
-    let brk_start = align_up(highest_mapped, PAGE_SIZE)?;
+        None => (program.entry, 0),
+    };
+    let phdr_vaddr = program.phdr;
+    let phentsize = program.phentsize;
+    let phnum = program.phnum;
+    let executable_stack = program.executable_stack;
+    // The heap follows the program itself, not its interpreter.
+    let brk_start = align_up(program.highest, PAGE_SIZE)?;
 
     let stack_end = STACK_END;
     let stack_bottom = stack_end - STACK_SIZE;
@@ -273,11 +306,15 @@ fn load_segments_and_stack(
     let args_ptr = VirtAddr::try_new(args_bottom).ok()?;
 
     let auxv = [
-        (AT_PHDR, phdr_vaddr.unwrap_or(0)),
+        (AT_PHDR, phdr_vaddr),
         (AT_PHENT, phentsize as u64),
         (AT_PHNUM, phnum as u64),
         (AT_PAGESZ, PAGE_SIZE),
-        (AT_ENTRY, entry.as_u64()),
+        // The program's own entry: the interpreter jumps there once it's
+        // done. Static programs start there directly.
+        (AT_ENTRY, program.entry),
+        (AT_BASE, interpreter_base),
+        (AT_FLAGS, 0),
         (AT_UID, 0),
         (AT_EUID, 0),
         (AT_GID, 0),
@@ -288,6 +325,93 @@ fn load_segments_and_stack(
         build_initial_stack(mapper, physical_memory_offset, stack_end, start, &auxv)?;
 
     Some((entry, stack_top, args_ptr, args.len() as u64, brk_start))
+}
+
+/// What `map_image` found while mapping one ELF file, at its load base.
+struct Image {
+    entry: u64,
+    /// Where its program headers are in memory, for AT_PHDR (0 if they
+    /// aren't loaded at all).
+    phdr: u64,
+    phentsize: u64,
+    phnum: u64,
+    /// One past its highest mapped byte.
+    highest: u64,
+    /// Its PT_GNU_STACK's PF_X (true without one: see the top of this file).
+    executable_stack: bool,
+}
+
+/// Map every PT_LOAD segment of `bytes` at `base` plus its p_vaddr: a
+/// program (`base` 0 for ET_EXEC) or an interpreter. Everything has to end
+/// at or below `limit`.
+fn map_image(
+    bytes: &[u8],
+    base: u64,
+    limit: u64,
+    mapper: &mut OffsetPageTable<'_>,
+    physical_memory_offset: VirtAddr,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+) -> Option<Image> {
+    let entry = base.checked_add(read_u64(bytes, 0, 24)?)?;
+    let phoff = read_u64(bytes, 0, 32)?;
+    let phentsize = read_u16(bytes, 0, 54)? as usize;
+    let phnum = read_u16(bytes, 0, 56)? as usize;
+
+    let mut highest = 0u64;
+    // Where the program headers themselves end up in memory, for AT_PHDR:
+    // from PT_PHDR if there is one, otherwise worked out from whichever
+    // PT_LOAD segment's file range covers them.
+    let mut phdr = None;
+    let mut executable_stack = true; // until a PT_GNU_STACK says otherwise
+
+    for i in 0..phnum {
+        let ph = (phoff as usize).checked_add(i.checked_mul(phentsize)?)?;
+        let p_type = read_u32(bytes, ph, 0)?;
+        let p_offset = read_u64(bytes, ph, 8)?;
+        let p_vaddr = read_u64(bytes, ph, 16)?;
+        if p_type == PT_PHDR {
+            phdr = Some(base.checked_add(p_vaddr)?);
+        }
+        if p_type == PT_GNU_STACK {
+            executable_stack = read_u32(bytes, ph, 4)? & PF_X != 0;
+        }
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_flags = read_u32(bytes, ph, 4)?;
+        let p_filesz = read_u64(bytes, ph, 32)?;
+        let p_memsz = read_u64(bytes, ph, 40)?;
+        if p_filesz > p_memsz {
+            return None;
+        }
+        let vaddr = base.checked_add(p_vaddr)?;
+        let end = vaddr.checked_add(p_memsz)?;
+        if vaddr < base || end > limit {
+            return None;
+        }
+
+        let writable = p_flags & PF_W != 0;
+        let executable = p_flags & PF_X != 0;
+        let file_end = (p_offset as usize).checked_add(p_filesz as usize)?;
+        let file_bytes = bytes.get(p_offset as usize..file_end)?;
+        map_segment(mapper, physical_memory_offset, frame_allocator, file_bytes, vaddr, p_memsz, writable, executable)?;
+
+        if phdr.is_none() && p_offset <= phoff && phoff < p_offset + p_filesz {
+            phdr = Some(vaddr + (phoff - p_offset));
+        }
+        highest = highest.max(end);
+    }
+    if highest == 0 {
+        return None; // nothing to run
+    }
+    Some(Image {
+        entry,
+        phdr: phdr.unwrap_or(0),
+        phentsize: phentsize as u64,
+        phnum: phnum as u64,
+        highest,
+        executable_stack,
+    })
 }
 
 /// Lay out the initial process stack the way the Linux x86-64 ABI (and so

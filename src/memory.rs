@@ -1265,6 +1265,40 @@ pub fn no_execute() -> x86_64::structures::paging::PageTableFlags {
     }
 }
 
+/// Whether MAP_FIXED may map over the `count` pages from page-aligned
+/// `start` in the address space rooted at `l4_frame`: none is in a region
+/// the kernel uses, and each is either unmapped or mapped for the program
+/// (USER_ACCESSIBLE). A thread's kernel stack, mapped into the address
+/// space without that bit, can't be replaced. With `free_only`, every page
+/// must be unmapped (for an address hint, which mustn't replace anything).
+/// Same precondition as `map_user_pages`.
+pub fn user_pages_replaceable(
+    l4_frame: PhysFrame,
+    start: u64,
+    count: u64,
+    free_only: bool,
+    physical_memory_offset: VirtAddr,
+) -> bool {
+    use x86_64::structures::paging::mapper::TranslateResult;
+    use x86_64::structures::paging::{PageTableFlags, Translate};
+
+    let mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
+    (0..count).all(|i| {
+        let addr = start + i * 4096;
+        let Ok(virt) = VirtAddr::try_new(addr) else { return false };
+        if kernel_uses_region(addr, physical_memory_offset) {
+            return false;
+        }
+        match mapper.translate(virt) {
+            TranslateResult::Mapped { flags, .. } => {
+                !free_only && flags.contains(PageTableFlags::USER_ACCESSIBLE) && !flags.contains(PageTableFlags::HUGE_PAGE)
+            }
+            TranslateResult::NotMapped => true,
+            TranslateResult::InvalidFrameAddress(_) => false,
+        }
+    })
+}
+
 /// mprotect(): set whether the `count` pages from page-aligned `start` in
 /// the address space rooted at `l4_frame` can be written and executed.
 /// All or nothing: ENOMEM, with nothing changed, if any page isn't mapped

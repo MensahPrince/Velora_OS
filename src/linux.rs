@@ -63,6 +63,7 @@ const SYS_SIGALTSTACK: u64 = 131;
 const SYS_TKILL: u64 = 200;
 const SYS_TGKILL: u64 = 234;
 const SYS_FUTEX: u64 = 202;
+const SYS_MEMBARRIER: u64 = 324;
 const SYS_PAUSE: u64 = 34;
 const SYS_PPOLL: u64 = 271;
 const SYS_DUP3: u64 = 292;
@@ -464,6 +465,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_RT_SIGACTION => process::sigaction(a1, a2, a3),
         SYS_RT_SIGPROCMASK => process::sigprocmask(a1, a2, a3),
         SYS_PAUSE => process::pause(),
+        SYS_MEMBARRIER => linux_membarrier(a1),
         SYS_RT_SIGSUSPEND => process::sigsuspend(a1, a2),
         SYS_RT_SIGRETURN => process::sigreturn(frame),
         SYS_SIGALTSTACK => 0, // accepted; handlers always run on the normal stack
@@ -598,6 +600,21 @@ fn with_at_path(dirfd: u64, ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
         // Both halves were UTF-8, so the whole is.
         f(core::str::from_utf8(&joined[..len]).unwrap_or("/"))
     })
+}
+
+/// membarrier(cmd, flags): make every thread of the process see this
+/// thread's memory writes (musl uses it in `dlopen`). With one CPU,
+/// threads take turns, and switching between them is already a full
+/// barrier: every command is done as soon as it's asked. QUERY (0) lists
+/// the ones supported: GLOBAL, GLOBAL_EXPEDITED and its REGISTER, and
+/// PRIVATE_EXPEDITED and its REGISTER.
+fn linux_membarrier(cmd: u64) -> i64 {
+    const SUPPORTED: u64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10;
+    match cmd {
+        0 => SUPPORTED as i64,
+        cmd if cmd & SUPPORTED == cmd && cmd.is_power_of_two() => 0,
+        _ => -EINVAL,
+    }
 }
 
 /// readlink() on a filesystem without symbolic links: EINVAL ("not a
@@ -1477,8 +1494,17 @@ fn linux_brk(addr: u64) -> i64 {
 }
 
 /// mmap(addr, length, prot, flags, fd, offset). Pages are handed out
-/// upward from `MMAP_BASE`; the address hint is ignored, as Linux is
-/// allowed to, and MAP_FIXED isn't supported.
+/// upward from `MMAP_BASE`. An address hint outside the `mmap` region is
+/// taken if nothing is mapped there (a dynamic linker run as a command
+/// asks for a fixed-address program's own address this way, and gives up
+/// if it lands elsewhere); a hint inside it is ignored, as Linux is
+/// allowed to. MAP_FIXED maps exactly at `addr`, replacing whatever the
+/// program had mapped there: how a dynamic linker lays out a library's
+/// segments in the space it reserved with a first `mmap`, or, run as a
+/// command, places a program at its fixed address. Anywhere in the user
+/// half, except over the kernel's own pages in the address space
+/// (`memory::user_pages_replaceable`): ENOMEM for those. Inside the `mmap`
+/// region, later `mmap`s are handed out above it.
 ///
 /// - Anonymous memory (or /dev/zero) is zeroed pages. Shared, it's marked
 ///   `SHARED_MAPPING`, so a `fork` child shares it rather than copying it.
@@ -1495,8 +1521,9 @@ fn linux_brk(addr: u64) -> i64 {
 /// anonymous memory can always be written. Pages that start past the end
 /// of the file are left unmapped, so touching them faults, as Linux's
 /// SIGBUS does.
-fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
-    if flags & MAP_FIXED != 0 || length == 0 {
+fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
+    let fixed = flags & MAP_FIXED != 0;
+    if length == 0 || (fixed && addr % PAGE_SIZE != 0) {
         return -EINVAL;
     }
     let shared = match flags & MAP_TYPE {
@@ -1504,7 +1531,9 @@ fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
         MAP_SHARED | MAP_SHARED_VALIDATE => true,
         _ => return -EINVAL,
     };
-    let source = if flags & MAP_ANONYMOUS != 0 {
+    // Whichever way this returns, `source` (which may hold a page-cache
+    // inode, on the kernel heap) is dropped under the kernel's page table.
+    let source = KernelOwned::new(if flags & MAP_ANONYMOUS != 0 {
         file::MmapSource::Zero
     } else {
         if offset % PAGE_SIZE != 0 {
@@ -1514,17 +1543,50 @@ fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
             Ok(source) => source,
             Err(errno) => return -errno,
         }
-    };
+    });
+    // Checked before MAP_FIXED unmaps anything, so a refused mapping
+    // leaves the old one in place.
+    if let file::MmapSource::File(_, writable_fd) = &*source {
+        if shared && prot & PROT_WRITE != 0 && !*writable_fd {
+            return -file::EACCES;
+        }
+    }
     let Some(length) = page_align_up(length) else { return -ENOMEM };
-    // Claimed in one step: another thread may be mapping too. If the
-    // mapping fails, these addresses just go unused.
-    let Some(start) = scheduler::reserve_mmap(length, MMAP_LIMIT) else { return -ENOMEM };
     let table = scheduler::current_page_table();
     let physical = crate::memory::physical_memory_offset();
+    let start = if fixed {
+        let Some(end) = addr.checked_add(length).filter(|&end| end <= crate::elf::USER_LIMIT) else {
+            return -ENOMEM;
+        };
+        let replaced = with_kernel_page_table(|| {
+            if !crate::memory::user_pages_replaceable(table, addr, length / PAGE_SIZE, false, physical) {
+                return false;
+            }
+            crate::memory::unmap_user_pages(table, addr, length / PAGE_SIZE, physical);
+            crate::cache::sync_shared(); // what a replaced shared mapping wrote
+            true
+        });
+        if !replaced {
+            return -ENOMEM;
+        }
+        if addr < MMAP_LIMIT && end > MMAP_BASE {
+            scheduler::reserve_mmap_through(addr.max(MMAP_BASE), end.min(MMAP_LIMIT), MMAP_BASE, MMAP_LIMIT);
+        }
+        addr
+    } else if hint_is_free(table, addr, length, physical) {
+        // If another thread maps there first, mapping fails (ENOMEM)
+        // rather than replacing what it mapped.
+        addr
+    } else {
+        // Claimed in one step: another thread may be mapping too. If the
+        // mapping fails, these addresses just go unused.
+        let Some(start) = scheduler::reserve_mmap(length, MMAP_LIMIT) else { return -ENOMEM };
+        start
+    };
     let pages = length / PAGE_SIZE;
     // Not a flag to add, but NO_EXECUTE to leave off.
     let executable = if prot & PROT_EXEC != 0 { PageTableFlags::empty() } else { crate::memory::no_execute() };
-    let mapped = with_kernel_page_table(|| match source {
+    let mapped = with_kernel_page_table(|| match &*source {
         file::MmapSource::Zero => {
             let mut extra = if shared { crate::memory::SHARED_MAPPING } else { PageTableFlags::empty() };
             extra |= executable;
@@ -1532,7 +1594,7 @@ fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
         }
         file::MmapSource::File(inode, writable_fd) => {
             let write = prot & PROT_WRITE != 0;
-            if shared && write && !writable_fd {
+            if shared && write && !*writable_fd {
                 return Err(file::EACCES);
             }
             let flags = executable
@@ -1564,6 +1626,42 @@ fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
         return -errno;
     }
     start as i64
+}
+
+/// A value that lives on the kernel heap (or owns something there),
+/// dropped under the kernel's page table whenever it goes, so a syscall
+/// that holds one can return early under the program's page table, which
+/// doesn't map the heap.
+struct KernelOwned<T>(core::mem::ManuallyDrop<T>);
+
+impl<T> KernelOwned<T> {
+    fn new(value: T) -> Self {
+        KernelOwned(core::mem::ManuallyDrop::new(value))
+    }
+}
+
+impl<T> core::ops::Deref for KernelOwned<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> Drop for KernelOwned<T> {
+    fn drop(&mut self) {
+        // SAFETY: dropped once, here, and never used again.
+        with_kernel_page_table(|| unsafe { core::mem::ManuallyDrop::drop(&mut self.0) });
+    }
+}
+
+/// Whether `mmap` can take its address hint: page-aligned, nonzero,
+/// outside the `mmap` region, in the user half, and nothing mapped there.
+fn hint_is_free(table: x86_64::structures::paging::PhysFrame, addr: u64, length: u64, physical: VirtAddr) -> bool {
+    let Some(end) = addr.checked_add(length) else { return false };
+    if addr == 0 || addr % PAGE_SIZE != 0 || end > crate::elf::USER_LIMIT || (addr < MMAP_LIMIT && end > MMAP_BASE) {
+        return false;
+    }
+    with_kernel_page_table(|| crate::memory::user_pages_replaceable(table, addr, length / PAGE_SIZE, true, physical))
 }
 
 /// mprotect(addr, length, prot): change whether pages can be written or

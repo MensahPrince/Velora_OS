@@ -124,6 +124,25 @@ pub fn reserve_mmap(length: u64, limit: u64) -> Option<u64> {
     })
 }
 
+/// For MAP_FIXED at `[start, end)` inside the `mmap` region: make sure
+/// later `mmap`s are handed out above it. False if the process has no
+/// `mmap` region, or the range isn't inside `[base, limit)`.
+pub fn reserve_mmap_through(start: u64, end: u64, base: u64, limit: u64) -> bool {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let current = state.current;
+        let Some(thread) = state.threads[current].as_mut() else { return false };
+        let next = thread.user_memory.mmap_next;
+        if next == 0 || start < base || end > limit || start >= end {
+            return false;
+        }
+        thread.user_memory.mmap_next = next.max(end);
+        sync_group(state, current, false);
+        true
+    })
+}
+
 /// Set up `pid`'s heap to start at `brk_start` and its `mmap` region at
 /// `mmap_base`, right after spawning it. Does nothing if `pid` is gone.
 pub fn init_user_memory(pid: Pid, brk_start: u64, mmap_base: u64) {

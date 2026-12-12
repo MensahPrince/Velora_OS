@@ -60,6 +60,11 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
 const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest")];
 
+/// musl's dynamic linker on the build machine, copied to `/lib` on
+/// `fs.img` so dynamically linked programs run (it's also musl's libc.so).
+/// The dynamic test programs are skipped if it isn't there.
+const MUSL_INTERPRETER: &str = "/lib/ld-musl-x86_64.so.1";
+
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of
 /// compiling); `scripts/build-busybox.sh` builds it and puts it here.
@@ -88,6 +93,9 @@ fn main() {
             "cargo:rerun-if-changed={}",
             manifest_dir.join("disk").join(format!("{stem}.s")).display()
         );
+    }
+    for stem in ["dyntest", "vt", "vt2"] {
+        println!("cargo:rerun-if-changed={}", manifest_dir.join("disk").join(format!("{stem}.c")).display());
     }
     for (stem, _) in C_PROGRAMS {
         println!(
@@ -185,6 +193,7 @@ fn build_fs_image(
                     .arg(&elf)
                     .arg(format!("::{disk_name}")))?;
             }
+            build_pie_and_dynamic(manifest_dir, out_dir, fs_image)?;
         }
         None => println!(
             "cargo:warning=fs.img: skipping the C programs (`musl-gcc` not found). \
@@ -201,9 +210,59 @@ fn build_fs_image(
     Ok(())
 }
 
+/// `disk/dyntest.c` three ways, to check the kernel's loading of
+/// position-independent and dynamically linked programs: `piestatic`
+/// (static-PIE, with `disk/vt.c` linked in) always; and, if musl's dynamic
+/// linker is installed, `dyntest` (dynamic, fixed address) and `dynpie`
+/// (dynamic PIE), linked against `libvt.so`, with `libvt2.so` for them to
+/// `dlopen`, and the dynamic linker itself, all in `/lib`.
+fn build_pie_and_dynamic(manifest_dir: &Path, out_dir: &Path, fs_image: &Path) -> Result<(), String> {
+    let disk = manifest_dir.join("disk");
+    let source = disk.join("dyntest.c");
+    let copy = |from: &Path, to: &str| run(Command::new("mcopy").arg("-i").arg(fs_image).arg(from).arg(format!("::{to}")));
+
+    let piestatic = out_dir.join("piestatic");
+    run(Command::new("musl-gcc")
+        .args(["-static-pie", "-fPIE", "-O2", "-Wall", "-s", "-DKIND=\"piestatic\"", "-DPIE", "-DSTATIC", "-o"])
+        .arg(&piestatic)
+        .arg(&source)
+        .arg(disk.join("vt.c")))?;
+    copy(&piestatic, "piestatic")?;
+
+    let interpreter = Path::new(MUSL_INTERPRETER);
+    if !interpreter.exists() {
+        println!("cargo:warning=fs.img: skipping the dynamic test programs ({MUSL_INTERPRETER} not found).");
+        return Ok(());
+    }
+    run(Command::new("mmd").arg("-i").arg(fs_image).arg("::lib"))?;
+    copy(interpreter, "lib/ld-musl-x86_64.so.1")?;
+    for lib in ["vt", "vt2"] {
+        let so = out_dir.join(format!("lib{lib}.so"));
+        run(Command::new("musl-gcc")
+            .args(["-shared", "-fPIC", "-O2", "-Wall", "-s", "-o"])
+            .arg(&so)
+            .arg(disk.join(format!("{lib}.c"))))?;
+        copy(&so, &format!("lib/lib{lib}.so"))?;
+    }
+    for (name, pie) in [("dyntest", false), ("dynpie", true)] {
+        let elf = out_dir.join(name);
+        let mut command = Command::new("musl-gcc");
+        command.args(if pie { ["-fPIE", "-pie"] } else { ["-fno-PIE", "-no-pie"] });
+        command.args(["-O2", "-Wall", "-s"]).arg(format!("-DKIND=\"{name}\""));
+        if pie {
+            command.arg("-DPIE");
+        }
+        command.arg("-o").arg(&elf).arg(&source).arg("-L").arg(out_dir).arg("-lvt");
+        run(&mut command)?;
+        copy(&elf, name)?;
+    }
+    Ok(())
+}
+
 /// Compile and link `disk/{stem}.c` into a static, non-PIE Linux executable
-/// with `musl-gcc`. Static because Velora has no dynamic linker; non-PIE
-/// because its ELF loader doesn't apply relocations.
+/// with `musl-gcc`. (Velora runs PIE and dynamically linked programs too:
+/// see `build_pie_and_dynamic`. These stay static so they don't depend on
+/// anything else on the disk.)
 fn build_c_program(manifest_dir: &Path, out_dir: &Path, stem: &str) -> Result<PathBuf, String> {
     let source = manifest_dir.join("disk").join(format!("{stem}.c"));
     let elf = out_dir.join(stem);
