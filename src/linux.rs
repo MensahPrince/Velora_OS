@@ -156,7 +156,9 @@ const MAP_PRIVATE: u64 = 0x02;
 /// MAP_SHARED, but failing on flags the kernel doesn't know: the same here.
 const MAP_SHARED_VALIDATE: u64 = 0x03;
 const MAP_TYPE: u64 = 0x0f;
+const PROT_READ: u64 = 0x1;
 const PROT_WRITE: u64 = 0x2;
+const PROT_EXEC: u64 = 0x4;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
 
@@ -444,7 +446,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_MUNMAP => linux_munmap(a1, a2),
         // No NX yet, and nothing maps pages read-only that a program later
         // asks to make writable, so there's nothing to change: succeed.
-        SYS_MPROTECT => 0,
+        SYS_MPROTECT => linux_mprotect(a1, a2, a3),
 
         SYS_MADVISE => 0, // advice only
         SYS_PRCTL => linux_prctl(a1, a2),
@@ -1488,9 +1490,11 @@ fn linux_brk(addr: u64) -> i64 {
 ///   `munmap`, exit, or whenever the file is), and other processes mapping
 ///   or reading it see the change at once.
 ///
-/// Prot bits other than PROT_WRITE are ignored: every mapped page can be
-/// read, and NX isn't enabled. Pages that start past the end of the file
-/// are left unmapped, so touching them faults, as Linux's SIGBUS does.
+/// Pages can be executed only with PROT_EXEC. Of the rest of `prot`, only
+/// PROT_WRITE counts, for files: every mapped page can be read, and
+/// anonymous memory can always be written. Pages that start past the end
+/// of the file are left unmapped, so touching them faults, as Linux's
+/// SIGBUS does.
 fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
     if flags & MAP_FIXED != 0 || length == 0 {
         return -EINVAL;
@@ -1518,9 +1522,12 @@ fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
     let table = scheduler::current_page_table();
     let physical = crate::memory::physical_memory_offset();
     let pages = length / PAGE_SIZE;
+    // Not a flag to add, but NO_EXECUTE to leave off.
+    let executable = if prot & PROT_EXEC != 0 { PageTableFlags::empty() } else { crate::memory::no_execute() };
     let mapped = with_kernel_page_table(|| match source {
         file::MmapSource::Zero => {
-            let extra = if shared { crate::memory::SHARED_MAPPING } else { PageTableFlags::empty() };
+            let mut extra = if shared { crate::memory::SHARED_MAPPING } else { PageTableFlags::empty() };
+            extra |= executable;
             if crate::memory::map_user_pages_with(table, start, pages, physical, extra) { Ok(()) } else { Err(ENOMEM) }
         }
         file::MmapSource::File(inode, writable_fd) => {
@@ -1528,12 +1535,13 @@ fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
             if shared && write && !writable_fd {
                 return Err(file::EACCES);
             }
-            let flags = match (shared, write) {
-                (true, true) => crate::memory::SHARED_MAPPING | PageTableFlags::WRITABLE,
-                (true, false) => crate::memory::SHARED_MAPPING,
-                (false, true) => crate::memory::COPY_ON_WRITE,
-                (false, false) => PageTableFlags::empty(),
-            };
+            let flags = executable
+                | match (shared, write) {
+                    (true, true) => crate::memory::SHARED_MAPPING | PageTableFlags::WRITABLE,
+                    (true, false) => crate::memory::SHARED_MAPPING,
+                    (false, true) => crate::memory::COPY_ON_WRITE,
+                    (false, false) => PageTableFlags::empty(),
+                };
             for i in 0..pages {
                 let frame = match inode.map_page(offset / PAGE_SIZE + i, shared && write) {
                     Ok(frame) => frame,
@@ -1556,6 +1564,40 @@ fn linux_mmap(_addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
         return -errno;
     }
     start as i64
+}
+
+/// mprotect(addr, length, prot): change whether pages can be written or
+/// executed (`memory::protect_user_pages`, which says what can't change).
+/// Any page the program has mapped counts: its code, data, heap, stack
+/// and `mmap` memory alike, as on Linux.
+fn linux_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
+    if addr % PAGE_SIZE != 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        return -EINVAL;
+    }
+    if length == 0 {
+        return 0;
+    }
+    let Some(length) = page_align_up(length) else { return -ENOMEM };
+    match addr.checked_add(length) {
+        Some(end) if end <= 0x0000_8000_0000_0000 => {}
+        _ => return -ENOMEM,
+    }
+    let table = scheduler::current_page_table();
+    let offset = crate::memory::physical_memory_offset();
+    let result = with_kernel_page_table(|| {
+        crate::memory::protect_user_pages(
+            table,
+            addr,
+            length / PAGE_SIZE,
+            prot & PROT_WRITE != 0,
+            prot & PROT_EXEC != 0,
+            offset,
+        )
+    });
+    match result {
+        Ok(()) => 0,
+        Err(errno) => -errno,
+    }
 }
 
 /// munmap(addr, length): free pages `mmap` handed out. Anything outside the

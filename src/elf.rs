@@ -14,9 +14,11 @@
 // the same way; they just ignore that stack and take their argument bytes
 // in RDI/RSI instead.
 //
-// Still no dynamic linking, no relocations (so no PIE), no section
-// headers, and no NX enforcement (this kernel hasn't enabled EFER.NXE, so
-// a NO_EXECUTE page-table bit wouldn't mean anything yet even if set).
+// Segments without PF_X are mapped no-execute, and so is the stack,
+// unless PT_GNU_STACK asks for an executable one (or there is no
+// PT_GNU_STACK, which on Linux means the program predates it and may run
+// code on its stack). Still no dynamic linking, no relocations (so no
+// PIE), and no section headers.
 // ============================================================
 
 use crate::memory;
@@ -36,6 +38,8 @@ const EM_X86_64: u16 = 0x3e;
 const PT_LOAD: u32 = 1;
 const PT_PHDR: u32 = 6;
 const PF_W: u32 = 0x2;
+const PF_X: u32 = 0x1;
+const PT_GNU_STACK: u32 = 0x6474_e551;
 
 const PAGE_SIZE: u64 = 4096;
 /// The loaded binary's user stack: just below `STACK_END`, near the top of
@@ -216,6 +220,7 @@ fn load_segments_and_stack(
     // from PT_PHDR if there is one, otherwise worked out from whichever
     // PT_LOAD segment's file range covers them.
     let mut phdr_vaddr = None;
+    let mut executable_stack = true; // until a PT_GNU_STACK says otherwise
 
     for i in 0..phnum {
         let ph = (phoff as usize).checked_add(i.checked_mul(phentsize)?)?;
@@ -224,6 +229,9 @@ fn load_segments_and_stack(
         let p_vaddr = read_u64(bytes, ph, 16)?;
         if p_type == PT_PHDR {
             phdr_vaddr = Some(p_vaddr);
+        }
+        if p_type == PT_GNU_STACK {
+            executable_stack = read_u32(bytes, ph, 4)? & PF_X != 0;
         }
         if p_type != PT_LOAD {
             continue;
@@ -236,9 +244,10 @@ fn load_segments_and_stack(
         }
 
         let writable = p_flags & PF_W != 0;
+        let executable = p_flags & PF_X != 0;
         let file_end = (p_offset as usize).checked_add(p_filesz as usize)?;
         let file_bytes = bytes.get(p_offset as usize..file_end)?;
-        map_segment(mapper, physical_memory_offset, frame_allocator, file_bytes, p_vaddr, p_memsz, writable)?;
+        map_segment(mapper, physical_memory_offset, frame_allocator, file_bytes, p_vaddr, p_memsz, writable, executable)?;
 
         if phdr_vaddr.is_none() && p_offset <= phoff && phoff < p_offset + p_filesz {
             phdr_vaddr = Some(p_vaddr + (phoff - p_offset));
@@ -253,14 +262,14 @@ fn load_segments_and_stack(
 
     let stack_end = STACK_END;
     let stack_bottom = stack_end - STACK_SIZE;
-    map_segment(mapper, physical_memory_offset, frame_allocator, &[], stack_bottom, STACK_SIZE, true)?;
+    map_segment(mapper, physical_memory_offset, frame_allocator, &[], stack_bottom, STACK_SIZE, true, executable_stack)?;
     let entry = VirtAddr::try_new(entry).ok()?;
 
     // Right above the stack, not sharing it: Velora's own programs read
     // their argument bytes from here (RDI/RSI at entry). Not writable:
     // nothing needs to mutate them.
     let args_bottom = stack_end;
-    map_segment(mapper, physical_memory_offset, frame_allocator, args, args_bottom, ARGS_SIZE, false)?;
+    map_segment(mapper, physical_memory_offset, frame_allocator, args, args_bottom, ARGS_SIZE, false, false)?;
     let args_ptr = VirtAddr::try_new(args_bottom).ok()?;
 
     let auxv = [
@@ -419,6 +428,7 @@ fn map_segment(
     vaddr: u64,
     mem_size: u64,
     writable: bool,
+    executable: bool,
 ) -> Option<()> {
     if mem_size == 0 {
         return Some(());
@@ -432,6 +442,9 @@ fn map_segment(
     if writable {
         flags |= PageTableFlags::WRITABLE;
     }
+    if !executable {
+        flags |= memory::no_execute();
+    }
 
     let start_page = Page::<Size4KiB>::containing_address(VirtAddr::try_new(vaddr).ok()?);
     let end_page = Page::<Size4KiB>::containing_address(VirtAddr::try_new(last_byte).ok()?);
@@ -443,11 +456,19 @@ fn map_segment(
         }
         match mapper.translate_page(page) {
             Ok(_) => {
-                // Already mapped by an earlier segment sharing this page.
-                if writable {
+                // Already mapped by an earlier segment sharing this page:
+                // it gets whatever either segment needs.
+                if writable || executable {
                     let existing = mapper.translate(page.start_address());
                     if let x86_64::structures::paging::mapper::TranslateResult::Mapped { flags: old, .. } = existing {
-                        unsafe { mapper.update_flags(page, old | PageTableFlags::WRITABLE).ok()?.ignore() };
+                        let mut new = old;
+                        if writable {
+                            new |= PageTableFlags::WRITABLE;
+                        }
+                        if executable {
+                            new -= PageTableFlags::NO_EXECUTE;
+                        }
+                        unsafe { mapper.update_flags(page, new).ok()?.ignore() };
                     }
                 }
             }

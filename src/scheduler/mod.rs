@@ -2405,7 +2405,7 @@ pub fn map_current_kernel_stack(
     for i in 0..(range.end - range.start) / 4096 {
         let page = first_page + i;
         let Ok(frame) = kernel_mapper.translate_page(page) else { return false };
-        let mapped = unsafe { mapper.map_to(page, frame, PageTableFlags::PRESENT | PageTableFlags::WRITABLE, frame_allocator) };
+        let mapped = unsafe { mapper.map_to(page, frame, PageTableFlags::PRESENT | PageTableFlags::WRITABLE | crate::memory::no_execute(), frame_allocator) };
         match mapped {
             Ok(flush) => flush.ignore(),
             Err(_) => return false,

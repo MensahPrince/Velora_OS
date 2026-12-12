@@ -28,6 +28,7 @@ use x86_64::structures::paging::OffsetPageTable;
 /// to virtual memory at `physical_memory_offset`. Must only be called
 /// once to avoid aliasing `&mut` references (undefined behaviour).
 pub unsafe fn init(physical_memory_offset: VirtAddr) -> OffsetPageTable<'static> {
+    enable_no_execute();
     // Remember which L4 table is the kernel's own, so new address spaces
     // are always built from (and later freed against) it rather than
     // whichever table happens to be active at the time.
@@ -684,12 +685,14 @@ pub fn kernel_uses_region(addr: u64, physical_memory_offset: VirtAddr) -> bool {
 ///
 /// The kernel's own page table must be active: the frame allocator keeps
 /// its state on the kernel heap.
+/// The pages can't be executed (`no_execute`).
 pub fn map_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_memory_offset: VirtAddr) -> bool {
-    map_user_pages_with(l4_frame, start, count, physical_memory_offset, x86_64::structures::paging::PageTableFlags::empty())
+    map_user_pages_with(l4_frame, start, count, physical_memory_offset, no_execute())
 }
 
 /// `map_user_pages`, with `extra` added to every page's flags
-/// (`SHARED_MAPPING`, for shared anonymous memory).
+/// (`SHARED_MAPPING`, for shared anonymous memory; `no_execute()` unless
+/// the program asked for executable memory).
 pub fn map_user_pages_with(
     l4_frame: PhysFrame,
     start: u64,
@@ -1229,6 +1232,106 @@ pub fn fork_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
         return None;
     }
     Some((child_frame, child))
+}
+
+/// Whether the CPU enforces the NO_EXECUTE page-table bit: EFER.NXE is on.
+/// Until it is, that bit is reserved, and setting it makes every access
+/// to the page fault.
+static NO_EXECUTE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Turn on no-execute enforcement (EFER.NXE), if the CPU has it (CPUID
+/// 0x8000_0001, EDX bit 20; every x86-64 CPU since 2004 does). The
+/// bootloader already sets NXE for its own mappings, so this mostly
+/// records that it's on.
+fn enable_no_execute() {
+    use x86_64::registers::model_specific::{Efer, EferFlags};
+    let extended = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+    if extended < 0x8000_0001 || core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 20) == 0 {
+        return;
+    }
+    unsafe { Efer::update(|flags| flags.insert(EferFlags::NO_EXECUTE_ENABLE)) };
+    NO_EXECUTE_ON.store(true, Ordering::Relaxed);
+}
+
+/// NO_EXECUTE, for a page that holds data rather than code (a program's
+/// stack, heap, data segment, and `mmap` memory not asked for with
+/// PROT_EXEC), so jumping into it faults instead of running whatever was
+/// written there. Empty if the CPU doesn't enforce the bit.
+pub fn no_execute() -> x86_64::structures::paging::PageTableFlags {
+    if NO_EXECUTE_ON.load(Ordering::Relaxed) {
+        x86_64::structures::paging::PageTableFlags::NO_EXECUTE
+    } else {
+        x86_64::structures::paging::PageTableFlags::empty()
+    }
+}
+
+/// mprotect(): set whether the `count` pages from page-aligned `start` in
+/// the address space rooted at `l4_frame` can be written and executed.
+/// All or nothing: ENOMEM, with nothing changed, if any page isn't mapped
+/// for the program (so the kernel's own mappings in that range, like a
+/// thread's kernel stack, are never touched).
+///
+/// - Taking write away clears WRITABLE and copy-on-write alike.
+/// - Giving it back to a private page makes it writable, or copy-on-write
+///   if another address space or the page cache shares the frame, so the
+///   sharing still ends with a copy.
+/// - A shared mapping that isn't writable can't become so (EACCES): which
+///   ones were mapped from a descriptor open for writing isn't recorded.
+/// - Reading can't be taken away: PROT_NONE leaves pages readable.
+///
+/// Same precondition as `map_user_pages`; the caller's CR3 reload flushes
+/// the TLB.
+pub fn protect_user_pages(
+    l4_frame: PhysFrame,
+    start: u64,
+    count: u64,
+    write: bool,
+    execute: bool,
+    physical_memory_offset: VirtAddr,
+) -> Result<(), i64> {
+    use x86_64::structures::paging::mapper::TranslateResult;
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Translate};
+    const ENOMEM: i64 = 12;
+    const EACCES: i64 = 13;
+
+    let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
+    let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    let new_flags = |mapper: &OffsetPageTable, addr: u64| -> Result<(Page<Size4KiB>, PageTableFlags), i64> {
+        let virt = VirtAddr::try_new(addr).map_err(|_| ENOMEM)?;
+        let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| ENOMEM)?;
+        let TranslateResult::Mapped { frame, flags, .. } = mapper.translate(virt) else { return Err(ENOMEM) };
+        if !flags.contains(user) || flags.contains(PageTableFlags::HUGE_PAGE) {
+            return Err(ENOMEM);
+        }
+        let frame = PhysFrame::<Size4KiB>::containing_address(frame.start_address());
+        let mut new = flags;
+        if write {
+            if !flags.intersects(PageTableFlags::WRITABLE | COPY_ON_WRITE) {
+                if flags.contains(SHARED_MAPPING) {
+                    return Err(EACCES);
+                }
+                new |= if frame_is_shared(frame) { COPY_ON_WRITE } else { PageTableFlags::WRITABLE };
+            }
+        } else {
+            new -= PageTableFlags::WRITABLE | COPY_ON_WRITE;
+        }
+        if execute {
+            new -= PageTableFlags::NO_EXECUTE;
+        } else {
+            new |= no_execute();
+        }
+        Ok((page, new))
+    };
+    // Check every page first, so a failure changes nothing.
+    for i in 0..count {
+        new_flags(&mapper, start + i * 4096)?;
+    }
+    for i in 0..count {
+        let (page, flags) = new_flags(&mapper, start + i * 4096)?;
+        // `ignore`: this table is the caller's; the CR3 reload flushes.
+        unsafe { mapper.update_flags(page, flags).map_err(|_| ENOMEM)?.ignore() };
+    }
+    Ok(())
 }
 
 /// The leaf entry mapping `addr` in the active address space, if every
