@@ -15,24 +15,25 @@ lazy_static! {
             idt.double_fault.set_handler_fn(double_fault_handler)
                 .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
         }
-        idt.page_fault.set_handler_fn(page_fault_handler);
-        idt.general_protection_fault.set_handler_fn(general_protection_fault_handler);
-
-        // The rest of the CPU exceptions a buggy program can trigger. Before
-        // these existed, each one hit an empty IDT slot and escalated to a
-        // double fault, taking the whole kernel down. Now each goes through
-        // `user_fault_or_panic`, which kills just the offending process if
-        // it came from ring 3.
-        idt.divide_error.set_handler_fn(divide_error_handler);
-        idt.overflow.set_handler_fn(overflow_handler);
-        idt.bound_range_exceeded.set_handler_fn(bound_range_exceeded_handler);
-        idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
-        idt.device_not_available.set_handler_fn(device_not_available_handler);
-        idt.segment_not_present.set_handler_fn(segment_not_present_handler);
-        idt.stack_segment_fault.set_handler_fn(stack_segment_fault_handler);
-        idt.x87_floating_point.set_handler_fn(x87_floating_point_handler);
-        idt.alignment_check.set_handler_fn(alignment_check_handler);
-        idt.simd_floating_point.set_handler_fn(simd_floating_point_handler);
+        // The CPU exceptions a program can cause: hand-written entry stubs
+        // (`fault_stub!`), which save every register, so a fault in ring 3
+        // can start the program's signal handler (see `fault_body`).
+        unsafe {
+            use x86_64::VirtAddr;
+            let at = |stub: unsafe extern "C" fn()| VirtAddr::new(stub as *const () as u64);
+            idt.divide_error.set_handler_addr(at(fault_0));
+            idt.overflow.set_handler_addr(at(fault_4));
+            idt.bound_range_exceeded.set_handler_addr(at(fault_5));
+            idt.invalid_opcode.set_handler_addr(at(fault_6));
+            idt.device_not_available.set_handler_addr(at(fault_7));
+            idt.segment_not_present.set_handler_addr(at(fault_11));
+            idt.stack_segment_fault.set_handler_addr(at(fault_12));
+            idt.general_protection_fault.set_handler_addr(at(fault_13));
+            idt.page_fault.set_handler_addr(at(fault_14));
+            idt.x87_floating_point.set_handler_addr(at(fault_16));
+            idt.alignment_check.set_handler_addr(at(fault_17));
+            idt.simd_floating_point.set_handler_addr(at(fault_19));
+        }
         // A hand-written entry stub rather than an `x86-interrupt`
         // function: it saves every register, so a signal handler can be
         // started from here (see `timer_entry`).
@@ -106,119 +107,226 @@ extern "x86-interrupt" fn double_fault_handler(
     );
 }
 
-/// Decide what a CPU exception means, based on where it happened.
-///
-/// From ring 3 (the low two bits of the saved CS, its privilege level, are
-/// 3): it's a bug in that one program — a bad pointer, an illegal
-/// instruction, a divide by zero. Kill just that process
-/// (`scheduler::kill_current_thread`, the same path a bad syscall pointer
-/// already takes) and let everything else, the shell included, carry on.
-/// That's safe from inside an exception handler for the same reason it's
-/// safe from inside a syscall: entering from ring 3 always lands on the
-/// faulting thread's own kernel stack (RSP0), and ring-3 code can't be
-/// holding any kernel lock.
-///
-/// From ring 0: the kernel itself is broken, and there's no sensible way to
-/// carry on, so this still panics with the full details.
-fn user_fault_or_panic(stack_frame: &InterruptStackFrame, what: core::fmt::Arguments) {
-    if stack_frame.code_segment & 3 == 3 {
-        crate::scheduler::kill_current_thread(format_args!(
-            "{} at rip {:#x}",
-            what,
-            stack_frame.instruction_pointer.as_u64()
-        ));
-    }
-    panic!("EXCEPTION: {}\n{:#?}", what, stack_frame);
+/// Every register of the code a CPU exception interrupted, as
+/// `fault_common` saves them: the general-purpose ones (in `TrapFrame`'s
+/// order), the vector and error code the stub pushed (0 for an exception
+/// without one), then what the CPU pushed.
+#[repr(C)]
+pub struct FaultFrame {
+    pub registers: [u64; 15],
+    pub vector: u64,
+    pub error_code: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
 }
 
-// CR2 holds the address that was actually accessed when the fault happened.
-extern "x86-interrupt" fn page_fault_handler(
-    stack_frame: InterruptStackFrame,
-    error_code: PageFaultErrorCode,
-) {
+impl FaultFrame {
+    /// The same registers as a `TrapFrame`, to share the timer's signal
+    /// delivery.
+    fn to_trap(&self) -> TrapFrame {
+        let r = &self.registers;
+        TrapFrame {
+            r15: r[0], r14: r[1], r13: r[2], r12: r[3], rbx: r[4], rbp: r[5], r9: r[6], r8: r[7],
+            r10: r[8], rdx: r[9], rsi: r[10], rdi: r[11], rax: r[12], r11: r[13], rcx: r[14],
+            rip: self.rip, cs: self.cs, rflags: self.rflags, rsp: self.rsp, ss: self.ss,
+        }
+    }
+
+    fn set_from_trap(&mut self, t: &TrapFrame) {
+        self.registers = [t.r15, t.r14, t.r13, t.r12, t.rbx, t.rbp, t.r9, t.r8, t.r10, t.rdx, t.rsi, t.rdi, t.rax, t.r11, t.rcx];
+        (self.rip, self.cs, self.rflags, self.rsp, self.ss) = (t.rip, t.cs, t.rflags, t.rsp, t.ss);
+    }
+}
+
+/// An exception's entry stub: push a 0 where the CPU pushes no error code,
+/// so every frame looks alike, then the vector, and go on to
+/// `fault_common`.
+macro_rules! fault_stub {
+    ($name:ident, $vector:literal, error_code) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name() {
+            core::arch::naked_asm!(concat!("push ", $vector), "jmp {common}", common = sym fault_common);
+        }
+    };
+    ($name:ident, $vector:literal) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name() {
+            core::arch::naked_asm!("push 0", concat!("push ", $vector), "jmp {common}", common = sym fault_common);
+        }
+    };
+}
+
+fault_stub!(fault_0, 0);
+fault_stub!(fault_4, 4);
+fault_stub!(fault_5, 5);
+fault_stub!(fault_6, 6);
+fault_stub!(fault_7, 7);
+fault_stub!(fault_11, 11, error_code);
+fault_stub!(fault_12, 12, error_code);
+fault_stub!(fault_13, 13, error_code);
+fault_stub!(fault_14, 14, error_code);
+fault_stub!(fault_16, 16);
+fault_stub!(fault_17, 17, error_code);
+fault_stub!(fault_19, 19);
+
+/// What every exception stub goes on to: save the general-purpose
+/// registers into a `FaultFrame`, run `fault_body`, put back whatever it
+/// left there, drop the vector and error code, and return. Alignment: the
+/// CPU aligns RSP to 16 and pushes five or six words, the stub makes that
+/// seven, and fifteen more make 22 words, a multiple of 16 bytes at the
+/// `call`.
+#[unsafe(naked)]
+unsafe extern "C" fn fault_common() {
+    core::arch::naked_asm!(
+        "push rcx",
+        "push r11",
+        "push rax",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push r10",
+        "push r8",
+        "push r9",
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov rdi, rsp",
+        "cld",
+        "call {body}",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "pop r9",
+        "pop r8",
+        "pop r10",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "pop rax",
+        "pop r11",
+        "pop rcx",
+        "add rsp, 16",
+        "iretq",
+        body = sym fault_body,
+    );
+}
+
+fn fault_name(vector: u64) -> &'static str {
+    match vector {
+        0 => "divide error",
+        4 => "overflow",
+        5 => "bound range exceeded",
+        6 => "invalid opcode",
+        7 => "device not available (FPU/SSE)",
+        11 => "segment not present",
+        12 => "stack segment fault",
+        13 => "general protection fault",
+        14 => "page fault",
+        16 => "x87 floating-point error",
+        17 => "alignment check",
+        19 => "SIMD floating-point error",
+        _ => "exception",
+    }
+}
+
+/// The signal a CPU exception in a program raises, with siginfo's code and
+/// address, as Linux chooses them: SIGFPE for arithmetic (divide by zero,
+/// or an unmasked floating-point exception, coded by which one), SIGILL
+/// for an invalid opcode (at the instruction), SIGSEGV for a bad memory
+/// access (at the address: SEGV_MAPERR if nothing is mapped there,
+/// SEGV_ACCERR if the access isn't allowed) or a protection fault, SIGBUS
+/// for misalignment and segment faults.
+fn fault_signal(frame: &FaultFrame, cr2: u64) -> (u8, crate::signal::SigInfo) {
+    use crate::signal::*;
+    let info = |code: i32, addr: u64| SigInfo { code, addr, ..SigInfo::default() };
+    match frame.vector {
+        0 => (SIGFPE, info(FPE_INTDIV, frame.rip)),
+        6 => (SIGILL, info(ILL_ILLOPN, frame.rip)),
+        14 => {
+            let present = PageFaultErrorCode::from_bits_truncate(frame.error_code)
+                .contains(PageFaultErrorCode::PROTECTION_VIOLATION);
+            (SIGSEGV, info(if present { SEGV_ACCERR } else { SEGV_MAPERR }, cr2))
+        }
+        16 | 19 => (SIGFPE, info(float_exception_code(frame.vector), frame.rip)),
+        17 => (SIGBUS, info(BUS_ADRALN, 0)),
+        11 | 12 => (SIGBUS, SigInfo::KERNEL),
+        _ => (SIGSEGV, SigInfo::KERNEL), // #GP, #OF, #BR, #NM
+    }
+}
+
+/// siginfo's code for an x87 (#MF) or SSE (#XM) floating-point exception:
+/// the first that's flagged and unmasked, in the order Linux checks them.
+fn float_exception_code(vector: u64) -> i32 {
+    use crate::signal::*;
+    let (status, masks) = if vector == 19 {
+        let mut mxcsr = 0u32;
+        unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack)) };
+        (mxcsr & 0x3f, (mxcsr >> 7) & 0x3f)
+    } else {
+        let (mut sw, mut cw) = (0u16, 0u16);
+        unsafe { core::arch::asm!("fnstsw [{}]", "fnstcw [{}]", in(reg) &mut sw, in(reg) &mut cw, options(nostack)) };
+        ((sw & 0x3f) as u32, (cw & 0x3f) as u32)
+    };
+    let raised = status & !masks;
+    // Invalid, divide by zero, overflow, underflow, precision (denormal,
+    // bit 1, has no code of its own).
+    for (bit, code) in [(0x1, FPE_FLTINV), (0x4, FPE_FLTDIV), (0x8, FPE_FLTOVF), (0x10, FPE_FLTUND), (0x20, FPE_FLTRES)] {
+        if raised & bit != 0 {
+            return code;
+        }
+    }
+    0
+}
+
+/// A CPU exception. A write to a page shared copy-on-write after a fork
+/// (by the program, or by the kernel on its behalf) gets the writer its
+/// own copy, and carries on as if nothing happened.
+///
+/// Otherwise, from ring 3 (the low two bits of the saved CS, its
+/// privilege level, are 3), it's the program's: the signal Linux would
+/// send (`fault_signal`) is raised, and handled on the way out, as at a
+/// timer interrupt: a handler starts when this returns (and can fix things
+/// and return, or jump elsewhere), or the default action ends the
+/// process. That's safe from here for the same reason it is from a
+/// syscall: entering from ring 3 lands on the thread's own kernel stack,
+/// and ring-3 code can't hold a kernel lock.
+///
+/// From ring 0 the kernel itself is broken, and this panics.
+extern "C" fn fault_body(frame: &mut FaultFrame) {
     use x86_64::registers::control::Cr2;
-
-    // A write to a page shared copy-on-write after a fork, by the program
-    // or by the kernel on its behalf: give the writer its own copy and
-    // carry on, as if nothing had happened.
-    let write_to_present_page =
-        error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE | PageFaultErrorCode::PROTECTION_VIOLATION);
-    if write_to_present_page && crate::memory::resolve_copy_on_write(Cr2::read()) {
-        return;
+    let cr2 = if frame.vector == 14 { Cr2::read().as_u64() } else { 0 };
+    if frame.vector == 14 {
+        let error = PageFaultErrorCode::from_bits_truncate(frame.error_code);
+        let write_to_present_page =
+            error.contains(PageFaultErrorCode::CAUSED_BY_WRITE | PageFaultErrorCode::PROTECTION_VIOLATION);
+        if write_to_present_page && crate::memory::resolve_copy_on_write(x86_64::VirtAddr::new_truncate(cr2)) {
+            return;
+        }
     }
-
-    user_fault_or_panic(
-        &stack_frame,
-        format_args!("page fault accessing {:#x} ({:?})", Cr2::read().as_u64(), error_code),
+    if frame.cs & 3 != 3 {
+        panic!(
+            "EXCEPTION: {} (error code {:#x}) at rip {:#x}, cr2 {:#x}, rsp {:#x}",
+            fault_name(frame.vector), frame.error_code, frame.rip, cr2, frame.rsp
+        );
+    }
+    let (signal, info) = fault_signal(frame, cr2);
+    crate::serial_println!(
+        "[proc]  {} at rip {:#x} (address {:#x}): signal {}",
+        fault_name(frame.vector), frame.rip, info.addr, signal
     );
-}
-
-extern "x86-interrupt" fn general_protection_fault_handler(
-    stack_frame: InterruptStackFrame,
-    error_code: u64,
-) {
-    user_fault_or_panic(
-        &stack_frame,
-        format_args!("general protection fault (error code {:#x})", error_code),
-    );
-}
-
-extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame) {
-    user_fault_or_panic(&stack_frame, format_args!("divide error"));
-}
-
-extern "x86-interrupt" fn overflow_handler(stack_frame: InterruptStackFrame) {
-    user_fault_or_panic(&stack_frame, format_args!("overflow"));
-}
-
-extern "x86-interrupt" fn bound_range_exceeded_handler(stack_frame: InterruptStackFrame) {
-    user_fault_or_panic(&stack_frame, format_args!("bound range exceeded"));
-}
-
-extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
-    user_fault_or_panic(&stack_frame, format_args!("invalid opcode"));
-}
-
-extern "x86-interrupt" fn device_not_available_handler(stack_frame: InterruptStackFrame) {
-    user_fault_or_panic(&stack_frame, format_args!("device not available (FPU/SSE)"));
-}
-
-extern "x86-interrupt" fn segment_not_present_handler(
-    stack_frame: InterruptStackFrame,
-    error_code: u64,
-) {
-    user_fault_or_panic(
-        &stack_frame,
-        format_args!("segment not present (error code {:#x})", error_code),
-    );
-}
-
-extern "x86-interrupt" fn stack_segment_fault_handler(
-    stack_frame: InterruptStackFrame,
-    error_code: u64,
-) {
-    user_fault_or_panic(
-        &stack_frame,
-        format_args!("stack segment fault (error code {:#x})", error_code),
-    );
-}
-
-extern "x86-interrupt" fn x87_floating_point_handler(stack_frame: InterruptStackFrame) {
-    user_fault_or_panic(&stack_frame, format_args!("x87 floating-point error"));
-}
-
-extern "x86-interrupt" fn alignment_check_handler(
-    stack_frame: InterruptStackFrame,
-    error_code: u64,
-) {
-    user_fault_or_panic(
-        &stack_frame,
-        format_args!("alignment check (error code {:#x})", error_code),
-    );
-}
-
-extern "x86-interrupt" fn simd_floating_point_handler(stack_frame: InterruptStackFrame) {
-    user_fault_or_panic(&stack_frame, format_args!("SIMD floating-point error"));
+    crate::scheduler::force_fault_signal(signal, info);
+    let mut trap = frame.to_trap();
+    crate::process::signals_at_interrupt(&mut trap);
+    frame.set_from_trap(&trap);
 }
 
 // Ring-3 code (src/userspace.rs) reaches src/syscall.rs via `int 0x80`.

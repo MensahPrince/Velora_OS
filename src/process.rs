@@ -337,7 +337,8 @@ pub fn tkill(tgid: u64, tid: u64, signal: u64) -> i64 {
     let found = if signal == 0 {
         scheduler::thread_alive(tid)
     } else {
-        scheduler::signal_thread(tgid, tid, signal as u8)
+        let info = signal::SigInfo::from_process(signal::SI_TKILL, scheduler::current_tgid());
+        scheduler::signal_thread(tgid, tid, signal as u8, info)
     };
     if found { 0 } else { -ESRCH }
 }
@@ -375,7 +376,7 @@ pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
             WaitResult::NotYet if options & WNOHANG != 0 => return 0,
             WaitResult::NotYet => {
                 if interrupted() {
-                    return -EINTR;
+                    return -crate::linux::ERESTARTSYS; // EINTR, or waits again under SA_RESTART
                 }
                 // Armed, then one more look, then sleep until a child exits.
                 match &wait {
@@ -395,35 +396,112 @@ pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
 // ------------------------------------------------------------------
 
 /// kill(pid, signal): pid > 0 is one process, 0 the caller's process
-/// group, < -1 group -pid. Signal 0 only checks the target exists.
+/// group, -1 every process but process 1 and the caller, < -1 group -pid.
+/// Signal 0 only checks the target exists. A handler's siginfo names the
+/// sender (SI_USER).
 pub fn kill(pid: u64, signal: u64) -> i64 {
     if signal > signal::NSIG as u64 {
         return -EINVAL;
     }
-    let pid = pid as i64;
+    // pid_t is an int: only the low 32 bits count.
+    let pid = pid as u32 as i32 as i64;
     let signal = signal as u8;
+    let me = scheduler::current_tgid();
+    let info = signal::SigInfo::from_process(signal::SI_USER, me);
     let found = match pid {
         p if p > 0 => {
             if signal == 0 {
                 scheduler::pgid_of(p as u64).is_some()
             } else {
-                scheduler::signal_pid(p as u64, signal)
+                scheduler::signal_pid(p as u64, signal, info)
             }
         }
         0 => {
             let group = scheduler::pgid_of(0).unwrap_or(0);
-            signal == 0 || scheduler::signal_group(group, signal) > 0
+            signal == 0 || scheduler::signal_group(group, signal, info) > 0
         }
-        -1 => true, // "everyone": not supported, quietly succeeds
-        p => signal == 0 || scheduler::signal_group((-p) as u64, signal) > 0,
+        // Signal 0 to "everyone" can't fail: the caller exists.
+        -1 => signal == 0 || scheduler::signal_all(signal, info, me) > 0,
+        p => signal == 0 || scheduler::signal_group((-p) as u64, signal, info) > 0,
     };
     if found { 0 } else { -ESRCH }
 }
 
-/// rt_sigaction(signal, act, oldact, sigsetsize).
-pub fn sigaction(signal: u64, act: u64, old: u64) -> i64 {
+/// rt_sigpending(set, sigsetsize): the signals waiting because they're
+/// blocked (pending ones that aren't would have been acted on already).
+/// `sigsetsize` bytes are written, at most 8, as on Linux.
+pub fn sigpending(set: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize > 8 {
+        return -EINVAL;
+    }
+    let waiting = scheduler::with_signals(|signals| signals.pending & signals.blocked);
+    if !user_range_ok(set, sigsetsize as usize, true) {
+        return -crate::linux::EFAULT;
+    }
+    copy_to_user(set, &waiting.to_le_bytes()[..sigsetsize as usize]);
+    0
+}
+
+/// sigaltstack(ss, oss): set the running thread's alternate signal stack,
+/// where handlers installed with SA_ONSTACK run (for one that catches a
+/// stack overflow, say), and report the old one. `stack_t` is ss_sp,
+/// ss_flags (an int, padded) and ss_size. As on Linux: EPERM to change it
+/// while running on it, EINVAL for unknown flags, ENOMEM if it's smaller
+/// than MINSIGSTKSZ; SS_DISABLE removes it. SS_AUTODISARM is accepted but
+/// has no effect. `user_rsp` is the caller's stack pointer, to tell
+/// whether it's on the stack.
+pub fn sigaltstack(ss: u64, oss: u64, user_rsp: u64) -> i64 {
+    const MINSIGSTKSZ: u64 = 2048;
+    const SS_AUTODISARM: u32 = 1 << 31;
+    let current = scheduler::with_signals(|signals| signals.alt_stack);
+    let mut new = None;
+    if ss != 0 {
+        if !user_range_ok(ss, 24, false) {
+            return -crate::linux::EFAULT;
+        }
+        let mut raw = [0u8; 24];
+        copy_from_user(ss, &mut raw);
+        let base = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let flags = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let size = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        if current.contains(user_rsp) {
+            return -crate::linux::EPERM;
+        }
+        new = Some(match flags & !SS_AUTODISARM {
+            signal::SS_DISABLE => signal::AltStack::default(),
+            0 | signal::SS_ONSTACK if size < MINSIGSTKSZ => return -crate::linux::ENOMEM,
+            0 | signal::SS_ONSTACK => signal::AltStack { base, size },
+            _ => return -EINVAL,
+        });
+    }
+    if oss != 0 {
+        if !user_range_ok(oss, 24, true) {
+            return -crate::linux::EFAULT;
+        }
+        let flags = if current.size == 0 {
+            signal::SS_DISABLE
+        } else if current.contains(user_rsp) {
+            signal::SS_ONSTACK
+        } else {
+            0
+        };
+        let mut raw = [0u8; 24];
+        raw[0..8].copy_from_slice(&current.base.to_le_bytes());
+        raw[8..12].copy_from_slice(&flags.to_le_bytes());
+        raw[16..24].copy_from_slice(&current.size.to_le_bytes());
+        copy_to_user(oss, &raw);
+    }
+    if let Some(new) = new {
+        scheduler::with_signals(|signals| signals.alt_stack = new);
+    }
+    0
+}
+
+/// rt_sigaction(signal, act, oldact, sigsetsize). `sigsetsize` must be
+/// 8, the kernel's sigset_t, as on Linux.
+pub fn sigaction(signal: u64, act: u64, old: u64, sigsetsize: u64) -> i64 {
     let signal = signal as usize;
-    if signal == 0 || signal > signal::NSIG {
+    if signal == 0 || signal > signal::NSIG || sigsetsize != 8 {
         return -EINVAL;
     }
     let mut new = None;
@@ -443,12 +521,14 @@ pub fn sigaction(signal: u64, act: u64, old: u64) -> i64 {
         let previous = signals.actions[signal - 1];
         if let Some(new) = new {
             signals.actions[signal - 1] = new;
-            if new.handler == SIG_IGN {
-                signals.pending &= !signal::bit(signal as u8);
-            }
         }
         previous
     });
+    // Ignored now (SIG_IGN, or SIG_DFL for a signal whose default is to
+    // be ignored): it goes from every thread it's pending in.
+    if new.is_some_and(|new| new.handler == SIG_IGN || new.handler == SIG_DFL) {
+        scheduler::drop_ignored_signals();
+    }
     if old != 0 {
         if !user_range_ok(old, 32, true) {
             return -EFAULT;
@@ -462,11 +542,14 @@ pub fn sigaction(signal: u64, act: u64, old: u64) -> i64 {
     0
 }
 
-/// rt_sigprocmask(how, set, oldset, sigsetsize).
-pub fn sigprocmask(how: u64, set: u64, old: u64) -> i64 {
+/// rt_sigprocmask(how, set, oldset, sigsetsize). `sigsetsize` must be 8.
+pub fn sigprocmask(how: u64, set: u64, old: u64, sigsetsize: u64) -> i64 {
     const SIG_BLOCK: u64 = 0;
     const SIG_UNBLOCK: u64 = 1;
     const SIG_SETMASK: u64 = 2;
+    if sigsetsize != 8 {
+        return -EINVAL;
+    }
     let mut new = None;
     if set != 0 {
         if !user_range_ok(set, 8, false) {
@@ -675,12 +758,6 @@ impl UserContext {
         words[17] = self.rflags;
         words
     }
-
-    fn from_words(words: &[u64; CONTEXT_WORDS]) -> UserContext {
-        let mut registers = [0; 15];
-        registers.copy_from_slice(&words[..15]);
-        UserContext { registers, rip: words[15], rsp: words[16], rflags: words[17] }
-    }
 }
 
 /// The RFLAGS bits a program may set for itself (through `rt_sigreturn`):
@@ -695,15 +772,43 @@ fn user_address(address: u64) -> bool {
     address < 0x0000_8000_0000_0000
 }
 
-/// The layout of the frame a handler runs on, from its (16-aligned) base:
-/// the saved SSE state, the saved context, the mask to restore, then
-/// siginfo. The handler's return address (the C library's restorer, which
-/// calls `rt_sigreturn`) sits just below the base.
-const FRAME_FPU: u64 = 0;
-const FRAME_REGISTERS: u64 = 512;
-const FRAME_MASK: u64 = FRAME_REGISTERS + 8 * CONTEXT_WORDS as u64;
-const FRAME_SIGINFO: u64 = FRAME_MASK + 8;
-const FRAME_SIZE: u64 = FRAME_SIGINFO + 128;
+// The frame a handler runs on: Linux's `struct rt_sigframe`, so code that
+// reads or changes the interrupted registers through the third argument
+// (a `ucontext_t *`) finds them where the C library says they are; musl's
+// thread cancellation reads the interrupted RIP there, for one. Offsets
+// from the frame's start, where the handler's stack pointer points:
+//
+//   0    pretcode: the restorer, the handler's return address
+//   8    ucontext: uc_flags, uc_link, uc_stack (ss_sp, ss_flags, ss_size),
+//   48     then struct sigcontext (`MCONTEXT`): r8 ... r15, rdi, rsi, rbp,
+//          rbx, rdx, rax, rcx, rsp, rip, eflags, cs/gs/fs/ss, err,
+//          trapno, oldmask, cr2, fpstate, 8 reserved words
+//   304    uc_sigmask: the mask to restore
+//   312  siginfo (128 bytes)
+//
+// The SSE state goes above it, 64-byte aligned, and sigcontext's
+// `fpstate` points there, as on Linux.
+const UCONTEXT: u64 = 8;
+const MCONTEXT: u64 = UCONTEXT + 40;
+const UC_SIGMASK: u64 = UCONTEXT + 296;
+const SIGINFO: u64 = UCONTEXT + 304;
+const FRAME_SIZE: u64 = SIGINFO + 128;
+// Within sigcontext.
+const SC_EFLAGS: u64 = 17 * 8;
+const SC_CS: u64 = 18 * 8;
+const SC_TRAPNO: u64 = 20 * 8;
+const SC_OLDMASK: u64 = 21 * 8;
+const SC_CR2: u64 = 22 * 8;
+const SC_FPSTATE: u64 = 23 * 8;
+const SIGCONTEXT_SIZE: usize = 256;
+/// uc_flags: sigcontext's `ss` slot holds SS (UC_SIGCONTEXT_SS), and
+/// sigreturn would restore it as is (UC_STRICT_RESTORE_SS), as Linux sets
+/// for 64-bit code.
+const UC_FLAGS: u64 = 0x2 | 0x4;
+/// Where each of sigcontext's first fifteen words (r8 ... rcx) is in
+/// `UserContext::registers` (r15, r14, r13, r12, rbx, rbp, r9, r8, r10,
+/// rdx, rsi, rdi, rax, r11, rcx).
+const SIGCONTEXT_ORDER: [usize; 15] = [7, 6, 8, 13, 3, 2, 1, 0, 11, 10, 5, 4, 9, 12, 14];
 
 #[repr(C, align(16))]
 struct FxArea([u8; 512]);
@@ -730,20 +835,36 @@ fn mxcsr_mask() -> u32 {
     mask
 }
 
+/// The x87/SSE state a handler starts with: what a new thread gets
+/// (`fninit`'s control word, MXCSR 0x1F80 with every exception masked),
+/// not whatever the interrupted code had, as Linux clears it.
+fn clean_fpu() -> FxArea {
+    let mut area = FxArea([0; 512]);
+    area.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
+    area.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+    area
+}
+
 /// Act on the running thread's pending signals, about to return to ring 3
 /// with `context`: the default action ends or stops the process, an
 /// ignored signal goes, and for one with a handler, a frame saving
 /// `context` is pushed on the user stack and `context` changed to start
 /// the handler, which returns through `rt_sigreturn`. True if `context`
 /// changed (a handler is to run).
-fn deliver_pending(context: &mut UserContext) -> bool {
+///
+/// `restart` is the number of a syscall a signal interrupted that may
+/// start over (it returned ERESTARTSYS): if the handler was installed
+/// with SA_RESTART, the frame saves a context that makes the syscall
+/// again once the handler returns; otherwise the syscall's result is
+/// EINTR, already in `context`.
+fn deliver_pending(context: &mut UserContext, restart: Option<u64>) -> bool {
     loop {
         let next = scheduler::with_signals(|signals| {
             let sig = signals.next_deliverable()?;
             signals.pending &= !signal::bit(sig);
-            Some((sig, signals.actions[sig as usize - 1]))
+            Some((sig, signals.actions[sig as usize - 1], signals.info[sig as usize - 1], signals.alt_stack))
         });
-        let Some((sig, action)) = next else {
+        let Some((sig, action, info, alt_stack)) = next else {
             // Nothing to run a handler for: a `sigsuspend` mask goes now.
             scheduler::with_signals(|signals| {
                 if let Some(mask) = signals.saved_mask.take() {
@@ -764,6 +885,15 @@ fn deliver_pending(context: &mut UserContext) -> bool {
                     // No way back from the handler, or nowhere to go: fatal.
                     scheduler::exit_with_status(sig as u32);
                 }
+                if let Some(number) = restart
+                    && action.flags & signal::SA_RESTART != 0
+                {
+                    // Back to the `syscall` instruction (two bytes), with
+                    // its number in RAX again: the arguments are still in
+                    // their registers.
+                    context.rip -= 2;
+                    context.registers[REG_RAX] = number;
+                }
                 let old_mask = scheduler::with_signals(|signals| {
                     // The mask the handler's return restores: the one from
                     // before `sigsuspend`, if this ends one.
@@ -778,36 +908,71 @@ fn deliver_pending(context: &mut UserContext) -> bool {
                     old
                 });
 
-                // Below the red zone, the 128 bytes under RSP that code may
-                // use without moving RSP: a handler interrupting it mid-way
-                // mustn't land on them.
-                let base = (context.rsp.wrapping_sub(128 + FRAME_SIZE)) & !15;
-                let return_slot = base.wrapping_sub(8);
-                if !user_address(base) || !user_range_ok(return_slot, (FRAME_SIZE + 8) as usize, true) {
+                // On the alternate stack if the handler asks for it and
+                // there is one, unless already there; otherwise below the
+                // red zone, the 128 bytes under RSP that code may use
+                // without moving RSP.
+                let on_alt_stack = alt_stack.contains(context.rsp);
+                let switching = action.flags & signal::SA_ONSTACK != 0 && alt_stack.size != 0 && !on_alt_stack;
+                let top = if switching { alt_stack.base + alt_stack.size } else { context.rsp.wrapping_sub(128) };
+                let fpstate = top.wrapping_sub(512) & !63;
+                // Aligned so that RSP is 8 more than a multiple of 16 when
+                // the handler starts, as after a `call`.
+                let base = (fpstate.wrapping_sub(FRAME_SIZE) & !15).wrapping_sub(8);
+                // A frame that doesn't fit on the alternate stack would run
+                // off its bottom: as on Linux, that's the end of the process.
+                let overflows = (switching || on_alt_stack) && base < alt_stack.base;
+                if overflows || !user_address(top) || !user_range_ok(base, (fpstate + 512 - base) as usize, true) {
                     scheduler::exit_with_status(signal::SIGSEGV as u32);
                 }
+
                 let mut fpu = FxArea([0; 512]);
                 unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fpu.0.as_mut_ptr(), options(nostack)) };
-                let mut saved = [0u8; 8 * CONTEXT_WORDS];
-                for (i, word) in context.to_words().iter().enumerate() {
-                    saved[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
-                }
-                let mut siginfo = [0u8; 128];
-                siginfo[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
-                siginfo[8..12].copy_from_slice(&0x80i32.to_le_bytes()); // si_code: SI_KERNEL
+                let clean = clean_fpu();
+                unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) clean.0.as_ptr(), options(nostack)) };
 
-                copy_to_user(base + FRAME_FPU, &fpu.0);
-                copy_to_user(base + FRAME_REGISTERS, &saved);
-                copy_to_user(base + FRAME_MASK, &old_mask.to_le_bytes());
-                copy_to_user(base + FRAME_SIGINFO, &siginfo);
-                copy_to_user(return_slot, &action.restorer.to_le_bytes());
+                let mut uc_head = [0u8; 40]; // uc_flags, uc_link, uc_stack
+                uc_head[0..8].copy_from_slice(&UC_FLAGS.to_le_bytes());
+                let stack_flags = if alt_stack.size == 0 {
+                    signal::SS_DISABLE
+                } else if alt_stack.contains(base) {
+                    signal::SS_ONSTACK
+                } else {
+                    0
+                };
+                uc_head[16..24].copy_from_slice(&alt_stack.base.to_le_bytes());
+                uc_head[24..28].copy_from_slice(&stack_flags.to_le_bytes());
+                uc_head[32..40].copy_from_slice(&alt_stack.size.to_le_bytes());
+
+                let (user_code, user_data, _, _) = crate::gdt::syscall_selectors();
+                let mut sc = [0u8; SIGCONTEXT_SIZE];
+                let mut put = |offset: u64, value: u64| sc[offset as usize..offset as usize + 8].copy_from_slice(&value.to_le_bytes());
+                for (i, &register) in SIGCONTEXT_ORDER.iter().enumerate() {
+                    put(i as u64 * 8, context.registers[register]);
+                }
+                put(15 * 8, context.rsp);
+                put(16 * 8, context.rip);
+                put(SC_EFLAGS, context.rflags);
+                put(SC_TRAPNO, if sig == signal::SIGSEGV && info.addr != 0 { 14 } else { 0 });
+                put(SC_OLDMASK, old_mask);
+                put(SC_CR2, if sig == signal::SIGSEGV { info.addr } else { 0 });
+                put(SC_FPSTATE, fpstate);
+                // cs, gs, fs, ss: four 16-bit selectors in one word.
+                put(SC_CS, user_code.0 as u64 | (user_data.0 as u64) << 48);
+
+                copy_to_user(fpstate, &fpu.0);
+                copy_to_user(base, &action.restorer.to_le_bytes());
+                copy_to_user(base + UCONTEXT, &uc_head);
+                copy_to_user(base + MCONTEXT, &sc);
+                copy_to_user(base + UC_SIGMASK, &old_mask.to_le_bytes());
+                copy_to_user(base + SIGINFO, &info.to_bytes(sig));
 
                 context.registers[REG_RDI] = sig as u64;
-                context.registers[REG_RSI] = base + FRAME_SIGINFO;
-                context.registers[REG_RDX] = base + FRAME_REGISTERS;
+                context.registers[REG_RSI] = base + SIGINFO;
+                context.registers[REG_RDX] = base + UCONTEXT;
                 context.registers[REG_RAX] = 0;
                 context.rip = handler;
-                context.rsp = return_slot;
+                context.rsp = base;
                 // The direction flag must be clear on entry to a function.
                 context.rflags &= !RFlags::DIRECTION_FLAG.bits();
                 return true;
@@ -824,8 +989,19 @@ pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
         scheduler::exit_thread(None);
     }
     wait_while_stopped();
+    // A blocking syscall a signal interrupted, which may start over
+    // (Linux's ERESTARTSYS): whether it does depends on the handler
+    // (SA_RESTART). Its number is still in RAX.
+    let restart = (result as i64 == -crate::linux::ERESTARTSYS).then_some(frame.rax);
+    let result = if restart.is_some() { (-EINTR) as u64 } else { result };
     let mut context = UserContext::from_syscall(frame, result);
-    if !deliver_pending(&mut context) {
+    if !deliver_pending(&mut context, restart) {
+        if let Some(number) = restart {
+            // No handler ran (the signal was ignored after all, or a stop
+            // came and went): just make the syscall again.
+            frame.rcx -= 2;
+            return number;
+        }
         return result;
     }
     context.to_syscall(frame);
@@ -844,41 +1020,54 @@ pub fn signals_at_interrupt(frame: &mut TrapFrame) {
     }
     wait_while_stopped();
     let mut context = UserContext::from_trap(frame);
-    if deliver_pending(&mut context) {
+    if deliver_pending(&mut context, None) {
         context.to_trap(frame);
     }
 }
 
 /// rt_sigreturn(): undo `deliver_pending` once the handler returns,
-/// restoring the context, SSE state and signal mask it saved, then return
-/// to that context. That's done with `iretq`, which restores every
-/// register (`sysret` would lose RCX and R11, which the interrupted code
-/// may have been using if the signal came at a timer interrupt). Any
-/// signal the restored mask lets through is delivered first.
+/// restoring the registers, SSE state and signal mask its frame holds
+/// (which the handler may have changed: that's how a handler resumes
+/// somewhere else), then return to that context. That's done with
+/// `iretq`, which restores every register (`sysret` would lose RCX and
+/// R11, which the interrupted code may have been using if the signal came
+/// at a timer interrupt). Any signal the restored mask lets through is
+/// delivered first.
 pub fn sigreturn(frame: &mut SyscallFrame) -> ! {
-    // The restorer was "returned to", popping its address: the frame base
-    // is right at the stack pointer now.
-    let base = frame.user_rsp;
+    // The handler "returned" to the restorer, popping `pretcode`: the
+    // frame starts 8 bytes below the stack pointer.
+    let base = frame.user_rsp.wrapping_sub(8);
     if !user_range_ok(base, FRAME_SIZE as usize, false) {
         scheduler::exit_with_status(signal::SIGSEGV as u32);
     }
-    let mut fpu = FxArea([0; 512]);
-    copy_from_user(base + FRAME_FPU, &mut fpu.0);
-    // MXCSR's reserved bits must be zero, or fxrstor faults in ring 0.
-    // Which bits are reserved depends on the CPU (DAZ, bit 6, only exists
-    // on some), so mask with what this one reports, as Linux does.
-    let mxcsr = u32::from_le_bytes(fpu.0[24..28].try_into().unwrap()) & mxcsr_mask();
-    fpu.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
-    let mut saved = [0u8; 8 * CONTEXT_WORDS];
-    copy_from_user(base + FRAME_REGISTERS, &mut saved);
+    let mut sc = [0u8; SIGCONTEXT_SIZE];
+    copy_from_user(base + MCONTEXT, &mut sc);
+    let word = |offset: u64| u64::from_le_bytes(sc[offset as usize..offset as usize + 8].try_into().unwrap());
     let mut mask = [0u8; 8];
-    copy_from_user(base + FRAME_MASK, &mut mask);
+    copy_from_user(base + UC_SIGMASK, &mut mask);
 
-    let mut words = [0u64; CONTEXT_WORDS];
-    for (i, word) in words.iter_mut().enumerate() {
-        *word = u64::from_le_bytes(saved[i * 8..i * 8 + 8].try_into().unwrap());
+    // The SSE state: from where `fpstate` points, or a clean one if the
+    // handler set it to NULL, as Linux does.
+    let fpstate = word(SC_FPSTATE);
+    let mut fpu = clean_fpu();
+    if fpstate != 0 {
+        if !user_range_ok(fpstate, 512, false) {
+            scheduler::exit_with_status(signal::SIGSEGV as u32);
+        }
+        copy_from_user(fpstate, &mut fpu.0);
+        // MXCSR's reserved bits must be zero, or fxrstor faults in ring 0.
+        // Which bits are reserved depends on the CPU (DAZ, bit 6, only
+        // exists on some), so mask with what this one reports, as Linux
+        // does.
+        let mxcsr = u32::from_le_bytes(fpu.0[24..28].try_into().unwrap()) & mxcsr_mask();
+        fpu.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
     }
-    let mut context = UserContext::from_words(&words);
+
+    let mut registers = [0u64; 15];
+    for (i, &register) in SIGCONTEXT_ORDER.iter().enumerate() {
+        registers[register] = word(i as u64 * 8);
+    }
+    let mut context = UserContext { registers, rsp: word(15 * 8), rip: word(16 * 8), rflags: word(SC_EFLAGS) };
     // The frame is the program's to change: only what's safe goes back.
     if !user_address(context.rip) || !user_address(context.rsp) {
         scheduler::exit_with_status(signal::SIGSEGV as u32);
@@ -892,7 +1081,7 @@ pub fn sigreturn(frame: &mut SyscallFrame) -> ! {
         scheduler::exit_thread(None);
     }
     wait_while_stopped();
-    deliver_pending(&mut context);
+    deliver_pending(&mut context, None);
     crate::linux::return_to_user_context(&context.to_words())
 }
 
@@ -942,10 +1131,12 @@ pub fn terminal_access(kind: TerminalUse) -> Result<(), i64> {
         if scheduler::current_group_orphaned() {
             return Err(crate::file::EIO);
         }
-        scheduler::signal_group(group, sig);
-        // Stops here until continued, unless the signal is handled.
+        scheduler::signal_group(group, sig, signal::SigInfo::KERNEL);
+        // Stops here until continued, unless the signal is handled: then
+        // EINTR, or the call starts over under SA_RESTART, as Linux's
+        // terminal job control does.
         if interrupted() {
-            return Err(EINTR);
+            return Err(crate::linux::ERESTARTSYS);
         }
     }
 }

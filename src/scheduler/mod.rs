@@ -344,7 +344,7 @@ struct Thread {
 
 /// What an open descriptor refers to: see src/file.rs.
 use crate::file::Handle;
-use crate::signal::SignalState;
+use crate::signal::{SigInfo, SignalState};
 
 /// One slot of a process's descriptor table.
 #[derive(Clone)]
@@ -2027,11 +2027,28 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
         return;
     }
     if let Some(parent_slot) = signal_target(state, parent, crate::signal::SIGCHLD) {
-        if let Some(free) = state.exited.iter_mut().find(|r| r.is_none()) {
+        use crate::signal::{SA_NOCLDWAIT, SIGCHLD, SIG_IGN};
+        let action = state.threads[parent_slot].as_ref().map(|t| t.signals.actions[SIGCHLD as usize - 1]).unwrap_or_default();
+        // A parent ignoring SIGCHLD, or asking with SA_NOCLDWAIT, has its
+        // children reaped at once: no exit status is kept for `wait`, which
+        // then waits for the others and finds ECHILD once all are gone, as
+        // on Linux. (Otherwise they'd fill the table of exit records.)
+        let reap_at_once = action.handler == SIG_IGN || action.flags & SA_NOCLDWAIT != 0;
+        if !reap_at_once
+            && let Some(free) = state.exited.iter_mut().find(|r| r.is_none())
+        {
             *free = Some(ExitRecord { pid: me, parent, pgid, status });
         }
-        if let Some(parent_thread) = state.threads[parent_slot].as_mut() {
-            parent_thread.signals.pending |= crate::signal::bit(crate::signal::SIGCHLD);
+        // `status` is an exit code << 8, or the signal that ended it.
+        let info = if status & 0x7f == 0 {
+            SigInfo { code: crate::signal::CLD_EXITED, pid: me as u32, status: (status >> 8 & 0xff) as i32, addr: 0 }
+        } else {
+            SigInfo { code: crate::signal::CLD_KILLED, pid: me as u32, status: (status & 0x7f) as i32, addr: 0 }
+        };
+        if let Some(parent_thread) = state.threads[parent_slot].as_mut()
+            && !parent_thread.signals.ignored(SIGCHLD)
+        {
+            parent_thread.signals.post(SIGCHLD, info);
         }
         wake_channel(state, child_change_channel(parent));
         // SIGCHLD, for a parent in rt_sigsuspend or any other wait.
@@ -2124,22 +2141,50 @@ pub fn set_sid() -> Pid {
     me
 }
 
-/// Mark `signal` pending for process `pid`. False if there's no such
-/// process.
-pub fn signal_pid(pid: Pid, signal: u8) -> bool {
+/// Mark `signal` pending for process `pid`, with `info` for a handler.
+/// False if there's no such process.
+pub fn signal_pid(pid: Pid, signal: u8, info: SigInfo) -> bool {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let Some(state) = guard.as_mut() else { return false };
         let Some(slot) = signal_target(state, pid, signal) else { return false };
-        post_signal(state, slot, signal);
+        post_signal(state, slot, signal, info);
         true
+    })
+}
+
+/// `kill(-1, signal)`: mark `signal` pending for every process but the
+/// kernel's own threads, process 1 and `except` (the sender), as Linux
+/// does. Returns how many there were.
+pub fn signal_all(signal: u8, info: SigInfo, except: Pid) -> usize {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(state) = guard.as_mut() else { return 0 };
+        let mut done = [0 as Pid; MAX_THREADS];
+        let mut count = 0;
+        for slot in 0..MAX_THREADS {
+            let Some(thread) = state.threads[slot].as_ref() else { continue };
+            if thread.page_table.is_none() || state.zombie == Some(slot) {
+                continue;
+            }
+            let tgid = if thread.tgid != 0 { thread.tgid } else { pack_pid(slot, state.slot_generations[slot]) };
+            if tgid == 1 || tgid == except || done[..count].contains(&tgid) {
+                continue;
+            }
+            done[count] = tgid;
+            count += 1;
+            if let Some(target) = signal_target(state, tgid, signal) {
+                post_signal(state, target, signal, info);
+            }
+        }
+        count
     })
 }
 
 /// Mark `signal` pending for thread `tid` alone (`tkill`, `tgkill`), which
 /// must belong to process `tgid` unless that's 0. False if there's no such
 /// thread.
-pub fn signal_thread(tgid: Pid, tid: Pid, signal: u8) -> bool {
+pub fn signal_thread(tgid: Pid, tid: Pid, signal: u8, info: SigInfo) -> bool {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let Some(state) = guard.as_mut() else { return false };
@@ -2148,14 +2193,14 @@ pub fn signal_thread(tgid: Pid, tid: Pid, signal: u8) -> bool {
         if tgid != 0 && owner != tgid && tid != tgid {
             return false;
         }
-        post_signal(state, slot, signal);
+        post_signal(state, slot, signal, info);
         true
     })
 }
 
 /// Mark `signal` pending for every process in group `group`. Returns how
 /// many there were.
-pub fn signal_group(group: Pid, signal: u8) -> usize {
+pub fn signal_group(group: Pid, signal: u8, info: SigInfo) -> usize {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let Some(state) = guard.as_mut() else { return 0 };
@@ -2174,7 +2219,7 @@ pub fn signal_group(group: Pid, signal: u8) -> usize {
             done[count] = tgid;
             count += 1;
             if let Some(target) = signal_target(state, tgid, signal) {
-                post_signal(state, target, signal);
+                post_signal(state, target, signal, info);
             }
         }
         count
@@ -2229,7 +2274,7 @@ fn hang_up_orphaned(state: &mut SchedulerState, group: Pid, exiting: ThreadId) {
     for signal in [crate::signal::SIGHUP, crate::signal::SIGCONT] {
         for slot in 0..MAX_THREADS {
             if member(state, slot) {
-                post_signal(state, slot, signal);
+                post_signal(state, slot, signal, SigInfo::KERNEL);
             }
         }
     }
@@ -2239,8 +2284,9 @@ fn hang_up_orphaned(state: &mut SchedulerState, group: Pid, exiting: ThreadId) {
 /// has straight away, whether or not it's blocked or handled (signal(7)):
 /// SIGCONT resumes a stopped process and discards pending stop signals; a
 /// stop signal discards a pending SIGCONT; SIGKILL ends a stop so the
-/// process can go and die.
-fn post_signal(state: &mut SchedulerState, slot: ThreadId, signal: u8) {
+/// process can go and die. After those, a signal the thread ignores (and
+/// doesn't block) goes no further, as on Linux: it isn't left pending.
+fn post_signal(state: &mut SchedulerState, slot: ThreadId, signal: u8, info: SigInfo) {
     use crate::signal::{bit, SIGCONT, SIGKILL};
     if signal == SIGCONT || signal == SIGKILL {
         // A stop holds every thread of the process: release the others.
@@ -2269,9 +2315,15 @@ fn post_signal(state: &mut SchedulerState, slot: ThreadId, signal: u8) {
     } else if bit(signal) & crate::signal::STOP_SIGNALS != 0 {
         thread.signals.pending &= !bit(SIGCONT);
     }
-    thread.signals.pending |= bit(signal);
+    let ignored = thread.signals.ignored(signal);
+    if !ignored {
+        thread.signals.post(signal, info);
+    }
     if continued {
         notify_parent(state, slot);
+    }
+    if ignored {
+        return;
     }
     // Whatever it's waiting for, it has to look at the signal: one it
     // ignores just sends it back to sleep.
@@ -2281,13 +2333,24 @@ fn post_signal(state: &mut SchedulerState, slot: ThreadId, signal: u8) {
 /// Thread `slot` stopped or was continued: wake its parent's `wait4`, and
 /// send it SIGCHLD unless it asked not to hear of stops (SA_NOCLDSTOP).
 fn notify_parent(state: &mut SchedulerState, slot: ThreadId) {
-    use crate::signal::{bit, SA_NOCLDSTOP, SIGCHLD};
+    use crate::signal::{SA_NOCLDSTOP, SIGCHLD};
     let Some(parent) = state.threads[slot].as_ref().map(|t| t.parent) else { return };
     let Some(parent_slot) = signal_target(state, parent, SIGCHLD) else { return };
     wake_channel(state, child_change_channel(parent));
+    let (pid, stopped) = match state.threads[slot].as_ref() {
+        Some(t) => (if t.tgid != 0 { t.tgid } else { pack_pid(slot, state.slot_generations[slot]) }, t.stopped),
+        None => return,
+    };
+    let info = if stopped != 0 {
+        SigInfo { code: crate::signal::CLD_STOPPED, pid: pid as u32, status: stopped as i32, addr: 0 }
+    } else {
+        SigInfo { code: crate::signal::CLD_CONTINUED, pid: pid as u32, status: crate::signal::SIGCONT as i32, addr: 0 }
+    };
     let Some(parent_thread) = state.threads[parent_slot].as_mut() else { return };
     if parent_thread.signals.actions[SIGCHLD as usize - 1].flags & SA_NOCLDSTOP == 0 {
-        parent_thread.signals.pending |= bit(SIGCHLD);
+        if !parent_thread.signals.ignored(SIGCHLD) {
+            parent_thread.signals.post(SIGCHLD, info);
+        }
         wake_slot(state, parent_slot);
     }
 }
@@ -2333,6 +2396,43 @@ pub fn with_signals<R>(f: impl FnOnce(&mut SignalState) -> R) -> R {
         sync_group(state, current, false); // handlers are the process's
         result
     })
+}
+
+/// After `sigaction` set a handler to SIG_IGN (or SIG_DFL for a signal
+/// ignored by default): drop that signal where it's pending in any thread
+/// of the process, not just this one, as Linux does.
+pub fn drop_ignored_signals() {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let current = state.current;
+        let tgid = state.threads[current].as_ref().map_or(0, |t| t.tgid);
+        for slot in 0..MAX_THREADS {
+            if (slot == current || is_sibling(state, slot, tgid, current))
+                && let Some(thread) = state.threads[slot].as_mut()
+            {
+                thread.signals.drop_ignored();
+            }
+        }
+    })
+}
+
+/// A CPU fault in the running thread raises `signal` with `info` (its
+/// address): it's made pending at once and comes first
+/// (`signal::SYNCHRONOUS`). If the thread blocks or ignores it, it can't
+/// be put off (the faulting instruction would only fault again), so, as
+/// Linux's force_sig does, it's unblocked and its handler reset to the
+/// default: the process dies of it.
+pub fn force_fault_signal(signal: u8, info: SigInfo) {
+    use crate::signal::{bit, SigAction, SIG_IGN};
+    with_signals(|signals| {
+        let action = &mut signals.actions[signal as usize - 1];
+        if action.handler == SIG_IGN || signals.blocked & bit(signal) != 0 {
+            *action = SigAction::default();
+            signals.blocked &= !bit(signal);
+        }
+        signals.post(signal, info);
+    });
 }
 
 /// Whether the running thread has a signal it should act on now.
@@ -2554,7 +2654,7 @@ pub fn spawn_thread(
         let me = state.threads[current].as_ref().expect("current thread missing");
         let (files, cwd, user_memory, parent, pgid, sid, identity, tgid) =
             (me.open_files.clone(), me.cwd.clone(), me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid);
-        let signals = SignalState { actions: me.signals.actions, blocked: me.signals.blocked, pending: 0, saved_mask: None };
+        let signals = me.signals.for_thread();
         let thread = state.threads[child_slot].as_mut().expect("new thread missing");
         thread.open_files = files;
         thread.cwd = cwd;

@@ -159,8 +159,12 @@ fn wait(addr: u64, expected: u32, timeout: u64, kind: Deadline) -> i64 {
         Ok(_) => return -EAGAIN,
         Err(errno) => return -errno,
     }
+    // Interrupted: a wait with no timeout can start over under SA_RESTART
+    // (Linux's ERESTARTSYS); one with a timeout is EINTR, as Linux gives
+    // a handler there unless it restarts the wait with its time left.
+    let interrupted = if deadline.is_none() { -crate::linux::ERESTARTSYS } else { -EINTR };
     if process::interrupted() {
-        return -EINTR;
+        return interrupted;
     }
     wait.sleep();
     drop(wait);
@@ -168,7 +172,7 @@ fn wait(addr: u64, expected: u32, timeout: u64, kind: Deadline) -> i64 {
         return -ETIMEDOUT;
     }
     if process::interrupted() {
-        return -EINTR;
+        return interrupted;
     }
     0 // woken (or spuriously: callers check the word again)
 }

@@ -60,6 +60,7 @@ const SYS_GETRESGID: u64 = 120;
 const SYS_GETPGID: u64 = 121;
 const SYS_GETSID: u64 = 124;
 const SYS_SIGALTSTACK: u64 = 131;
+const SYS_RT_SIGPENDING: u64 = 127;
 const SYS_TKILL: u64 = 200;
 const SYS_TGKILL: u64 = 234;
 const SYS_FUTEX: u64 = 202;
@@ -141,10 +142,16 @@ const SYS_RENAMEAT2: u64 = 316;
 // errno values, returned negated. (File-related ones come from src/file.rs.)
 pub(crate) const EINTR: i64 = 4;
 pub(crate) const EFAULT: i64 = 14;
+/// Not an errno a program ever sees: a blocking syscall a signal
+/// interrupted returns it, and on the way out it becomes EINTR, or, if the
+/// handler was installed with SA_RESTART, the syscall starts over
+/// (`process::deliver_signals`). Linux's own internal value.
+pub(crate) const ERESTARTSYS: i64 = 512;
 const ENOTTY: i64 = 25;
 const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
-const ENOMEM: i64 = 12;
+pub(crate) const ENOMEM: i64 = 12;
+pub(crate) const EPERM: i64 = 1;
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
@@ -463,13 +470,14 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_TKILL => process::tkill(0, a1, a2),
         SYS_TGKILL => process::tkill(a1, a2, a3),
         SYS_FUTEX => crate::futex::futex(a1, a2, a3, frame.r10, frame.r8, frame.r9),
-        SYS_RT_SIGACTION => process::sigaction(a1, a2, a3),
-        SYS_RT_SIGPROCMASK => process::sigprocmask(a1, a2, a3),
+        SYS_RT_SIGACTION => process::sigaction(a1, a2, a3, a4),
+        SYS_RT_SIGPROCMASK => process::sigprocmask(a1, a2, a3, a4),
         SYS_PAUSE => process::pause(),
         SYS_MEMBARRIER => linux_membarrier(a1),
         SYS_RT_SIGSUSPEND => process::sigsuspend(a1, a2),
         SYS_RT_SIGRETURN => process::sigreturn(frame),
-        SYS_SIGALTSTACK => 0, // accepted; handlers always run on the normal stack
+        SYS_SIGALTSTACK => process::sigaltstack(a1, a2, frame.user_rsp),
+        SYS_RT_SIGPENDING => process::sigpending(a1, a2),
         SYS_SETPGID => process::setpgid(a1, a2),
         SYS_GETPGID => process::getpgid(a1),
         SYS_GETPGRP => process::getpgid(0),
@@ -666,7 +674,7 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
                     return -file::EAGAIN;
                 }
                 if process::interrupted() {
-                    return -EINTR;
+                    return -ERESTARTSYS; // EINTR, or read again under SA_RESTART
                 }
                 // Sleep outside the kernel's page table: whoever runs next
                 // switches to their own, and this thread comes back under
@@ -828,13 +836,14 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
                     return Err(file::EAGAIN);
                 }
                 if process::interrupted() {
-                    return Err(EINTR);
+                    return Err(ERESTARTSYS); // EINTR, or written again under SA_RESTART
                 }
                 sleep_on_fd(fd, &mut wait);
             }
             Err(errno) => {
                 if errno == file::EPIPE {
-                    scheduler::signal_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE);
+                    let info = crate::signal::SigInfo::from_process(crate::signal::SI_USER, scheduler::current_tgid());
+                    scheduler::signal_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE, info);
                 }
                 return if done > 0 { Ok(done) } else { Err(errno) };
             }

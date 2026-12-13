@@ -43,6 +43,8 @@ pub const SIG_IGN: u64 = 1;
 // sa_flags bits.
 /// Don't send the parent SIGCHLD when a child stops or continues.
 pub const SA_NOCLDSTOP: u64 = 0x1;
+/// Children that exit are reaped at once, with no exit status to wait for.
+pub const SA_NOCLDWAIT: u64 = 0x2;
 pub const SA_SIGINFO: u64 = 0x4;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_ONSTACK: u64 = 0x0800_0000;
@@ -60,6 +62,90 @@ pub struct SigAction {
     pub mask: u64,
 }
 
+// si_code values (siginfo's third word): who or what sent a signal.
+pub const SI_USER: i32 = 0;
+pub const SI_KERNEL: i32 = 0x80;
+pub const SI_TKILL: i32 = -6;
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
+pub const SEGV_MAPERR: i32 = 1;
+pub const SEGV_ACCERR: i32 = 2;
+pub const FPE_INTDIV: i32 = 1;
+pub const FPE_FLTDIV: i32 = 3;
+pub const FPE_FLTOVF: i32 = 4;
+pub const FPE_FLTUND: i32 = 5;
+pub const FPE_FLTRES: i32 = 6;
+pub const FPE_FLTINV: i32 = 7;
+pub const ILL_ILLOPN: i32 = 2;
+pub const BUS_ADRALN: i32 = 1;
+
+/// What a handler's siginfo says about a signal: why it was sent
+/// (`code`), and, depending on that, who sent it (`pid`; for SIGCHLD, the
+/// child) and the child's `status`, or the faulting address (`addr`).
+/// Kept for each pending signal; a second one sent while the first is
+/// still pending is merged into it (standard signals don't queue), so the
+/// first one's details stay, as on Linux.
+#[derive(Clone, Copy, Default)]
+pub struct SigInfo {
+    pub code: i32,
+    pub pid: u32,
+    pub status: i32,
+    pub addr: u64,
+}
+
+impl SigInfo {
+    /// Sent by the kernel itself (Ctrl+C at the terminal, SIGHUP to an
+    /// orphaned group, job control).
+    pub const KERNEL: SigInfo = SigInfo { code: SI_KERNEL, pid: 0, status: 0, addr: 0 };
+
+    /// Sent by process `pid` with kill (SI_USER) or tgkill (SI_TKILL).
+    pub fn from_process(code: i32, pid: u64) -> SigInfo {
+        SigInfo { code, pid: pid as u32, ..SigInfo::default() }
+    }
+
+    /// The 128-byte `siginfo_t` a handler gets for signal `sig`.
+    pub fn to_bytes(&self, sig: u8) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        out[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+        out[8..12].copy_from_slice(&self.code.to_le_bytes());
+        if self.addr != 0 {
+            out[16..24].copy_from_slice(&self.addr.to_le_bytes()); // si_addr
+        } else {
+            out[16..20].copy_from_slice(&self.pid.to_le_bytes()); // si_pid (si_uid stays 0: root)
+            out[24..28].copy_from_slice(&self.status.to_le_bytes()); // si_status, for SIGCHLD
+        }
+        out
+    }
+}
+
+/// sigaltstack's flags: the thread is running on its alternate stack, or
+/// has none.
+pub const SS_ONSTACK: u32 = 1;
+pub const SS_DISABLE: u32 = 2;
+
+/// A thread's alternate signal stack (`sigaltstack`), where handlers
+/// installed with SA_ONSTACK run. `size` 0 means none.
+#[derive(Clone, Copy, Default)]
+pub struct AltStack {
+    pub base: u64,
+    pub size: u64,
+}
+
+impl AltStack {
+    /// Whether `sp` is on this stack (so a handler interrupting code there
+    /// stays where it is, rather than starting over at the top).
+    pub fn contains(&self, sp: u64) -> bool {
+        self.size != 0 && sp > self.base && sp - self.base <= self.size
+    }
+}
+
+/// The signals a fault raises, delivered before any other pending signal
+/// (as Linux's SYNCHRONOUS_MASK does): the faulting instruction can't go
+/// on until its handler has run.
+pub const SYNCHRONOUS: u64 = bit(SIGSEGV) | bit(SIGBUS) | bit(SIGILL) | bit(SIGTRAP) | bit(SIGFPE);
+
 /// A process's signal state. Kept inline (no heap), like the rest of a
 /// thread's scheduler entry, so it can be reached under any page table.
 #[derive(Clone, Copy)]
@@ -72,6 +158,11 @@ pub struct SignalState {
     /// The mask to restore once `sigsuspend`'s temporary one has done its
     /// job: when the handler that ends the wait returns.
     pub saved_mask: Option<u64>,
+    /// Each pending signal's details, by signal number - 1.
+    pub info: [SigInfo; NSIG],
+    /// The thread's alternate signal stack. Not the process's: each
+    /// thread has its own, as on Linux.
+    pub alt_stack: AltStack,
 }
 
 impl SignalState {
@@ -81,6 +172,49 @@ impl SignalState {
             blocked: 0,
             pending: 0,
             saved_mask: None,
+            info: [SigInfo { code: 0, pid: 0, status: 0, addr: 0 }; NSIG],
+            alt_stack: AltStack { base: 0, size: 0 },
+        }
+    }
+
+    /// Make `signal` pending with `info`, unless it already is (then the
+    /// first one's details stay). Whether the signal is ignored is the
+    /// caller's to decide (`ignored`).
+    pub fn post(&mut self, signal: u8, info: SigInfo) {
+        if self.pending & bit(signal) == 0 {
+            self.info[signal as usize - 1] = info;
+        }
+        self.pending |= bit(signal);
+    }
+
+    /// Whether `signal` would be thrown away on arrival: its handler is
+    /// SIG_IGN, or SIG_DFL with nothing to do by default (SIGCHLD,
+    /// SIGWINCH...). Never while it's blocked: the handler may have changed
+    /// by the time it's unblocked, as Linux reasons.
+    pub fn ignored(&self, signal: u8) -> bool {
+        self.blocked & bit(signal) == 0 && self.handler_ignores(signal)
+    }
+
+    /// Whether `signal`'s handler throws it away: SIG_IGN, or SIG_DFL for
+    /// a signal whose default is to be ignored.
+    fn handler_ignores(&self, signal: u8) -> bool {
+        match self.actions[signal as usize - 1].handler {
+            SIG_IGN => true,
+            SIG_DFL => default_action(signal) == DefaultAction::Ignore,
+            _ => false,
+        }
+    }
+
+    /// Drop pending signals that are now ignored: for `sigaction`
+    /// changing a handler to SIG_IGN (or SIG_DFL, for a signal whose
+    /// default is to be ignored). Blocked ones too: unlike a signal
+    /// arriving, the handler is settled here, as Linux's do_sigaction
+    /// reasons.
+    pub fn drop_ignored(&mut self) {
+        for signal in 1..=NSIG as u8 {
+            if self.pending & bit(signal) != 0 && self.handler_ignores(signal) {
+                self.pending &= !bit(signal);
+            }
         }
     }
 
@@ -90,12 +224,20 @@ impl SignalState {
         SignalState { pending: 0, saved_mask: None, ..*self }
     }
 
+    /// What a new thread (`clone` with CLONE_THREAD) gets: the process's
+    /// handlers and its creator's mask, nothing pending, and no alternate
+    /// stack, which is per thread.
+    pub fn for_thread(&self) -> SignalState {
+        SignalState { pending: 0, saved_mask: None, alt_stack: AltStack::default(), ..*self }
+    }
+
     /// What survives `execve`: handlers are reset to the default (the code
     /// they pointed into is gone), but ignored signals stay ignored and the
     /// mask and pending set carry over, as on Linux.
     pub fn for_exec(&self) -> SignalState {
         let mut next = *self;
         next.saved_mask = None;
+        next.alt_stack = AltStack::default(); // it was in the old program's memory
         for action in next.actions.iter_mut() {
             if action.handler != SIG_IGN {
                 *action = SigAction::default();
@@ -104,12 +246,14 @@ impl SignalState {
         next
     }
 
-    /// The lowest-numbered pending signal that isn't blocked (SIGKILL and
-    /// SIGSTOP can't be blocked), if any.
+    /// The next pending signal that isn't blocked (SIGKILL and SIGSTOP
+    /// can't be blocked), if any: a fault's signal first (`SYNCHRONOUS`),
+    /// then the lowest-numbered.
     pub fn next_deliverable(&self) -> Option<u8> {
         let unblockable = bit(SIGKILL) | bit(SIGSTOP);
         let ready = self.pending & (!self.blocked | unblockable);
-        (ready != 0).then(|| ready.trailing_zeros() as u8 + 1)
+        let first = if ready & SYNCHRONOUS != 0 { ready & SYNCHRONOUS } else { ready };
+        (first != 0).then(|| first.trailing_zeros() as u8 + 1)
     }
 }
 
@@ -142,6 +286,6 @@ pub fn default_action(signal: u8) -> DefaultAction {
 /// for Ctrl+C. Does nothing for group 0 (no foreground group yet).
 pub fn send_to_group(group: u64, signal: u8) {
     if group != 0 {
-        crate::scheduler::signal_group(group, signal);
+        crate::scheduler::signal_group(group, signal, SigInfo::KERNEL);
     }
 }
