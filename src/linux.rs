@@ -399,10 +399,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_FSYNC | SYS_FDATASYNC => kernel(|| file::sync(a1).map(|_| 0)),
         // Which file a range maps isn't recorded, so every file with
         // shared writable pages is written back.
-        SYS_MSYNC => kernel(|| {
-            crate::cache::sync_shared();
-            Ok(0)
-        }),
+        SYS_MSYNC => linux_msync(a1, a2, a3),
         SYS_SYNC => kernel(|| {
             crate::cache::sync_all();
             Ok(0)
@@ -1516,9 +1513,9 @@ fn linux_brk(addr: u64) -> i64 {
 ///   `munmap`, exit, or whenever the file is), and other processes mapping
 ///   or reading it see the change at once.
 ///
-/// Pages can be executed only with PROT_EXEC. Of the rest of `prot`, only
-/// PROT_WRITE counts, for files: every mapped page can be read, and
-/// anonymous memory can always be written. Pages that start past the end
+/// Pages can be executed only with PROT_EXEC and written only with
+/// PROT_WRITE; with none of PROT_READ, PROT_WRITE and PROT_EXEC
+/// (PROT_NONE) they can't be touched at all. Pages that start past the end
 /// of the file are left unmapped, so touching them faults, as Linux's
 /// SIGBUS does.
 fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
@@ -1562,8 +1559,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
             if !crate::memory::user_pages_replaceable(table, addr, length / PAGE_SIZE, false, physical) {
                 return false;
             }
-            crate::memory::unmap_user_pages(table, addr, length / PAGE_SIZE, physical);
-            crate::cache::sync_shared(); // what a replaced shared mapping wrote
+            sync_mapped_files(table, addr, length / PAGE_SIZE, true); // what a replaced shared mapping wrote
             true
         });
         if !replaced {
@@ -1588,7 +1584,11 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
     let executable = if prot & PROT_EXEC != 0 { PageTableFlags::empty() } else { crate::memory::no_execute() };
     let mapped = with_kernel_page_table(|| match &*source {
         file::MmapSource::Zero => {
-            let mut extra = if shared { crate::memory::SHARED_MAPPING } else { PageTableFlags::empty() };
+            let mut extra = if shared {
+                crate::memory::SHARED_MAPPING | crate::memory::MAY_WRITE
+            } else {
+                PageTableFlags::empty()
+            };
             extra |= executable;
             if crate::memory::map_user_pages_with(table, start, pages, physical, extra) { Ok(()) } else { Err(ENOMEM) }
         }
@@ -1597,7 +1597,12 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
             if shared && write && !*writable_fd {
                 return Err(file::EACCES);
             }
+            // A shared mapping of a file open for writing may be made
+            // writable later (`mprotect`), so its pages are tracked for
+            // write-back from the start.
+            let may_write = shared && *writable_fd;
             let flags = executable
+                | if may_write { crate::memory::MAY_WRITE } else { PageTableFlags::empty() }
                 | match (shared, write) {
                     (true, true) => crate::memory::SHARED_MAPPING | PageTableFlags::WRITABLE,
                     (true, false) => crate::memory::SHARED_MAPPING,
@@ -1605,7 +1610,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
                     (false, false) => PageTableFlags::empty(),
                 };
             for i in 0..pages {
-                let frame = match inode.map_page(offset / PAGE_SIZE + i, shared && write) {
+                let frame = match inode.map_page(offset / PAGE_SIZE + i, may_write) {
                     Ok(frame) => frame,
                     Err(file::ENXIO) => break, // past the end of the file
                     Err(errno) => {
@@ -1625,7 +1630,34 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
     if let Err(errno) = mapped {
         return -errno;
     }
+    // Anonymous memory is mapped writable, a file as asked; PROT_NONE
+    // (a thread stack's guard page, or space reserved for later) and
+    // read-only anonymous memory are set now.
+    let access = prot & (PROT_READ | PROT_WRITE | PROT_EXEC) != 0;
+    let anonymous = matches!(&*source, file::MmapSource::Zero);
+    if !access || (anonymous && prot & PROT_WRITE == 0) {
+        let protection = crate::memory::Protection { access, write: false, execute: prot & PROT_EXEC != 0 };
+        let protected =
+            with_kernel_page_table(|| crate::memory::protect_user_pages(table, start, pages, protection, true, physical));
+        if protected.is_err() {
+            with_kernel_page_table(|| crate::memory::unmap_user_pages(table, start, pages, physical));
+            return -ENOMEM;
+        }
+    }
     start as i64
+}
+
+/// Write back the files whose page-cache pages are mapped shared among the
+/// `pages` pages from `start` (`msync`), or were, until `unmap` (`munmap`,
+/// MAP_FIXED replacing a mapping) took them out. Only those files: not
+/// every file some shared mapping wrote to. Under the kernel's page table.
+fn sync_mapped_files(table: x86_64::structures::paging::PhysFrame, start: u64, pages: u64, unmap: bool) {
+    let physical = crate::memory::physical_memory_offset();
+    let frames = crate::memory::shared_frames(table, start, pages, physical);
+    if unmap {
+        crate::memory::unmap_user_pages(table, start, pages, physical);
+    }
+    crate::cache::sync_frames(&frames);
 }
 
 /// A value that lives on the kernel heap (or owns something there),
@@ -1683,14 +1715,12 @@ fn linux_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
     let table = scheduler::current_page_table();
     let offset = crate::memory::physical_memory_offset();
     let result = with_kernel_page_table(|| {
-        crate::memory::protect_user_pages(
-            table,
-            addr,
-            length / PAGE_SIZE,
-            prot & PROT_WRITE != 0,
-            prot & PROT_EXEC != 0,
-            offset,
-        )
+        let protection = crate::memory::Protection {
+            access: prot != 0,
+            write: prot & PROT_WRITE != 0,
+            execute: prot & PROT_EXEC != 0,
+        };
+        crate::memory::protect_user_pages(table, addr, length / PAGE_SIZE, protection, false, offset)
     });
     match result {
         Ok(()) => 0,
@@ -1712,10 +1742,26 @@ fn linux_munmap(addr: u64, length: u64) -> i64 {
         _ => return -EINVAL,
     }
     let table = scheduler::current_page_table();
-    let offset = crate::memory::physical_memory_offset();
-    with_kernel_page_table(|| {
-        crate::memory::unmap_user_pages(table, addr, length / PAGE_SIZE, offset);
-        crate::cache::sync_shared(); // what a shared file mapping wrote
-    });
+    with_kernel_page_table(|| sync_mapped_files(table, addr, length / PAGE_SIZE, true));
+    0
+}
+
+/// msync(addr, length, flags): write back the files shared mappings in
+/// that range map (`sync_mapped_files`). Writes are always finished when
+/// it returns, so MS_ASYNC is as good as MS_SYNC; MS_INVALIDATE has
+/// nothing to do, since a shared mapping is the page cache itself.
+fn linux_msync(addr: u64, length: u64, flags: u64) -> i64 {
+    const MS_ASYNC: u64 = 1;
+    const MS_INVALIDATE: u64 = 2;
+    const MS_SYNC: u64 = 4;
+    if addr % PAGE_SIZE != 0 || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0 || flags & (MS_ASYNC | MS_SYNC) == (MS_ASYNC | MS_SYNC) {
+        return -EINVAL;
+    }
+    let Some(length) = page_align_up(length) else { return -ENOMEM };
+    if addr.checked_add(length).is_none_or(|end| end > crate::elf::USER_LIMIT) {
+        return -ENOMEM;
+    }
+    let table = scheduler::current_page_table();
+    with_kernel_page_table(|| sync_mapped_files(table, addr, length / PAGE_SIZE, false));
     0
 }

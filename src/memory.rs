@@ -1056,7 +1056,7 @@ fn walk_user_pages(
             continue; // only the kernel's mappings use huge pages
         }
         if level == 1 {
-            if flags.contains(PageTableFlags::USER_ACCESSIBLE) && !visit(addr, entry) {
+            if programs_page(flags) && !visit(addr, entry) {
                 return false;
             }
         } else if flags.contains(PageTableFlags::USER_ACCESSIBLE) || level == 4 {
@@ -1093,6 +1093,32 @@ pub fn count_user_pages(l4_frame: PhysFrame) -> u64 {
 /// the bits the CPU leaves to the operating system.
 pub const COPY_ON_WRITE: x86_64::structures::paging::PageTableFlags =
     x86_64::structures::paging::PageTableFlags::BIT_9;
+
+/// Another spare bit: the page is the program's but it may not touch it
+/// (PROT_NONE: a guard page under a thread's stack, or space reserved for
+/// later). Such a page stays present, so its frame is still tracked and
+/// freed with the rest, but without USER_ACCESSIBLE, so any access from
+/// ring 3 faults and the kernel's user-pointer checks refuse it. This bit
+/// is what tells it apart from the kernel's own pages in the address
+/// space (a thread's kernel stack), which mustn't be touched at all.
+pub const INACCESSIBLE: x86_64::structures::paging::PageTableFlags =
+    x86_64::structures::paging::PageTableFlags::BIT_11;
+
+/// And one more: a shared mapping that may be made writable (anonymous
+/// shared memory, or a file opened for writing), so `mprotect` can give
+/// write access back. Its page-cache pages are tracked for write-back from
+/// the start, writable or not.
+pub const MAY_WRITE: x86_64::structures::paging::PageTableFlags =
+    x86_64::structures::paging::PageTableFlags::BIT_52;
+
+/// Whether a leaf entry with `flags` maps a page of the program's own:
+/// usable (USER_ACCESSIBLE) or PROT_NONE (`INACCESSIBLE`).
+fn programs_page(flags: x86_64::structures::paging::PageTableFlags) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    flags.contains(PageTableFlags::PRESENT)
+        && flags.intersects(PageTableFlags::USER_ACCESSIBLE | INACCESSIBLE)
+        && !flags.contains(PageTableFlags::HUGE_PAGE)
+}
 
 /// Another spare bit: the page belongs to a shared mapping (`MAP_SHARED`,
 /// of a file or anonymous memory), so `fork` gives the child the same
@@ -1182,7 +1208,9 @@ pub fn fork_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
         | PageTableFlags::USER_ACCESSIBLE
         | PageTableFlags::NO_EXECUTE
         | COPY_ON_WRITE
-        | SHARED_MAPPING;
+        | SHARED_MAPPING
+        | INACCESSIBLE
+        | MAY_WRITE;
 
     let ok = walk_user_pages(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, entry| {
         let Ok(parent_frame) = entry.frame() else { return false };
@@ -1280,7 +1308,7 @@ pub fn user_pages_replaceable(
     physical_memory_offset: VirtAddr,
 ) -> bool {
     use x86_64::structures::paging::mapper::TranslateResult;
-    use x86_64::structures::paging::{PageTableFlags, Translate};
+    use x86_64::structures::paging::Translate;
 
     let mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
     (0..count).all(|i| {
@@ -1290,28 +1318,37 @@ pub fn user_pages_replaceable(
             return false;
         }
         match mapper.translate(virt) {
-            TranslateResult::Mapped { flags, .. } => {
-                !free_only && flags.contains(PageTableFlags::USER_ACCESSIBLE) && !flags.contains(PageTableFlags::HUGE_PAGE)
-            }
+            TranslateResult::Mapped { flags, .. } => !free_only && programs_page(flags),
             TranslateResult::NotMapped => true,
             TranslateResult::InvalidFrameAddress(_) => false,
         }
     })
 }
 
-/// mprotect(): set whether the `count` pages from page-aligned `start` in
-/// the address space rooted at `l4_frame` can be written and executed.
-/// All or nothing: ENOMEM, with nothing changed, if any page isn't mapped
-/// for the program (so the kernel's own mappings in that range, like a
-/// thread's kernel stack, are never touched).
+/// What `protect_user_pages` sets a page to: PROT_NONE (no access at
+/// all), or readable, plus writable and executable as asked. Executable
+/// implies readable (x86 has no execute-only pages).
+#[derive(Clone, Copy)]
+pub struct Protection {
+    pub access: bool,
+    pub write: bool,
+    pub execute: bool,
+}
+
+/// mprotect(): set the protection of the `count` pages from page-aligned
+/// `start` in the address space rooted at `l4_frame`. All or nothing:
+/// ENOMEM, with nothing changed, if any page isn't mapped for the program
+/// (so the kernel's own mappings in that range, like a thread's kernel
+/// stack, are never touched), unless `skip_unmapped` (for `mmap` itself,
+/// whose file mappings leave pages past the end of the file unmapped).
 ///
+/// - No access (PROT_NONE): the page loses USER_ACCESSIBLE and is marked
+///   `INACCESSIBLE`, keeping its frame.
 /// - Taking write away clears WRITABLE and copy-on-write alike.
 /// - Giving it back to a private page makes it writable, or copy-on-write
 ///   if another address space or the page cache shares the frame, so the
-///   sharing still ends with a copy.
-/// - A shared mapping that isn't writable can't become so (EACCES): which
-///   ones were mapped from a descriptor open for writing isn't recorded.
-/// - Reading can't be taken away: PROT_NONE leaves pages readable.
+///   sharing still ends with a copy. A shared page can become writable
+///   only if its mapping may be written (`MAY_WRITE`); otherwise EACCES.
 ///
 /// Same precondition as `map_user_pages`; the caller's CR3 reload flushes
 /// the TLB.
@@ -1319,8 +1356,8 @@ pub fn protect_user_pages(
     l4_frame: PhysFrame,
     start: u64,
     count: u64,
-    write: bool,
-    execute: bool,
+    protection: Protection,
+    skip_unmapped: bool,
     physical_memory_offset: VirtAddr,
 ) -> Result<(), i64> {
     use x86_64::structures::paging::mapper::TranslateResult;
@@ -1329,22 +1366,37 @@ pub fn protect_user_pages(
     const EACCES: i64 = 13;
 
     let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
-    let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-    let new_flags = |mapper: &OffsetPageTable, addr: u64| -> Result<(Page<Size4KiB>, PageTableFlags), i64> {
+    let Protection { access, write, execute } = protection;
+    // The new flags for the page at `addr`, or None to leave it alone (an
+    // unmapped page, with `skip_unmapped`).
+    let new_flags = |mapper: &OffsetPageTable, addr: u64| -> Result<Option<(Page<Size4KiB>, PageTableFlags)>, i64> {
         let virt = VirtAddr::try_new(addr).map_err(|_| ENOMEM)?;
         let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| ENOMEM)?;
-        let TranslateResult::Mapped { frame, flags, .. } = mapper.translate(virt) else { return Err(ENOMEM) };
-        if !flags.contains(user) || flags.contains(PageTableFlags::HUGE_PAGE) {
+        let TranslateResult::Mapped { frame, flags, .. } = mapper.translate(virt) else {
+            return if skip_unmapped { Ok(None) } else { Err(ENOMEM) };
+        };
+        if !programs_page(flags) {
             return Err(ENOMEM);
         }
         let frame = PhysFrame::<Size4KiB>::containing_address(frame.start_address());
         let mut new = flags;
+        if !access {
+            new = (new - PageTableFlags::USER_ACCESSIBLE - PageTableFlags::WRITABLE - COPY_ON_WRITE) | INACCESSIBLE;
+            return Ok(Some((page, new | no_execute())));
+        }
+        new = (new - INACCESSIBLE) | PageTableFlags::USER_ACCESSIBLE;
         if write {
             if !flags.intersects(PageTableFlags::WRITABLE | COPY_ON_WRITE) {
-                if flags.contains(SHARED_MAPPING) {
-                    return Err(EACCES);
-                }
-                new |= if frame_is_shared(frame) { COPY_ON_WRITE } else { PageTableFlags::WRITABLE };
+                new |= if flags.contains(SHARED_MAPPING) {
+                    if !flags.contains(MAY_WRITE) {
+                        return Err(EACCES);
+                    }
+                    PageTableFlags::WRITABLE // the same frame, written in place
+                } else if frame_is_shared(frame) {
+                    COPY_ON_WRITE
+                } else {
+                    PageTableFlags::WRITABLE
+                };
             }
         } else {
             new -= PageTableFlags::WRITABLE | COPY_ON_WRITE;
@@ -1354,18 +1406,40 @@ pub fn protect_user_pages(
         } else {
             new |= no_execute();
         }
-        Ok((page, new))
+        Ok(Some((page, new)))
     };
     // Check every page first, so a failure changes nothing.
     for i in 0..count {
         new_flags(&mapper, start + i * 4096)?;
     }
     for i in 0..count {
-        let (page, flags) = new_flags(&mapper, start + i * 4096)?;
-        // `ignore`: this table is the caller's; the CR3 reload flushes.
-        unsafe { mapper.update_flags(page, flags).map_err(|_| ENOMEM)?.ignore() };
+        if let Some((page, flags)) = new_flags(&mapper, start + i * 4096)? {
+            // `ignore`: this table is the caller's; the CR3 reload flushes.
+            unsafe { mapper.update_flags(page, flags).map_err(|_| ENOMEM)?.ignore() };
+        }
     }
     Ok(())
+}
+
+/// The frames of shared mappings (`SHARED_MAPPING`) among the `count`
+/// pages from `start` in the address space rooted at `l4_frame`: what
+/// `msync` and `munmap` write back, through the page cache. Same
+/// precondition as `map_user_pages`.
+pub fn shared_frames(l4_frame: PhysFrame, start: u64, count: u64, physical_memory_offset: VirtAddr) -> Vec<PhysFrame> {
+    use x86_64::structures::paging::mapper::TranslateResult;
+    use x86_64::structures::paging::Translate;
+
+    let mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
+    let mut frames = Vec::new();
+    for i in 0..count {
+        let Ok(virt) = VirtAddr::try_new(start + i * 4096) else { continue };
+        if let TranslateResult::Mapped { frame, flags, .. } = mapper.translate(virt) {
+            if programs_page(flags) && flags.contains(SHARED_MAPPING) {
+                frames.push(PhysFrame::containing_address(frame.start_address()));
+            }
+        }
+    }
+    frames
 }
 
 /// The leaf entry mapping `addr` in the active address space, if every

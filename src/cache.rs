@@ -488,6 +488,23 @@ pub fn sync_shared() {
     }
 }
 
+/// Write back the files with any of `frames` among their pages, mapped
+/// shared and maybe changed (`shared_writable`): `msync` and `munmap` of a
+/// range, which only concern the files mapped there.
+pub fn sync_frames(frames: &[PhysFrame]) {
+    if frames.is_empty() || SHARED_WRITABLE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let wanted: alloc::collections::BTreeSet<u64> = frames.iter().map(|f| f.start_address().as_u64()).collect();
+    let inodes: Vec<Arc<Inode>> = lock(&INODES).values().cloned().collect();
+    for inode in inodes {
+        let mut state = lock(&inode.state);
+        if state.pages.values().any(|p| p.shared_writable && wanted.contains(&p.frame.start_address().as_u64())) {
+            let _ = state.write_back();
+        }
+    }
+}
+
 /// Write back every cached file: `sync`.
 pub fn sync_all() {
     let inodes: Vec<Arc<Inode>> = lock(&INODES).values().cloned().collect();
