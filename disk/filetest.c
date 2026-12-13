@@ -73,7 +73,7 @@ int main(void) {
         }
         closedir(dir);
     }
-    CHECK(found && count == 1);
+    CHECK(found && count == 3); // renamed.txt, and . and .. as on Linux
 
     CHECK(unlink("renamed.txt") == 0);
     CHECK(chdir("..") == 0);

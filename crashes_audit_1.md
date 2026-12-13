@@ -71,5 +71,5 @@ The audit also found wrong behaviour that doesn't crash the kernel. These are ne
 1. ~~`ppoll` ignores its signal mask, `select` and `pselect6` are missing, and `clone` without CLONE_VM ignores the stack it's given.~~ Done on branch `fix/ppoll-select-clone`, checked by `disk/polltest.c`.
 2. ~~SA_RESTART, the Linux `ucontext` signal-frame layout, and CPU faults reaching signal handlers.~~ Done on branch `fix/signals` with the rest of the signal findings (see `signals_audit_1.md`), checked by `disk/signaltest.c`.
 3. ~~The memory findings: `brk` can't grow again after it shrinks, `munmap` leaks page tables, `munmap` refuses ranges outside the mmap region, and the stack is fixed at 64 KiB.~~ Done on branch `fix/memory` with the rest of the memory findings (see `memory_audit_1.md`), checked by `disk/vmtest.c`.
-4. The file findings: `renameat2` ignores its flags, `rmdir("")` deletes the current directory, and `getdents64` writes the wrong `d_off`.
+4. ~~The file findings: `renameat2` ignores its flags, `rmdir("")` deletes the current directory, and `getdents64` writes the wrong `d_off`.~~ Done on branch `fix/files` with the rest of the file findings (see `files_audit_1.md`), checked by `disk/fstest.c`.
 5. About 30 smaller differences: missing argument checks, slightly different errno values and missing auxv entries.

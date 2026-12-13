@@ -92,6 +92,9 @@ struct State {
     on_disk: u64,
     /// Cached pages, by page number within the file.
     pages: BTreeMap<u64, Page>,
+    /// Being read in whole by `unlink`: none of its pages may be evicted,
+    /// or they'd read back as zeros once it's off the disk.
+    pinned: bool,
 }
 
 struct Page {
@@ -300,7 +303,7 @@ fn evict(own: &mut State, count: usize) {
     let mut guards: Vec<MutexGuard<'_, State>> = others.iter().filter_map(|i| i.state.try_lock()).collect();
     let mut states: Vec<&mut State> = guards.iter_mut().map(|g| &mut **g).collect();
     states.push(own);
-    states.retain(|s| s.path.is_some());
+    states.retain(|s| s.path.is_some() && !s.pinned);
 
     let clean = |states: &[&mut State]| states.iter().flat_map(|s| s.pages.values()).filter(|p| p.evictable()).count();
     if clean(&states) < count {
@@ -349,6 +352,7 @@ pub fn open(path: &str, size: u64) -> Arc<Inode> {
                     backed: size,
                     on_disk: size,
                     pages: BTreeMap::new(),
+                    pinned: false,
                 }),
             })
         })
@@ -520,25 +524,47 @@ pub fn sync_all() {
     }
 }
 
-/// The file at canonical path `path` is about to be deleted. If anyone has it open, read
-/// the rest of it in so they can keep using it, and stop it being written
-/// back; either way, it leaves the table.
-pub fn unlink(path: &str) -> Result<(), i64> {
-    let Some(inode) = lock(&INODES).remove(&key(path)) else { return Ok(()) };
-    if Arc::strong_count(&inode) == 1 {
-        return Ok(()); // nobody has it open: its pages just go
-    }
-    let mut state = lock(&inode.state);
-    let pages = state.size.div_ceil(PAGE_SIZE as u64);
-    for index in 0..pages {
-        if let Err(error) = state.page(index) {
+/// What `unlink` took out of the cache, for `relink` to put back if the
+/// file couldn't be deleted after all.
+pub struct Unlinked(Option<(String, Arc<Inode>)>);
+
+impl Unlinked {
+    /// Nothing taken out (a directory, which isn't cached).
+    pub const NONE: Unlinked = Unlinked(None);
+}
+
+/// The file at canonical path `path` is about to be deleted. If anyone has
+/// it open, read the rest of it in so they can keep using it, and stop it
+/// being written back; either way, it leaves the table. Its pages are
+/// pinned while they're read in, so making room for one can't evict
+/// another (that would lose it: once the file is off the disk, a page
+/// that isn't cached reads as zeros). Call `relink` with the result if
+/// the file isn't deleted after all.
+pub fn unlink(path: &str) -> Result<Unlinked, i64> {
+    let Some(inode) = lock(&INODES).remove(&key(path)) else { return Ok(Unlinked::NONE) };
+    if Arc::strong_count(&inode) > 1 {
+        let mut state = lock(&inode.state);
+        state.pinned = true;
+        let pages = state.size.div_ceil(PAGE_SIZE as u64);
+        let read = (0..pages).try_for_each(|index| state.page(index).map(|_| ()));
+        state.pinned = false;
+        if let Err(error) = read {
             drop(state);
-            lock(&INODES).insert(key(path), inode.clone());
+            lock(&INODES).insert(key(path), inode);
             return Err(error);
         }
+        state.path = None;
     }
-    state.path = None;
-    Ok(())
+    Ok(Unlinked(Some((String::from(path), inode))))
+}
+
+/// Undo `unlink`: the file is still on the disk, so its descriptors go on
+/// writing to it, and it's back in the table (unless the path has been
+/// opened again meanwhile, as a new inode).
+pub fn relink(unlinked: Unlinked) {
+    let Some((path, inode)) = unlinked.0 else { return };
+    lock(&inode.state).path = Some(path.clone());
+    lock(&INODES).entry(key(&path)).or_insert(inode);
 }
 
 /// Rename the file or directory at canonical path `from` on the disk with

@@ -445,11 +445,13 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_MKDIRAT => with_at_path(a1, a2, |path| kernel(|| file::mkdir(path).map(|_| 0))),
         SYS_RMDIR => with_path(a1, |path| kernel(|| file::remove(path, true).map(|_| 0))),
         SYS_UNLINK => with_path(a1, |path| kernel(|| file::remove(path, false).map(|_| 0))),
+        SYS_UNLINKAT if a3 as u32 as u64 & !AT_REMOVEDIR != 0 => -EINVAL, // flags: an int
         SYS_UNLINKAT => {
             with_at_path(a1, a2, |path| kernel(|| file::remove(path, a3 & AT_REMOVEDIR != 0).map(|_| 0)))
         }
-        SYS_RENAME => linux_rename(AT_FDCWD as u64, a1, AT_FDCWD as u64, a2),
-        SYS_RENAMEAT | SYS_RENAMEAT2 => linux_rename(a1, a2, a3, a4),
+        SYS_RENAME => linux_rename(AT_FDCWD as u64, a1, AT_FDCWD as u64, a2, 0),
+        SYS_RENAMEAT => linux_rename(a1, a2, a3, a4, 0),
+        SYS_RENAMEAT2 => linux_rename(a1, a2, a3, a4, frame.r8 as u32 as u64), // flags: an unsigned int
         SYS_CHDIR => with_path(a1, |path| kernel(|| file::chdir(path).map(|_| 0))),
         SYS_FCHDIR => kernel(|| file::directory_path(a1).and_then(|path| file::chdir(&path)).map(|_| 0)),
         SYS_GETCWD => linux_getcwd(a1, a2),
@@ -564,7 +566,8 @@ pub(crate) fn kernel(f: impl FnOnce() -> Result<i64, i64>) -> i64 {
 }
 
 /// Copy the NUL-terminated path at `ptr` in from the program, then call `f`
-/// with it.
+/// with it. An empty path names nothing: ENOENT, as on Linux (`resolve`
+/// would make it the current directory, so `rmdir("")` removed that).
 pub(crate) fn with_path(ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
     let mut buf = [0u8; 256];
     let len = match copy_c_string(ptr, &mut buf) {
@@ -572,8 +575,8 @@ pub(crate) fn with_path(ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
         Err(errno) => return errno,
     };
     match core::str::from_utf8(&buf[..len]) {
+        Ok("") | Err(_) => -ENOENT,
         Ok(path) => f(path),
-        Err(_) => -ENOENT,
     }
 }
 
@@ -588,14 +591,18 @@ fn with_at_path(dirfd: u64, ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
         if path.is_empty() {
             return -ENOENT;
         }
+        // dirfd is an int: only its low 32 bits count, as on Linux. (A
+        // C caller passing AT_FDCWD through `syscall()`'s variable
+        // arguments leaves the upper half undefined.)
+        let dirfd = dirfd as u32 as i32;
         if dirfd as i64 == AT_FDCWD || path.starts_with('/') {
             return f(path);
         }
-        // Descriptor numbers are ints: a dirfd that doesn't fit in one
-        // (negative, other than AT_FDCWD) can't name anything.
-        if dirfd > i32::MAX as u64 {
+        // A negative one other than AT_FDCWD can't name anything.
+        if dirfd < 0 {
             return -EBADF;
         }
+        let dirfd = dirfd as u64;
         // Joined on the stack: `f` may run under the program's page
         // table, which doesn't map the kernel heap, so it mustn't be
         // handed (or drop) a `String`. The directory's path is only
@@ -1024,7 +1031,7 @@ fn linux_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
             let len = record_len(&entry.name);
             let record = &mut out[offset..offset + len];
             record[0..8].copy_from_slice(&entry.inode.to_le_bytes());
-            record[8..16].copy_from_slice(&((offset + len) as i64).to_le_bytes());
+            record[8..16].copy_from_slice(&entry.next.to_le_bytes()); // for lseek: the next entry's index
             record[16..18].copy_from_slice(&(len as u16).to_le_bytes());
             record[18] = if entry.is_dir { DT_DIR } else { DT_REG };
             record[19..19 + entry.name.len()].copy_from_slice(entry.name.as_bytes());
@@ -1137,12 +1144,13 @@ fn linux_fstat(fd: u64, buf: u64) -> i64 {
     }
 }
 
-fn linux_rename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64) -> i64 {
+/// rename, renameat and renameat2 (`flags`: see `file::rename`).
+fn linux_rename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u64) -> i64 {
     with_at_path(old_dirfd, old_ptr, |from| {
         let Some(from) = stack_copy(from) else { return -ENAMETOOLONG };
         with_at_path(new_dirfd, new_ptr, |to| {
             let from = core::str::from_utf8(&from.0[..from.1]).unwrap_or("");
-            kernel(|| file::rename(from, to).map(|_| 0))
+            kernel(|| file::rename(from, to, flags).map(|_| 0))
         })
     })
 }

@@ -283,6 +283,56 @@ pub fn resolve(path: &str) -> String {
     resolved
 }
 
+/// The last part of `path` as written, before `resolve` drops `.` and
+/// `..`: "" for the root.
+fn last_part(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
+}
+
+/// Whether `path`, as written, can only name a directory: it ends in a
+/// slash, `.` or `..`. On a file that's ENOTDIR, as on Linux, and a file
+/// can't be created by such a name.
+fn names_dir(path: &str) -> bool {
+    path.ends_with('/') || matches!(last_part(path), "." | "..")
+}
+
+/// For a call that adds, removes or renames the entry `path` names: EBUSY
+/// (`rename`), or `dot` (`rmdir`, `unlink`), if it ends in `.`, `..` or is
+/// the root, as on Linux, where those don't name an entry of a directory.
+/// rmdir of `.` is EINVAL, of `..` ENOTEMPTY (its parent holds the
+/// directory you're in), of `/` EBUSY; unlink of any of them is EISDIR.
+fn check_entry_name(path: &str, rmdir: Option<bool>) -> Result<(), i64> {
+    let root = path.trim_end_matches('/').is_empty() && path.starts_with('/');
+    let errno = match (last_part(path), rmdir) {
+        _ if !root && !matches!(last_part(path), "." | "..") => return Ok(()),
+        (_, None) => EBUSY,
+        (_, Some(false)) => EISDIR,
+        _ if root => EBUSY,
+        (".", Some(true)) => EINVAL,
+        _ => ENOTEMPTY,
+    };
+    Err(errno)
+}
+
+/// The directory resolved path `path` would be in: ENOENT if it isn't
+/// there, ENOTDIR if it's a file.
+fn check_parent(path: &str) -> Result<(), i64> {
+    let parent = &path[..path.rfind('/').unwrap_or(0)];
+    match fs::metadata(if parent.is_empty() { "/" } else { parent }) {
+        Some(meta) if meta.is_dir => Ok(()),
+        Some(_) => Err(ENOTDIR),
+        None => Err(ENOENT),
+    }
+}
+
+/// `entries` with `.` and `..` in front, as every Linux directory lists.
+fn with_dots(entries: Vec<fs::DirEntry>) -> Vec<fs::DirEntry> {
+    let dot = |name: &str| fs::DirEntry { name: String::from(name), is_dir: true, size: 0 };
+    let mut all = alloc::vec![dot("."), dot("..")];
+    all.extend(entries);
+    all
+}
+
 /// A path's inode number: an FNV-1a hash of its lower-cased absolute path
 /// (FAT is case-insensitive), never 0.
 fn inode_of(path: &str) -> u64 {
@@ -307,6 +357,7 @@ pub fn open(path: &str, flags: u64) -> Result<u64, i64> {
 
 /// Open `path` as a description, without giving it a descriptor yet.
 pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
+    let written = path;
     let path = resolve(path);
     let access = flags & O_ACCMODE;
     let writable = access == O_WRONLY || access == O_RDWR;
@@ -320,7 +371,9 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
             return Err(EACCES);
         }
         return match procfs::lookup(&path).ok_or(ENOENT)? {
-            procfs::Node::Dir(entries) => Ok(new_handle(Object::Dir(Directory { path, entries, next: 0 }), kept_flags)),
+            procfs::Node::Dir(entries) => {
+                Ok(new_handle(Object::Dir(Directory { path, entries: with_dots(entries), next: 0 }), kept_flags))
+            }
             procfs::Node::File(_) if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
             procfs::Node::File(data) => Ok(new_handle(
                 Object::File(RegularFile { path, contents: Contents::Memory(data), offset: 0, readable: true, writable: false }),
@@ -340,16 +393,19 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
 
     let object = match fs::metadata(&path) {
         Some(meta) if meta.is_dir => {
-            if writable {
+            if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                return Err(EEXIST);
+            }
+            if writable || flags & O_CREAT != 0 {
                 return Err(EISDIR);
             }
             let mut entries = fs::list_dir(&path).ok_or(EIO)?;
             if path == "/" {
                 entries.push(fs::DirEntry { name: String::from("proc"), is_dir: true, size: 0 });
             }
-            Object::Dir(Directory { path, entries, next: 0 })
+            Object::Dir(Directory { path, entries: with_dots(entries), next: 0 })
         }
-        Some(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
+        Some(_) if flags & O_DIRECTORY != 0 || names_dir(written) => return Err(ENOTDIR),
         Some(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(EEXIST),
         Some(meta) => {
             let inode = cache::open(&meta.canonical, meta.size);
@@ -358,6 +414,7 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
             }
             Object::File(RegularFile { path, contents: Contents::Cached(inode), offset: 0, readable: access != O_WRONLY, writable })
         }
+        None if flags & O_CREAT != 0 && names_dir(written) => return Err(EISDIR),
         None if flags & O_CREAT != 0 => {
             // Create it now, so it exists (and shows up in listings) even
             // before the first write-back.
@@ -519,6 +576,9 @@ pub struct DirEntryOut {
     pub name: String,
     pub is_dir: bool,
     pub inode: u64,
+    /// Where the entry after it is (its index), for `d_off`: what `lseek`
+    /// takes to go on from there.
+    pub next: u64,
 }
 
 /// The next entries of directory `fd`, as many as `fits` accepts (it's
@@ -538,8 +598,10 @@ pub fn read_dir(fd: u64, mut fits: impl FnMut(&str) -> bool) -> Result<Vec<DirEn
             full.push('/');
         }
         full.push_str(&entry.name);
-        out.push(DirEntryOut { name: entry.name.clone(), is_dir: entry.is_dir, inode: inode_of(&full) });
         d.next += 1;
+        // `resolve` makes `.` and `..` the paths they name.
+        let inode = inode_of(&resolve(&full));
+        out.push(DirEntryOut { name: entry.name.clone(), is_dir: entry.is_dir, inode, next: d.next as u64 });
     }
     Ok(out)
 }
@@ -562,6 +624,13 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     Ok(match &*object {
+        // As `stat` reports them: devices, not files.
+        Object::File(RegularFile { contents: Contents::Null, .. }) => {
+            Stat { kind: Kind::Console, size: 0, inode: inode_of("/dev/null"), executable: false }
+        }
+        Object::File(RegularFile { contents: Contents::Zero, .. }) => {
+            Stat { kind: Kind::Console, size: 0, inode: inode_of("/dev/zero"), executable: false }
+        }
         Object::File(f) => Stat {
             kind: Kind::File,
             size: f.size() as u64,
@@ -626,6 +695,7 @@ pub fn is_console(fd: u64) -> Result<bool, i64> {
 
 /// stat for a path.
 pub fn stat(path: &str) -> Result<Stat, i64> {
+    let written = path;
     let path = resolve(path);
     if is_console_path(&path) || path == "/dev/null" || path == "/dev/zero" {
         return Ok(Stat { kind: Kind::Console, size: 0, inode: inode_of(&path), executable: false });
@@ -636,6 +706,9 @@ pub fn stat(path: &str) -> Result<Stat, i64> {
         return Ok(Stat { kind: if is_dir { Kind::Dir } else { Kind::File }, size: 0, inode: inode_of(&path), executable: is_dir });
     }
     let meta = fs::metadata(&path).ok_or(ENOENT)?;
+    if !meta.is_dir && names_dir(written) {
+        return Err(ENOTDIR);
+    }
     let size = if meta.is_dir { 0 } else { cache::size_of(&meta.canonical).unwrap_or(meta.size) };
     Ok(Stat {
         kind: if meta.is_dir { Kind::Dir } else { Kind::File },
@@ -766,19 +839,75 @@ pub fn mkdir(path: &str) -> Result<(), i64> {
     fs::create_dir(&path).ok_or(ENOENT)
 }
 
-/// unlink(path) (`dir == false`) or rmdir(path) (`dir == true`).
+/// unlink(path) (`dir == false`) or rmdir(path) (`dir == true`). A file's
+/// cached pages leave the cache first (`cache::unlink`, keeping them for
+/// whoever has it open) and go back if the disk won't remove it.
 pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
+    check_entry_name(path, Some(dir))?;
+    let written = path;
     let path = resolve(path);
     let meta = fs::metadata(&path).ok_or(ENOENT)?;
     match (meta.is_dir, dir) {
         (true, false) => return Err(EISDIR),
-        (false, true) => return Err(ENOTDIR),
+        (false, _) if dir || names_dir(written) => return Err(ENOTDIR),
         _ => {}
     }
-    if !dir {
-        cache::unlink(&meta.canonical)?;
+    if dir && !fs::list_dir(&path).ok_or(EIO)?.is_empty() {
+        return Err(ENOTEMPTY);
     }
-    fs::remove(&path).ok_or(if dir { ENOTEMPTY } else { EIO })
+    let unlinked = if dir { cache::Unlinked::NONE } else { cache::unlink(&meta.canonical)? };
+    if fs::remove(&path).is_none() {
+        cache::relink(unlinked);
+        return Err(EIO);
+    }
+    Ok(())
+}
+
+/// renameat2's flags: fail rather than replace, and swap the two.
+pub const RENAME_NOREPLACE: u64 = 1;
+pub const RENAME_EXCHANGE: u64 = 2;
+
+/// Rename what's at canonical path `canonical`, named `from`, to `to` on
+/// the disk, keeping the cache in step (`cache::rename`).
+fn move_entry(canonical: &str, from: &str, to: &str) -> Option<()> {
+    cache::rename(canonical, || {
+        fs::rename(from, to)?;
+        fs::metadata(to).map(|meta| meta.canonical)
+    })
+}
+
+/// RENAME_EXCHANGE: swap what `from` and `to` (resolved) name, both of
+/// which must exist; a file and a directory may swap. FAT has no
+/// exchange of its own, so it's three renames through a temporary name
+/// beside `from`, each undone if a later one fails. Neither may be inside
+/// the other (EINVAL).
+fn exchange(from: &str, to: &str, source: &fs::Metadata) -> Result<(), i64> {
+    let target = fs::metadata(to).ok_or(ENOENT)?;
+    if target.canonical == source.canonical {
+        return Ok(());
+    }
+    let inside = |outer: &fs::Metadata, inner: &fs::Metadata| inner.canonical.starts_with(&(outer.canonical.clone() + "/"));
+    if inside(source, &target) || inside(&target, source) {
+        return Err(EINVAL);
+    }
+    let temporary = (0..100)
+        .map(|n| alloc::format!("{from}.~x{n}"))
+        .find(|candidate| fs::metadata(candidate).is_none())
+        .ok_or(EEXIST)?;
+    move_entry(&source.canonical, from, &temporary).ok_or(EIO)?;
+    let parked = fs::metadata(&temporary).ok_or(EIO)?.canonical;
+    if move_entry(&target.canonical, to, from).is_none() {
+        let _ = move_entry(&parked, &temporary, from);
+        return Err(EIO);
+    }
+    if move_entry(&parked, &temporary, to).is_none() {
+        if let Some(moved) = fs::metadata(from) {
+            let _ = move_entry(&moved.canonical, from, to);
+        }
+        let _ = move_entry(&parked, &temporary, from);
+        return Err(EIO);
+    }
+    Ok(())
 }
 
 /// rename(from, to). Replaces an existing file at `to`, as Linux does
@@ -791,17 +920,34 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
 /// Linux, renaming a file to another name for itself does nothing, except
 /// that a change of case only is made, through a temporary name, since FAT
 /// sees the new name as already taken.
-pub fn rename(from: &str, to: &str) -> Result<(), i64> {
+///
+/// `flags` are renameat2's: RENAME_NOREPLACE fails with EEXIST if `to`
+/// exists, RENAME_EXCHANGE swaps the two (`exchange`); anything else, or
+/// both, is EINVAL, as on Linux's FAT (RENAME_WHITEOUT included). Checked
+/// in Linux's order: the names, then both parent directories (ENOENT,
+/// ENOTDIR), then what's there.
+pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), i64> {
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 || flags == RENAME_NOREPLACE | RENAME_EXCHANGE {
+        return Err(EINVAL);
+    }
+    check_entry_name(from, None)?;
+    check_entry_name(to, None)?;
+    let (written_from, written_to) = (from, to);
     let (from, to) = (resolve(from), resolve(to));
+    check_parent(&from)?;
+    check_parent(&to)?;
     let source = fs::metadata(&from).ok_or(ENOENT)?;
-    if from == "/" {
-        return Err(EBUSY);
+    if !source.is_dir && (names_dir(written_from) || names_dir(written_to)) {
+        return Err(ENOTDIR);
+    }
+    if flags & RENAME_EXCHANGE != 0 {
+        return exchange(&from, &to, &source);
     }
     // A directory can't go inside itself: FAT would let it, and it would
     // be cut off from the root, contents and all.
     if source.is_dir {
         let parent = &to[..to.rfind('/').unwrap_or(0)];
-        let parent = fs::metadata(if parent.is_empty() { "/" } else { parent }).ok_or(ENOENT)?;
+        let parent = fs::metadata(if parent.is_empty() { "/" } else { parent }).ok_or(ENOENT)?; // there: `check_parent`
         let inside = parent.canonical == source.canonical
             || parent.canonical.starts_with(&(source.canonical.clone() + "/"));
         if inside {
@@ -828,14 +974,21 @@ pub fn rename(from: &str, to: &str) -> Result<(), i64> {
             })
             .ok_or(EIO)
         }
+        Some(_) if flags & RENAME_NOREPLACE != 0 => Err(EEXIST),
         Some(target) => {
             if target.is_dir != source.is_dir {
                 return Err(if target.is_dir { EISDIR } else { ENOTDIR });
             }
-            if !target.is_dir {
-                cache::unlink(&target.canonical)?;
+            if target.is_dir && !fs::list_dir(&to).ok_or(EIO)?.is_empty() {
+                return Err(ENOTEMPTY);
             }
-            fs::remove(&to).ok_or(ENOTEMPTY)?;
+            // Its cached pages leave the cache only once it's off the
+            // disk; if it won't go, its descriptors keep writing to it.
+            let unlinked = if target.is_dir { cache::Unlinked::NONE } else { cache::unlink(&target.canonical)? };
+            if fs::remove(&to).is_none() {
+                cache::relink(unlinked);
+                return Err(EIO);
+            }
             cache::rename(&source.canonical, || fs::rename(&from, &to).and_then(|_| new_canonical())).ok_or(EIO)
         }
         None => cache::rename(&source.canonical, || fs::rename(&from, &to).and_then(|_| new_canonical())).ok_or(EIO),
