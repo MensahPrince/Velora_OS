@@ -66,6 +66,8 @@ const SYS_FUTEX: u64 = 202;
 const SYS_MEMBARRIER: u64 = 324;
 const SYS_PAUSE: u64 = 34;
 const SYS_PPOLL: u64 = 271;
+const SYS_SELECT: u64 = 23;
+const SYS_PSELECT6: u64 = 270;
 const SYS_DUP3: u64 = 292;
 const SYS_PIPE2: u64 = 293;
 const SYS_PRLIMIT64: u64 = 302;
@@ -392,7 +394,9 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_DUP2 => process::dup2(a1, a2, 0, false),
         SYS_DUP3 => process::dup2(a1, a2, a3, true),
         SYS_POLL => process::poll(a1, a2, a3 as i32 as i64),
-        SYS_PPOLL => linux_ppoll(a1, a2, a3),
+        SYS_PPOLL => linux_ppoll(a1, a2, a3, a4, frame.r8),
+        SYS_SELECT => linux_select(a1, a2, a3, a4, frame.r8),
+        SYS_PSELECT6 => linux_pselect6(a1, a2, a3, a4, frame.r8, frame.r9),
         SYS_PREAD64 => linux_pread(a1, a2, a3, a4),
         SYS_PWRITE64 => linux_pwrite(a1, a2, a3, a4),
         SYS_LSEEK => kernel(|| file::lseek(a1, a2 as i64, a3).map(|p| p as i64)),
@@ -1297,25 +1301,127 @@ fn linux_prctl(option: u64, arg: u64) -> i64 {
     }
 }
 
-/// ppoll(fds, nfds, timeout, sigmask): poll with a `struct timespec`
-/// timeout (NULL for none). The signal mask argument is ignored.
-fn linux_ppoll(fds: u64, count: u64, timeout: u64) -> i64 {
-    let timeout_ms = if timeout == 0 {
-        -1
-    } else {
-        if !user_range_ok(timeout, 16, false) {
+/// A poll/select timeout, read in: its deadline in nanoseconds since
+/// boot, and whether it was zero (Linux leaves a zero timeout as it is
+/// rather than writing back the time left).
+#[derive(Clone, Copy)]
+struct Timeout {
+    deadline: u64,
+    zero: bool,
+}
+
+impl Timeout {
+    fn after(nanos: u64) -> Timeout {
+        Timeout { deadline: crate::time::uptime_nanos().saturating_add(nanos), zero: nanos == 0 }
+    }
+
+    /// The time left before the deadline, in nanoseconds (0 once past).
+    fn left(&self) -> u64 {
+        self.deadline.saturating_sub(crate::time::uptime_nanos())
+    }
+}
+
+/// Read a timeout of two i64 words at `ptr` (NULL: none, wait forever):
+/// seconds and then a fraction counted in units of `unit` nanoseconds,
+/// `struct timespec` (unit 1) or `struct timeval` (unit 1000). EINVAL if
+/// either is negative; a timespec's nanoseconds must also be under a
+/// second, while a timeval's microseconds may run over, as Linux's select
+/// allows.
+fn read_timeout(ptr: u64, unit: u64) -> Result<Option<Timeout>, i64> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    if !user_range_ok(ptr, 16, false) {
+        return Err(EFAULT);
+    }
+    let mut raw = [0u8; 16];
+    copy_from_user(ptr, &mut raw);
+    let seconds = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let fraction = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    if seconds < 0 || fraction < 0 || (unit == 1 && fraction >= 1_000_000_000) {
+        return Err(EINVAL);
+    }
+    let nanos = (seconds as u64).saturating_mul(1_000_000_000).saturating_add((fraction as u64).saturating_mul(unit));
+    Ok(Some(Timeout::after(nanos)))
+}
+
+/// Write the time left back to the timeout at `ptr`, in the same form
+/// `read_timeout` read it, as Linux's poll family does (so a program
+/// calling select in a loop can see what's left). Not for a zero timeout,
+/// nor if the memory has become unwritable since.
+fn write_timeout_left(ptr: u64, timeout: Option<Timeout>, unit: u64) {
+    let Some(timeout) = timeout.filter(|t| !t.zero) else { return };
+    let left = timeout.left();
+    let mut raw = [0u8; 16];
+    raw[0..8].copy_from_slice(&(left / 1_000_000_000).to_le_bytes());
+    raw[8..16].copy_from_slice(&((left % 1_000_000_000) / unit).to_le_bytes());
+    if user_range_ok(ptr, 16, true) {
+        copy_to_user(ptr, &raw);
+    }
+}
+
+/// Run `wait` under the signal mask at `mask_ptr` (`size` bytes; none if
+/// NULL), restoring the old one afterwards unless a signal interrupted it
+/// (see `process::end_wait_mask`). For ppoll and pselect6, whose point is
+/// unblocking a signal only while waiting, with no gap between the two.
+fn with_wait_mask(mask_ptr: u64, size: u64, wait: impl FnOnce() -> i64) -> i64 {
+    let installed = match process::begin_wait_mask(mask_ptr, size) {
+        Ok(installed) => installed,
+        Err(errno) => return -errno,
+    };
+    let result = wait();
+    process::end_wait_mask(installed, result);
+    result
+}
+
+/// ppoll(fds, nfds, timeout, sigmask, sigsetsize): poll with a `struct
+/// timespec` timeout (NULL for none), waiting under `sigmask` if given.
+fn linux_ppoll(fds: u64, count: u64, timeout_ptr: u64, mask: u64, mask_size: u64) -> i64 {
+    let timeout = match read_timeout(timeout_ptr, 1) {
+        Ok(timeout) => timeout,
+        Err(errno) => return -errno,
+    };
+    let result = with_wait_mask(mask, mask_size, || process::poll_until(fds, count, timeout.map(|t| t.deadline)));
+    write_timeout_left(timeout_ptr, timeout, 1);
+    result
+}
+
+/// select(n, readfds, writefds, exceptfds, timeout): `process::select`
+/// with a `struct timeval` timeout (NULL for none).
+fn linux_select(n: u64, read: u64, write: u64, except: u64, timeout_ptr: u64) -> i64 {
+    let timeout = match read_timeout(timeout_ptr, 1000) {
+        Ok(timeout) => timeout,
+        Err(errno) => return -errno,
+    };
+    let result = process::select(n, [read, write, except], timeout.map(|t| t.deadline));
+    write_timeout_left(timeout_ptr, timeout, 1000);
+    result
+}
+
+/// pselect6(n, readfds, writefds, exceptfds, timeout, sigmask): select
+/// with a `struct timespec` timeout, waiting under a signal mask. The
+/// sixth argument points at a pair (mask pointer, mask size), since a
+/// syscall has only six arguments; NULL for no mask.
+fn linux_pselect6(n: u64, read: u64, write: u64, except: u64, timeout_ptr: u64, mask_pair: u64) -> i64 {
+    let timeout = match read_timeout(timeout_ptr, 1) {
+        Ok(timeout) => timeout,
+        Err(errno) => return -errno,
+    };
+    let (mut mask, mut mask_size) = (0, 0);
+    if mask_pair != 0 {
+        if !user_range_ok(mask_pair, 16, false) {
             return -EFAULT;
         }
-        let mut ts = [0u8; 16];
-        copy_from_user(timeout, &mut ts);
-        let seconds = i64::from_le_bytes(ts[0..8].try_into().unwrap());
-        let nanos = i64::from_le_bytes(ts[8..16].try_into().unwrap());
-        if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
-            return -EINVAL;
-        }
-        seconds.saturating_mul(1000).saturating_add(nanos / 1_000_000)
-    };
-    process::poll(fds, count, timeout_ms)
+        let mut raw = [0u8; 16];
+        copy_from_user(mask_pair, &mut raw);
+        mask = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        mask_size = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    }
+    let result = with_wait_mask(mask, mask_size, || {
+        process::select(n, [read, write, except], timeout.map(|t| t.deadline))
+    });
+    write_timeout_left(timeout_ptr, timeout, 1);
+    result
 }
 
 /// getresuid / getresgid: real, effective and saved ids, all 0 (root).

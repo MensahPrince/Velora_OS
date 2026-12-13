@@ -66,7 +66,11 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64,
     let mut registers = frame.to_words();
     registers[SyscallFrame::RAX] = 0; // what the child sees fork() return
     registers[SyscallFrame::R11] |= RFlags::INTERRUPT_FLAG.bits();
-    if child_stack != 0 && flags & CLONE_VM != 0 {
+    // A new stack, if given, whether or not memory is shared, as on
+    // Linux: musl's clone(fn, stack, SIGCHLD, arg) puts `fn` and `arg` on
+    // that stack before the syscall, and the child pops them from there.
+    // The copied address space has the same bytes at the same address.
+    if child_stack != 0 {
         registers[SyscallFrame::USER_RSP] = child_stack;
     }
     let parent_table = scheduler::current_page_table();
@@ -1014,36 +1018,30 @@ pub fn dup2(old: u64, new: u64, flags: u64, is_dup3: bool) -> i64 {
     })
 }
 
-/// poll(fds, nfds, timeout_ms): wait until one of the descriptors is
-/// ready (readable, writable, or hung up), or the timeout passes (negative
-/// means wait forever). Returns how many have something to report.
-pub fn poll(fds_ptr: u64, count: u64, timeout_ms: i64) -> i64 {
-    const POLLIN: u16 = 0x1;
-    const POLLOUT: u16 = 0x4;
-    const POLLHUP: u16 = 0x10;
-    const POLLNVAL: u16 = 0x20;
-    const MAX: usize = 64;
-    if count as usize > MAX {
-        return -EINVAL;
-    }
-    let count = count as usize;
-    if count > 0 && !user_range_ok(fds_ptr, count * 8, true) {
-        return -EFAULT;
-    }
-    let mut entries = [0u8; MAX * 8];
-    copy_from_user(fds_ptr, &mut entries[..count * 8]);
-    // Saturating: a timeout of centuries (ppoll takes seconds as an i64)
-    // is as good as forever, not an overflow.
-    let deadline = (timeout_ms >= 0)
-        .then(|| crate::time::uptime_nanos().saturating_add((timeout_ms as u64).saturating_mul(1_000_000)));
+const POLLIN: u16 = 0x1;
+const POLLPRI: u16 = 0x2;
+const POLLOUT: u16 = 0x4;
+const POLLERR: u16 = 0x8;
+const POLLHUP: u16 = 0x10;
+const POLLNVAL: u16 = 0x20;
 
+/// The most descriptors one poll can watch: more than a process can have
+/// open (`scheduler::MAX_OPEN_FILES`), so only repeats can reach it.
+const MAX_POLL: usize = 64;
+
+/// The wait under poll, ppoll, select and pselect6. `entries` holds
+/// `struct pollfd`s (fd, events, revents: 8 bytes each), already copied
+/// in. Fills in each one's revents until `ready` counts something, the
+/// deadline (nanoseconds since boot) passes, or a signal interrupts
+/// (EINTR). `ready(events, revents)` says what one entry counts for.
+fn poll_wait(entries: &mut [u8], deadline: Option<u64>, ready: impl Fn(u16, u16) -> i64) -> i64 {
     // Watch every pipe and the terminal named, each once. Kept on the
     // stack: the heap isn't mapped under the program's page table. One
     // more than a wait can watch means "too many" (see `Wait`).
     let mut channels = [0 as scheduler::Channel; scheduler::MAX_WAIT_CHANNELS + 1];
     let mut watched = 0;
     with_kernel_page_table(|| {
-        for entry in entries[..count * 8].chunks_exact(8) {
+        for entry in entries.chunks_exact(8) {
             let fd = i32::from_le_bytes(entry[0..4].try_into().unwrap());
             let Some(channel) = (fd >= 0).then(|| file::wait_channel(fd as u64)).flatten() else { continue };
             if !channels[..watched].contains(&channel) && watched < channels.len() {
@@ -1055,9 +1053,9 @@ pub fn poll(fds_ptr: u64, count: u64, timeout_ms: i64) -> i64 {
     let wait = scheduler::Wait::new(&channels[..watched], deadline);
 
     loop {
-        let mut ready = 0;
+        let mut count = 0;
         with_kernel_page_table(|| {
-            for entry in entries[..count * 8].chunks_exact_mut(8) {
+            for entry in entries.chunks_exact_mut(8) {
                 let fd = i32::from_le_bytes(entry[0..4].try_into().unwrap());
                 let events = u16::from_le_bytes(entry[4..6].try_into().unwrap());
                 let mut revents = 0u16;
@@ -1078,19 +1076,191 @@ pub fn poll(fds_ptr: u64, count: u64, timeout_ms: i64) -> i64 {
                     }
                 }
                 entry[6..8].copy_from_slice(&revents.to_le_bytes());
-                if revents != 0 {
-                    ready += 1;
-                }
+                count += ready(events, revents);
             }
         });
-        let timed_out = deadline.is_some_and(|d| crate::time::uptime_nanos() >= d);
-        if ready > 0 || timed_out {
-            copy_to_user(fds_ptr, &entries[..count * 8]);
-            return ready;
+        if count > 0 || deadline.is_some_and(|d| crate::time::uptime_nanos() >= d) {
+            return count;
         }
         if interrupted() {
             return -EINTR;
         }
         wait.sleep();
+    }
+}
+
+/// A deadline `nanos` from now; saturating, so a timeout of centuries is
+/// as good as forever rather than an overflow.
+fn deadline_after(nanos: u64) -> u64 {
+    crate::time::uptime_nanos().saturating_add(nanos)
+}
+
+/// poll(fds, nfds, timeout_ms): wait until one of the descriptors is
+/// ready (readable, writable, or hung up), or the timeout passes (negative
+/// means wait forever). Returns how many have something to report.
+pub fn poll(fds_ptr: u64, count: u64, timeout_ms: i64) -> i64 {
+    let deadline = (timeout_ms >= 0).then(|| deadline_after((timeout_ms as u64).saturating_mul(1_000_000)));
+    poll_until(fds_ptr, count, deadline)
+}
+
+/// poll's body, with the timeout already a deadline (`None`: forever).
+pub fn poll_until(fds_ptr: u64, count: u64, deadline: Option<u64>) -> i64 {
+    if count as usize > MAX_POLL {
+        return -EINVAL;
+    }
+    let count = count as usize;
+    if count > 0 && !user_range_ok(fds_ptr, count * 8, true) {
+        return -EFAULT;
+    }
+    let mut entries = [0u8; MAX_POLL * 8];
+    let entries = &mut entries[..count * 8];
+    copy_from_user(fds_ptr, entries);
+    let ready = poll_wait(entries, deadline, |_, revents| (revents != 0) as i64);
+    if ready >= 0 {
+        copy_to_user(fds_ptr, entries);
+    }
+    ready
+}
+
+/// The most descriptors `select` looks at: FD_SETSIZE, the size of an
+/// `fd_set`. Higher bits are never read, as Linux ignores bits past its
+/// descriptor table.
+const FD_SETSIZE: usize = 1024;
+
+/// select(n, readfds, writefds, exceptfds, timeout), with the timeout
+/// already a deadline: wait until a descriptor among the first `n` in the
+/// sets is readable (or at its end), writable, or has an exceptional
+/// condition, then leave in each set only the descriptors that are. Built
+/// on `poll_wait`. Returns how many bits are left set, counting a
+/// descriptor once per set it's in. EBADF if a set names a descriptor
+/// that isn't open; EINVAL for a negative `n`.
+pub fn select(n: u64, sets: [u64; 3], deadline: Option<u64>) -> i64 {
+    // An `int`: only the low 32 bits count.
+    let n = n as u32 as i32;
+    if n < 0 {
+        return -EINVAL;
+    }
+    let n = (n as usize).min(FD_SETSIZE);
+    // Read whole 64-bit words, as the C library's fd_set is made of them.
+    let bytes = n.div_ceil(64) * 8;
+    let mut bits = [[0u8; FD_SETSIZE / 8]; 3];
+    for (set, &ptr) in bits.iter_mut().zip(&sets) {
+        if ptr == 0 {
+            continue;
+        }
+        if !user_range_ok(ptr, bytes, true) {
+            return -EFAULT;
+        }
+        copy_from_user(ptr, &mut set[..bytes]);
+    }
+    let is_set = |set: &[u8], fd: usize| fd < n && set[fd / 8] & (1 << (fd % 8)) != 0;
+
+    // One pollfd per descriptor named in any set, its events saying which
+    // sets: POLLIN for readfds, POLLOUT for writefds, POLLPRI for
+    // exceptfds.
+    let mut entries = [0u8; MAX_POLL * 8];
+    let mut count = 0;
+    for fd in 0..n {
+        let mut events = 0u16;
+        for (set, flag) in bits.iter().zip([POLLIN, POLLOUT, POLLPRI]) {
+            if is_set(set, fd) {
+                events |= flag;
+            }
+        }
+        if events == 0 {
+            continue;
+        }
+        if count == MAX_POLL {
+            return -EBADF; // more than can be open: some aren't
+        }
+        entries[count * 8..count * 8 + 4].copy_from_slice(&(fd as i32).to_le_bytes());
+        entries[count * 8 + 4..count * 8 + 6].copy_from_slice(&events.to_le_bytes());
+        count += 1;
+    }
+    let entries = &mut entries[..count * 8];
+
+    // What a descriptor counts for in each set, as Linux's select sees
+    // poll's results: readable includes hung up and error (a read then
+    // returns at once), writable includes error, exceptional is POLLPRI.
+    let in_read = |revents: u16| revents & (POLLIN | POLLHUP | POLLERR) != 0;
+    let in_write = |revents: u16| revents & (POLLOUT | POLLERR) != 0;
+    let in_except = |revents: u16| revents & POLLPRI != 0;
+    let ready = poll_wait(entries, deadline, |events, revents| {
+        if revents & POLLNVAL != 0 {
+            return 1; // stop waiting: it's EBADF
+        }
+        (events & POLLIN != 0 && in_read(revents)) as i64
+            + (events & POLLOUT != 0 && in_write(revents)) as i64
+            + (events & POLLPRI != 0 && in_except(revents)) as i64
+    });
+    if ready < 0 {
+        return ready; // EINTR: the sets are left as they were
+    }
+
+    let mut result = [[0u8; FD_SETSIZE / 8]; 3];
+    for entry in entries.chunks_exact(8) {
+        let fd = i32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
+        let events = u16::from_le_bytes(entry[4..6].try_into().unwrap());
+        let revents = u16::from_le_bytes(entry[6..8].try_into().unwrap());
+        if revents & POLLNVAL != 0 {
+            return -EBADF;
+        }
+        let found = [
+            events & POLLIN != 0 && in_read(revents),
+            events & POLLOUT != 0 && in_write(revents),
+            events & POLLPRI != 0 && in_except(revents),
+        ];
+        for (set, found) in result.iter_mut().zip(found) {
+            if found {
+                set[fd / 8] |= 1 << (fd % 8);
+            }
+        }
+    }
+    for (set, &ptr) in result.iter().zip(&sets) {
+        if ptr != 0 {
+            copy_to_user(ptr, &set[..bytes]);
+        }
+    }
+    ready
+}
+
+/// The signal mask ppoll and pselect6 wait under: install the `size`-byte
+/// mask at `mask_ptr` (nothing if it's NULL), keeping the old one in
+/// `saved_mask` as `sigsuspend` does. True if a mask went in, which
+/// `end_wait_mask` then takes out again.
+pub fn begin_wait_mask(mask_ptr: u64, size: u64) -> Result<bool, i64> {
+    if mask_ptr == 0 {
+        return Ok(false);
+    }
+    if size != 8 {
+        return Err(EINVAL);
+    }
+    if !user_range_ok(mask_ptr, 8, false) {
+        return Err(crate::linux::EFAULT);
+    }
+    let mut raw = [0u8; 8];
+    copy_from_user(mask_ptr, &mut raw);
+    let unblockable = signal::bit(signal::SIGKILL) | signal::bit(signal::SIGSTOP);
+    let mask = u64::from_le_bytes(raw) & !unblockable;
+    scheduler::with_signals(|signals| {
+        signals.saved_mask = Some(signals.blocked);
+        signals.blocked = mask;
+    });
+    Ok(true)
+}
+
+/// After the wait `begin_wait_mask` set up, which returned `result`: the
+/// old mask goes back now, unless a signal interrupted it (EINTR). Then
+/// the signal is delivered under the wait's mask first, and the old one
+/// comes back with it (`deliver_pending`), so a signal the wait's mask
+/// let through runs its handler even if the old mask blocks it, as on
+/// Linux.
+pub fn end_wait_mask(installed: bool, result: i64) {
+    if installed && result != -EINTR {
+        scheduler::with_signals(|signals| {
+            if let Some(mask) = signals.saved_mask.take() {
+                signals.blocked = mask;
+            }
+        });
     }
 }
