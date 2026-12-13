@@ -258,6 +258,9 @@ impl State {
         let mut pieces: Vec<(u64, &[u8])> = Vec::new();
         for (&index, page) in self.pages.iter().filter(|(_, p)| p.needs_writing()) {
             let offset = index * PAGE_SIZE as u64;
+            if offset >= size {
+                continue; // wholly past the end: nothing of it is the file's
+            }
             let length = (size - offset).min(PAGE_SIZE as u64) as usize;
             // Safety: read-only views, while `self` is borrowed.
             let bytes: &[u8; PAGE_SIZE] = unsafe { frame_bytes(page.frame) };
@@ -403,7 +406,7 @@ impl Inode {
     /// A gap left between the old end and `offset` reads as zeros.
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), i64> {
         let mut state = lock(&self.state);
-        let end = offset + data.len() as u64;
+        let end = offset.checked_add(data.len() as u64).ok_or(crate::file::EFBIG)?;
         let mut position = offset;
         while position < end {
             let index = position / PAGE_SIZE as u64;
@@ -420,8 +423,12 @@ impl Inode {
             page.bytes()[within..within + count].copy_from_slice(&data[done..done + count]);
             page.dirty = true;
             position += count as u64;
+            // Grown page by page, not once at the end: making room for the
+            // next page can write this file back (`evict`), and that must
+            // see a size that covers every page written so far, or it
+            // would store them cut short and then let them go as clean.
+            state.size = state.size.max(position);
         }
-        state.size = state.size.max(end);
         Ok(())
     }
 

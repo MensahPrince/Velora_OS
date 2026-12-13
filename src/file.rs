@@ -58,6 +58,7 @@ pub const EMFILE: i64 = 24;
 pub const ESPIPE: i64 = 29;
 pub const EPIPE: i64 = 32;
 pub const ENOTEMPTY: i64 = 39;
+pub const EFBIG: i64 = 27;
 
 /// Not an errno: "nothing yet, wait and retry". Callers turn it into
 /// waiting, or into EAGAIN for a non-blocking descriptor.
@@ -455,7 +456,15 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
             if flags & O_APPEND != 0 {
                 f.offset = inode.size() as usize;
             }
-            inode.write(f.offset as u64, data)?;
+            // FAT holds files of up to 4 GiB - 1: a write that would go
+            // past that writes what fits, and one starting there is EFBIG,
+            // as Linux does at a filesystem's size limit.
+            let offset = f.offset as u64;
+            if offset >= MAX_FILE_SIZE && !data.is_empty() {
+                return Err(EFBIG);
+            }
+            let data = &data[..data.len().min((MAX_FILE_SIZE - offset.min(MAX_FILE_SIZE)) as usize)];
+            inode.write(offset, data)?;
             f.offset += data.len();
             Ok(Written::Count(data.len()))
         }
@@ -636,9 +645,25 @@ pub fn stat(path: &str) -> Result<Stat, i64> {
     })
 }
 
+/// The largest file FAT can hold: its size field is 32 bits.
+pub const MAX_FILE_SIZE: u64 = 0xFFFF_FFFF;
+
+/// A length for `truncate`/`ftruncate` (an `off_t`, so negative if its top
+/// bit is set): EINVAL if negative, EFBIG past what FAT can hold.
+fn check_length(length: u64) -> Result<(), i64> {
+    if (length as i64) < 0 {
+        Err(EINVAL)
+    } else if length > MAX_FILE_SIZE {
+        Err(EFBIG)
+    } else {
+        Ok(())
+    }
+}
+
 /// ftruncate(fd, length): cut the file down (or extend it with zeros) to
 /// `length` bytes. The position stays where it was.
 pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
+    check_length(length)?;
     let handle = handle(fd)?;
     let mut object = handle.object.lock();
     match &mut *object {
@@ -653,6 +678,7 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
 
 /// truncate(path, length): `ftruncate` on a file by name.
 pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
+    check_length(length)?;
     let handle = open_handle(path, O_WRONLY)?;
     let mut object = handle.object.lock();
     match &mut *object {

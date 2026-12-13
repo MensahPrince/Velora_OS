@@ -704,6 +704,28 @@ const FRAME_SIZE: u64 = FRAME_SIGINFO + 128;
 #[repr(C, align(16))]
 struct FxArea([u8; 512]);
 
+/// The MXCSR bits this CPU supports, from MXCSR_MASK in an `fxsave`
+/// image (bytes 28..32), read once. A CPU that leaves it zero predates
+/// DAZ and supports 0xFFBF (Intel SDM, "Guidelines for Writing to the
+/// MXCSR Register").
+fn mxcsr_mask() -> u32 {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static MASK: AtomicU32 = AtomicU32::new(0);
+    let cached = MASK.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let mut area = FxArea([0; 512]);
+    // Safety: a 16-byte aligned, 512-byte buffer, and SSE is on.
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) area.0.as_mut_ptr(), options(nostack)) };
+    let mask = match u32::from_le_bytes(area.0[28..32].try_into().unwrap()) {
+        0 => 0xFFBF,
+        mask => mask,
+    };
+    MASK.store(mask, Ordering::Relaxed);
+    mask
+}
+
 /// Act on the running thread's pending signals, about to return to ring 3
 /// with `context`: the default action ends or stops the process, an
 /// ignored signal goes, and for one with a handler, a frame saving
@@ -838,8 +860,10 @@ pub fn sigreturn(frame: &mut SyscallFrame) -> ! {
     }
     let mut fpu = FxArea([0; 512]);
     copy_from_user(base + FRAME_FPU, &mut fpu.0);
-    // MXCSR's reserved bits must be zero, or fxrstor faults.
-    let mxcsr = u32::from_le_bytes(fpu.0[24..28].try_into().unwrap()) & 0xFFFF;
+    // MXCSR's reserved bits must be zero, or fxrstor faults in ring 0.
+    // Which bits are reserved depends on the CPU (DAZ, bit 6, only exists
+    // on some), so mask with what this one reports, as Linux does.
+    let mxcsr = u32::from_le_bytes(fpu.0[24..28].try_into().unwrap()) & mxcsr_mask();
     fpu.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
     let mut saved = [0u8; 8 * CONTEXT_WORDS];
     copy_from_user(base + FRAME_REGISTERS, &mut saved);
@@ -1008,7 +1032,10 @@ pub fn poll(fds_ptr: u64, count: u64, timeout_ms: i64) -> i64 {
     }
     let mut entries = [0u8; MAX * 8];
     copy_from_user(fds_ptr, &mut entries[..count * 8]);
-    let deadline = (timeout_ms >= 0).then(|| crate::time::uptime_nanos() + timeout_ms as u64 * 1_000_000);
+    // Saturating: a timeout of centuries (ppoll takes seconds as an i64)
+    // is as good as forever, not an overflow.
+    let deadline = (timeout_ms >= 0)
+        .then(|| crate::time::uptime_nanos().saturating_add((timeout_ms as u64).saturating_mul(1_000_000)));
 
     // Watch every pipe and the terminal named, each once. Kept on the
     // stack: the heap isn't mapped under the program's page table. One

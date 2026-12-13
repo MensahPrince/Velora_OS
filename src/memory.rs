@@ -648,16 +648,18 @@ pub unsafe fn new_address_space(
 }
 
 /// Whether the kernel's own page tables map anything in the 2 MiB region
-/// containing `addr` (in low memory, the part of the address space every
-/// process shares with the kernel). A user mapping there would have to go
-/// into one of the kernel's own L1 tables, which every address space
-/// shares, so `elf::load` refuses it.
+/// containing `addr`, so a program may not map there. In low memory (L4
+/// entry 0, which every process shares with the kernel) a user mapping
+/// would go into one of the kernel's own L1 tables, which every address
+/// space shares. Elsewhere it's the kernel's own address range: the heap
+/// (`allocator::HEAP_START`), parts of which each address space maps for
+/// its threads' kernel stacks, and the physical-memory window. A program
+/// mapping over the heap range would make mapping a new thread's kernel
+/// stack there fail (a kernel panic on `fork`), and would turn a stray
+/// heap access under its page table into a read of its own memory.
 pub fn kernel_uses_region(addr: u64, physical_memory_offset: VirtAddr) -> bool {
     use x86_64::structures::paging::PageTableFlags;
 
-    if addr >> 39 != 0 {
-        return false; // only L4 entry 0 is shared that deeply
-    }
     let mut table = unsafe { table_at(kernel_l4_frame(), physical_memory_offset) };
     for shift in [39u32, 30, 21] {
         let entry = &table[((addr >> shift) & 0x1FF) as usize];

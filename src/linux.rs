@@ -578,7 +578,7 @@ fn with_at_path(dirfd: u64, ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
         // table, which doesn't map the kernel heap, so it mustn't be
         // handed (or drop) a `String`. The directory's path is only
         // touched under the kernel's table.
-        let mut joined = [0u8; 512];
+        let mut joined = [0u8; MAX_JOINED_PATH];
         let len = match with_kernel_page_table(|| {
             let dir = file::directory_path(dirfd)?;
             let dir = dir.trim_end_matches('/');
@@ -1116,7 +1116,7 @@ fn linux_fstat(fd: u64, buf: u64) -> i64 {
 
 fn linux_rename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64) -> i64 {
     with_at_path(old_dirfd, old_ptr, |from| {
-        let from = stack_copy(from);
+        let Some(from) = stack_copy(from) else { return -ENAMETOOLONG };
         with_at_path(new_dirfd, new_ptr, |to| {
             let from = core::str::from_utf8(&from.0[..from.1]).unwrap_or("");
             kernel(|| file::rename(from, to).map(|_| 0))
@@ -1124,12 +1124,17 @@ fn linux_rename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64) -> i
     })
 }
 
-/// A copy of a short string on the stack, for holding one path while
-/// another is read in.
-fn stack_copy(s: &str) -> ([u8; 256], usize) {
-    let mut buf = [0u8; 256];
-    buf[..s.len()].copy_from_slice(s.as_bytes());
-    (buf, s.len())
+/// The longest path `with_at_path` hands on: a directory's path joined
+/// to a relative one.
+const MAX_JOINED_PATH: usize = 512;
+
+/// A copy of a path on the stack, for holding one path while another is
+/// read in: anything `with_at_path` produces fits, and `None` for a
+/// longer one.
+fn stack_copy(s: &str) -> Option<([u8; MAX_JOINED_PATH], usize)> {
+    let mut buf = [0u8; MAX_JOINED_PATH];
+    buf.get_mut(..s.len())?.copy_from_slice(s.as_bytes());
+    Some((buf, s.len()))
 }
 
 /// getcwd(buf, size): returns the length including the NUL, as the raw
@@ -1305,6 +1310,9 @@ fn linux_ppoll(fds: u64, count: u64, timeout: u64) -> i64 {
         copy_from_user(timeout, &mut ts);
         let seconds = i64::from_le_bytes(ts[0..8].try_into().unwrap());
         let nanos = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+        if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+            return -EINVAL;
+        }
         seconds.saturating_mul(1000).saturating_add(nanos / 1_000_000)
     };
     process::poll(fds, count, timeout_ms)
@@ -1426,7 +1434,7 @@ fn linux_nanosleep(clock: u64, flags: u64, req: u64) -> i64 {
         } else {
             crate::time::uptime_nanos()
         };
-        crate::time::uptime_nanos() + requested.saturating_sub(now_on_clock)
+        crate::time::uptime_nanos().saturating_add(requested.saturating_sub(now_on_clock))
     } else {
         crate::time::uptime_nanos().saturating_add(requested)
     };
