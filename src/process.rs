@@ -409,6 +409,13 @@ pub fn kill(pid: u64, signal: u64) -> i64 {
     let me = scheduler::current_tgid();
     let info = signal::SigInfo::from_process(signal::SI_USER, me);
     let found = match pid {
+        // Init (src/power.rs): it acts on the signals BusyBox's init does
+        // and ignores the rest, as Linux's init ignores any it has no
+        // handler for.
+        1 if crate::power::is_init(1) => {
+            crate::power::signal_init(signal);
+            true
+        }
         p if p > 0 => {
             if signal == 0 {
                 scheduler::pgid_of(p as u64).is_some()

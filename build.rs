@@ -69,6 +69,8 @@ const MUSL_INTERPRETER: &str = "/lib/ld-musl-x86_64.so.1";
 /// there. It isn't built here (that takes a download and a minute of
 /// compiling); `scripts/build-busybox.sh` builds it and puts it here.
 const BUSYBOX: &str = "disk/busybox";
+/// Shell scripts in `disk/` that go in `/bin` on `fs.img`, with BusyBox.
+const SCRIPTS: &[&str] = &["shutdown"];
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -105,6 +107,9 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", link_script.display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(BUSYBOX).display());
+    for script in SCRIPTS {
+        println!("cargo:rerun-if-changed={}", manifest_dir.join("disk").join(script).display());
+    }
     println!("cargo:rerun-if-changed=build.rs");
 
     if let Err(reason) = build_fs_image(&manifest_dir, &link_script, &out_dir, &fs_image) {
@@ -205,6 +210,16 @@ fn build_fs_image(
     let busybox = manifest_dir.join(BUSYBOX);
     if busybox.exists() {
         run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&busybox).arg("::busybox"))?;
+        // Commands that are scripts rather than BusyBox applets, in /bin
+        // (on the shell's PATH): `shutdown`, which BusyBox doesn't have.
+        run(Command::new("mmd").arg("-i").arg(fs_image).arg("::bin"))?;
+        for script in SCRIPTS {
+            run(Command::new("mcopy")
+                .arg("-i")
+                .arg(fs_image)
+                .arg(manifest_dir.join("disk").join(script))
+                .arg(format!("::bin/{script}")))?;
+        }
     }
 
     Ok(())

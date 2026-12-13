@@ -640,21 +640,35 @@ fn panic(info: &PanicInfo) -> ! {
 
 /// Keep a BusyBox shell running on the console: start `/busybox sh`, wait
 /// for it to exit, and start another. A kernel thread (it runs under the
-/// kernel's own page table, which starting a program needs).
+/// kernel's own page table, which starting a program needs). It's init:
+/// `kill(1, ...)` reaches it (src/power.rs), so BusyBox's `reboot`,
+/// `poweroff` and `halt`, and Ctrl+Alt+Del, have it shut the system down.
 #[cfg(not(test))]
 fn init_loop() -> ! {
-    use velora_os::{println, scheduler};
+    use velora_os::{power, println, scheduler};
     println!("BusyBox shell. Type `help` for the built-in commands, `busybox` for the rest.");
+    println!("`poweroff`, `reboot` or `halt` (or `shutdown`) stops or restarts Velora.");
     scheduler::set_current_name(b"init");
+    power::become_init();
     loop {
         match velora_os::syscall::spawn_program("/busybox", "sh", b"") {
             Some(pid) => {
-                scheduler::wait_for_exit(pid);
+                let wait = scheduler::Wait::new(&power::init_channels(pid), None);
+                while scheduler::thread_alive(pid) && !power::request_pending() {
+                    wait.sleep();
+                }
+                drop(wait);
+                if let Some(action) = power::take_request() {
+                    power::shut_down(action);
+                }
                 println!("[init] the shell exited; starting a new one");
             }
             None => {
                 println!("[init] couldn't start /busybox sh");
                 loop {
+                    if let Some(action) = power::take_request() {
+                        power::shut_down(action);
+                    }
                     scheduler::yield_now();
                 }
             }

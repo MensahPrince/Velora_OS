@@ -1,0 +1,58 @@
+#!/busybox sh
+# shutdown [-r | -h | -P | -H] [now | +MINUTES] [MESSAGE]
+#
+# Stop or restart Velora, as Linux's shutdown does: -h or -P (the
+# default) powers off, -r restarts, -H halts. With no time it's now;
+# +MINUTES waits that long first (Ctrl+C calls it off). The work is done
+# by BusyBox's poweroff, reboot and halt, which ask init (src/power.rs) to
+# shut everything down; this BusyBox has no shutdown applet of its own.
+
+usage() {
+    echo "usage: shutdown [-r | -h | -P | -H] [now | +MINUTES] [MESSAGE]"
+    echo "  -h, -P  power off (the default)    -r  restart    -H  halt"
+}
+
+action=poweroff
+minutes=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -r) action=reboot ;;
+        -h | -P) action=poweroff ;;
+        -H) action=halt ;;
+        --help) usage; exit 0 ;;
+        -c)
+            echo "shutdown: nothing to cancel (a waiting shutdown is called off with Ctrl+C)" >&2
+            exit 1 ;;
+        -*) echo "shutdown: unknown option $1" >&2; usage >&2; exit 1 ;;
+        *) break ;;
+    esac
+    shift
+done
+
+# The first argument left is the time, as on Linux; the rest, a message.
+if [ $# -gt 0 ]; then
+    case "$1" in
+        now) minutes=0 ;;
+        +*)
+            minutes=${1#+}
+            case "$minutes" in
+                "" | *[!0-9]*) echo "shutdown: not a number of minutes: $1" >&2; exit 1 ;;
+            esac ;;
+        *:*) echo "shutdown: a time of day isn't supported; use now or +MINUTES" >&2; exit 1 ;;
+        *) echo "shutdown: not a time: $1 (use now or +MINUTES)" >&2; exit 1 ;;
+    esac
+    shift
+fi
+message="$*"
+
+case "$action" in
+    reboot) what="restart" ;;
+    halt) what="halt" ;;
+    *) what="power off" ;;
+esac
+[ -n "$message" ] && echo "$message"
+if [ "$minutes" -gt 0 ]; then
+    echo "Velora will $what in $minutes minute(s). Press Ctrl+C to call it off."
+    busybox sleep $((minutes * 60)) || exit 1
+fi
+exec busybox "$action"

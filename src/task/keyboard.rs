@@ -103,12 +103,17 @@ pub async fn print_keypresses() {
     let mut scancodes = ScancodeStream::new();
     let mut keyboard = Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::MapLettersToUnicode);
 
-    // Tracked here only for the backslash workaround below.
-    let mut shift_down = false;
+    // Shift for the backslash workaround below; Ctrl and Alt for
+    // Ctrl+Alt+Del.
+    let (mut shift_down, mut ctrl_down, mut alt_down) = (false, false, false);
     while let Some(scancode) = scancodes.next().await {
         if let Ok(Some(key_event)) = keyboard.add_byte(scancode) {
-            if matches!(key_event.code, KeyCode::LShift | KeyCode::RShift) {
-                shift_down = key_event.state != KeyState::Up;
+            let down = key_event.state != KeyState::Up;
+            match key_event.code {
+                KeyCode::LShift | KeyCode::RShift => shift_down = down,
+                KeyCode::LControl | KeyCode::RControl | KeyCode::RControl2 => ctrl_down = down,
+                KeyCode::LAlt | KeyCode::RAltGr | KeyCode::RAlt2 => alt_down = down,
+                _ => {}
             }
             let code = key_event.code;
             if let Some(key) = keyboard.process_keyevent(key_event) {
@@ -124,6 +129,8 @@ pub async fn print_keypresses() {
                         match code {
                             KeyCode::Backspace => crate::tty::input(0x7F),
                             KeyCode::Return | KeyCode::NumpadEnter => crate::tty::input(b'\r'),
+                            // Restart, through init (src/power.rs).
+                            KeyCode::Delete if ctrl_down && alt_down => crate::power::ctrl_alt_del(),
                             KeyCode::Delete => {
                                 for &byte in b"\x1b[3~" {
                                     crate::tty::input(byte);

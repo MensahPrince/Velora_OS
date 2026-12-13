@@ -60,6 +60,7 @@ const SYS_GETRESGID: u64 = 120;
 const SYS_GETPGID: u64 = 121;
 const SYS_GETSID: u64 = 124;
 const SYS_SIGALTSTACK: u64 = 131;
+const SYS_REBOOT: u64 = 169;
 const SYS_RT_SIGPENDING: u64 = 127;
 const SYS_TKILL: u64 = 200;
 const SYS_TGKILL: u64 = 234;
@@ -463,6 +464,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
 
         // Memory.
         SYS_BRK => linux_brk(a1),
+        SYS_REBOOT => linux_reboot(a1, a2, a3),
         SYS_MMAP => linux_mmap(a1, a2, a3, frame.r10, frame.r8, frame.r9),
         SYS_MUNMAP => linux_munmap(a1, a2),
         // No NX yet, and nothing maps pages read-only that a program later
@@ -1637,6 +1639,35 @@ fn linux_brk(addr: u64) -> i64 {
     memory.brk = addr;
     scheduler::set_current_user_memory(memory);
     addr as i64
+}
+
+/// reboot(magic1, magic2, cmd, arg): restart, power off or halt the
+/// machine at once (src/power.rs), as `reboot -f` asks; nothing is
+/// written back first (BusyBox calls `sync` before it). Or turn Ctrl+Alt+Del's
+/// immediate restart on or off. EINVAL for the wrong magic numbers or an
+/// unknown command, as on Linux; everything runs as root, so never EPERM.
+fn linux_reboot(magic1: u64, magic2: u64, cmd: u64) -> i64 {
+    const MAGIC1: u32 = 0xFEE1_DEAD;
+    // Linus Torvalds' and his daughters' birthdays, as Linux checks.
+    const MAGIC2: [u32; 4] = [672_274_793, 85_072_278, 369_367_448, 537_993_216];
+    if magic1 as u32 != MAGIC1 || !MAGIC2.contains(&(magic2 as u32)) {
+        return -EINVAL;
+    }
+    use crate::power::{perform, set_ctrl_alt_del_restarts, Action};
+    match cmd as u32 {
+        0x0123_4567 | 0xA1B2_C3D4 => perform(Action::Restart), // RESTART, RESTART2
+        0x4321_FEDC => perform(Action::PowerOff),
+        0xCDEF_0123 => perform(Action::Halt),
+        0x89AB_CDEF => {
+            set_ctrl_alt_del_restarts(true);
+            0
+        }
+        0 => {
+            set_ctrl_alt_del_restarts(false);
+            0
+        }
+        _ => -EINVAL,
+    }
 }
 
 /// mmap(addr, length, prot, flags, fd, offset). Without MAP_FIXED, the
