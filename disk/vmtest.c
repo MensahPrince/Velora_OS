@@ -1,0 +1,286 @@
+// vmtest: the memory fixes from the first audit (crashes_audit_1.md,
+// item 3). brk grows again after shrinking; munmap works anywhere and
+// frees page tables, and freed addresses are handed out again;
+// MAP_FIXED_NOREPLACE and MAP_SHARED_VALIDATE; file pages past the end
+// of the file (SIGBUS, and mprotect/munmap over them); mmap's offset
+// check; mprotect's PROT_GROWSDOWN; msync over unmapped memory; and a
+// stack that grows to 8 MiB, from a program or a syscall, and no
+// further. Prints one line per check and "vmtest: OK" if every one
+// passed; `vmtest NAME` runs one part.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#ifndef MAP_SHARED_VALIDATE
+#define MAP_SHARED_VALIDATE 0x03
+#endif
+
+#define PAGE 4096UL
+// Free in both Velora's and Linux's layout: below Velora's mmap region,
+// far above any program.
+#define SPOT ((char *)0x300000000000UL)
+
+static int failures;
+
+static void check(int ok, const char *what) {
+    printf("vmtest: %-56s %s\n", what, ok ? "ok" : "FAILED");
+    fflush(stdout);
+    if (!ok) failures++;
+}
+
+static long raw_mmap(void *addr, size_t len, int prot, int flags, int fd, long off) {
+    return syscall(SYS_mmap, addr, len, prot, flags, fd, off);
+}
+
+// errno of a raw syscall that failed, or 0 if it didn't.
+static int err_of(long r) { return r == -1 ? errno : 0; }
+
+// What a child that runs `body` dies of: its signal, 0 if it exits.
+static int dies_of(void (*body)(void *), void *arg) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        body(arg);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+}
+
+static void touch(void *p) { *(volatile char *)p = 1; }
+
+static unsigned long free_kib(void) {
+    struct sysinfo info;
+    sysinfo(&info);
+    return info.freeram * info.mem_unit / 1024;
+}
+
+// A file of `size` bytes of 'x', for mapping.
+static int make_file(const char *path, size_t size) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    char buf[256];
+    memset(buf, 'x', sizeof buf);
+    for (size_t done = 0; done < size;) {
+        size_t n = size - done < sizeof buf ? size - done : sizeof buf;
+        done += write(fd, buf, n);
+    }
+    return fd;
+}
+
+// ---- brk: shrink, then grow again ----
+
+static void brk_part(void) {
+    char *start = (char *)syscall(SYS_brk, 0);
+    char *grown = (char *)syscall(SYS_brk, start + 3 * PAGE);
+    check(grown == start + 3 * PAGE, "brk grows by three pages");
+    memset(start, 'a', 3 * PAGE);
+    char *shrunk = (char *)syscall(SYS_brk, start + PAGE);
+    check(shrunk == start + PAGE, "brk shrinks to one page");
+    char *again = (char *)syscall(SYS_brk, start + 2 * PAGE);
+    check(again == start + 2 * PAGE, "brk grows again after shrinking");
+    check(again == start + 2 * PAGE && start[PAGE] == 0 && start[0] == 'a',
+          "the page given back comes back zeroed");
+    syscall(SYS_brk, start);
+}
+
+// ---- munmap: anywhere, and what it frees ----
+
+static void unmap_everything(void *unused) {
+    (void)unused;
+    syscall(SYS_munmap, 0, 0x7ffffffff000UL);
+}
+
+static void munmap_part(void) {
+    long p = raw_mmap(SPOT, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    check(p == (long)SPOT, "MAP_FIXED outside the mmap region");
+    touch(SPOT);
+    check(munmap(SPOT, PAGE) == 0, "munmap outside the mmap region");
+    check(dies_of(touch, SPOT) == SIGSEGV, "the page is gone after munmap");
+    check(munmap(SPOT + 64 * PAGE, 4 * PAGE) == 0, "munmap of nothing mapped is 0");
+    check(err_of(munmap(SPOT + 1, PAGE)) == EINVAL, "munmap of an unaligned address is EINVAL");
+    check(err_of(munmap(SPOT, 0)) == EINVAL, "munmap of no length is EINVAL");
+    check(err_of(munmap((void *)0x7ffffffff000UL, 2 * PAGE)) == EINVAL, "munmap past the user half is EINVAL");
+
+    // Everything the program has, code and stack included: it dies, and
+    // the kernel's own pages in its address space stay.
+    check(dies_of(unmap_everything, NULL) == SIGSEGV, "munmap of the whole user half kills only the program");
+
+    // A freed range is handed out again.
+    void *a = mmap(NULL, 16 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    munmap(a, 16 * PAGE);
+    void *b = mmap(NULL, 16 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(a == b, "mmap hands a freed range out again");
+    munmap(b, 16 * PAGE);
+
+    // Each page 2 MiB apart needs a page table of its own: munmap must
+    // free it, or 2000 rounds keep about 8 MiB. Other programs move free
+    // memory too (on Linux), so the least of three batches counts.
+    long least = -1;
+    for (int batch = 0; batch < 3; batch++) {
+        unsigned long before = free_kib();
+        for (int i = 0; i < 2000; i++) {
+            char *at = SPOT + (unsigned long)(batch * 2000 + i) * (2UL << 20);
+            if (raw_mmap(at, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != (long)at) break;
+            touch(at);
+            munmap(at, PAGE);
+        }
+        long kept = (long)before - (long)free_kib();
+        if (least < 0 || kept < least) least = kept;
+    }
+    printf("vmtest: 2000 rounds kept %ld KiB\n", least);
+    check(least < 2048, "munmap frees the page tables it emptied");
+}
+
+// ---- MAP_FIXED_NOREPLACE and MAP_SHARED_VALIDATE ----
+
+static void flags_part(void) {
+    long p = raw_mmap(SPOT, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    check(p == (long)SPOT, "a mapping to collide with");
+    long q = raw_mmap(SPOT + PAGE, 2 * PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    check(err_of(q) == EEXIST, "MAP_FIXED_NOREPLACE over a mapping is EEXIST");
+    check(*(volatile char *)(SPOT + PAGE) == 0, "and the mapping is still there");
+    q = raw_mmap(SPOT + 2 * PAGE, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    check(q == (long)(SPOT + 2 * PAGE), "MAP_FIXED_NOREPLACE on free space maps there");
+    q = raw_mmap(SPOT + 3 * PAGE + 1, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    check(err_of(q) == EINVAL, "MAP_FIXED_NOREPLACE unaligned is EINVAL");
+    munmap(SPOT, 3 * PAGE);
+
+    int fd = make_file("vmtest.map", 2 * PAGE);
+    q = raw_mmap(NULL, PAGE, PROT_READ, MAP_SHARED_VALIDATE | 0x200000, fd, 0);
+    check(err_of(q) == EOPNOTSUPP, "MAP_SHARED_VALIDATE with an unknown flag is EOPNOTSUPP");
+    q = raw_mmap(NULL, PAGE, PROT_READ, MAP_SHARED_VALIDATE, fd, 0);
+    check(q > 0 && *(volatile char *)q == 'x', "MAP_SHARED_VALIDATE with known flags maps");
+    if (q > 0) munmap((void *)q, PAGE);
+    q = raw_mmap(NULL, PAGE, PROT_READ, MAP_SHARED | 0x200000, fd, 0);
+    check(q > 0, "MAP_SHARED ignores an unknown flag");
+    if (q > 0) munmap((void *)q, PAGE);
+    close(fd);
+
+    q = raw_mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 100);
+    check(err_of(q) == EINVAL, "anonymous mmap with an unaligned offset is EINVAL");
+    q = raw_mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, PAGE);
+    check(q > 0, "anonymous mmap with an aligned offset maps");
+    if (q > 0) munmap((void *)q, PAGE);
+}
+
+// ---- pages past the end of a file ----
+
+static void eof_part(void) {
+    int fd = make_file("vmtest.eof", 100);
+    char *p = mmap(NULL, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    check(p != MAP_FAILED && p[99] == 'x' && p[100] == 0, "the file's page maps, zero past its end");
+    check(dies_of(touch, p + 2 * PAGE) == SIGBUS, "a page past the end of the file is SIGBUS");
+    check(mprotect(p, 3 * PAGE, PROT_READ) == 0, "mprotect over the whole mapping");
+    long q = raw_mmap(p + PAGE, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    check(err_of(q) == EEXIST, "the pages past the end are still taken");
+    check(munmap(p, 3 * PAGE) == 0, "munmap over the whole mapping");
+    q = raw_mmap(p + PAGE, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    check(q == (long)(p + PAGE), "and then they're free");
+    munmap(p + PAGE, PAGE);
+
+    char *s = mmap(NULL, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(s != MAP_FAILED && msync(s, 3 * PAGE, MS_SYNC) == 0, "msync over a shared mapping past the end");
+    munmap(s, 3 * PAGE);
+    close(fd);
+}
+
+// ---- mprotect's PROT_GROWSDOWN and PROT_GROWSUP ----
+
+static void grows_part(void) {
+    char *p = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(err_of(mprotect(p, PAGE, PROT_READ | PROT_GROWSDOWN)) == EINVAL,
+          "PROT_GROWSDOWN on memory that doesn't grow is EINVAL");
+    check(err_of(mprotect(p, PAGE, PROT_READ | PROT_GROWSUP)) == EINVAL, "PROT_GROWSUP is EINVAL");
+    check(err_of(mprotect(p, PAGE, PROT_READ | PROT_GROWSDOWN | PROT_GROWSUP)) == EINVAL, "both is EINVAL");
+    munmap(p, PAGE);
+    char here;
+    char *page = (char *)((uintptr_t)&here & ~(PAGE - 1));
+    check(mprotect(page, PAGE, PROT_READ | PROT_WRITE | PROT_GROWSDOWN) == 0, "PROT_GROWSDOWN on the stack");
+    here = 1;
+    check(here == 1, "the stack is still writable");
+}
+
+// ---- msync over unmapped memory ----
+
+static void msync_part(void) {
+    char *p = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(msync(p, 2 * PAGE, MS_SYNC) == 0, "msync over a mapping");
+    munmap(p + PAGE, PAGE);
+    check(err_of(msync(p, 2 * PAGE, MS_SYNC)) == ENOMEM, "msync partly over nothing is ENOMEM");
+    check(err_of(msync(SPOT, PAGE, MS_ASYNC)) == ENOMEM, "msync over nothing is ENOMEM");
+    check(msync(p, 0, MS_SYNC) == 0, "msync of no length is 0");
+    munmap(p, PAGE);
+}
+
+// ---- a stack that grows ----
+
+// Touches the lowest byte of a 2 MiB array first.
+__attribute__((noinline)) static int deep_array(void) {
+    volatile char big[2 << 20];
+    big[0] = 1;
+    big[sizeof big - 1] = 2;
+    return big[0] + big[sizeof big - 1];
+}
+
+__attribute__((noinline)) static int recurse(int n) {
+    volatile char frame[1024];
+    frame[0] = (char)n;
+    return n == 0 ? 0 : recurse(n - 1) + frame[0] - (char)n + 1;
+}
+
+// A syscall writes the lowest part of a 1 MiB array nobody touched.
+__attribute__((noinline)) static long read_into_stack(void) {
+    char big[1 << 20];
+    int fds[2];
+    pipe(fds);
+    write(fds[1], "grown", 5);
+    long n = read(fds[0], big, 5);
+    close(fds[0]);
+    close(fds[1]);
+    return n == 5 && memcmp(big, "grown", 5) == 0;
+}
+
+__attribute__((noinline)) static void too_deep(void *unused) {
+    (void)unused;
+    volatile char huge[16 << 20];
+    huge[0] = 1;
+}
+
+static void stack_part(void) {
+    struct rlimit limit;
+    check(getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur == 8UL << 20, "RLIMIT_STACK is 8 MiB");
+    check(deep_array() == 3, "a 2 MiB array on the stack");
+    check(recurse(3000) == 3000, "recursion 3 MiB deep");
+    check(read_into_stack() == 1, "a syscall writing into an untouched stack page");
+    check(dies_of(too_deep, NULL) == SIGSEGV, "a 16 MiB array is SIGSEGV");
+}
+
+int main(int argc, char **argv) {
+    static const struct { const char *name; void (*run)(void); } parts[] = {
+        {"brk", brk_part}, {"munmap", munmap_part}, {"flags", flags_part}, {"eof", eof_part},
+        {"grows", grows_part}, {"msync", msync_part}, {"stack", stack_part},
+    };
+    for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        int chosen = 0;
+        for (int a = 1; a < argc; a++) chosen |= strcmp(argv[a], parts[i].name) == 0;
+        if (argc < 2 || chosen) parts[i].run();
+    }
+    unlink("vmtest.map");
+    unlink("vmtest.eof");
+    puts(failures ? "vmtest: FAILED" : "vmtest: OK");
+    return failures != 0;
+}

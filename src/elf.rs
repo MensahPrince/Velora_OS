@@ -49,11 +49,15 @@ const PAGE_SIZE: u64 = 4096;
 /// The loaded binary's user stack: just below `STACK_END`, near the top of
 /// the user half of the address space, well away from the program and its
 /// heap (which grows up from the program's end, see `LoadedElf::brk_start`).
-/// Nothing is mapped directly below it, so overflowing it faults. Linux
-/// gives 8 MiB by default; 64 KiB is plenty for C library startup and
-/// printf.
-const STACK_SIZE: u64 = 16 * PAGE_SIZE;
-const STACK_END: u64 = 0x0000_7FFF_FFFF_0000;
+/// `STACK_INITIAL` of it is mapped at the start, as Linux's
+/// `setup_arg_pages` maps 128 KiB (the arguments and environment come out
+/// of it too). Below that it grows a page at a time, on a fault or when a
+/// syscall is handed a buffer there (`memory::populate_stack_page`), down
+/// to `STACK_LIMIT` below `STACK_END`, Linux's default RLIMIT_STACK.
+/// Past that, touching it faults and the program dies of SIGSEGV.
+const STACK_INITIAL: u64 = 32 * PAGE_SIZE;
+pub const STACK_LIMIT: u64 = 8 << 20;
+pub const STACK_END: u64 = 0x0000_7FFF_FFFF_0000;
 /// Lowest address a program's segments may reach: everything from here up
 /// to the stack is left for its heap and `mmap` regions (src/linux.rs).
 const PROGRAM_LIMIT: u64 = 0x0000_7F80_0000_0000;
@@ -294,8 +298,8 @@ fn load_segments_and_stack(
     let brk_start = align_up(program.highest, PAGE_SIZE)?;
 
     let stack_end = STACK_END;
-    let stack_bottom = stack_end - STACK_SIZE;
-    map_segment(mapper, physical_memory_offset, frame_allocator, &[], stack_bottom, STACK_SIZE, true, executable_stack)?;
+    let stack_bottom = stack_end - STACK_INITIAL;
+    map_segment(mapper, physical_memory_offset, frame_allocator, &[], stack_bottom, STACK_INITIAL, true, executable_stack)?;
     let entry = VirtAddr::try_new(entry).ok()?;
 
     // Right above the stack, not sharing it: Velora's own programs read
@@ -475,7 +479,7 @@ fn build_initial_stack(
 
     let vector_bytes: Vec<u8> = vector.iter().flat_map(|word| word.to_le_bytes()).collect();
     let rsp = (strings_start.checked_sub(vector_bytes.len() as u64)?) & !15;
-    if rsp < stack_end - STACK_SIZE {
+    if rsp < stack_end - STACK_INITIAL {
         return None; // arguments too large for the stack
     }
 

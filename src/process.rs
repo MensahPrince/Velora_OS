@@ -224,7 +224,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
 
     // Past the point of no return: the old program is gone from here on.
     with_kernel_page_table(|| drop(scheduler::fd_take_cloexec()));
-    let memory = UserMemory { brk_start, brk: brk_start, mmap_next: MMAP_BASE };
+    let memory = UserMemory { brk_start, brk: brk_start, mmap_base: MMAP_BASE };
     let old_table = scheduler::replace_current_image(new_table, memory);
     scheduler::set_current_identity(identity);
     if let Some(old_table) = old_table {

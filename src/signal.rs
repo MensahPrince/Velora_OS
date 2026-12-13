@@ -80,6 +80,7 @@ pub const FPE_FLTRES: i32 = 6;
 pub const FPE_FLTINV: i32 = 7;
 pub const ILL_ILLOPN: i32 = 2;
 pub const BUS_ADRALN: i32 = 1;
+pub const BUS_ADRERR: i32 = 2;
 
 /// What a handler's siginfo says about a signal: why it was sent
 /// (`code`), and, depending on that, who sent it (`pid`; for SIGCHLD, the

@@ -254,6 +254,9 @@ fn fault_signal(frame: &FaultFrame, cr2: u64) -> (u8, crate::signal::SigInfo) {
         14 => {
             let present = PageFaultErrorCode::from_bits_truncate(frame.error_code)
                 .contains(PageFaultErrorCode::PROTECTION_VIOLATION);
+            if !present && crate::memory::past_end_at(cr2) {
+                return (SIGBUS, info(BUS_ADRERR, cr2)); // a file mapping past the file's end
+            }
             (SIGSEGV, info(if present { SEGV_ACCERR } else { SEGV_MAPERR }, cr2))
         }
         16 | 19 => (SIGFPE, info(float_exception_code(frame.vector), frame.rip)),
@@ -309,6 +312,12 @@ extern "C" fn fault_body(frame: &mut FaultFrame) {
         let write_to_present_page =
             error.contains(PageFaultErrorCode::CAUSED_BY_WRITE | PageFaultErrorCode::PROTECTION_VIOLATION);
         if write_to_present_page && crate::memory::resolve_copy_on_write(x86_64::VirtAddr::new_truncate(cr2)) {
+            return;
+        }
+        // Below the stack's lowest page, within its limit: grow it.
+        if !error.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
+            && crate::memory::populate_stack_page(x86_64::VirtAddr::new_truncate(cr2))
+        {
             return;
         }
     }

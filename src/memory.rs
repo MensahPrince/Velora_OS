@@ -247,6 +247,10 @@ fn page_accessible(physical_memory_offset: VirtAddr, addr: VirtAddr, need_write:
         let table: &PageTable = unsafe { &*virt.as_ptr::<PageTable>() };
         let entry = &table[index];
 
+        if !entry.flags().contains(PageTableFlags::PRESENT) {
+            // Below the stack's lowest page: grow it, as a fault would.
+            return populate_stack_page(addr) && page_accessible(physical_memory_offset, addr, need_write);
+        }
         if !entry.flags().contains(required) {
             // A copy-on-write page isn't writable until it's copied: do
             // that now, before the kernel writes to it.
@@ -784,23 +788,335 @@ pub fn unmap_borrowed(l4_frame: PhysFrame, range: core::ops::Range<u64>, physica
     }
 }
 
-/// Unmap whatever's mapped among the `count` pages from page-aligned
-/// `start` in the address space rooted at `l4_frame`, and free their
-/// frames (for a shared frame, a page-cache page included, that just
-/// drops this mapping's share). Only for memory `mmap` handed out. Same precondition
-/// as `map_user_pages`; the caller's CR3 reload flushes the TLB.
+/// Unmap the program's pages (`programs_entry`) among the `count` pages
+/// from page-aligned `start` in the address space rooted at `l4_frame`,
+/// free their frames (for a shared frame, a page-cache page included,
+/// that just drops this mapping's share), and free the page tables that
+/// leaves empty (`prune_empty_tables`). The kernel's own pages there, a
+/// thread's kernel stack, are left alone. Takes time for the pages mapped,
+/// not the length, so `munmap` of a huge range is quick. Same
+/// precondition as `map_user_pages`; the caller's CR3 reload flushes the
+/// TLB.
 pub fn unmap_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_memory_offset: VirtAddr) {
-    use x86_64::structures::paging::{Mapper, Page};
-
-    let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
-    for i in 0..count {
-        let Ok(addr) = VirtAddr::try_new(start + i * 4096) else { continue };
-        let page = Page::<Size4KiB>::containing_address(addr);
-        if let Ok((frame, flush)) = mapper.unmap(page) {
-            flush.ignore();
+    let Some(end) = count.checked_mul(4096).and_then(|length| start.checked_add(length)) else { return };
+    walk_range(l4_frame, start, end, physical_memory_offset, &mut |_, entry| {
+        let flags = entry.flags();
+        if programs_page(flags) {
+            let frame = PhysFrame::containing_address(entry.addr());
+            entry.set_unused();
             unsafe { GlobalFrameAllocator.deallocate_frame(frame) };
+        } else if past_end(flags) {
+            entry.set_unused();
+        }
+        true
+    });
+    prune_empty_tables(l4_frame, start, end, physical_memory_offset);
+}
+
+/// Every entry in use (mapped, or a `PAST_END` marker) among the leaf
+/// entries for `[start, end)` in the address space rooted at `l4_frame`,
+/// in order, with its address, until `visit` returns false (then this
+/// does too). A 2 MiB or 1 GiB page (only ever the kernel's) is visited
+/// once, at the higher of its address and `start`. Tables that aren't
+/// there are skipped whole, so this takes time for what's mapped, not for
+/// the length. `end` must be in the user half.
+fn walk_range(
+    l4_frame: PhysFrame,
+    start: u64,
+    end: u64,
+    offset: VirtAddr,
+    visit: &mut dyn FnMut(u64, &mut PageTableEntry) -> bool,
+) -> bool {
+    start >= end || unsafe { walk_range_level(l4_frame, 4, 0, start, end, offset, visit) }
+}
+
+unsafe fn walk_range_level(
+    frame: PhysFrame,
+    level: u8,
+    base: u64,
+    start: u64,
+    end: u64,
+    offset: VirtAddr,
+    visit: &mut dyn FnMut(u64, &mut PageTableEntry) -> bool,
+) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    let table = unsafe { table_at(frame, offset) };
+    let shift = 12 + 9 * (level as u32 - 1);
+    let (first, last) = (((start >> shift) & 0x1FF) as usize, (((end - 1) >> shift) & 0x1FF) as usize);
+    for (i, entry) in table.iter_mut().enumerate().take(last + 1).skip(first) {
+        if entry.is_unused() {
+            continue;
+        }
+        let addr = base | ((i as u64) << shift);
+        let flags = entry.flags();
+        if level == 1 || flags.contains(PageTableFlags::HUGE_PAGE) {
+            if !visit(addr.max(start), entry) {
+                return false;
+            }
+            continue;
+        }
+        let Ok(child) = entry.frame() else { continue };
+        let span = 1u64 << shift;
+        if !unsafe { walk_range_level(child, level - 1, addr, start.max(addr), end.min(addr + span), offset, visit) } {
+            return false;
         }
     }
+    true
+}
+
+/// Free the page tables covering `[start, end)` in the address space
+/// rooted at `l4_frame` that have nothing left in them, deepest first, as
+/// Linux's `free_pgtables` does after `munmap`; without this every 2 MiB
+/// of address space a program ever used kept its table until exit. A
+/// table is freed only where the kernel's own page tables have none
+/// (`kernel_has_table`): under L4 entry 0 a process's tables are private
+/// copies pointing into the kernel's, which aren't its to free. Same
+/// precondition as `map_user_pages`.
+fn prune_empty_tables(l4_frame: PhysFrame, start: u64, end: u64, offset: VirtAddr) {
+    if start < end {
+        unsafe { prune_level(l4_frame, 4, 0, start, end, offset) };
+    }
+}
+
+unsafe fn prune_level(frame: PhysFrame, level: u8, base: u64, start: u64, end: u64, offset: VirtAddr) {
+    use x86_64::structures::paging::PageTableFlags;
+    let table = unsafe { table_at(frame, offset) };
+    let shift = 12 + 9 * (level as u32 - 1);
+    let (first, last) = (((start >> shift) & 0x1FF) as usize, (((end - 1) >> shift) & 0x1FF) as usize);
+    for (i, entry) in table.iter_mut().enumerate().take(last + 1).skip(first) {
+        let flags = entry.flags();
+        if !flags.contains(PageTableFlags::PRESENT) || flags.contains(PageTableFlags::HUGE_PAGE) {
+            continue;
+        }
+        let Ok(child) = entry.frame() else { continue };
+        let addr = base | ((i as u64) << shift);
+        if level > 2 {
+            let span = 1u64 << shift;
+            unsafe { prune_level(child, level - 1, addr, start.max(addr), end.min(addr + span), offset) };
+        }
+        let empty = unsafe { table_at(child, offset) }.iter().all(PageTableEntry::is_unused);
+        if empty && !kernel_has_table(addr, level - 1, offset) {
+            entry.set_unused();
+            unsafe { GlobalFrameAllocator.deallocate_frame(child) };
+        }
+    }
+}
+
+/// Whether the kernel's own page tables have a table at `level` (3, 2 or
+/// 1) covering `addr`, or a huge page above it.
+fn kernel_has_table(addr: u64, level: u8, offset: VirtAddr) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    let mut table = unsafe { table_at(kernel_l4_frame(), offset) };
+    for parent in (level + 1..=4).rev() {
+        let entry = &table[((addr >> (12 + 9 * (parent as u32 - 1))) & 0x1FF) as usize];
+        let flags = entry.flags();
+        if !flags.contains(PageTableFlags::PRESENT) {
+            return false;
+        }
+        if parent == level + 1 || flags.contains(PageTableFlags::HUGE_PAGE) {
+            return true;
+        }
+        let Ok(child) = entry.frame() else { return true };
+        table = unsafe { table_at(child, offset) };
+    }
+    true
+}
+
+/// The lowest page-aligned address in `[base, limit)` where `length`
+/// bytes fit with nothing in use in the address space rooted at
+/// `l4_frame` (no page of the program's, no `PAST_END` marker, nothing of
+/// the kernel's, in its own tables either), and where `busy` doesn't object: given a candidate
+/// range, it returns the end of a range claimed for a mapping still being
+/// made that overlaps it, or None. How `mmap` picks an address, first
+/// fit, so a freed range is handed out again, as Linux's
+/// `get_unmapped_area` does (from the top down there; from the bottom
+/// here). Takes time for the pages mapped below the answer.
+pub fn find_free_range(
+    l4_frame: PhysFrame,
+    base: u64,
+    limit: u64,
+    length: u64,
+    offset: VirtAddr,
+    busy: &mut dyn FnMut(u64, u64) -> Option<u64>,
+) -> Option<u64> {
+    let mut start = base;
+    loop {
+        let end = start.checked_add(length).filter(|&end| end <= limit)?;
+        let mut used = None;
+        walk_range(l4_frame, start, end, offset, &mut |addr, _| {
+            used = Some(addr);
+            false
+        });
+        // The kernel's own regions (its heap above all, which a program's
+        // table maps only where its threads' kernel stacks are), in the
+        // 2 MiB granules `kernel_uses_region` refuses.
+        let mut kernel = None;
+        if used.is_none() {
+            let (from, to) = (start & !0x1F_FFFF, (end + 0x1F_FFFF) & !0x1F_FFFF);
+            walk_range(kernel_l4_frame(), from, to.min(crate::elf::USER_LIMIT), offset, &mut |addr, _| {
+                kernel = Some((addr & !0x1F_FFFF) + 0x20_0000);
+                false
+            });
+        }
+        if let Some(addr) = used {
+            start = addr + 4096;
+        } else if let Some(next) = kernel {
+            start = next;
+        } else if let Some(claimed_end) = busy(start, end) {
+            start = (claimed_end + 4095) & !4095;
+        } else {
+            return Some(start);
+        }
+    }
+}
+
+/// Whether every one of the `count` pages from `start` in the address
+/// space rooted at `l4_frame` is part of one of the program's mappings
+/// (`programs_entry`): what `msync` requires, or it's ENOMEM.
+pub fn all_programs_pages(l4_frame: PhysFrame, start: u64, count: u64, offset: VirtAddr) -> bool {
+    let Some(end) = count.checked_mul(4096).and_then(|length| start.checked_add(length)) else { return false };
+    let mut found = 0u64;
+    walk_range(l4_frame, start, end, offset, &mut |_, entry| {
+        found += programs_entry(entry.flags()) as u64;
+        true
+    });
+    found == count
+}
+
+/// The leaf entry for page-aligned `addr` in the address space rooted at
+/// `l4_frame`, if the tables down to it are there (it may be unused).
+fn leaf_entry(l4_frame: PhysFrame, addr: u64, offset: VirtAddr) -> Option<&'static mut PageTableEntry> {
+    use x86_64::structures::paging::PageTableFlags;
+    let mut table = unsafe { table_at(l4_frame, offset) };
+    for level in (2..=4u32).rev() {
+        let entry = &table[((addr >> (12 + 9 * (level - 1))) & 0x1FF) as usize];
+        let flags = entry.flags();
+        if !flags.contains(PageTableFlags::PRESENT) || flags.contains(PageTableFlags::HUGE_PAGE) {
+            return None;
+        }
+        table = unsafe { table_at(entry.frame().ok()?, offset) };
+    }
+    Some(&mut table[((addr >> 12) & 0x1FF) as usize])
+}
+
+/// Put a `PAST_END` marker at page-aligned `addr` in the address space
+/// rooted at `l4_frame`, which must have nothing there. False if it
+/// can't (something's there, the kernel uses the region, or there's no
+/// memory for a page table). Same precondition as `map_user_pages`.
+pub fn map_past_end(l4_frame: PhysFrame, addr: u64, offset: VirtAddr) -> bool {
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags};
+    let Ok(page) = VirtAddr::try_new(addr).map(Page::<Size4KiB>::containing_address) else { return false };
+    if kernel_uses_region(addr, offset) {
+        return false;
+    }
+    // `map_to` builds the tables down to the entry (and refuses one in
+    // use); the entry is then made the marker. Frame 0 is never reached:
+    // this table isn't the active one.
+    let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, offset), offset) };
+    let placeholder = PhysFrame::containing_address(PhysAddr::new(0));
+    let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    match unsafe { mapper.map_to_with_table_flags(page, placeholder, flags, user_table_flags(), &mut GlobalFrameAllocator) } {
+        Ok(flush) => flush.ignore(),
+        Err(_) => return false,
+    }
+    let Some(entry) = leaf_entry(l4_frame, addr, offset) else { return false };
+    entry.set_addr(PhysAddr::new(0), PAST_END);
+    true
+}
+
+/// Whether `addr` falls on a `PAST_END` marker in the active address
+/// space: the fault there is SIGBUS, not SIGSEGV.
+pub fn past_end_at(addr: u64) -> bool {
+    use x86_64::registers::control::Cr3;
+    VirtAddr::try_new(addr).is_ok()
+        && leaf_entry(Cr3::read().0, addr & !0xfff, physical_memory_offset()).is_some_and(|entry| past_end(entry.flags()))
+}
+
+/// Allocates frames for page tables while a program's page table is
+/// active, by switching to the kernel's around each allocation (the frame
+/// allocator's state is on the kernel heap, which the program's table
+/// doesn't map). The kernel stack this runs on is mapped in both.
+struct KernelCr3Allocator {
+    active: PhysFrame,
+    flags: x86_64::registers::control::Cr3Flags,
+}
+
+unsafe impl FrameAllocator<Size4KiB> for KernelCr3Allocator {
+    fn allocate_frame(&mut self) -> Option<PhysFrame> {
+        use x86_64::registers::control::Cr3;
+        unsafe { Cr3::write(kernel_l4_frame(), self.flags) };
+        let frame = GlobalFrameAllocator.allocate_frame();
+        unsafe { Cr3::write(self.active, self.flags) };
+        frame
+    }
+}
+
+/// Grow the program's stack down to `addr`, if it's in the stack's
+/// reserved region (`elf::STACK_END - elf::STACK_LIMIT` up to
+/// `elf::STACK_END`) and nothing is mapped there: map a zeroed page, with
+/// the protection of the nearest stack page above it (as a page of
+/// Linux's stack VMA would have). Pages between stay unmapped until
+/// touched. False otherwise: past the limit, already mapped, no stack
+/// above it any more (the program unmapped it), or out of memory.
+///
+/// Called with the program's page table active: from the page-fault
+/// handler, and from `user_range_mapped` before the kernel reads or
+/// writes a program's memory, so a syscall can be given a buffer on a
+/// part of the stack nobody touched yet, as on Linux.
+pub fn populate_stack_page(addr: VirtAddr) -> bool {
+    use crate::elf::{STACK_END, STACK_LIMIT};
+    use x86_64::registers::control::Cr3;
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags};
+
+    let addr = addr.as_u64();
+    if !(STACK_END - STACK_LIMIT..STACK_END).contains(&addr) {
+        return false;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let offset = physical_memory_offset();
+        let (active, cr3_flags) = Cr3::read();
+        if active == kernel_l4_frame() {
+            return false; // not a program's address space
+        }
+        let page = addr & !0xfff;
+        if leaf_entry(active, page, offset).is_some_and(|entry| !entry.is_unused()) {
+            return false;
+        }
+        let mut above = page + 4096;
+        let flags = loop {
+            if above >= STACK_END {
+                return false;
+            }
+            match leaf_entry(active, above, offset) {
+                Some(entry) if !entry.is_unused() => break entry.flags(),
+                _ => above += 4096,
+            }
+        };
+        if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+            return false; // PROT_NONE, a file's end, or the kernel's
+        }
+        let mut new = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | (flags & PageTableFlags::NO_EXECUTE);
+        if flags.intersects(PageTableFlags::WRITABLE | COPY_ON_WRITE) {
+            new |= PageTableFlags::WRITABLE;
+        }
+        let mut allocator = KernelCr3Allocator { active, flags: cr3_flags };
+        let Some(frame) = allocator.allocate_frame() else { return false };
+        unsafe { core::ptr::write_bytes((offset + frame.start_address().as_u64()).as_mut_ptr::<u8>(), 0, 4096) };
+        let mut mapper = unsafe { OffsetPageTable::new(table_at(active, offset), offset) };
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(page));
+        match unsafe { mapper.map_to_with_table_flags(page, frame, new, user_table_flags(), &mut allocator) } {
+            Ok(flush) => {
+                flush.flush();
+                true
+            }
+            Err(_) => {
+                unsafe { Cr3::write(kernel_l4_frame(), cr3_flags) };
+                unsafe { GlobalFrameAllocator.deallocate_frame(frame) };
+                unsafe { Cr3::write(active, cr3_flags) };
+                false
+            }
+        }
+    })
 }
 
 /// The counterpart to `new_address_space`: free every physical frame owned
@@ -1029,7 +1345,8 @@ pub unsafe fn mapper_for(l4_frame: PhysFrame, physical_memory_offset: VirtAddr) 
 }
 
 /// Depth-first over an address space's tables, calling `visit` with the
-/// address and page-table entry of every user-accessible 4 KiB page, until
+/// address and page-table entry of every 4 KiB page of the program's
+/// (`programs_entry`: `PAST_END` markers included), until
 /// it returns false. Skips L4 entry `skip_index` (the physical-memory map).
 /// Only descends into tables marked USER_ACCESSIBLE (and every L4 entry):
 /// user pages only ever live in tables built for them, never in the
@@ -1047,21 +1364,23 @@ fn walk_user_pages(
     let shift = 12 + 9 * (level as u32 - 1);
     for (i, entry) in table.iter_mut().enumerate() {
         let flags = entry.flags();
+        let mut addr = base | ((i as u64) << shift);
+        if level == 1 {
+            if programs_entry(flags) && !visit(addr, entry) {
+                return false;
+            }
+            continue;
+        }
         if !flags.contains(PageTableFlags::PRESENT) || (level == 4 && i == skip_index) {
             continue;
         }
-        let mut addr = base | ((i as u64) << shift);
         if level == 4 && i >= 256 {
             addr |= 0xFFFF_0000_0000_0000; // sign-extend the upper half
         }
         if flags.contains(PageTableFlags::HUGE_PAGE) {
             continue; // only the kernel's mappings use huge pages
         }
-        if level == 1 {
-            if programs_page(flags) && !visit(addr, entry) {
-                return false;
-            }
-        } else if flags.contains(PageTableFlags::USER_ACCESSIBLE) || level == 4 {
+        if flags.contains(PageTableFlags::USER_ACCESSIBLE) || level == 4 {
             let Ok(child) = entry.frame() else { continue };
             if !walk_user_pages(child, level - 1, addr, offset, skip_index, visit) {
                 return false;
@@ -1078,8 +1397,8 @@ fn walk_user_pages(
 pub fn count_user_pages(l4_frame: PhysFrame) -> u64 {
     let offset = physical_memory_offset();
     let mut count = 0;
-    walk_user_pages(l4_frame, 4, 0, offset, usize::from(offset.p4_index()), &mut |_, _| {
-        count += 1;
+    walk_user_pages(l4_frame, 4, 0, offset, usize::from(offset.p4_index()), &mut |_, entry| {
+        count += programs_page(entry.flags()) as u64;
         true
     });
     count
@@ -1128,6 +1447,27 @@ fn programs_page(flags: x86_64::structures::paging::PageTableFlags) -> bool {
 /// writes by either process are seen by both, and by the file.
 pub const SHARED_MAPPING: x86_64::structures::paging::PageTableFlags =
     x86_64::structures::paging::PageTableFlags::BIT_10;
+
+/// A bit in an entry that *isn't* present (the CPU ignores every bit of
+/// those): a page of a file mapping past the end of the file. It has no
+/// frame, but it's part of the mapping, as Linux's VMA covers the whole
+/// length asked for: touching it is SIGBUS, `mprotect` and `munmap` over
+/// the mapping take it in, and nothing else is mapped there until it's
+/// unmapped. The x86_64 crate's mapper sees any nonzero entry as used, so
+/// mapping over one fails like mapping over a real page.
+pub const PAST_END: x86_64::structures::paging::PageTableFlags =
+    x86_64::structures::paging::PageTableFlags::BIT_53;
+
+/// Whether a leaf entry with `flags` is a `PAST_END` marker.
+fn past_end(flags: x86_64::structures::paging::PageTableFlags) -> bool {
+    !flags.contains(x86_64::structures::paging::PageTableFlags::PRESENT) && flags.contains(PAST_END)
+}
+
+/// Whether a leaf entry with `flags` is part of a mapping of the
+/// program's: a page of its own (`programs_page`) or a `PAST_END` marker.
+fn programs_entry(flags: x86_64::structures::paging::PageTableFlags) -> bool {
+    programs_page(flags) || past_end(flags)
+}
 
 /// How many physical frames `SHARES` covers: 4 GiB worth. A frame above
 /// that can't be shared, so `fork` copies it instead.
@@ -1215,6 +1555,9 @@ pub fn fork_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
         | MAY_WRITE;
 
     let ok = walk_user_pages(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, entry| {
+        if past_end(entry.flags()) {
+            return map_past_end(child_frame, addr, offset);
+        }
         let Ok(parent_frame) = entry.frame() else { return false };
         let mut flags = entry.flags() & keep;
         let shared = share_frame(parent_frame);
@@ -1298,7 +1641,7 @@ pub fn no_execute() -> x86_64::structures::paging::PageTableFlags {
 /// Whether MAP_FIXED may map over the `count` pages from page-aligned
 /// `start` in the address space rooted at `l4_frame`: none is in a region
 /// the kernel uses, and each is either unmapped or mapped for the program
-/// (USER_ACCESSIBLE). A thread's kernel stack, mapped into the address
+/// (USER_ACCESSIBLE, PROT_NONE or `PAST_END`). A thread's kernel stack, mapped into the address
 /// space without that bit, can't be replaced. With `free_only`, every page
 /// must be unmapped (for an address hint, which mustn't replace anything).
 /// Same precondition as `map_user_pages`.
@@ -1320,7 +1663,7 @@ pub fn user_pages_replaceable(
             return false;
         }
         match mapper.translate(virt) {
-            TranslateResult::Mapped { flags, .. } => !free_only && programs_page(flags),
+            TranslateResult::Mapped { flags, .. } => !free_only && programs_entry(flags),
             TranslateResult::NotMapped => true,
             TranslateResult::InvalidFrameAddress(_) => false,
         }
@@ -1341,8 +1684,9 @@ pub struct Protection {
 /// `start` in the address space rooted at `l4_frame`. All or nothing:
 /// ENOMEM, with nothing changed, if any page isn't mapped for the program
 /// (so the kernel's own mappings in that range, like a thread's kernel
-/// stack, are never touched), unless `skip_unmapped` (for `mmap` itself,
-/// whose file mappings leave pages past the end of the file unmapped).
+/// stack, are never touched), unless `skip_unmapped` (for the stack,
+/// whose untouched pages aren't mapped yet). `PAST_END` markers count as
+/// mapped and keep no protection of their own.
 ///
 /// - No access (PROT_NONE): the page loses USER_ACCESSIBLE and is marked
 ///   `INACCESSIBLE`, keeping its frame.
@@ -1377,6 +1721,9 @@ pub fn protect_user_pages(
         let TranslateResult::Mapped { frame, flags, .. } = mapper.translate(virt) else {
             return if skip_unmapped { Ok(None) } else { Err(ENOMEM) };
         };
+        if past_end(flags) {
+            return Ok(None); // part of the mapping, with nothing to protect
+        }
         if !programs_page(flags) {
             return Err(ENOMEM);
         }
@@ -1428,19 +1775,15 @@ pub fn protect_user_pages(
 /// `msync` and `munmap` write back, through the page cache. Same
 /// precondition as `map_user_pages`.
 pub fn shared_frames(l4_frame: PhysFrame, start: u64, count: u64, physical_memory_offset: VirtAddr) -> Vec<PhysFrame> {
-    use x86_64::structures::paging::mapper::TranslateResult;
-    use x86_64::structures::paging::Translate;
-
-    let mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
     let mut frames = Vec::new();
-    for i in 0..count {
-        let Ok(virt) = VirtAddr::try_new(start + i * 4096) else { continue };
-        if let TranslateResult::Mapped { frame, flags, .. } = mapper.translate(virt) {
-            if programs_page(flags) && flags.contains(SHARED_MAPPING) {
-                frames.push(PhysFrame::containing_address(frame.start_address()));
-            }
+    let Some(end) = count.checked_mul(4096).and_then(|length| start.checked_add(length)) else { return frames };
+    walk_range(l4_frame, start, end, physical_memory_offset, &mut |_, entry| {
+        let flags = entry.flags();
+        if programs_page(flags) && flags.contains(SHARED_MAPPING) {
+            frames.push(PhysFrame::containing_address(entry.addr()));
         }
-    }
+        true
+    });
     frames
 }
 

@@ -170,6 +170,16 @@ const PROT_READ: u64 = 0x1;
 const PROT_WRITE: u64 = 0x2;
 const PROT_EXEC: u64 = 0x4;
 const MAP_FIXED: u64 = 0x10;
+/// MAP_FIXED, but EEXIST rather than replacing anything already there.
+const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+/// The flags MAP_SHARED_VALIDATE takes for a file (Linux's
+/// `LEGACY_MAP_MASK`): the mapping type, MAP_FIXED, MAP_ANONYMOUS,
+/// MAP_32BIT, MAP_ABOVE4G, MAP_GROWSDOWN, MAP_DENYWRITE, MAP_EXECUTABLE,
+/// MAP_LOCKED, MAP_NORESERVE, MAP_POPULATE, MAP_NONBLOCK, MAP_STACK,
+/// MAP_HUGETLB, MAP_UNINITIALIZED and the huge-page sizes. Anything else
+/// (MAP_SYNC, MAP_FIXED_NOREPLACE, an unknown bit) is EOPNOTSUPP.
+const MAP_LEGACY_FLAGS: u64 = 0x7C07_F9F3;
+const EOPNOTSUPP: i64 = 95;
 const MAP_ANONYMOUS: u64 = 0x20;
 
 const PAGE_SIZE: u64 = 4096;
@@ -493,8 +503,8 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID | SYS_SETUID | SYS_SETGID => 0,
         SYS_GETRESUID | SYS_GETRESGID => linux_getresid(a1, a2, a3),
         SYS_GETGROUPS => 0,
-        SYS_GETRLIMIT => linux_getrlimit(a2),
-        SYS_PRLIMIT64 => if a3 == 0 { linux_getrlimit(a4) } else { 0 },
+        SYS_GETRLIMIT => linux_getrlimit(a1, a2),
+        SYS_PRLIMIT64 => if a3 == 0 { linux_getrlimit(a2, a4) } else { 0 },
         SYS_UMASK => 0o022,
         SYS_ARCH_PRCTL => linux_arch_prctl(a1, a2),
         SYS_UNAME => linux_uname(a1),
@@ -1443,17 +1453,21 @@ fn linux_getresid(a: u64, b: u64, c: u64) -> i64 {
     0
 }
 
-/// getrlimit / prlimit64 reading a limit: everything is unlimited, except
-/// the stack, which is the fixed size the ELF loader gives it.
-fn linux_getrlimit(out: u64) -> i64 {
+/// getrlimit / prlimit64 reading a limit: everything is unlimited but the
+/// stack, which grows to `elf::STACK_LIMIT` (8 MiB, Linux's default soft
+/// limit; the hard limit is unlimited there too). Setting a limit is
+/// accepted and changes nothing.
+fn linux_getrlimit(resource: u64, out: u64) -> i64 {
+    const RLIMIT_STACK: u64 = 3;
     if out == 0 {
         return 0;
     }
     if !user_range_ok(out, 16, true) {
         return -EFAULT;
     }
+    let soft = if resource == RLIMIT_STACK { crate::elf::STACK_LIMIT } else { u64::MAX };
     let mut limits = [0xFFu8; 16]; // RLIM_INFINITY for both soft and hard
-    limits[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    limits[0..8].copy_from_slice(&soft.to_le_bytes());
     copy_to_user(out, &limits);
     0
 }
@@ -1590,8 +1604,9 @@ fn page_align_up(value: u64) -> Option<u64> {
 /// brk(addr): move the end of the heap to `addr` and return the new end, or
 /// return the current end unchanged if `addr` is 0, out of range, or can't
 /// be satisfied (that's how Linux reports failure here, not -errno). C
-/// libraries call brk(0) first to learn where the heap is. Shrinking keeps
-/// the pages mapped; they're freed with the rest of the process.
+/// libraries call brk(0) first to learn where the heap is. Shrinking
+/// unmaps the pages given back, as Linux does, so growing again maps
+/// fresh zeroed ones.
 fn linux_brk(addr: u64) -> i64 {
     let mut memory = scheduler::current_user_memory();
     if memory.brk_start == 0 || addr < memory.brk_start || addr > memory.brk_start + BRK_MAX {
@@ -1600,31 +1615,38 @@ fn linux_brk(addr: u64) -> i64 {
     let (Some(mapped_end), Some(wanted_end)) = (page_align_up(memory.brk), page_align_up(addr)) else {
         return memory.brk as i64;
     };
+    let table = scheduler::current_page_table();
+    let offset = crate::memory::physical_memory_offset();
     if wanted_end > mapped_end {
-        let table = scheduler::current_page_table();
-        let offset = crate::memory::physical_memory_offset();
         let count = (wanted_end - mapped_end) / PAGE_SIZE;
         if !with_kernel_page_table(|| crate::memory::map_user_pages(table, mapped_end, count, offset)) {
             return memory.brk as i64;
         }
+    } else if wanted_end < mapped_end {
+        let count = (mapped_end - wanted_end) / PAGE_SIZE;
+        with_kernel_page_table(|| crate::memory::unmap_user_pages(table, wanted_end, count, offset));
     }
     memory.brk = addr;
     scheduler::set_current_user_memory(memory);
     addr as i64
 }
 
-/// mmap(addr, length, prot, flags, fd, offset). Pages are handed out
-/// upward from `MMAP_BASE`. An address hint outside the `mmap` region is
-/// taken if nothing is mapped there (a dynamic linker run as a command
-/// asks for a fixed-address program's own address this way, and gives up
-/// if it lands elsewhere); a hint inside it is ignored, as Linux is
-/// allowed to. MAP_FIXED maps exactly at `addr`, replacing whatever the
+/// mmap(addr, length, prot, flags, fd, offset). Without MAP_FIXED, the
+/// address hint is taken if nothing is mapped there (a dynamic linker run
+/// as a command asks for a fixed-address program's own address this way,
+/// and gives up if it lands elsewhere), except over the stack's reserved
+/// region; otherwise the lowest free range of the `mmap` region
+/// (`memory::find_free_range`), so a range `munmap` freed is handed out
+/// again. MAP_FIXED maps exactly at `addr`, replacing whatever the
 /// program had mapped there: how a dynamic linker lays out a library's
 /// segments in the space it reserved with a first `mmap`, or, run as a
 /// command, places a program at its fixed address. Anywhere in the user
 /// half, except over the kernel's own pages in the address space
-/// (`memory::user_pages_replaceable`): ENOMEM for those. Inside the `mmap`
-/// region, later `mmap`s are handed out above it.
+/// (`memory::user_pages_replaceable`): ENOMEM for those.
+/// MAP_FIXED_NOREPLACE maps exactly at `addr` too, but only if nothing is
+/// there: EEXIST otherwise. MAP_SHARED_VALIDATE refuses, for a file, any
+/// flag Linux wouldn't take from it (EOPNOTSUPP); plain MAP_SHARED
+/// ignores unknown flags.
 ///
 /// - Anonymous memory (or /dev/zero) is zeroed pages. Shared, it's marked
 ///   `SHARED_MAPPING`, so a `fork` child shares it rather than copying it.
@@ -1639,11 +1661,12 @@ fn linux_brk(addr: u64) -> i64 {
 /// Pages can be executed only with PROT_EXEC and written only with
 /// PROT_WRITE; with none of PROT_READ, PROT_WRITE and PROT_EXEC
 /// (PROT_NONE) they can't be touched at all. Pages that start past the end
-/// of the file are left unmapped, so touching them faults, as Linux's
-/// SIGBUS does.
+/// of the file get `memory::PAST_END` markers: part of the mapping, with
+/// no memory behind them, so touching one is SIGBUS, as on Linux.
 fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
-    let fixed = flags & MAP_FIXED != 0;
-    if length == 0 || (fixed && addr % PAGE_SIZE != 0) {
+    let replace = flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE == 0;
+    let exact = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+    if length == 0 || offset % PAGE_SIZE != 0 || (exact && addr % PAGE_SIZE != 0) {
         return -EINVAL;
     }
     let shared = match flags & MAP_TYPE {
@@ -1651,14 +1674,14 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
         MAP_SHARED | MAP_SHARED_VALIDATE => true,
         _ => return -EINVAL,
     };
+    if flags & MAP_TYPE == MAP_SHARED_VALIDATE && flags & MAP_ANONYMOUS == 0 && flags & !MAP_LEGACY_FLAGS != 0 {
+        return -EOPNOTSUPP;
+    }
     // Whichever way this returns, `source` (which may hold a page-cache
     // inode, on the kernel heap) is dropped under the kernel's page table.
     let source = KernelOwned::new(if flags & MAP_ANONYMOUS != 0 {
         file::MmapSource::Zero
     } else {
-        if offset % PAGE_SIZE != 0 {
-            return -EINVAL;
-        }
         match with_kernel_page_table(|| file::mmap_source(fd)) {
             Ok(source) => source,
             Err(errno) => return -errno,
@@ -1674,35 +1697,47 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
     let Some(length) = page_align_up(length) else { return -ENOMEM };
     let table = scheduler::current_page_table();
     let physical = crate::memory::physical_memory_offset();
-    let start = if fixed {
-        let Some(end) = addr.checked_add(length).filter(|&end| end <= crate::elf::USER_LIMIT) else {
-            return -ENOMEM;
-        };
+    let pages = length / PAGE_SIZE;
+    // Claimed before anything is unmapped or mapped, and held until this
+    // returns (`MmapClaim`), so another thread mapping at the same time
+    // can't be handed the same addresses.
+    let free_at = |busy: &mut dyn FnMut(u64, u64) -> Option<u64>, at: u64| {
+        let end = at.checked_add(length).filter(|&end| end <= crate::elf::USER_LIMIT)?;
+        (crate::memory::find_free_range(table, at, end, length, physical, busy) == Some(at)).then_some(at)
+    };
+    if exact && addr.checked_add(length).is_none_or(|end| end > crate::elf::USER_LIMIT) {
+        return -ENOMEM;
+    }
+    let claimed = if replace {
+        scheduler::claim_mmap(length, |_| Some(addr))
+    } else if exact {
+        scheduler::claim_mmap(length, |busy| free_at(busy, addr))
+    } else {
+        scheduler::claim_mmap(length, |busy| {
+            let stack = crate::elf::STACK_END - crate::elf::STACK_LIMIT..crate::elf::USER_LIMIT;
+            let hint_ok = addr != 0 && addr % PAGE_SIZE == 0 && addr.saturating_add(length) <= stack.start;
+            hint_ok
+                .then(|| free_at(busy, addr))
+                .flatten()
+                .or_else(|| crate::memory::find_free_range(table, MMAP_BASE, MMAP_LIMIT, length, physical, busy))
+        })
+    };
+    let Some(start) = claimed else {
+        return if exact { -file::EEXIST } else { -ENOMEM };
+    };
+    let _claim = MmapClaim;
+    if replace {
         let replaced = with_kernel_page_table(|| {
-            if !crate::memory::user_pages_replaceable(table, addr, length / PAGE_SIZE, false, physical) {
+            if !crate::memory::user_pages_replaceable(table, addr, pages, false, physical) {
                 return false;
             }
-            sync_mapped_files(table, addr, length / PAGE_SIZE, true); // what a replaced shared mapping wrote
+            sync_mapped_files(table, addr, pages, true); // what a replaced shared mapping wrote
             true
         });
         if !replaced {
             return -ENOMEM;
         }
-        if addr < MMAP_LIMIT && end > MMAP_BASE {
-            scheduler::reserve_mmap_through(addr.max(MMAP_BASE), end.min(MMAP_LIMIT), MMAP_BASE, MMAP_LIMIT);
-        }
-        addr
-    } else if hint_is_free(table, addr, length, physical) {
-        // If another thread maps there first, mapping fails (ENOMEM)
-        // rather than replacing what it mapped.
-        addr
-    } else {
-        // Claimed in one step: another thread may be mapping too. If the
-        // mapping fails, these addresses just go unused.
-        let Some(start) = scheduler::reserve_mmap(length, MMAP_LIMIT) else { return -ENOMEM };
-        start
-    };
-    let pages = length / PAGE_SIZE;
+    }
     // Not a flag to add, but NO_EXECUTE to leave off.
     let executable = if prot & PROT_EXEC != 0 { PageTableFlags::empty() } else { crate::memory::no_execute() };
     let mapped = with_kernel_page_table(|| match &*source {
@@ -1735,7 +1770,16 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
             for i in 0..pages {
                 let frame = match inode.map_page(offset / PAGE_SIZE + i, may_write) {
                     Ok(frame) => frame,
-                    Err(file::ENXIO) => break, // past the end of the file
+                    Err(file::ENXIO) => {
+                        // Past the end of the file: the rest are markers.
+                        for j in i..pages {
+                            if !crate::memory::map_past_end(table, start + j * PAGE_SIZE, physical) {
+                                crate::memory::unmap_user_pages(table, start, j, physical);
+                                return Err(ENOMEM);
+                            }
+                        }
+                        break;
+                    }
                     Err(errno) => {
                         crate::memory::unmap_user_pages(table, start, i, physical);
                         return Err(errno);
@@ -1761,7 +1805,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
     if !access || (anonymous && prot & PROT_WRITE == 0) {
         let protection = crate::memory::Protection { access, write: false, execute: prot & PROT_EXEC != 0 };
         let protected =
-            with_kernel_page_table(|| crate::memory::protect_user_pages(table, start, pages, protection, true, physical));
+            with_kernel_page_table(|| crate::memory::protect_user_pages(table, start, pages, protection, false, physical));
         if protected.is_err() {
             with_kernel_page_table(|| crate::memory::unmap_user_pages(table, start, pages, physical));
             return -ENOMEM;
@@ -1809,32 +1853,48 @@ impl<T> Drop for KernelOwned<T> {
     }
 }
 
-/// Whether `mmap` can take its address hint: page-aligned, nonzero,
-/// outside the `mmap` region, in the user half, and nothing mapped there.
-fn hint_is_free(table: x86_64::structures::paging::PhysFrame, addr: u64, length: u64, physical: VirtAddr) -> bool {
-    let Some(end) = addr.checked_add(length) else { return false };
-    if addr == 0 || addr % PAGE_SIZE != 0 || end > crate::elf::USER_LIMIT || (addr < MMAP_LIMIT && end > MMAP_BASE) {
-        return false;
+/// Holds the running thread's `scheduler::claim_mmap` claim until it's
+/// dropped, whichever way `linux_mmap` returns.
+struct MmapClaim;
+
+impl Drop for MmapClaim {
+    fn drop(&mut self) {
+        scheduler::finish_mmap();
     }
-    with_kernel_page_table(|| crate::memory::user_pages_replaceable(table, addr, length / PAGE_SIZE, true, physical))
 }
 
 /// mprotect(addr, length, prot): change whether pages can be written or
 /// executed (`memory::protect_user_pages`, which says what can't change).
 /// Any page the program has mapped counts: its code, data, heap, stack
-/// and `mmap` memory alike, as on Linux.
+/// and `mmap` memory alike, as on Linux. PROT_GROWSDOWN asks for the
+/// change to reach down to the bottom of memory that grows down: only the
+/// stack does (from the bottom of its reserved region, skipping what it
+/// hasn't grown into yet); anywhere else it's EINVAL, as is PROT_GROWSUP,
+/// which nothing on x86-64 has.
 fn linux_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
-    if addr % PAGE_SIZE != 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+    const PROT_GROWSDOWN: u64 = 0x0100_0000;
+    const PROT_GROWSUP: u64 = 0x0200_0000;
+    let grows = prot & (PROT_GROWSDOWN | PROT_GROWSUP);
+    let prot = prot & !grows;
+    if addr % PAGE_SIZE != 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 || grows & PROT_GROWSUP != 0 {
         return -EINVAL;
     }
     if length == 0 {
         return 0;
     }
     let Some(length) = page_align_up(length) else { return -ENOMEM };
-    match addr.checked_add(length) {
-        Some(end) if end <= 0x0000_8000_0000_0000 => {}
+    let end = match addr.checked_add(length) {
+        Some(end) if end <= crate::elf::USER_LIMIT => end,
         _ => return -ENOMEM,
-    }
+    };
+    let stack = crate::elf::STACK_END - crate::elf::STACK_LIMIT..crate::elf::STACK_END;
+    let (addr, length, growing) = if grows == 0 {
+        (addr, length, false)
+    } else if stack.contains(&addr) && end <= stack.end {
+        (stack.start, end - stack.start, true)
+    } else {
+        return -EINVAL;
+    };
     let table = scheduler::current_page_table();
     let offset = crate::memory::physical_memory_offset();
     let result = with_kernel_page_table(|| {
@@ -1843,7 +1903,7 @@ fn linux_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
             write: prot & PROT_WRITE != 0,
             execute: prot & PROT_EXEC != 0,
         };
-        crate::memory::protect_user_pages(table, addr, length / PAGE_SIZE, protection, false, offset)
+        crate::memory::protect_user_pages(table, addr, length / PAGE_SIZE, protection, growing, offset)
     });
     match result {
         Ok(()) => 0,
@@ -1851,17 +1911,18 @@ fn linux_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
     }
 }
 
-/// munmap(addr, length): free pages `mmap` handed out. Anything outside the
-/// `mmap` region is refused, so a program can't unmap its own code or
-/// stack (or the kernel-stack pages every process has mapped).
+/// munmap(addr, length): unmap whatever the program has mapped in that
+/// range of the user half, its code and stack included, as on Linux, and
+/// free the page tables that leaves empty; a range with nothing mapped is
+/// fine. The kernel's own pages there (a thread's kernel stack) stay
+/// (`memory::unmap_user_pages`).
 fn linux_munmap(addr: u64, length: u64) -> i64 {
     if addr % PAGE_SIZE != 0 || length == 0 {
         return -EINVAL;
     }
     let Some(length) = page_align_up(length) else { return -EINVAL };
-    let memory = scheduler::current_user_memory();
     match addr.checked_add(length) {
-        Some(end) if addr >= MMAP_BASE && end <= memory.mmap_next => {}
+        Some(end) if end <= crate::elf::USER_LIMIT => {}
         _ => return -EINVAL,
     }
     let table = scheduler::current_page_table();
@@ -1872,7 +1933,9 @@ fn linux_munmap(addr: u64, length: u64) -> i64 {
 /// msync(addr, length, flags): write back the files shared mappings in
 /// that range map (`sync_mapped_files`). Writes are always finished when
 /// it returns, so MS_ASYNC is as good as MS_SYNC; MS_INVALIDATE has
-/// nothing to do, since a shared mapping is the page cache itself.
+/// nothing to do, since a shared mapping is the page cache itself. A range
+/// with a page the program hasn't mapped is ENOMEM, as on Linux, after
+/// the rest is written back.
 fn linux_msync(addr: u64, length: u64, flags: u64) -> i64 {
     const MS_ASYNC: u64 = 1;
     const MS_INVALIDATE: u64 = 2;
@@ -1885,6 +1948,11 @@ fn linux_msync(addr: u64, length: u64, flags: u64) -> i64 {
         return -ENOMEM;
     }
     let table = scheduler::current_page_table();
-    with_kernel_page_table(|| sync_mapped_files(table, addr, length / PAGE_SIZE, false));
-    0
+    let offset = crate::memory::physical_memory_offset();
+    let mapped = with_kernel_page_table(|| {
+        let mapped = crate::memory::all_programs_pages(table, addr, length / PAGE_SIZE, offset);
+        sync_mapped_files(table, addr, length / PAGE_SIZE, false);
+        mapped
+    });
+    if mapped { 0 } else { -ENOMEM }
 }

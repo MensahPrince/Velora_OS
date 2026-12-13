@@ -60,9 +60,10 @@ const STACK_SIZE: usize = 64 * 1024;
 
 pub type ThreadId = usize;
 
-/// Where a process's heap and `mmap` memory currently end. The pages
-/// themselves live in its page table, and are freed with the rest of its
-/// address space when it exits.
+/// Where a process's heap ends and its `mmap` region starts. The pages
+/// themselves live in its page table, which is also the record of which
+/// addresses are in use (`memory::find_free_range`), and are freed with
+/// the rest of its address space when it exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserMemory {
     /// First page boundary above the program's segments: the heap's floor.
@@ -70,13 +71,13 @@ pub struct UserMemory {
     /// Current end of the heap (`brk`). Pages are mapped up to it, rounded
     /// up to a whole page.
     pub brk: u64,
-    /// Next free address in the `mmap` region, which is handed out upward
-    /// and never reused (a freed range's frames are, its addresses aren't).
-    pub mmap_next: u64,
+    /// Bottom of the `mmap` region, where `mmap` looks for free space
+    /// first; 0 for a process without one.
+    pub mmap_base: u64,
 }
 
 impl UserMemory {
-    const EMPTY: UserMemory = UserMemory { brk_start: 0, brk: 0, mmap_next: 0 };
+    const EMPTY: UserMemory = UserMemory { brk_start: 0, brk: 0, mmap_base: 0 };
 }
 
 /// The running thread's `UserMemory`.
@@ -95,51 +96,50 @@ pub fn set_current_user_memory(memory: UserMemory) {
         let state = guard.as_mut().expect("scheduler not initialized");
         let current = state.current;
         if let Some(thread) = state.threads[current].as_mut() {
-            // `brk` reads, maps, then writes the whole record back; another
-            // thread may have claimed `mmap` space meanwhile
-            // (`reserve_mmap`). That cursor only ever moves up, so the
-            // write-back mustn't move it down and hand the space out twice.
-            let mmap_next = thread.user_memory.mmap_next.max(memory.mmap_next);
-            thread.user_memory = UserMemory { mmap_next, ..memory };
+            thread.user_memory = memory;
         }
         sync_group(state, current, false);
     })
 }
 
-/// Claim `length` bytes of the running process's `mmap` region, returning
-/// where they start: in one step, so two threads mapping at once can't be
-/// handed the same addresses. `None` if it's not a process with an `mmap`
-/// region, or the region would pass `limit`.
-pub fn reserve_mmap(length: u64, limit: u64) -> Option<u64> {
+/// Claim the addresses for a mapping the running thread is about to make,
+/// so another thread of its process mapping at the same time isn't handed
+/// them before the pages are there. `pick` chooses the start, given a
+/// `busy(start, end)` that returns the end of a range another thread
+/// sharing this address space has claimed and overlaps `[start, end)`, or
+/// None; it runs with the scheduler locked (and interrupts off), so it
+/// must only read page tables. The claim, `length` bytes from the start
+/// chosen, lasts until `finish_mmap`. Returns the start, or None if
+/// `pick` found none.
+pub fn claim_mmap(length: u64, pick: impl FnOnce(&mut dyn FnMut(u64, u64) -> Option<u64>) -> Option<u64>) -> Option<u64> {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
         let current = state.current;
-        let thread = state.threads[current].as_mut()?;
-        let start = thread.user_memory.mmap_next;
-        let end = start.checked_add(length).filter(|&end| start != 0 && end <= limit)?;
-        thread.user_memory.mmap_next = end;
-        sync_group(state, current, false);
+        let table = state.threads[current].as_ref()?.page_table;
+        let threads = &state.threads;
+        let mut busy = |start: u64, end: u64| {
+            threads.iter().enumerate().find_map(|(slot, thread)| {
+                let thread = thread.as_ref()?;
+                let (from, to) = thread.mmap_claim?;
+                (slot != current && thread.page_table == table && from < end && start < to).then_some(to)
+            })
+        };
+        let start = pick(&mut busy)?;
+        state.threads[current].as_mut()?.mmap_claim = Some((start, start.checked_add(length)?));
         Some(start)
     })
 }
 
-/// For MAP_FIXED at `[start, end)` inside the `mmap` region: make sure
-/// later `mmap`s are handed out above it. False if the process has no
-/// `mmap` region, or the range isn't inside `[base, limit)`.
-pub fn reserve_mmap_through(start: u64, end: u64, base: u64, limit: u64) -> bool {
+/// The running thread is done mapping: drop its `claim_mmap` claim.
+pub fn finish_mmap() {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
         let current = state.current;
-        let Some(thread) = state.threads[current].as_mut() else { return false };
-        let next = thread.user_memory.mmap_next;
-        if next == 0 || start < base || end > limit || start >= end {
-            return false;
+        if let Some(thread) = state.threads[current].as_mut() {
+            thread.mmap_claim = None;
         }
-        thread.user_memory.mmap_next = next.max(end);
-        sync_group(state, current, false);
-        true
     })
 }
 
@@ -152,7 +152,7 @@ pub fn init_user_memory(pid: Pid, brk_start: u64, mmap_base: u64) {
         let state = guard.as_mut().expect("scheduler not initialized");
         if slot < MAX_THREADS && state.slot_generations[slot] == generation {
             if let Some(thread) = state.threads[slot].as_mut() {
-                thread.user_memory = UserMemory { brk_start, brk: brk_start, mmap_next: mmap_base };
+                thread.user_memory = UserMemory { brk_start, brk: brk_start, mmap_base };
             }
         }
     })
@@ -247,6 +247,9 @@ struct Thread {
     /// A Linux program's heap and anonymous-memory bookkeeping (see
     /// `UserMemory` and src/linux.rs). All zero for anything else.
     user_memory: UserMemory,
+    /// The addresses an `mmap` this thread is in the middle of has
+    /// claimed (`claim_mmap`), as `[start, end)`.
+    mmap_claim: Option<(u64, u64)>,
     /// This thread's own open files (`syscall::SYS_OPEN`/`SYS_READ`/
     /// `SYS_CLOSE`) — per-thread rather than one shared table, so an
     /// isolated process can't see or exhaust another's file descriptors,
@@ -434,6 +437,7 @@ impl Thread {
             fs_base: 0,
             fpu_state: FpuState::new(),
             user_memory: UserMemory::EMPTY,
+            mmap_claim: None,
             open_files: core::array::from_fn(|_| None),
             cwd: String::new(),
             parent: 0,
