@@ -19,7 +19,9 @@
 //
 // Waking more threads than asked is also allowed, but this wakes exactly
 // as many as asked, and FUTEX_REQUEUE really moves waiters to the other
-// word's channel rather than waking them all.
+// word's channel rather than waking them all. A waiter's bitset
+// (FUTEX_WAIT_BITSET) is kept with the thread, and a wake passes over
+// waiters it doesn't share a bit with, without counting them.
 // ============================================================
 
 use crate::process;
@@ -38,6 +40,8 @@ const FUTEX_PRIVATE_FLAG: u64 = 128;
 /// FUTEX_WAIT_BITSET's deadline is on the real-time clock, not the
 /// monotonic one.
 const FUTEX_CLOCK_REALTIME: u64 = 256;
+/// What FUTEX_WAIT and FUTEX_WAKE use: every bit.
+const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 
 const EINTR: i64 = 4;
 const EAGAIN: i64 = 11;
@@ -61,34 +65,56 @@ fn channel(addr: u64) -> Channel {
     CHANNEL_FUTEX | (mixed >> 8)
 }
 
-/// futex(uaddr, op, val, timeout or val2, uaddr2, val3).
+/// futex(uaddr, op, val, timeout or val2, uaddr2, val3), with Linux's
+/// argument checks: FUTEX_CLOCK_REALTIME only with FUTEX_WAIT_BITSET
+/// (ENOSYS otherwise), a bitset of 0 is EINVAL, and so is a negative count
+/// to wake or requeue for the requeue operations.
 pub fn futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> i64 {
+    // op, val, val2 (the requeue count, in the timeout's place) and val3
+    // are ints.
+    let (op, val, val3) = (op as u32 as u64, val as u32, val3 as u32);
+    let command = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    if op & FUTEX_CLOCK_REALTIME != 0 && command != FUTEX_WAIT_BITSET {
+        return -ENOSYS;
+    }
     if uaddr % 4 != 0 {
         return -EINVAL;
     }
-    match op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME) {
-        FUTEX_WAIT => wait(uaddr, val as u32, timeout, Deadline::Relative),
+    // Linux's futex_wake wakes one waiter even when asked for none.
+    let wake_count = |count: u32| (count as i32).max(1) as usize;
+    match command {
+        FUTEX_WAIT => wait(uaddr, val, timeout, Deadline::Relative, FUTEX_BITSET_MATCH_ANY),
         FUTEX_WAIT_BITSET => {
+            if val3 == 0 {
+                return -EINVAL;
+            }
             let clock = if op & FUTEX_CLOCK_REALTIME != 0 { Deadline::Realtime } else { Deadline::Monotonic };
-            wait(uaddr, val as u32, timeout, clock)
+            wait(uaddr, val, timeout, clock, val3)
         }
-        // A bitset narrows which waiters a wake reaches; waking any of
-        // them is still correct, so it's ignored.
-        FUTEX_WAKE | FUTEX_WAKE_BITSET => scheduler::wake_some(channel(uaddr), val as usize) as i64,
-        op @ (FUTEX_REQUEUE | FUTEX_CMP_REQUEUE) => {
+        FUTEX_WAKE => scheduler::wake_futex(channel(uaddr), wake_count(val), FUTEX_BITSET_MATCH_ANY) as i64,
+        FUTEX_WAKE_BITSET => {
+            if val3 == 0 {
+                return -EINVAL;
+            }
+            scheduler::wake_futex(channel(uaddr), wake_count(val), val3) as i64
+        }
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+            let (wake, requeue) = (val as i32, timeout as u32 as i32);
+            if wake < 0 || requeue < 0 {
+                return -EINVAL;
+            }
             if uaddr2 % 4 != 0 {
                 return -EINVAL;
             }
-            if op == FUTEX_CMP_REQUEUE {
+            if command == FUTEX_CMP_REQUEUE {
                 match read_word(uaddr) {
-                    Ok(word) if word == val3 as u32 => {}
+                    Ok(word) if word == val3 => {}
                     Ok(_) => return -EAGAIN,
                     Err(errno) => return -errno,
                 }
             }
-            // For these, the "timeout" argument is the most to requeue.
-            let woken = scheduler::wake_some(channel(uaddr), val as usize);
-            let moved = scheduler::requeue(channel(uaddr), channel(uaddr2), timeout as usize);
+            let woken = scheduler::wake_futex(channel(uaddr), wake as usize, FUTEX_BITSET_MATCH_ANY);
+            let moved = scheduler::requeue(channel(uaddr), channel(uaddr2), requeue as usize);
             (woken + moved) as i64
         }
         _ => -ENOSYS,
@@ -98,7 +124,7 @@ pub fn futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
 /// Wake at most `count` threads waiting on the word at `addr`. For a
 /// thread's exit (its `clear_child_tid`).
 pub fn wake(addr: u64, count: usize) -> usize {
-    scheduler::wake_some(channel(addr), count)
+    scheduler::wake_futex(channel(addr), count, FUTEX_BITSET_MATCH_ANY)
 }
 
 /// How a wait's timeout is given.
@@ -124,7 +150,11 @@ fn read_word(addr: u64) -> Result<u32, i64> {
 
 /// FUTEX_WAIT: if the word at `addr` still holds `expected`, sleep until
 /// woken, a signal, or the timeout.
-fn wait(addr: u64, expected: u32, timeout: u64, kind: Deadline) -> i64 {
+///
+/// Only a wake whose bits share one with `bitset` reaches it. Once a wake
+/// has reached it, it returns 0 even if a signal or its timeout came at
+/// the same time: the wake isn't lost, as on Linux.
+fn wait(addr: u64, expected: u32, timeout: u64, kind: Deadline, bitset: u32) -> i64 {
     let deadline = if timeout == 0 {
         None
     } else {
@@ -153,6 +183,7 @@ fn wait(addr: u64, expected: u32, timeout: u64, kind: Deadline) -> i64 {
     // Armed before the word is read, so a wake that comes between reading
     // it and going to sleep isn't missed: it disarms the wait, and the
     // sleep returns at once.
+    scheduler::set_futex_wait(bitset);
     let wait = scheduler::Wait::new(&[channel(addr)], deadline);
     match read_word(addr) {
         Ok(word) if word == expected => {}
@@ -163,11 +194,14 @@ fn wait(addr: u64, expected: u32, timeout: u64, kind: Deadline) -> i64 {
     // (Linux's ERESTARTSYS); one with a timeout is EINTR, as Linux gives
     // a handler there unless it restarts the wait with its time left.
     let interrupted = if deadline.is_none() { -crate::linux::ERESTARTSYS } else { -EINTR };
-    if process::interrupted() {
+    if !scheduler::futex_woken() && process::interrupted() {
         return interrupted;
     }
     wait.sleep();
     drop(wait);
+    if scheduler::futex_woken() {
+        return 0;
+    }
     if deadline.is_some_and(|d| crate::time::uptime_nanos() >= d) {
         return -ETIMEDOUT;
     }

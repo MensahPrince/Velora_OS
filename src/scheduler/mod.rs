@@ -343,6 +343,24 @@ struct Thread {
     /// Told to end by another thread of its process (`exit_group`, a fatal
     /// signal, `execve`): it exits at its next chance, quietly.
     zapped: bool,
+    /// Has run `execve` since it was forked (Linux's PF_FORKNOEXEC
+    /// cleared): its parent can no longer move it to another process group
+    /// (`set_pgid`). Velora's own `spawn` counts as an exec.
+    execed: bool,
+    /// The signal its parent gets when the process ends: SIGCHLD for
+    /// `fork`, whatever `clone` was given otherwise, 0 for none. A child
+    /// whose exit signal isn't SIGCHLD is a "clone child", which `wait4`
+    /// finds only with __WCLONE or __WALL.
+    exit_signal: u8,
+    /// The bits a futex wait is for (FUTEX_WAIT_BITSET; all of them for
+    /// FUTEX_WAIT): a wake reaches it only if they share one.
+    futex_bitset: u32,
+    /// Woken by a futex wake (not a signal or the timeout) since its wait
+    /// began: the wait then succeeds even if a signal is pending too.
+    futex_woken: bool,
+    /// Where a new process writes its pid when it first runs, in its own
+    /// memory (`clone`'s CLONE_CHILD_SETTID without CLONE_VM). 0 for none.
+    set_child_tid: u64,
 }
 
 /// What an open descriptor refers to: see src/file.rs.
@@ -463,6 +481,11 @@ impl Thread {
             tgid: 0,
             clear_child_tid: 0,
             zapped: false,
+            execed: false,
+            exit_signal: crate::signal::SIGCHLD,
+            futex_bitset: u32::MAX,
+            futex_woken: false,
+            set_child_tid: 0,
         }
     }
 }
@@ -475,6 +498,8 @@ struct ExitRecord {
     pid: Pid,
     parent: Pid,
     pgid: Pid,
+    /// Its exit signal wasn't SIGCHLD (see `Thread::exit_signal`).
+    clone_child: bool,
     /// In `wait`'s encoding: exit code << 8, or the signal that killed it.
     status: u32,
 }
@@ -567,6 +592,11 @@ struct SchedulerState {
     slot_generations: [u64; MAX_THREADS],
     /// Exited processes whose parents haven't `wait`ed for them yet.
     exited: [Option<ExitRecord>; MAX_EXIT_RECORDS],
+    /// Slots kept free, though empty, for the process (tgid) named: an
+    /// `execve` from a thread that isn't its process's first moves that
+    /// thread into the first thread's slot, so that its tid becomes the
+    /// pid, as on Linux. 0 for a slot nobody holds.
+    held: [Pid; MAX_THREADS],
     /// The TSC when the running thread was switched to, for CPU time.
     switched_in: u64,
     /// Switches between threads since boot (`/proc/stat`'s `ctxt`).
@@ -633,6 +663,7 @@ pub fn init() {
             zombie: None,
             slot_generations,
             exited: [None; MAX_EXIT_RECORDS],
+            held: [0; MAX_THREADS],
             switched_in: unsafe { core::arch::x86_64::_rdtsc() },
             switches: 0,
             cpu_totals: [0; 3],
@@ -818,14 +849,37 @@ pub fn sibling_threads_remain() -> bool {
 /// Tell every other thread of the running process to end (`zapped`),
 /// ending any stop so they can. With `status`, it becomes the status the
 /// process exits with, whichever thread turns out to be the last.
-pub fn zap_siblings(status: Option<u32>) {
+///
+/// Only one thread can do this: one that was zapped itself (by an
+/// `exit_group`, a fatal signal or another thread's `execve` that got
+/// there first) changes nothing, and returns false. It's on its way out,
+/// and whoever zapped it decides how the process ends, as Linux's
+/// `do_group_exit` and `de_thread` see a group exit already under way.
+///
+/// For `execve` (`exec`), the first thread's slot is also held for the
+/// caller if it isn't that thread (see `SchedulerState::held`).
+pub fn zap_siblings(status: Option<u32>, exec: bool) -> bool {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
         let current = state.current;
         let tgid = state.threads[current].as_ref().map_or(0, |t| t.tgid);
+        if state.threads[current].as_ref().is_some_and(|t| t.zapped) {
+            return false;
+        }
         if let (Some(status), Some(me)) = (status, state.threads[current].as_mut()) {
             me.exit_status = status;
+        }
+        // Held only while it's still the first thread's: running, exited,
+        // or empty since. (If that thread ended long ago and the slot went
+        // to another thread since, the caller keeps its own tid.)
+        let (leader, generation) = unpack_pid(tgid);
+        let leader_slot_ours = leader < MAX_THREADS
+            && leader != current
+            && state.slot_generations[leader] == generation
+            && state.threads[leader].as_ref().is_none_or(|t| t.tgid == tgid);
+        if exec && tgid != 0 && leader_slot_ours {
+            state.held[leader] = tgid;
         }
         for slot in 0..MAX_THREADS {
             if !is_sibling(state, slot, tgid, current) {
@@ -839,6 +893,7 @@ pub fn zap_siblings(status: Option<u32>) {
             }
             wake_slot(state, slot);
         }
+        true
     })
 }
 
@@ -1037,11 +1092,7 @@ pub fn spawn(entry: fn() -> !) {
             .as_mut()
             .expect("scheduler::init must be called before spawn");
 
-        let id = state
-            .threads
-            .iter()
-            .position(Option::is_none)
-            .expect("thread table full (MAX_THREADS exceeded)");
+        let id = free_slot(state).expect("thread table full (MAX_THREADS exceeded)");
         state.slot_generations[id] += 1;
 
         state.threads[id] = Some(Thread::new(stack_pointer, stack_base, STACK_SIZE, Some(entry), None, None));
@@ -1119,7 +1170,7 @@ fn spawn_isolated_inner(
 ) -> Option<Pid> {
     interrupts::without_interrupts(|| {
         // Refuse up front if the table is full, before allocating anything.
-        if SCHEDULER.lock().as_ref()?.threads.iter().all(Option::is_some) {
+        if free_slot(SCHEDULER.lock().as_ref()?).is_none() {
             return None;
         }
         let layout = Layout::from_size_align(STACK_SIZE, 4096).unwrap();
@@ -1166,11 +1217,7 @@ fn spawn_isolated_inner(
             .as_mut()
             .expect("scheduler::init must be called before spawn_isolated");
 
-        let id = state
-            .threads
-            .iter()
-            .position(Option::is_none)
-            .expect("thread table full (MAX_THREADS exceeded)");
+        let id = free_slot(state).expect("thread table full (MAX_THREADS exceeded)");
         state.slot_generations[id] += 1;
         let generation = state.slot_generations[id];
 
@@ -1186,12 +1233,32 @@ fn spawn_isolated_inner(
         thread.pgid = pid;
         thread.sid = pid;
         thread.tgid = pid;
+        if thread.page_table.is_some() {
+            // A process started by Velora's `spawn` is the child of init,
+            // until whoever asked for it says otherwise
+            // (`set_spawned_parent`); a fork child's parent is set by
+            // `fork_current`. Its program counts as exec'd.
+            thread.parent = INIT_PID;
+            thread.execed = true;
+        }
         state.threads[id] = Some(thread);
         state.ready_queue.push_back(id);
 
         Some(pid)
     })
 }
+
+/// The first slot of the thread table that's empty and not held for an
+/// `execve` (`SchedulerState::held`).
+fn free_slot(state: &SchedulerState) -> Option<ThreadId> {
+    (0..MAX_THREADS).find(|&slot| state.threads[slot].is_none() && state.held[slot] == 0)
+}
+
+/// Init's pid, the parent of an orphan and of what Velora's own `spawn`
+/// starts. Init is a kernel thread (src/power.rs), not a process in the
+/// table, so no slot ever has this pid (every slot's generation starts
+/// at 1). Its children's exits are collected at once.
+pub const INIT_PID: Pid = 1;
 
 /// Lay down a fake "already switched away" frame at the top of a fresh
 /// stack, so `context::switch_to`'s restore sequence lands in
@@ -1537,9 +1604,12 @@ fn wake_channel(state: &mut SchedulerState, channel: Channel) {
     }
 }
 
-/// Wake at most `max` threads waiting on `channel` (`futex` FUTEX_WAKE).
-/// Returns how many it woke.
-pub fn wake_some(channel: Channel, max: usize) -> usize {
+/// Wake at most `max` threads waiting on `channel` (`futex` FUTEX_WAKE),
+/// returning how many it woke. Only waiters whose bits (`set_futex_wait`)
+/// share one with `bitset` count, and each one woken is told so
+/// (`futex_woken`), so its wait succeeds even if a signal or its timeout
+/// came too.
+pub fn wake_futex(channel: Channel, max: usize, bitset: u32) -> usize {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let Some(state) = guard.as_mut() else { return 0 };
@@ -1549,15 +1619,33 @@ pub fn wake_some(channel: Channel, max: usize) -> usize {
                 break;
             }
             let watching = state.threads[slot].as_ref().is_some_and(|thread| {
-                thread.armed && thread.wait_channels[..thread.wait_channel_count].contains(&channel)
+                thread.armed
+                    && thread.futex_bitset & bitset != 0
+                    && thread.wait_channels[..thread.wait_channel_count].contains(&channel)
             });
             if watching {
+                if let Some(thread) = state.threads[slot].as_mut() {
+                    thread.futex_woken = true;
+                }
                 wake_slot(state, slot);
                 count += 1;
             }
         }
         count
     })
+}
+
+/// Before a futex wait is armed: the bits it waits for, and not woken yet.
+pub fn set_futex_wait(bitset: u32) {
+    with_running(|thread| {
+        thread.futex_bitset = bitset;
+        thread.futex_woken = false;
+    });
+}
+
+/// Whether a futex wake reached the running thread since `set_futex_wait`.
+pub fn futex_woken() -> bool {
+    with_running(|thread| thread.futex_woken)
 }
 
 /// Move at most `max` threads waiting on `from` to waiting on `to`
@@ -1756,6 +1844,19 @@ fn reap_zombie() {
         let shared = dead.page_table.is_some_and(|table| {
             state.threads.iter().flatten().any(|t| t.page_table == Some(table))
         });
+        // Its kernel stack comes out of that address space now, under the
+        // lock, in the same step as its slot empties. Done later, a thread
+        // of the process that saw the slot empty could free the address
+        // space first (`execve` waits for exactly that, then frees the old
+        // one), handing the stack's frames, which are heap memory, to the
+        // frame allocator too: the next thread given that heap block as its
+        // stack would then have it zeroed under it. Touches only page
+        // tables, reached through the physical-memory mapping every
+        // address space has.
+        if let (Some(table), true) = (dead.page_table, shared) {
+            let base = dead.stack_base as u64;
+            memory::unmap_borrowed(table, base..base + dead.stack_size as u64, memory::physical_memory_offset());
+        }
         Some((dead, state.kernel_page_table, shared))
     });
 
@@ -1804,11 +1905,10 @@ fn free_zombie(thread: Thread, shared: bool) {
     let stack_addr = thread.stack_base as u64;
     let stack_range = stack_addr..stack_addr + thread.stack_size as u64;
 
-    if let (Some(page_table), true) = (thread.page_table, shared) {
-        // Before the stack goes back to the heap, which might hand the
-        // same memory to a new thread whose stack is mapped here next.
-        memory::unmap_borrowed(page_table, stack_range.clone(), memory::physical_memory_offset());
-    }
+    // If `shared`, `reap_zombie` has already unmapped the stack from the
+    // address space other threads still use, before it goes back to the
+    // heap, which might hand the same memory to a new thread whose stack
+    // is mapped there next.
     let layout = Layout::from_size_align(thread.stack_size, 4096).unwrap();
     unsafe { alloc::alloc::dealloc(thread.stack_base, layout) };
 
@@ -1988,18 +2088,23 @@ fn slot_of(state: &SchedulerState, pid: Pid) -> Option<ThreadId> {
         .then_some(slot)
 }
 
-/// Bookkeeping for thread `id`, which is exiting: its children lose their
-/// parent, their unclaimed exit records go, and its own exit is recorded
-/// for its parent (who also gets SIGCHLD).
+/// Bookkeeping for thread `id`, which is exiting: its children go to init
+/// (`INIT_PID`), their unclaimed exit records go, and its own exit is
+/// recorded for its parent, who also gets the process's exit signal
+/// (usually SIGCHLD).
 fn record_exit(state: &mut SchedulerState, id: ThreadId) {
     let tgid = state.threads[id].as_ref().map_or(0, |t| t.tgid);
     if (0..MAX_THREADS).any(|slot| is_sibling(state, slot, tgid, id)) {
         return; // only this thread ends: the process goes on
     }
     let me = if tgid != 0 { tgid } else { pack_pid(id, state.slot_generations[id]) };
-    let (parent, pgid, status) = {
+    // A slot held for its `execve` that didn't happen (see `held`).
+    for held in state.held.iter_mut().filter(|h| **h == me) {
+        *held = 0;
+    }
+    let (parent, pgid, status, exit_signal) = {
         let thread = state.threads[id].as_ref().expect("exiting thread missing");
-        (thread.parent, thread.pgid, thread.exit_status)
+        (thread.parent, thread.pgid, thread.exit_status, thread.exit_signal)
     };
     // Groups this exit might orphan (see `hang_up_orphaned`): its own and
     // its children's, noting which were orphaned already.
@@ -2011,9 +2116,11 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
             group_count += 1;
         }
     }
+    // Init adopts the orphans, as on Linux (there are no subreapers here),
+    // and collects their exits: none are recorded for it.
     for thread in state.threads.iter_mut().flatten() {
         if thread.parent == me {
-            thread.parent = 0;
+            thread.parent = INIT_PID;
         }
     }
     for &(group, was_orphaned) in &groups[..group_count] {
@@ -2027,7 +2134,7 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
         }
     }
     wake_channel(state, exit_channel(me));
-    if parent == 0 {
+    if parent == 0 || parent == INIT_PID {
         return;
     }
     if let Some(parent_slot) = signal_target(state, parent, crate::signal::SIGCHLD) {
@@ -2037,11 +2144,13 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
         // children reaped at once: no exit status is kept for `wait`, which
         // then waits for the others and finds ECHILD once all are gone, as
         // on Linux. (Otherwise they'd fill the table of exit records.)
-        let reap_at_once = action.handler == SIG_IGN || action.flags & SA_NOCLDWAIT != 0;
+        // Only for children that end with SIGCHLD, as on Linux.
+        let reap_at_once =
+            exit_signal == SIGCHLD && (action.handler == SIG_IGN || action.flags & SA_NOCLDWAIT != 0);
         if !reap_at_once
             && let Some(free) = state.exited.iter_mut().find(|r| r.is_none())
         {
-            *free = Some(ExitRecord { pid: me, parent, pgid, status });
+            *free = Some(ExitRecord { pid: me, parent, pgid, clone_child: exit_signal != SIGCHLD, status });
         }
         // `status` is an exit code << 8, or the signal that ended it.
         let info = if status & 0x7f == 0 {
@@ -2049,14 +2158,20 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
         } else {
             SigInfo { code: crate::signal::CLD_KILLED, pid: me as u32, status: (status & 0x7f) as i32, addr: 0 }
         };
-        if let Some(parent_thread) = state.threads[parent_slot].as_mut()
-            && !parent_thread.signals.ignored(SIGCHLD)
+        // The exit signal goes to a thread that doesn't block it, which
+        // isn't always the one SIGCHLD would pick.
+        let mut signalled = parent_slot;
+        if exit_signal != 0
+            && let Some(target) = signal_target(state, parent, exit_signal)
+            && let Some(parent_thread) = state.threads[target].as_mut()
+            && !parent_thread.signals.ignored(exit_signal)
         {
-            parent_thread.signals.post(SIGCHLD, info);
+            parent_thread.signals.post(exit_signal, info);
+            signalled = target;
         }
         wake_channel(state, child_change_channel(parent));
-        // SIGCHLD, for a parent in rt_sigsuspend or any other wait.
-        wake_slot(state, parent_slot);
+        // The signal, for a parent in rt_sigsuspend or any other wait.
+        wake_slot(state, signalled);
     }
 }
 
@@ -2066,8 +2181,13 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
 /// Ends every thread of the process (`exit_group`): the others are told to
 /// end, and its descriptors are closed here, for all of them, so none of
 /// that happens later from wherever they happen to stop.
+///
+/// A thread that was told to end already (see `zap_siblings`) only ends
+/// itself: the process's exit, or another thread's `execve`, is under way.
 pub fn exit_with_status(status: u32) -> ! {
-    zap_siblings(Some(status));
+    if !zap_siblings(Some(status), false) {
+        exit_thread(None);
+    }
     with_kernel_page_table(crate::file::close_all);
     exit_current_thread()
 }
@@ -2113,36 +2233,97 @@ pub fn current_sid() -> Pid {
 }
 
 /// `setpgid(pid, pgid)`: move the caller or one of its children into
-/// process group `pgid` (0 meaning a new group named after the process).
-pub fn set_pgid(pid: Pid, pgid: Pid) -> Result<(), i64> {
+/// process group `pgid` (0 meaning a new group named after the process),
+/// with Linux's checks (`kernel/sys.c`):
+/// - a negative `pgid` is EINVAL;
+/// - `pid` must be the caller or a child of its (ESRCH), and a process,
+///   not another thread of one (EINVAL);
+/// - a child must be in the caller's session (EPERM) and not have run
+///   `execve` since its fork (EACCES);
+/// - a session leader can't move (EPERM);
+/// - a group other than the process's own must already exist in the
+///   caller's session (EPERM).
+pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), i64> {
     const ESRCH: i64 = 3;
+    const EACCES: i64 = 13;
+    const EINVAL: i64 = 22;
+    const EPERM: i64 = 1;
+    // Both are pid_t: an int.
+    let (pid, pgid) = (pid as u32 as i32 as i64, pgid as u32 as i32 as i64);
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().ok_or(ESRCH)?;
         let current = state.current;
         let me = state.threads[current].as_ref().map(|t| t.tgid).filter(|&t| t != 0)
             .unwrap_or_else(|| pack_pid(current, state.slot_generations[current]));
-        let target = if pid == 0 { me } else { pid };
+        let target = if pid == 0 { me } else { pid as Pid };
+        let pgid = if pgid == 0 { target as i64 } else { pgid };
+        if pgid < 0 {
+            return Err(EINVAL);
+        }
+        let pgid = pgid as Pid;
+        // A thread's own id that isn't its process's: EINVAL.
+        if pid > 0
+            && let Some(slot) = slot_of(state, target)
+            && state.zombie != Some(slot)
+            && state.threads[slot].as_ref().is_some_and(|t| t.tgid != 0 && t.tgid != target)
+        {
+            return Err(EINVAL);
+        }
         let slot = process_slot(state, target).ok_or(ESRCH)?;
-        let thread = state.threads[slot].as_mut().ok_or(ESRCH)?;
-        if target != me && thread.parent != me {
+        let my_sid = state.threads[current].as_ref().map_or(0, |t| t.sid);
+        let thread = state.threads[slot].as_ref().ok_or(ESRCH)?;
+        if thread.parent == me && target != me {
+            if thread.sid != my_sid {
+                return Err(EPERM);
+            }
+            if thread.execed {
+                return Err(EACCES);
+            }
+        } else if target != me {
             return Err(ESRCH);
         }
-        thread.pgid = if pgid == 0 { target } else { pgid };
+        if thread.sid == target {
+            return Err(EPERM); // a session leader
+        }
+        if pgid != target {
+            let exists = state.threads.iter().enumerate().any(|(slot, t)| {
+                state.zombie != Some(slot) && t.as_ref().is_some_and(|t| t.page_table.is_some() && t.pgid == pgid && t.sid == my_sid)
+            });
+            if !exists {
+                return Err(EPERM);
+            }
+        }
+        state.threads[slot].as_mut().ok_or(ESRCH)?.pgid = pgid;
         sync_group(state, slot, false);
         Ok(())
     })
 }
 
 /// `setsid()`: the caller starts a new session and process group, both
-/// named after itself.
-pub fn set_sid() -> Pid {
-    let me = current_tgid();
-    with_process(|thread| {
+/// named after itself, and returns its pid. EPERM if it leads a session
+/// already, or a process group named after it exists (it leads a group,
+/// or did and some of the group is left), as on Linux.
+pub fn set_sid() -> Result<Pid, i64> {
+    const EPERM: i64 = 1;
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let current = state.current;
+        let me = state.threads[current].as_ref().map(|t| t.tgid).filter(|&t| t != 0)
+            .unwrap_or_else(|| pack_pid(current, state.slot_generations[current]));
+        let leader = state.threads[current].as_ref().is_some_and(|t| t.sid == me);
+        let group_exists = state.threads.iter().enumerate()
+            .any(|(slot, t)| state.zombie != Some(slot) && t.as_ref().is_some_and(|t| t.pgid == me));
+        if leader || group_exists {
+            return Err(EPERM);
+        }
+        let thread = state.threads[current].as_mut().expect("current thread missing");
         thread.sid = me;
         thread.pgid = me;
-    });
-    me
+        sync_group(state, current, false);
+        Ok(me)
+    })
 }
 
 /// Mark `signal` pending for process `pid`, with `info` for a handler.
@@ -2463,7 +2644,9 @@ pub enum WaitResult {
 /// group -filter. Claims (removes) the exit record it returns. Also
 /// reports a child that stopped if `stops`, and one that was continued if
 /// `continues`, each once.
-pub fn wait_child(filter: i64, stops: bool, continues: bool) -> WaitResult {
+///
+/// `which` says whether clone children (see `Thread::exit_signal`) count.
+pub fn wait_child(filter: i64, which: WhichChildren, stops: bool, continues: bool) -> WaitResult {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
@@ -2471,15 +2654,21 @@ pub fn wait_child(filter: i64, stops: bool, continues: bool) -> WaitResult {
         let me = state.threads[current].as_ref().map(|t| t.tgid).filter(|&t| t != 0)
             .unwrap_or_else(|| pack_pid(current, state.slot_generations[current]));
         let my_pgid = state.threads[state.current].as_ref().map_or(0, |t| t.pgid);
-        let matches = |pid: Pid, pgid: Pid| match filter {
+        let selected = |pid: Pid, pgid: Pid| match filter {
             -1 => true,
             0 => pgid == my_pgid,
             f if f > 0 => pid == f as Pid,
             f => pgid == (-f) as Pid,
         };
+        let kind = |clone_child: bool| match which {
+            WhichChildren::All => true,
+            WhichChildren::Clone => clone_child,
+            WhichChildren::Ordinary => !clone_child,
+        };
+        let matches = |pid: Pid, pgid: Pid, clone_child: bool| selected(pid, pgid) && kind(clone_child);
         for record in state.exited.iter_mut() {
             if let Some(r) = *record {
-                if r.parent == me && matches(r.pid, r.pgid) {
+                if r.parent == me && matches(r.pid, r.pgid, r.clone_child) {
                     *record = None;
                     return WaitResult::Exited(r.pid, r.status);
                 }
@@ -2489,7 +2678,8 @@ pub fn wait_child(filter: i64, stops: bool, continues: bool) -> WaitResult {
         for slot in 0..MAX_THREADS {
             let Some(t) = state.threads[slot].as_mut() else { continue };
             let pid = t.tgid; // the child process, whichever of its threads this is
-            if t.parent != me || !matches(pid, t.pgid) || state.zombie == Some(slot) {
+            let clone_child = t.exit_signal != crate::signal::SIGCHLD;
+            if t.parent != me || !matches(pid, t.pgid, clone_child) || state.zombie == Some(slot) {
                 continue;
             }
             living = true;
@@ -2504,6 +2694,17 @@ pub fn wait_child(filter: i64, stops: bool, continues: bool) -> WaitResult {
         }
         if living { WaitResult::NotYet } else { WaitResult::NoChildren }
     })
+}
+
+/// Which children `wait_child` looks at (`wait4`'s __WCLONE and __WALL).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WhichChildren {
+    /// Those whose exit signal is SIGCHLD: the default.
+    Ordinary,
+    /// Only the others (__WCLONE).
+    Clone,
+    /// Both (__WALL).
+    All,
 }
 
 /// The running thread's kernel stack, as an address range: it has to be
@@ -2542,14 +2743,23 @@ pub fn map_current_kernel_stack(
 /// Returns the old page table for the caller to free. CR3 is switched
 /// here, with interrupts off so the thread's record and the live registers
 /// change together.
+///
+/// The caller is the process's only thread by now. If it wasn't the first,
+/// it moves into the first thread's slot (held for it by `zap_siblings`),
+/// so its tid becomes the pid, as Linux's `de_thread` swaps them. Its
+/// `clear_child_tid` is forgotten: the address meant something only to the
+/// old program.
 pub fn replace_current_image(page_table: PhysFrame, memory: UserMemory) -> Option<PhysFrame> {
     interrupts::without_interrupts(|| {
+        take_leader_slot();
         let old = with_current_thread(|thread| {
             let old = thread.page_table.replace(page_table);
             thread.fs_base = 0;
             thread.fpu_state = FpuState::new();
             thread.user_memory = memory;
             thread.signals = thread.signals.for_exec();
+            thread.clear_child_tid = 0;
+            thread.execed = true;
             old
         });
         FsBase::write(VirtAddr::new(0));
@@ -2557,6 +2767,36 @@ pub fn replace_current_image(page_table: PhysFrame, memory: UserMemory) -> Optio
         unsafe { Cr3::write(page_table, Cr3::read().1) };
         old
     })
+}
+
+/// `replace_current_image`'s move of the running thread into its
+/// process's first slot, if it isn't there. Interrupts are off (the
+/// caller's), so nothing runs while the thread changes slot; it's running,
+/// so it's in no queue, and nothing else of its process is left.
+fn take_leader_slot() {
+    let mut guard = SCHEDULER.lock();
+    let state = guard.as_mut().expect("scheduler not initialized");
+    let current = state.current;
+    let Some(tgid) = state.threads[current].as_ref().map(|t| t.tgid) else { return };
+    let (leader, generation) = unpack_pid(tgid);
+    if tgid == 0 || leader == current || leader >= MAX_THREADS {
+        return;
+    }
+    if state.held[leader] == tgid {
+        state.held[leader] = 0;
+    }
+    // Empty and not reused since that thread had it (the hold sees to
+    // that while the other threads go; with none, the first thread ended
+    // earlier and nobody has taken the slot since).
+    let free = state.threads[leader].is_none()
+        && state.zombie != Some(leader)
+        && state.held[leader] == 0
+        && state.slot_generations[leader] == generation;
+    if !free {
+        return; // it keeps its own tid
+    }
+    state.threads[leader] = state.threads[current].take();
+    state.current = leader;
 }
 
 /// Free the thread that last exited, if that hasn't happened yet. For the
@@ -2580,11 +2820,16 @@ pub fn fork_current(
     frame: [u64; FORK_FRAME_WORDS],
     page_table: PhysFrame,
     tls: Option<u64>,
+    child: ForkChild,
     kernel_mapper: &mut OffsetPageTable,
     child_mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Option<Pid> {
     interrupts::without_interrupts(|| {
+        if current_zapped() {
+            return None; // the process is ending: no new children for it
+        }
+        let options = child;
         let child = spawn_isolated_inner(fork_trampoline, None, page_table, kernel_mapper, child_mapper, frame_allocator)?;
         let parent = current_tgid();
         let fs_base = tls.unwrap_or_else(|| FsBase::read().as_u64());
@@ -2594,15 +2839,21 @@ pub fn fork_current(
         unsafe { Cr3::write(state.kernel_page_table, flags) };
         let current = state.current;
         let (child_slot, _) = unpack_pid(child);
-        let (files, cwd, user_memory, pgid, sid, signals, identity) = {
+        let (files, cwd, user_memory, pgid, sid, signals, identity, grandparent, own_exit_signal) = {
             let me = state.threads[current].as_ref().expect("current thread missing");
-            (me.open_files.clone(), me.cwd.clone(), me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity)
+            (me.open_files.clone(), me.cwd.clone(), me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity, me.parent, me.exit_signal)
         };
         let thread = state.threads[child_slot].as_mut().expect("fork child missing");
         thread.open_files = files; // the console defaults it was given are dropped here
         thread.cwd = cwd;
         thread.user_memory = user_memory;
-        thread.parent = parent;
+        // CLONE_PARENT: a sibling of the caller, which ends with the
+        // caller's own exit signal, as on Linux.
+        (thread.parent, thread.exit_signal) =
+            if options.same_parent { (grandparent, own_exit_signal) } else { (parent, options.exit_signal) };
+        thread.execed = false;
+        thread.clear_child_tid = options.clear_child_tid;
+        thread.set_child_tid = options.set_child_tid;
         thread.pgid = pgid;
         thread.sid = sid;
         thread.signals = signals;
@@ -2615,18 +2866,37 @@ pub fn fork_current(
     })
 }
 
+/// What `fork_current` is told about the child beyond its registers
+/// (`clone`'s flags).
+#[derive(Clone, Copy)]
+pub struct ForkChild {
+    /// The signal its parent gets when it ends (0 for none).
+    pub exit_signal: u8,
+    /// CLONE_PARENT: its parent is the caller's parent.
+    pub same_parent: bool,
+    /// CLONE_CHILD_CLEARTID: cleared and woken when it exits.
+    pub clear_child_tid: u64,
+    /// CLONE_CHILD_SETTID: where it writes its pid, in its own memory.
+    pub set_child_tid: u64,
+}
+
 /// Where a `fork` child starts: back to ring 3 with its parent's
 /// registers, as if returning from the same syscall (with 0 in RAX).
+/// First, in its own memory, it writes its pid where CLONE_CHILD_SETTID
+/// said to, as Linux's `schedule_tail` does.
 fn fork_trampoline() -> ! {
-    let frame = interrupts::without_interrupts(|| {
+    let (frame, set_child_tid, pid) = interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
         let current = state.current;
-        state.threads[current]
-            .as_mut()
-            .and_then(|t| t.fork_frame.take())
-            .expect("fork_trampoline entered for a thread with no fork frame")
+        let pid = pack_pid(current, state.slot_generations[current]);
+        let thread = state.threads[current].as_mut().expect("fork_trampoline: no thread");
+        let frame = thread.fork_frame.take().expect("fork_trampoline entered for a thread with no fork frame");
+        (frame, core::mem::take(&mut thread.set_child_tid), pid)
     });
+    if set_child_tid != 0 && crate::syscall::user_range_ok(set_child_tid, 4, true) {
+        crate::syscall::copy_to_user(set_child_tid, &(pid as u32).to_le_bytes());
+    }
     crate::linux::return_to_user(&frame)
 }
 
@@ -2646,6 +2916,9 @@ pub fn spawn_thread(
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Option<Pid> {
     interrupts::without_interrupts(|| {
+        if current_zapped() {
+            return None; // the process is ending, or another thread is in execve
+        }
         let page_table = current_page_table();
         let child = spawn_isolated_inner(fork_trampoline, None, page_table, kernel_mapper, mapper, frame_allocator)?;
         let fs_base = tls.unwrap_or_else(|| FsBase::read().as_u64());
@@ -2656,8 +2929,8 @@ pub fn spawn_thread(
         let current = state.current;
         let (child_slot, _) = unpack_pid(child);
         let me = state.threads[current].as_ref().expect("current thread missing");
-        let (files, cwd, user_memory, parent, pgid, sid, identity, tgid) =
-            (me.open_files.clone(), me.cwd.clone(), me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid);
+        let (files, cwd, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
+            (me.open_files.clone(), me.cwd.clone(), me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
         let signals = me.signals.for_thread();
         let thread = state.threads[child_slot].as_mut().expect("new thread missing");
         thread.open_files = files;
@@ -2668,6 +2941,8 @@ pub fn spawn_thread(
         thread.sid = sid;
         thread.identity = identity;
         thread.tgid = tgid;
+        thread.execed = execed;
+        thread.exit_signal = exit_signal; // the process's, whichever thread ends it last
         thread.signals = signals;
         thread.clear_child_tid = clear_child_tid;
         thread.fs_base = fs_base;

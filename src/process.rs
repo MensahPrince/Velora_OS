@@ -35,8 +35,11 @@ const ECHILD: i64 = 10;
 const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 
+/// The low byte of `clone`'s flags: the child's exit signal.
+const CSIGNAL: u64 = 0xff;
 const CLONE_VM: u64 = 0x100;
 const CLONE_SIGHAND: u64 = 0x800;
+const CLONE_PARENT: u64 = 0x8000;
 const CLONE_THREAD: u64 = 0x10000;
 const CLONE_SETTLS: u64 = 0x80000;
 const CLONE_PARENT_SETTID: u64 = 0x100000;
@@ -45,6 +48,13 @@ const CLONE_CHILD_SETTID: u64 = 0x1000000;
 const WNOHANG: u64 = 1;
 const WUNTRACED: u64 = 2;
 const WCONTINUED: u64 = 8;
+/// Ask for clone children only (exit signal other than SIGCHLD).
+const WCLONE: u64 = 0x8000_0000;
+/// Ask for every child, clone children or not.
+const WALL: u64 = 0x4000_0000;
+/// Not a thread's siblings' children too: here no thread has its own
+/// children apart from its process's, so it changes nothing.
+const WNOTHREAD: u64 = 0x2000_0000;
 
 // ------------------------------------------------------------------
 // fork, execve, exit, wait4
@@ -59,7 +69,29 @@ const WCONTINUED: u64 = 8;
 /// everything that follows the rules (the child only calls `execve` or
 /// `_exit`). `clone` with CLONE_THREAD makes a thread instead
 /// (`new_thread`).
+///
+/// clone's flags, as Linux's `copy_process` checks them: CLONE_THREAD
+/// needs CLONE_SIGHAND, and CLONE_SIGHAND needs CLONE_VM. The low byte is
+/// the signal the parent gets when the child ends (`fork` and `vfork`
+/// pass SIGCHLD), at most 64. Without CLONE_VM, CLONE_PARENT_SETTID writes
+/// the child's pid in the caller's memory, CLONE_CHILD_SETTID in the
+/// child's, and CLONE_CHILD_CLEARTID has the child clear its word when it
+/// exits, as for a thread. CLONE_PARENT makes the child the caller's
+/// sibling. Flags for what Velora doesn't have (namespaces, ptrace,
+/// pidfds) are accepted and do nothing.
 pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
+    // clone's flags are an unsigned long, but Linux reads only the low 32
+    // bits of them.
+    let flags = flags & 0xffff_ffff;
+    if flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0 {
+        return -EINVAL;
+    }
+    if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 {
+        return -EINVAL;
+    }
+    if flags & CSIGNAL > signal::NSIG as u64 {
+        return -EINVAL;
+    }
     if flags & CLONE_THREAD != 0 {
         return new_thread(frame, flags, child_stack, parent_tid, child_tid, tls);
     }
@@ -74,6 +106,12 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64,
         registers[SyscallFrame::USER_RSP] = child_stack;
     }
     let parent_table = scheduler::current_page_table();
+    let options = scheduler::ForkChild {
+        exit_signal: (flags & CSIGNAL) as u8,
+        same_parent: flags & CLONE_PARENT != 0,
+        clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { child_tid } else { 0 },
+        set_child_tid: if flags & CLONE_CHILD_SETTID != 0 { child_tid } else { 0 },
+    };
 
     let child = kernel(|| {
         let (child_table, mut child_mapper) = memory::fork_address_space(parent_table).ok_or(ENOMEM)?;
@@ -84,6 +122,7 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64,
             registers,
             child_table,
             tls,
+            options,
             &mut kernel_mapper,
             &mut child_mapper,
             &mut memory::GlobalFrameAllocator,
@@ -97,23 +136,28 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64,
             }
         }
     });
+    // In the caller's memory only: the child's copy was made before.
+    if child > 0 && flags & CLONE_PARENT_SETTID != 0 && user_range_ok(parent_tid, 4, true) {
+        copy_to_user(parent_tid, &(child as u32).to_le_bytes());
+    }
     child
 }
 
 /// `clone` with CLONE_THREAD (`pthread_create`): a new thread of this
 /// process, starting on `child_stack` with this thread's registers and 0
-/// in RAX. Linux requires CLONE_VM and CLONE_SIGHAND with it. The new
+/// in RAX, or on the caller's own stack if that's 0, as Linux allows (the
+/// thread had better not touch it). `fork` has checked CLONE_SIGHAND and
+/// CLONE_VM come with it. The new
 /// thread's id is written to `parent_tid` (CLONE_PARENT_SETTID) and
 /// `child_tid` (CLONE_CHILD_SETTID) before it can run, and `child_tid` is
 /// cleared and woken when it exits (CLONE_CHILD_CLEARTID).
 fn new_thread(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
-    if flags & (CLONE_VM | CLONE_SIGHAND) != CLONE_VM | CLONE_SIGHAND || child_stack == 0 {
-        return -EINVAL;
-    }
     let mut registers = frame.to_words();
     registers[SyscallFrame::RAX] = 0;
     registers[SyscallFrame::R11] |= RFlags::INTERRUPT_FLAG.bits();
-    registers[SyscallFrame::USER_RSP] = child_stack;
+    if child_stack != 0 {
+        registers[SyscallFrame::USER_RSP] = child_stack;
+    }
     let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
     let clear = if flags & CLONE_CHILD_CLEARTID != 0 { child_tid } else { 0 };
     let table = scheduler::current_page_table();
@@ -205,17 +249,23 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
 
     // The other threads go first (as Linux's execve does): they run in the
     // address space about to be freed. Wait until they're gone entirely,
-    // freed too, not just told.
+    // freed too, not just told. Only one thread wins: one already told to
+    // go, by another thread's execve or exit_group, goes instead, and the
+    // process ends or runs the other program as that thread decided.
+    let lost = |new_table| -> ! {
+        let stack = scheduler::current_kernel_stack();
+        with_kernel_page_table(|| unsafe {
+            memory::free_address_space(new_table, memory::physical_memory_offset(), stack, &mut memory::GlobalFrameAllocator)
+        });
+        scheduler::exit_thread(None)
+    };
     if scheduler::sibling_threads_remain() {
-        scheduler::zap_siblings(None);
+        if !scheduler::zap_siblings(None, true) {
+            lost(new_table);
+        }
         while scheduler::sibling_threads_remain() {
             if scheduler::current_zapped() {
-                // Another thread ended the process meanwhile.
-                let stack = scheduler::current_kernel_stack();
-                with_kernel_page_table(|| unsafe {
-                    memory::free_address_space(new_table, memory::physical_memory_offset(), stack, &mut memory::GlobalFrameAllocator)
-                });
-                scheduler::exit_thread(None);
+                lost(new_table); // a fatal signal ended the process meanwhile
             }
             let wait = scheduler::Wait::new(&[], Some(crate::time::uptime_nanos() + 1_000_000));
             wait.sleep();
@@ -348,10 +398,27 @@ pub fn tkill(tgid: u64, tid: u64, signal: u64) -> i64 {
 /// return its pid. With WNOHANG, returns 0 instead of waiting. With
 /// WUNTRACED it also reports a child that stopped, and with WCONTINUED
 /// one that was continued, as job control needs.
+///
+/// A child whose exit signal isn't SIGCHLD (a "clone child") is found only
+/// with __WCLONE, which finds only those, or __WALL, which finds any.
+/// Other option bits are EINVAL, as on Linux.
 pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
+    // pid_t and int: only the low 32 bits count.
+    let pid = pid as u32 as i32 as i64;
+    let options = options & 0xffff_ffff;
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WNOTHREAD | WCLONE | WALL) != 0 {
+        return -EINVAL;
+    }
+    let which = if options & WALL != 0 {
+        scheduler::WhichChildren::All
+    } else if options & WCLONE != 0 {
+        scheduler::WhichChildren::Clone
+    } else {
+        scheduler::WhichChildren::Ordinary
+    };
     let mut wait: Option<scheduler::Wait> = None;
     loop {
-        let found = match scheduler::wait_child(pid as i64, options & WUNTRACED != 0, options & WCONTINUED != 0) {
+        let found = match scheduler::wait_child(pid, which, options & WUNTRACED != 0, options & WCONTINUED != 0) {
             // wait(2)'s encodings: stopped is the signal << 8 | 0x7f,
             // continued is 0xffff.
             WaitResult::Stopped(child, signal) => WaitResult::Exited(child, (signal as u32) << 8 | 0x7f),

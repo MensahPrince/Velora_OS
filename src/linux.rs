@@ -475,7 +475,9 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_PRCTL => linux_prctl(a1, a2),
 
         // Processes (src/process.rs). Everything runs as root (uid/gid 0).
-        SYS_FORK | SYS_VFORK => process::fork(frame, 0, 0, 0, 0, 0),
+        // What glibc and musl pass clone for them: a child that ends with
+        // SIGCHLD.
+        SYS_FORK | SYS_VFORK => process::fork(frame, crate::signal::SIGCHLD as u64, 0, 0, 0, 0),
         // clone(flags, stack, parent_tid, child_tid, tls)
         SYS_CLONE => process::fork(frame, a1, a2, a3, frame.r10, frame.r8),
         SYS_EXECVE => process::execve(frame, a1, a2, a3),
@@ -495,7 +497,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_SETPGID => process::setpgid(a1, a2),
         SYS_GETPGID => process::getpgid(a1),
         SYS_GETPGRP => process::getpgid(0),
-        SYS_SETSID => scheduler::set_sid() as i64,
+        SYS_SETSID => scheduler::set_sid().map_or_else(|errno| -errno, |sid| sid as i64),
         SYS_GETSID => scheduler::current_sid() as i64,
         SYS_GETPID => scheduler::current_tgid() as i64,
         SYS_GETTID => scheduler::current_pid() as i64,
