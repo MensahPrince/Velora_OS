@@ -3,9 +3,9 @@
 // takes the leader's tid and forgets clear_child_tid, two threads calling
 // execve at once leave exactly one winner, setpgid's and setsid's
 // checks, futex's argument checks, bitsets and wakes that race a signal,
-// orphans getting a new parent, and clone's flags, exit signal and wait4's
-// __WCLONE. Prints one line per check and "proctest: OK" if every one
-// passed; `proctest NAME` runs one part.
+// orphans getting a new parent, clone's flags, exit signal and wait4's
+// __WCLONE, and kill finding a zombie. Prints one line per check and
+// "proctest: OK" if every one passed; `proctest NAME` runs one part.
 //
 // Run it by its full path (/proctest): it re-executes itself.
 #define _GNU_SOURCE
@@ -441,6 +441,30 @@ static void clone_part(void) {
     check(waitpid(pid, &status, WNOHANG) == -1 && errno == ECHILD, "...so it isn't ours to wait for");
 }
 
+// ---- kill and zombies ----
+
+// A process that has exited but hasn't been waited for still has its pid
+// and its group: kill finds them (and does nothing).
+static void zombie_part(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        setpgid(0, 0);
+        _exit(3);
+    }
+    setpgid(child, child); // in case the parent runs first
+    sleep_ms(200);         // it has exited by now: a zombie
+    errno = 0;
+    check(kill(child, 0) == 0, "kill(zombie, 0) finds it");
+    check(kill(child, SIGTERM) == 0, "kill(zombie, SIGTERM) succeeds");
+    check(kill(-child, SIGTERM) == 0, "kill(-its group, SIGTERM) succeeds");
+    int status = reap(child, 0);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 3, "and it still exits with its own status");
+    errno = 0;
+    check(kill(child, 0) == -1 && errno == ESRCH, "once waited for: ESRCH");
+    errno = 0;
+    check(kill(-child, 0) == -1 && errno == ESRCH, "and its group: ESRCH");
+}
+
 int main(int argc, char **argv) {
     self = argv[0];
     if (argc == 3 && strcmp(argv[1], "--exit") == 0) return atoi(argv[2]);
@@ -452,7 +476,7 @@ int main(int argc, char **argv) {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         {"exec", exec_part},       {"execrace", execrace_part}, {"setpgid", setpgid_part},
         {"setsid", setsid_part},   {"futex", futex_part},       {"orphan", orphan_part},
-        {"clone", clone_part},
+        {"clone", clone_part},     {"zombie", zombie_part},
     };
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         int chosen = 0;

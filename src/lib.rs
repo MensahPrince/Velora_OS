@@ -115,8 +115,14 @@ use bootloader::{entry_point, BootInfo};
 entry_point!(test_kernel_main);
 
 #[cfg(test)]
-fn test_kernel_main(_boot_info: &'static BootInfo) -> ! {
+fn test_kernel_main(boot_info: &'static BootInfo) -> ! {
     // extern "C" because the bootloader calls us using C calling conventions
+    // Frames for the screen's scrollback, as kernel_main sets it up, so its
+    // test has somewhere to keep lines.
+    let physical_memory_offset = x86_64::VirtAddr::new(boot_info.physical_memory_offset);
+    unsafe { memory::init_frame_allocator(&boot_info.memory_map) };
+    memory::set_physical_memory_offset(physical_memory_offset);
+    vga_buffer::enable_scrollback(physical_memory_offset, &mut memory::GlobalFrameAllocator);
     test_main(); // run all the tests
     hlt_loop();
 }

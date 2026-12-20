@@ -149,6 +149,7 @@ pub(crate) const EFAULT: i64 = 14;
 /// (`process::deliver_signals`). Linux's own internal value.
 pub(crate) const ERESTARTSYS: i64 = 512;
 const ENOTTY: i64 = 25;
+const ESRCH: i64 = 3;
 const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
 pub(crate) const ENOMEM: i64 = 12;
@@ -679,6 +680,7 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
         if let Err(errno) = process::terminal_access(process::TerminalUse::Read) {
             return -errno;
         }
+        return read_console(fd, buf, &mut staged[..count]);
     }
     let mut wait = None;
     loop {
@@ -703,6 +705,45 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
                 sleep_on_fd(fd, &mut wait);
             }
             Err(errno) => return -errno,
+        }
+    }
+}
+
+/// `read` from the terminal: waits as its VMIN and VTIME say (see
+/// `tty::read`), with VTIME's timer running from now.
+fn read_console(fd: u64, buf: u64, staged: &mut [u8]) -> i64 {
+    let flags = match with_kernel_page_table(|| file::get_flags(fd)) {
+        Ok(flags) => flags,
+        Err(errno) => return -errno,
+    };
+    if flags & file::O_ACCMODE == file::O_WRONLY {
+        return -file::EBADF;
+    }
+    let nonblocking = flags & file::O_NONBLOCK != 0;
+    let started = crate::time::uptime_nanos();
+    // The wait, and the deadline it was armed with: a raw read's deadline
+    // moves as bytes arrive.
+    let mut wait: Option<(scheduler::Wait, Option<u64>)> = None;
+    loop {
+        match crate::tty::read(staged, started, nonblocking) {
+            crate::tty::Read::Done(read) => {
+                copy_to_user(buf, &staged[..read]);
+                return read as i64;
+            }
+            crate::tty::Read::Wait(deadline) => {
+                if nonblocking {
+                    return -file::EAGAIN;
+                }
+                if process::interrupted() {
+                    return -ERESTARTSYS; // EINTR, or read again under SA_RESTART
+                }
+                match &wait {
+                    Some((armed, armed_deadline)) if *armed_deadline == deadline => armed.sleep(),
+                    // Arm it, then look again: input that came before it
+                    // was armed would otherwise be missed.
+                    _ => wait = Some((scheduler::Wait::new(&[scheduler::tty_channel()], deadline), deadline)),
+                }
+            }
         }
     }
 }
@@ -745,7 +786,7 @@ fn linux_readv(fd: u64, iov: u64, iovcnt: u64) -> i64 {
         let mut done = 0;
         while done < len {
             if total > 0 {
-                let ready = with_kernel_page_table(|| file::poll_status(fd)).is_some_and(|(readable, _, _)| readable);
+                let ready = with_kernel_page_table(|| file::poll_status(fd)).is_some_and(|status| status.readable);
                 if !ready {
                     return total;
                 }
@@ -1195,6 +1236,7 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     const F_SETFD: u64 = 2;
     const F_SETFL: u64 = 4;
     const F_DUPFD_CLOEXEC: u64 = 1030;
+    const F_GETPIPE_SZ: u64 = 1032;
     const FD_CLOEXEC: u64 = 1;
     match cmd {
         F_DUPFD => process::dup(fd, arg, false),
@@ -1208,15 +1250,23 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         }
         F_GETFL => kernel(|| file::get_flags(fd).map(|f| f as i64)),
         F_SETFL => kernel(|| file::set_flags(fd, arg).map(|_| 0)),
+        // A pipe's size: fixed at Linux's default. EBADF for anything
+        // else, as Linux's pipe_fcntl.
+        F_GETPIPE_SZ => kernel(|| match file::is_pipe(fd)? {
+            true => Ok(file::PIPE_CAPACITY as i64),
+            false => Err(file::EBADF),
+        }),
         // Record locks (F_GETLK etc.): nothing else could hold one.
         5..=7 => 0,
         _ => -EINVAL,
     }
 }
 
-/// ioctl(fd, request, arg): the terminal requests, on the console. Any
-/// ioctl on something else fails with ENOTTY, which is how `isatty` tells
-/// a terminal from a file or pipe.
+/// ioctl(fd, request, arg): the requests any descriptor answers (FIONBIO,
+/// FIOCLEX and FIONCLEX; FIONREAD on pipes and files too), then the
+/// terminal requests, on the console. Any other ioctl on something else
+/// fails with ENOTTY, which is how `isatty` tells a terminal from a file
+/// or pipe.
 fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     const TCGETS: u64 = 0x5401;
     const TCSETS: u64 = 0x5402;
@@ -1230,6 +1280,42 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     const TIOCNOTTY: u64 = 0x5422;
     const FIONREAD: u64 = 0x541B;
     const FIONBIO: u64 = 0x5421;
+    const FIONCLEX: u64 = 0x5450;
+    const FIOCLEX: u64 = 0x5451;
+
+    // On any descriptor, as Linux's do_vfs_ioctl: FIONBIO turns O_NONBLOCK
+    // on or off (an int, nonzero for on), FIOCLEX and FIONCLEX set and
+    // clear close-on-exec, and FIONREAD says how much a read could have.
+    match request {
+        FIONBIO => {
+            if !user_range_ok(arg, 4, false) {
+                return -EFAULT;
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user(arg, &mut raw);
+            let on = i32::from_le_bytes(raw) != 0;
+            return kernel(|| {
+                let flags = file::get_flags(fd)?;
+                let flags = if on { flags | file::O_NONBLOCK } else { flags & !file::O_NONBLOCK };
+                file::set_flags(fd, flags).map(|_| 0)
+            });
+        }
+        FIOCLEX | FIONCLEX => {
+            return if scheduler::fd_set_cloexec(fd, request == FIOCLEX) { 0 } else { -EBADF };
+        }
+        FIONREAD => {
+            let ready = kernel(|| file::bytes_ready(fd).map(|n| n.min(i32::MAX as usize) as i64));
+            if ready < 0 {
+                return ready;
+            }
+            if !user_range_ok(arg, 4, true) {
+                return -EFAULT;
+            }
+            copy_to_user(arg, &(ready as i32).to_le_bytes());
+            return 0;
+        }
+        _ => {}
+    }
 
     match with_kernel_page_table(|| file::is_console(fd)) {
         Err(errno) => return -errno,
@@ -1239,17 +1325,18 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     let size = match request {
         TCGETS | TCSETS | TCSETSW | TCSETSF => crate::tty::TERMIOS_SIZE,
         TIOCGWINSZ | TIOCSWINSZ => 8,
-        TIOCGPGRP | TIOCSPGRP | FIONREAD | FIONBIO => 4,
+        TIOCGPGRP | TIOCSPGRP => 4,
         _ => 0,
     };
-    let writes = matches!(request, TCGETS | TIOCGWINSZ | TIOCGPGRP | FIONREAD);
+    let writes = matches!(request, TCGETS | TIOCGWINSZ | TIOCGPGRP);
     if size > 0 && !user_range_ok(arg, size, writes) {
         return -EFAULT;
     }
     // A background job changing the terminal's settings stops (SIGTTOU).
     if matches!(request, TCSETS | TCSETSW | TCSETSF | TCFLSH | TIOCSPGRP) {
         if let Err(errno) = process::terminal_access(process::TerminalUse::Configure) {
-            return -errno;
+            // Linux's tiocspgrp turns the orphaned group's EIO into ENOTTY.
+            return if request == TIOCSPGRP && errno == file::EIO { -ENOTTY } else { -errno };
         }
     }
     match request {
@@ -1280,7 +1367,25 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             copy_to_user(arg, &winsize);
             0
         }
-        TIOCSWINSZ | TIOCSCTTY | TIOCNOTTY | FIONBIO => 0,
+        TIOCSWINSZ | TIOCNOTTY => 0,
+        TIOCSCTTY => {
+            // Make this the caller's controlling terminal, as Linux's
+            // tiocsctty: only a session leader may, and not while it's
+            // another session's, unless `arg` is 1 (root may take it).
+            let me = scheduler::current_tgid();
+            let session = crate::tty::session();
+            if scheduler::current_sid() != me {
+                return -EPERM;
+            }
+            if session == me {
+                return 0;
+            }
+            if session != 0 && scheduler::session_exists(session) && arg != 1 {
+                return -EPERM;
+            }
+            crate::tty::give_to_session(me);
+            0
+        }
         TIOCGPGRP => {
             // No foreground group chosen yet: report the caller's own, so a
             // shell checking "am I in the foreground?" gets yes.
@@ -1292,14 +1397,26 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             0
         }
         TIOCSPGRP => {
+            // As Linux's tiocspgrp: a group that exists, in the caller's
+            // session, which must be the terminal's.
             let mut raw = [0u8; 4];
             copy_from_user(arg, &mut raw);
-            crate::tty::set_foreground_group(u32::from_le_bytes(raw) as u64);
-            0
-        }
-        FIONREAD => {
-            copy_to_user(arg, &(crate::tty::readable() as u32).to_le_bytes());
-            0
+            let group = i32::from_le_bytes(raw);
+            if group < 0 {
+                return -EINVAL;
+            }
+            let session = scheduler::current_sid();
+            if crate::tty::session() != session {
+                return -ENOTTY;
+            }
+            match scheduler::group_session(group as u64) {
+                None => -ESRCH,
+                Some(other) if other != session => -EPERM,
+                Some(_) => {
+                    crate::tty::set_foreground_group(group as u64);
+                    0
+                }
+            }
         }
         _ => -ENOTTY,
     }

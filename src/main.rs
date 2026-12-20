@@ -101,6 +101,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // This exercises the new mapper and confirms the paging setup is correct.
 
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("init_heap failed");
+    // Keep what scrolls off the top of the screen, for Shift+PageUp.
+    velora_os::vga_buffer::enable_scrollback(phys_mem_offset, &mut frame_allocator);
 
     // The heap exists now, so the (heap-allocated) scancode queue and the
     // scheduler's (also heap-backed) ready queue can both be created, and

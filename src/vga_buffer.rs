@@ -365,9 +365,14 @@ impl Writer {
                     }
                     self.erase_cells(self.row, 0, column + 1);
                 }
-                _ => {
+                // ESC [ 3 J also forgets the scrollback, as on Linux
+                // (`clear` sends it).
+                n => {
                     for row in 0..BUFFER_HEIGHT {
                         self.erase_cells(row, 0, BUFFER_WIDTH);
+                    }
+                    if n == 3 {
+                        SCROLLBACK.lock().clear();
                     }
                 }
             },
@@ -526,7 +531,8 @@ impl Writer {
         let mut data: Port<u8> = Port::new(0x3D5);
 
         // Register 0x0A is the cursor's first scan line; bit 5 turns it off.
-        let visible = self.cursor_visible;
+        // It's hidden while the view is back in the scrollback.
+        let visible = self.cursor_visible && !self.viewing_scrollback();
         if !self.cursor_enabled || self.cursor_enabled != visible {
             unsafe {
                 index.write(0x0A);
@@ -581,9 +587,21 @@ impl Writer {
     }
 
     /// Move rows `top..=bottom` up by `n`, blanking the rows that open up
-    /// at the bottom.
+    /// at the bottom. When the whole screen scrolls, the rows that leave
+    /// the top are kept in the scrollback; a scrolling region's (a
+    /// full-screen program's) aren't, as on Linux.
     fn scroll_up(&mut self, top: usize, bottom: usize, n: usize) {
         let n = n.min(bottom + 1 - top);
+        if top == 0 && bottom == BUFFER_HEIGHT - 1 && SCROLLBACK.lock().enabled() {
+            let mut scrollback = SCROLLBACK.lock();
+            for row in 0..n {
+                let mut line = [ScreenChar::NONE; BUFFER_WIDTH];
+                for (col, cell) in line.iter_mut().enumerate() {
+                    *cell = self.buffer.chars[row][col].read();
+                }
+                scrollback.push(&line);
+            }
+        }
         for row in top..bottom + 1 - n {
             self.copy_row(row + n, row);
         }
@@ -618,6 +636,183 @@ impl Writer {
             self.buffer.chars[row][col].write(blank);
         }
     }
+}
+
+// ------------------------------------------------------------------
+// SCROLLBACK — the lines that scrolled off the top, for Shift+PageUp
+// ------------------------------------------------------------------
+
+impl ScreenChar {
+    const NONE: ScreenChar = ScreenChar { ascii_character: 0, color_code: ColorCode(0) };
+}
+
+/// How many lines that scrolled off the top are kept.
+const SCROLLBACK_LINES: usize = 1000;
+/// Lines that fit in a 4 KiB frame (160 bytes each).
+const LINES_PER_FRAME: usize = 4096 / (BUFFER_WIDTH * 2);
+/// Frames for the lines, plus one for a copy of the live screen.
+const SCROLLBACK_FRAMES: usize = SCROLLBACK_LINES.div_ceil(LINES_PER_FRAME) + 1;
+
+type Line = [ScreenChar; BUFFER_WIDTH];
+
+/// The lines that scrolled off the top of the screen, as a ring, and what
+/// is shown while looking back through them, as the Linux console's
+/// Shift+PageUp and Shift+PageDown do. While looking back, the screen
+/// shows old lines and the live screen is kept aside; any output or
+/// other keypress puts it back first. Only touched with `WRITER` locked
+/// (and always locked after it).
+///
+/// The lines are kept in frames from the frame allocator
+/// (`enable_scrollback`), reached through the mapping of all physical
+/// memory: output is written under whatever page table is active, a
+/// program's included, which maps that but not the kernel's heap. (In the
+/// kernel image they would push it past 0x400000, where programs are
+/// linked.) Until then, nothing is kept.
+struct Scrollback {
+    /// Each frame's address in the physical-memory mapping; 0 before
+    /// `enable_scrollback`. The last one holds the live screen.
+    frames: [u64; SCROLLBACK_FRAMES],
+    /// The oldest line's index, and how many are kept.
+    start: usize,
+    len: usize,
+    /// How many lines back the view is; 0 for the live screen.
+    offset: usize,
+}
+
+impl Scrollback {
+    const fn new() -> Scrollback {
+        Scrollback { frames: [0; SCROLLBACK_FRAMES], start: 0, len: 0, offset: 0 }
+    }
+
+    fn enabled(&self) -> bool {
+        self.frames[0] != 0
+    }
+
+    /// Where line slot `slot` (0..SCROLLBACK_LINES) is stored.
+    fn slot(&mut self, slot: usize) -> &mut Line {
+        let address = self.frames[slot / LINES_PER_FRAME] + ((slot % LINES_PER_FRAME) * BUFFER_WIDTH * 2) as u64;
+        // A frame of ours, mapped for as long as the kernel runs.
+        unsafe { &mut *(address as *mut Line) }
+    }
+
+    /// Row `row` of the copy of the live screen.
+    fn live(&mut self, row: usize) -> &mut Line {
+        let address = self.frames[SCROLLBACK_FRAMES - 1] + (row * BUFFER_WIDTH * 2) as u64;
+        unsafe { &mut *(address as *mut Line) }
+    }
+
+    fn push(&mut self, line: &Line) {
+        if !self.enabled() {
+            return;
+        }
+        if self.len < SCROLLBACK_LINES {
+            let slot = (self.start + self.len) % SCROLLBACK_LINES;
+            *self.slot(slot) = *line;
+            self.len += 1;
+        } else {
+            let slot = self.start;
+            *self.slot(slot) = *line;
+            self.start = (self.start + 1) % SCROLLBACK_LINES;
+        }
+    }
+
+    /// The `i`th line kept, oldest first.
+    fn line(&mut self, i: usize) -> Line {
+        let slot = (self.start + i) % SCROLLBACK_LINES;
+        *self.slot(slot)
+    }
+
+    /// Forget every line kept. Only from output, which has put the live
+    /// screen back first.
+    fn clear(&mut self) {
+        self.start = 0;
+        self.len = 0;
+    }
+}
+
+/// Start keeping what scrolls off the top, in frames from `frames` (the
+/// boot code's frame allocator), reached at `physical_memory_offset`.
+/// Without enough frames, nothing is kept.
+pub fn enable_scrollback(
+    physical_memory_offset: x86_64::VirtAddr,
+    frames: &mut impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB>,
+) {
+    let mut addresses = [0u64; SCROLLBACK_FRAMES];
+    for address in addresses.iter_mut() {
+        let Some(frame) = frames.allocate_frame() else { return };
+        *address = physical_memory_offset.as_u64() + frame.start_address().as_u64();
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _writer = WRITER.lock(); // the order every user takes the locks in
+        SCROLLBACK.lock().frames = addresses;
+    });
+}
+
+static SCROLLBACK: Mutex<Scrollback> = Mutex::new(Scrollback::new());
+
+impl Writer {
+    /// Move the view `delta` lines back into the scrollback (negative:
+    /// forward, towards the live screen), within what's kept.
+    fn scroll_view(&mut self, delta: isize) {
+        let mut scrollback = SCROLLBACK.lock();
+        if !scrollback.enabled() {
+            return;
+        }
+        let was = scrollback.offset;
+        let offset = (was as isize + delta).clamp(0, scrollback.len as isize) as usize;
+        if offset == was {
+            return;
+        }
+        if was == 0 {
+            // Leaving the live screen: keep it, and hide the cursor.
+            for row in 0..BUFFER_HEIGHT {
+                for col in 0..BUFFER_WIDTH {
+                    scrollback.live(row)[col] = self.buffer.chars[row][col].read();
+                }
+            }
+        }
+        scrollback.offset = offset;
+        // Line `i` of everything (the scrollback, then the live screen)
+        // is shown at row `i - first`.
+        let first = scrollback.len - offset;
+        for row in 0..BUFFER_HEIGHT {
+            let i = first + row;
+            let kept = scrollback.len;
+            let line = if i < kept { scrollback.line(i) } else { *scrollback.live(i - kept) };
+            for (col, &cell) in line.iter().enumerate() {
+                self.buffer.chars[row][col].write(cell);
+            }
+        }
+        drop(scrollback);
+        self.update_hardware_cursor();
+    }
+
+    /// Back to the live screen, if the view is in the scrollback.
+    fn scroll_to_live(&mut self) {
+        let offset = SCROLLBACK.lock().offset;
+        if offset > 0 {
+            self.scroll_view(-(offset as isize));
+        }
+    }
+
+    fn viewing_scrollback(&self) -> bool {
+        SCROLLBACK.lock().offset > 0
+    }
+}
+
+/// Shift+PageUp: half a screen back into the lines that scrolled off.
+pub fn scroll_back() {
+    x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().scroll_view(BUFFER_HEIGHT as isize / 2));
+}
+
+/// Shift+PageDown: half a screen forward, towards the live screen.
+pub fn scroll_forward() {
+    x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().scroll_view(-(BUFFER_HEIGHT as isize / 2)));
+}
+
+/// Back to the live screen (any other key does this).
+pub fn scroll_to_live() {
+    x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().scroll_to_live());
 }
 
 /// A colour code with VGA's blink bit cleared (it would blink, not show a
@@ -731,6 +926,8 @@ pub fn _print(args: fmt::Arguments) {
     // and the handler also tried to write to the screen, it would hang forever.
     interrupts::without_interrupts(|| {
         let mut writer = WRITER.lock();
+        // Output shows on the live screen: back to it first.
+        writer.scroll_to_live();
         writer.write_fmt(args).unwrap();
         writer.update_hardware_cursor();
     });
@@ -935,5 +1132,53 @@ fn test_full_screen_sequences() {
 
         // Leave the cursor on the bottom row, where the other tests expect it.
         writer.write_string("\x1b[25;1H");
+    });
+}
+
+// Scrollback: lines that scroll off the top are kept, Shift+PageUp shows
+// them half a screen at a time, the live screen comes back as it was, and
+// a scrolling region (a full-screen program's) keeps nothing.
+#[test_case]
+fn test_scrollback() {
+    use core::fmt::Write;
+    use x86_64::instructions::interrupts;
+
+    let row_text = |writer: &Writer, row: usize| -> [u8; 8] {
+        core::array::from_fn(|col| writer.buffer.chars[row][col].read().ascii_character)
+    };
+    interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        write!(writer, "\x1b[3J\x1b[2J\x1b[H").unwrap(); // nothing kept yet
+        for i in 0..40 {
+            write!(writer, "line {:02}\n", i).unwrap();
+        }
+        // The cursor is on row 24, below "line 39"; "line 00".."line 15"
+        // scrolled off.
+        let live_top = row_text(&writer, 0);
+        assert_eq!(&live_top, b"line 16 ");
+        assert_eq!(SCROLLBACK.lock().len, 16);
+
+        writer.scroll_view(BUFFER_HEIGHT as isize / 2); // 12 back
+        assert_eq!(&row_text(&writer, 0), b"line 04 ");
+        assert_eq!(&row_text(&writer, 12), b"line 16 ");
+        writer.scroll_view(100); // no further than the oldest line
+        assert_eq!(&row_text(&writer, 0), b"line 00 ");
+
+        writer.scroll_to_live();
+        assert_eq!(row_text(&writer, 0), live_top);
+        assert_eq!(&row_text(&writer, 23), b"line 39 ");
+
+        // In a scrolling region, nothing is kept.
+        write!(writer, "\x1b[2;10r\x1b[10;1H").unwrap();
+        for _ in 0..5 {
+            write!(writer, "\n").unwrap();
+        }
+        write!(writer, "\x1b[r").unwrap();
+        assert_eq!(SCROLLBACK.lock().len, 16);
+
+        write!(writer, "\x1b[3J").unwrap();
+        assert_eq!(SCROLLBACK.lock().len, 0);
+        // Leave the cursor on the bottom row, where the other tests expect it.
+        write!(writer, "\x1b[25;1H").unwrap();
     });
 }

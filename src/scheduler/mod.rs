@@ -2227,6 +2227,25 @@ pub fn pgid_of(pid: Pid) -> Option<Pid> {
     })
 }
 
+/// The session process group `pgid` is in, if any process is in it
+/// (for TIOCSPGRP).
+pub fn group_session(pgid: Pid) -> Option<Pid> {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref()?;
+        state.threads.iter().flatten().find(|t| t.pgid == pgid && t.page_table.is_some()).map(|t| t.sid)
+    })
+}
+
+/// Whether any process is still in session `sid` (for TIOCSCTTY: a
+/// terminal whose session has gone is free to take).
+pub fn session_exists(sid: Pid) -> bool {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        guard.as_ref().is_some_and(|state| state.threads.iter().flatten().any(|t| t.sid == sid && t.page_table.is_some()))
+    })
+}
+
 /// `getsid(0)`.
 pub fn current_sid() -> Pid {
     with_current_thread(|thread| thread.sid)
@@ -2335,6 +2354,17 @@ pub fn signal_pid(pid: Pid, signal: u8, info: SigInfo) -> bool {
         let Some(slot) = signal_target(state, pid, signal) else { return false };
         post_signal(state, slot, signal, info);
         true
+    })
+}
+
+/// Whether a process that has exited but not been waited for (a zombie)
+/// is process `pid`, or, with `group`, is in process group `pid`. Linux
+/// keeps a zombie's pid, so `kill` finds it (and does nothing to it).
+pub fn zombie_exists(pid: Pid, group: bool) -> bool {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let Some(state) = guard.as_ref() else { return false };
+        state.exited.iter().flatten().any(|record| if group { record.pgid == pid } else { record.pid == pid })
     })
 }
 

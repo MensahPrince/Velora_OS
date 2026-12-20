@@ -116,6 +116,26 @@ pub async fn print_keypresses() {
                 _ => {}
             }
             let code = key_event.code;
+            // Shift+PageUp and Shift+PageDown look back through what
+            // scrolled off the top of the screen, as on the Linux console;
+            // the program reading the terminal doesn't see them. Any other
+            // key goes back to the live screen first.
+            if down && shift_down && matches!(code, KeyCode::PageUp | KeyCode::PageDown) {
+                if code == KeyCode::PageUp {
+                    crate::vga_buffer::scroll_back();
+                } else {
+                    crate::vga_buffer::scroll_forward();
+                }
+                continue;
+            }
+            let modifier = matches!(
+                code,
+                KeyCode::LShift | KeyCode::RShift | KeyCode::LControl | KeyCode::RControl | KeyCode::RControl2
+                    | KeyCode::LAlt | KeyCode::RAltGr | KeyCode::RAlt2 | KeyCode::CapsLock | KeyCode::NumpadLock
+            );
+            if down && !modifier {
+                crate::vga_buffer::scroll_to_live();
+            }
             if let Some(key) = keyboard.process_keyevent(key_event) {
                 match key {
                     DecodedKey::Unicode(character) => {

@@ -59,6 +59,7 @@ pub const ESPIPE: i64 = 29;
 pub const EPIPE: i64 = 32;
 pub const ENOTEMPTY: i64 = 39;
 pub const EFBIG: i64 = 27;
+pub const ENOTTY: i64 = 25;
 
 /// Not an errno: "nothing yet, wait and retry". Callers turn it into
 /// waiting, or into EAGAIN for a non-blocking descriptor.
@@ -156,12 +157,19 @@ struct Pipe {
     buffer: Mutex<PipeBuffer>,
 }
 
-const PIPE_CAPACITY: usize = 4096;
+/// How many bytes a pipe holds: 16 pages, Linux's default
+/// (`PIPE_DEF_BUFFERS`). F_GETPIPE_SZ reports it.
+pub const PIPE_CAPACITY: usize = 16 * 4096;
+
+/// Writes of up to this many bytes go into a pipe whole, never mixed with
+/// another writer's (POSIX's PIPE_BUF, 4096 on Linux).
+pub const PIPE_BUF: usize = 4096;
 
 struct PipeBuffer {
-    bytes: [u8; PIPE_CAPACITY],
-    head: usize,
-    len: usize,
+    /// The bytes in the pipe, oldest first. It grows as they arrive, up to
+    /// PIPE_CAPACITY, and gives its memory back once drained, so an idle
+    /// pipe holds little, as Linux allocates a pipe's pages as needed.
+    bytes: alloc::collections::VecDeque<u8>,
     /// How many read ends and write ends are still open.
     readers: usize,
     writers: usize,
@@ -240,7 +248,7 @@ pub fn console() -> Handle {
 /// A new pipe: (read end, write end).
 pub fn pipe(flags: u64) -> (Handle, Handle) {
     let pipe = Arc::new(Pipe {
-        buffer: Mutex::new(PipeBuffer { bytes: [0; PIPE_CAPACITY], head: 0, len: 0, readers: 1, writers: 1 }),
+        buffer: Mutex::new(PipeBuffer { bytes: alloc::collections::VecDeque::new(), readers: 1, writers: 1 }),
     });
     let status = flags & O_NONBLOCK;
     (
@@ -445,7 +453,12 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
     let mut object = handle.object.lock();
     match &mut *object {
         _ if access == O_WRONLY => Err(EBADF),
-        Object::Console => tty::read(buf).ok_or(WOULD_BLOCK),
+        // Just what's ready: `read` itself goes to the terminal directly,
+        // to apply VTIME's timer from when it began.
+        Object::Console => match tty::read(buf, crate::time::uptime_nanos(), false) {
+            tty::Read::Done(count) => Ok(count),
+            tty::Read::Wait(_) => Err(WOULD_BLOCK),
+        },
         Object::File(f) if f.readable => {
             let count = match &f.contents {
                 Contents::Cached(inode) => inode.read(f.offset as u64, buf)?,
@@ -469,15 +482,16 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
         Object::PipeRead(end) => {
             let count = {
                 let mut pipe = end.pipe.buffer.lock();
-                if pipe.len == 0 {
+                if pipe.bytes.is_empty() {
                     // Empty: end of data once every writer has gone.
                     return if pipe.writers == 0 { Ok(0) } else { Err(WOULD_BLOCK) };
                 }
-                let count = pipe.len.min(buf.len());
-                for byte in buf.iter_mut().take(count) {
-                    *byte = pipe.bytes[pipe.head];
-                    pipe.head = (pipe.head + 1) % PIPE_CAPACITY;
-                    pipe.len -= 1;
+                let count = pipe.bytes.len().min(buf.len());
+                for (byte, from) in buf.iter_mut().zip(pipe.bytes.drain(..count)) {
+                    *byte = from;
+                }
+                if pipe.bytes.is_empty() {
+                    pipe.bytes = alloc::collections::VecDeque::new();
                 }
                 count
             };
@@ -495,8 +509,10 @@ pub enum Written {
 }
 
 /// write(fd, data): writes at the current position (or the end, for a file
-/// opened with O_APPEND), growing the file as needed. `WOULD_BLOCK` if a
-/// pipe is full; EPIPE if nobody's left to read it.
+/// opened with O_APPEND), growing the file as needed. EPIPE if nobody's
+/// left to read a pipe. `WOULD_BLOCK` if a pipe is full, or if `data` is
+/// at most PIPE_BUF bytes and doesn't all fit: those go in whole or not
+/// at all, as on Linux. A longer write puts in what fits.
 pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
     let handle = handle(fd)?;
     let flags = *handle.flags.lock();
@@ -530,16 +546,12 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
             if pipe.readers == 0 {
                 return Err(EPIPE);
             }
-            let room = PIPE_CAPACITY - pipe.len;
-            if room == 0 {
+            let room = PIPE_CAPACITY - pipe.bytes.len();
+            if room == 0 || (data.len() <= PIPE_BUF && room < data.len()) {
                 return Err(WOULD_BLOCK);
             }
             let count = room.min(data.len());
-            for &byte in &data[..count] {
-                let index = (pipe.head + pipe.len) % PIPE_CAPACITY;
-                pipe.bytes[index] = byte;
-                pipe.len += 1;
-            }
+            pipe.bytes.extend(&data[..count]);
             drop(pipe);
             scheduler::wake(end.channel()); // data for a waiting reader
             Ok(Written::Count(count))
@@ -648,23 +660,66 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     })
 }
 
-/// For `poll`: whether `fd` is readable, writable, and hung up (a pipe
-/// whose other end has closed). `None` if `fd` isn't open.
-pub fn poll_status(fd: u64) -> Option<(bool, bool, bool)> {
+/// What `poll` reports for `fd`. `None` if `fd` isn't open.
+#[derive(Clone, Copy, Default)]
+pub struct PollStatus {
+    /// A read would return data at once.
+    pub readable: bool,
+    /// A write would put something in at once.
+    pub writable: bool,
+    /// POLLHUP: a pipe's read end whose writers have all gone. A read
+    /// then returns what's left, then end of file.
+    pub hung_up: bool,
+    /// POLLERR: a pipe's write end whose readers have all gone. A write
+    /// then fails with EPIPE.
+    pub error: bool,
+}
+
+/// For `poll`: as Linux's `pipe_poll`, an empty read end with no writers
+/// is hung up but not readable, and a write end with no readers is an
+/// error, writable only while there's room.
+pub fn poll_status(fd: u64) -> Option<PollStatus> {
     let handle = scheduler::fd_get(fd)?;
     let object = handle.object.lock();
+    let status = PollStatus::default();
     Some(match &*object {
-        Object::Console => (tty::readable(), true, false),
-        Object::File(_) | Object::Dir(_) => (true, true, false),
+        Object::Console => PollStatus { readable: tty::readable(), writable: true, ..status },
+        Object::File(_) | Object::Dir(_) => PollStatus { readable: true, writable: true, ..status },
         Object::PipeRead(end) => {
             let pipe = end.pipe.buffer.lock();
-            (pipe.len > 0 || pipe.writers == 0, false, pipe.writers == 0)
+            PollStatus { readable: !pipe.bytes.is_empty(), hung_up: pipe.writers == 0, ..status }
         }
         Object::PipeWrite(end) => {
             let pipe = end.pipe.buffer.lock();
-            (false, pipe.readers == 0 || pipe.len < PIPE_CAPACITY, pipe.readers == 0)
+            PollStatus { writable: pipe.bytes.len() < PIPE_CAPACITY, error: pipe.readers == 0, ..status }
         }
     })
+}
+
+/// FIONREAD: how many bytes a read could have at once, as Linux answers
+/// it: on a pipe, what's in it; on the terminal, what's ready; on a
+/// regular file, what's left after the position. ENOTTY for a directory
+/// or a device (/dev/null, /dev/zero).
+pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
+    let handle = handle(fd)?;
+    let object = handle.object.lock();
+    match &*object {
+        Object::Console => Ok(tty::bytes_ready()),
+        Object::PipeRead(end) | Object::PipeWrite(end) => Ok(end.pipe.buffer.lock().bytes.len()),
+        Object::File(f) => Ok(match &f.contents {
+            Contents::Cached(inode) => (inode.size() as usize).saturating_sub(f.offset),
+            Contents::Memory(data) => data.len().saturating_sub(f.offset),
+            Contents::Null | Contents::Zero => return Err(ENOTTY),
+        }),
+        Object::Dir(_) => Err(ENOTTY),
+    }
+}
+
+/// Whether `fd` is a pipe (either end), for F_GETPIPE_SZ.
+pub fn is_pipe(fd: u64) -> Result<bool, i64> {
+    let handle = handle(fd)?;
+    let object = handle.object.lock();
+    Ok(matches!(&*object, Object::PipeRead(_) | Object::PipeWrite(_)))
 }
 
 /// What a process waiting to read or write `fd` sleeps on: the terminal's

@@ -7,12 +7,14 @@
 // programs read and change with `tcgetattr`/`tcsetattr`:
 //
 // - Canonical mode (ICANON, the default): input is collected a line at a
-//   time, and `read` gets nothing until Enter is pressed (or Ctrl+D, which
-//   ends the input). Before that the line can be edited: Backspace erases
+//   time, and `read` gets nothing until Enter is pressed, or Ctrl+D, which
+//   hands over the line without a newline (on an empty line, a `read`
+//   that returns 0: end of input). Before that the line can be edited: Backspace erases
 //   a character, Ctrl+U the whole line, Ctrl+W a word; Ctrl+V makes the
 //   next key literal and Ctrl+R reprints the line.
 // - Raw mode (ICANON off): bytes go straight to the reader once VMIN of
-//   them have arrived. Line editors (BusyBox's, Velora's own shell) use
+//   them have arrived, or VTIME tenths of a second have passed (since the
+//   read began, with VMIN 0; since the last byte arrived, otherwise). Line editors (BusyBox's, Velora's own shell) use
 //   this and draw the line themselves.
 // - ECHO: typed characters appear on screen as they're typed, control
 //   characters as ^X (ECHOCTL).
@@ -132,7 +134,15 @@ impl Termios {
 }
 
 const LINE_CAPACITY: usize = 256;
-const READY_CAPACITY: usize = 1024;
+/// Input a reader hasn't taken yet: 4096 entries, as Linux's
+/// N_TTY_BUF_SIZE.
+const READY_CAPACITY: usize = 4096;
+
+/// In the ready ring, where Ctrl+D ended a line: no byte, but the end of
+/// what one canonical `read` returns (a read that reaches it with nothing
+/// returns 0). Each Ctrl+D is one, as Linux keeps each as a delimiter of
+/// its own.
+const EOF_MARK: u16 = 0x100;
 
 struct Tty {
     termios: Termios,
@@ -144,35 +154,90 @@ struct Tty {
     line_column: usize,
     /// Ctrl+V was just typed: the next byte goes in as-is.
     literal_next: bool,
-    /// Bytes ready for `read`, oldest first (a ring buffer).
-    ready: [u8; READY_CAPACITY],
+    /// Bytes ready for `read`, oldest first (a ring buffer), and in
+    /// canonical mode EOF_MARKs where Ctrl+D ended a line.
+    ready: [u16; READY_CAPACITY],
     ready_head: usize,
     ready_len: usize,
-    /// Ctrl+D on an empty line: the next `read` that finds nothing returns
-    /// 0 (end of input) once.
-    eof_pending: bool,
+    /// When the last byte arrived (nanoseconds since boot): VTIME's
+    /// timer between bytes runs from it.
+    last_input: u64,
     /// The foreground process group (`tcsetpgrp`); 0 if none set yet.
     foreground: u64,
+    /// The session this is the controlling terminal of; 0 for none. Only
+    /// its processes may choose the foreground group.
+    session: u64,
 }
 
 impl Tty {
-    fn push_ready(&mut self, byte: u8) {
+    /// Add a byte, or EOF_MARK, for readers. When full the byte is
+    /// dropped rather than overwrite unread ones; in canonical mode
+    /// `add` leaves room for the line's end, so lines stay whole.
+    fn push_ready(&mut self, entry: u16) {
         if self.ready_len == READY_CAPACITY {
-            return; // full: drop the byte rather than overwrite unread ones
+            return;
         }
         let index = (self.ready_head + self.ready_len) % READY_CAPACITY;
-        self.ready[index] = byte;
+        self.ready[index] = entry;
         self.ready_len += 1;
+        self.last_input = crate::time::uptime_nanos();
     }
 
-    fn pop_ready(&mut self) -> Option<u8> {
+    fn pop_ready(&mut self) -> Option<u16> {
         if self.ready_len == 0 {
             return None;
         }
-        let byte = self.ready[self.ready_head];
+        let entry = self.ready[self.ready_head];
         self.ready_head = (self.ready_head + 1) % READY_CAPACITY;
         self.ready_len -= 1;
-        Some(byte)
+        Some(entry)
+    }
+
+    /// Canonical read: the next line, up to its newline or Ctrl+D (which
+    /// isn't returned), or as much of it as fits.
+    fn take_line(&mut self, buf: &mut [u8]) -> usize {
+        let mut count = 0;
+        while count < buf.len() {
+            let Some(entry) = self.pop_ready() else { break };
+            if entry == EOF_MARK {
+                break;
+            }
+            buf[count] = entry as u8;
+            count += 1;
+            if entry == b'\n' as u16 {
+                break;
+            }
+        }
+        count
+    }
+
+    /// Raw read: whatever is ready, as much as fits.
+    fn take_bytes(&mut self, buf: &mut [u8]) -> usize {
+        let mut count = 0;
+        while count < buf.len() {
+            let Some(entry) = self.pop_ready() else { break };
+            buf[count] = entry as u8;
+            count += 1;
+        }
+        count
+    }
+
+    /// Leaving canonical mode: Ctrl+D's marks mean nothing to a raw
+    /// reader, so they go, and the bytes around them stay in order.
+    fn drop_eof_marks(&mut self) {
+        let (head, len) = (self.ready_head, self.ready_len);
+        self.ready_len = 0;
+        for i in 0..len {
+            let entry = self.ready[(head + i) % READY_CAPACITY];
+            if entry != EOF_MARK {
+                self.push_ready(entry);
+            }
+        }
+    }
+
+    /// FIONREAD: bytes ready, not counting Ctrl+D's marks.
+    fn bytes_ready(&self) -> usize {
+        (0..self.ready_len).filter(|i| self.ready[(self.ready_head + i) % READY_CAPACITY] != EOF_MARK).count()
     }
 }
 
@@ -187,8 +252,9 @@ impl Tty {
             ready: [0; READY_CAPACITY],
             ready_head: 0,
             ready_len: 0,
-            eof_pending: false,
+            last_input: 0,
             foreground: 0,
+            session: 0,
         }
     }
 }
@@ -310,11 +376,12 @@ impl Tty {
         }
     }
 
-    /// Hand the line over to readers, optionally followed by `terminator`.
-    fn commit_line(&mut self, terminator: Option<u8>) {
+    /// Hand the line over to readers, followed by `terminator` (a newline
+    /// or EOF_MARK).
+    fn commit_line(&mut self, terminator: Option<u16>) {
         for i in 0..self.line_len {
             let byte = self.line[i];
-            self.push_ready(byte);
+            self.push_ready(byte as u16);
         }
         if let Some(byte) = terminator {
             self.push_ready(byte);
@@ -326,7 +393,6 @@ impl Tty {
     fn flush(&mut self) {
         self.line_len = 0;
         self.ready_len = 0;
-        self.eof_pending = false;
         self.literal_next = false;
     }
 
@@ -405,14 +471,11 @@ impl Tty {
             if echoing || t.lflag & ECHONL != 0 {
                 echo.push(b"\n");
             }
-            self.commit_line(Some(b'\n'));
+            self.commit_line(Some(b'\n' as u16));
         } else if byte == t.cc[VEOF] {
-            // Ends the line without adding anything; on an empty line, the
-            // reader gets end-of-file.
-            if self.line_len == 0 {
-                self.eof_pending = true;
-            }
-            self.commit_line(None);
+            // Ends the line without adding anything to it; on an empty
+            // line, the reader gets end-of-file.
+            self.commit_line(Some(EOF_MARK));
         } else {
             return self.add(byte, column, echo);
         }
@@ -424,10 +487,12 @@ impl Tty {
     fn add(&mut self, byte: u8, column: usize, echo: &mut Echo) -> Action {
         let t = self.termios;
         if t.lflag & ICANON == 0 {
-            self.push_ready(byte);
+            self.push_ready(byte as u16);
         } else {
-            if self.line_len >= LINE_CAPACITY - 1 {
-                return Action::None; // full: drop it, as Linux does
+            // Full: drop it, as Linux does, keeping room for the line's
+            // end, in the line and among what's ready.
+            if self.line_len >= LINE_CAPACITY - 1 || self.ready_len + self.line_len + 1 >= READY_CAPACITY {
+                return Action::None;
             }
             if self.line_len == 0 {
                 self.line_column = column;
@@ -463,53 +528,69 @@ fn print_raw(bytes: &[u8]) {
     }
 }
 
-/// Read from the terminal into `buf`, without blocking. `None` means
-/// nothing is ready yet and the caller should wait and try again; `Some(0)`
-/// means end of input (Ctrl+D). In canonical mode at most one line is
-/// returned per call, as on Linux.
-pub fn read(buf: &mut [u8]) -> Option<usize> {
+/// What `read` found.
+pub enum Read {
+    /// This many bytes went into the buffer (0: end of input, or a raw
+    /// read's time ran out).
+    Done(usize),
+    /// Nothing to return yet: wait for input, until this deadline
+    /// (nanoseconds since boot) if there is one, and try again.
+    Wait(Option<u64>),
+}
+
+/// Read from the terminal into `buf`, without waiting, for a `read` that
+/// began at `started` (nanoseconds since boot). As Linux's terminal:
+///
+/// - Canonical mode: one line, up to its newline or Ctrl+D (as much as
+///   fits); 0 at a Ctrl+D on an empty line.
+/// - Raw mode, VMIN and VTIME (in tenths of a second) as termios(3) has
+///   them: with VMIN 0, whatever is ready, waiting up to VTIME from the
+///   start for a byte; otherwise at least VMIN bytes (or as many as fit),
+///   waiting for ever for the first and, with VTIME, at most VTIME for
+///   each after it, returning what has arrived when it runs out.
+///
+/// `nonblocking` (O_NONBLOCK): return what's ready rather than wait for
+/// more; `Wait` then means there's nothing at all, which is EAGAIN.
+pub fn read(buf: &mut [u8], started: u64, nonblocking: bool) -> Read {
     if buf.is_empty() {
-        return Some(0);
+        return Read::Done(0);
     }
     without_interrupts(|| {
         let mut tty = TTY.lock();
-        let canonical = tty.termios.lflag & ICANON != 0;
-        // Raw mode waits until VMIN bytes (or as many as fit) are ready.
-        let minimum = (tty.termios.cc[VMIN] as usize).min(buf.len());
-        if !canonical && minimum > 0 && tty.ready_len < minimum {
-            return None;
+        let t = tty.termios;
+        if t.lflag & ICANON != 0 {
+            return if tty.ready_len == 0 { Read::Wait(None) } else { Read::Done(tty.take_line(buf)) };
         }
-        let mut count = 0;
-        while count < buf.len() {
-            let Some(byte) = tty.pop_ready() else { break };
-            buf[count] = byte;
-            count += 1;
-            if canonical && byte == b'\n' {
-                break;
+        let available = tty.ready_len;
+        let vmin = t.cc[VMIN] as usize;
+        let vtime = t.cc[VTIME] as u64 * 100_000_000;
+        let deadline = if vmin == 0 {
+            if available > 0 || vtime == 0 {
+                return Read::Done(tty.take_bytes(buf));
             }
+            Some(started + vtime)
+        } else {
+            if available >= vmin.min(buf.len()) {
+                return Read::Done(tty.take_bytes(buf));
+            }
+            (available > 0 && vtime > 0).then(|| started.max(tty.last_input) + vtime)
+        };
+        if deadline.is_some_and(|d| crate::time::uptime_nanos() >= d) || (nonblocking && available > 0) {
+            return Read::Done(tty.take_bytes(buf));
         }
-        if count > 0 {
-            return Some(count);
-        }
-        if tty.eof_pending {
-            tty.eof_pending = false;
-            return Some(0);
-        }
-        // Raw mode with VMIN 0: don't wait (VTIME's timed wait isn't
-        // supported; such a read returns at once).
-        if !canonical && tty.termios.cc[VMIN] == 0 {
-            return Some(0);
-        }
-        None
+        Read::Wait(deadline)
     })
 }
 
-/// Whether a `read` would return something right now.
+/// Whether a `read` would return something right now (in raw mode, it
+/// may still wait for VMIN bytes).
 pub fn readable() -> bool {
-    without_interrupts(|| {
-        let tty = TTY.lock();
-        tty.ready_len > 0 || tty.eof_pending
-    })
+    without_interrupts(|| TTY.lock().ready_len > 0)
+}
+
+/// FIONREAD: how many bytes are ready to read.
+pub fn bytes_ready() -> usize {
+    without_interrupts(|| TTY.lock().bytes_ready())
 }
 
 pub fn get_termios() -> Termios {
@@ -524,10 +605,11 @@ pub fn set_termios(termios: Termios) {
         let was_canonical = tty.termios.lflag & ICANON != 0;
         tty.termios = termios;
         if was_canonical && termios.lflag & ICANON == 0 {
+            tty.drop_eof_marks();
             let len = tty.line_len;
             for i in 0..len {
                 let b = tty.line[i];
-                tty.push_ready(b);
+                tty.push_ready(b as u16);
             }
             tty.line_len = 0;
         }
@@ -557,13 +639,30 @@ pub fn set_foreground_group(group: u64) {
     without_interrupts(|| TTY.lock().foreground = group)
 }
 
+/// The session this is the controlling terminal of (0 for none).
+pub fn session() -> u64 {
+    without_interrupts(|| TTY.lock().session)
+}
+
+/// Make this the controlling terminal of session leader `leader` (whose
+/// process group and session are named after it), with its group in the
+/// foreground: what a session leader opening a terminal gets on Linux,
+/// and TIOCSCTTY. Velora's own `spawn` does it for the programs it
+/// starts, the shell among them.
+pub fn give_to_session(leader: u64) {
+    without_interrupts(|| {
+        let mut tty = TTY.lock();
+        tty.session = leader;
+        tty.foreground = leader;
+    })
+}
+
 /// Throw away anything typed but not yet read (`tcflush`).
 pub fn flush_input() {
     without_interrupts(|| {
         let mut tty = TTY.lock();
         tty.ready_len = 0;
         tty.line_len = 0;
-        tty.eof_pending = false;
     })
 }
 
@@ -593,8 +692,8 @@ mod tests {
     fn ready(tty: &mut Tty) -> ([u8; 64], usize) {
         let mut out = [0u8; 64];
         let mut len = 0;
-        while let Some(byte) = tty.pop_ready() {
-            out[len] = byte;
+        while let Some(entry) = tty.pop_ready() {
+            out[len] = entry as u8;
             len += 1;
         }
         (out, len)
@@ -657,6 +756,72 @@ mod tests {
         feed(&mut tty, &[0x16, 0x03, b'\r'], 0); // Ctrl+V Ctrl+C Enter
         let (out, len) = ready(&mut tty);
         assert_eq!(&out[..len], &[0x03, b'\n']);
+    }
+
+    /// Canonical reads, as `read` takes them: (bytes, count) per read.
+    fn read_line(tty: &mut Tty) -> ([u8; 64], usize) {
+        let mut out = [0u8; 64];
+        let count = tty.take_line(&mut out);
+        (out, count)
+    }
+
+    #[test_case]
+    fn ctrl_d_mid_line_ends_a_read_without_itself() {
+        let mut tty = Tty::new();
+        feed(&mut tty, b"abc\x04def\r", 0);
+        let (out, len) = read_line(&mut tty);
+        assert_eq!(&out[..len], b"abc");
+        let (out, len) = read_line(&mut tty);
+        assert_eq!(&out[..len], b"def\n");
+        assert_eq!(tty.ready_len, 0);
+    }
+
+    #[test_case]
+    fn each_ctrl_d_on_an_empty_line_is_one_end_of_file() {
+        let mut tty = Tty::new();
+        feed(&mut tty, b"x\r\x04\x04y\r", 0);
+        assert_eq!(tty.bytes_ready(), 4); // "x\n" and "y\n", not the marks
+        let (out, len) = read_line(&mut tty);
+        assert_eq!(&out[..len], b"x\n");
+        assert_eq!(read_line(&mut tty).1, 0);
+        assert!(tty.ready_len > 0); // the second one is still there
+        assert_eq!(read_line(&mut tty).1, 0);
+        let (out, len) = read_line(&mut tty);
+        assert_eq!(&out[..len], b"y\n");
+    }
+
+    #[test_case]
+    fn a_full_buffer_keeps_each_line_whole() {
+        let mut tty = Tty::new();
+        // Lines of 99 letters and a newline, until no more fit.
+        for _ in 0..READY_CAPACITY / 100 + 5 {
+            for _ in 0..99 {
+                feed(&mut tty, b"a", 0);
+            }
+            feed(&mut tty, b"\r", 0);
+        }
+        assert!(tty.ready_len > READY_CAPACITY - 100);
+        // Whatever went in ends with its newline, each line no longer
+        // than 100 bytes: a line that didn't fit lost its end, not its
+        // newline.
+        let mut since_newline = 0;
+        while let Some(entry) = tty.pop_ready() {
+            since_newline = if entry == b'\n' as u16 { 0 } else { since_newline + 1 };
+            assert!(since_newline < 100);
+        }
+        assert_eq!(since_newline, 0);
+    }
+
+    #[test_case]
+    fn leaving_canonical_mode_drops_ctrl_d_marks() {
+        let mut tty = Tty::new();
+        feed(&mut tty, b"ab\x04", 0);
+        tty.termios.lflag &= !ICANON;
+        tty.drop_eof_marks(); // as set_termios does on the way out
+        feed(&mut tty, b"c", 0);
+        let mut out = [0u8; 8];
+        assert_eq!(tty.take_bytes(&mut out), 3);
+        assert_eq!(&out[..3], b"abc");
     }
 
     #[test_case]
