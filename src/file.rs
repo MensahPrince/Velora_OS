@@ -95,6 +95,36 @@ enum Object {
     Dir(Directory),
     PipeRead(PipeEnd),
     PipeWrite(PipeEnd),
+    /// An epoll instance (src/epoll.rs). Boxed so its address, the
+    /// channel its waiters sleep on, stays put.
+    Epoll(alloc::boxed::Box<crate::epoll::Epoll>),
+    /// An eventfd: a 64-bit counter. Boxed for the same reason.
+    EventFd(alloc::boxed::Box<EventFd>),
+}
+
+/// An eventfd's state, as Linux's `eventfd_ctx`.
+struct EventFd {
+    count: u64,
+    /// EFD_SEMAPHORE: a read takes 1, not the whole count.
+    semaphore: bool,
+    events: EventCounts,
+}
+
+impl EventFd {
+    fn channel(&self) -> scheduler::Channel {
+        self as *const EventFd as scheduler::Channel
+    }
+}
+
+/// How many times something has become readable or writable: what
+/// edge-triggered epoll compares to tell a new event from an old one (see
+/// `PollStatus`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventCounts {
+    /// Data (or end of file) arrived: Linux's wakeups with EPOLLIN.
+    pub input: u64,
+    /// Room appeared: Linux's wakeups with EPOLLOUT.
+    pub output: u64,
 }
 
 struct RegularFile {
@@ -173,6 +203,7 @@ struct PipeBuffer {
     /// How many read ends and write ends are still open.
     readers: usize,
     writers: usize,
+    events: EventCounts,
 }
 
 /// One end of a pipe. Dropping it (when its description goes) counts it
@@ -198,6 +229,9 @@ impl Drop for PipeEnd {
             } else {
                 buffer.writers -= 1;
             }
+            // Linux wakes both sides on a close, with every event.
+            buffer.events.input += 1;
+            buffer.events.output += 1;
         }
         // A reader waiting for data now sees end of file, or a writer
         // waiting for room sees EPIPE.
@@ -222,6 +256,9 @@ pub enum Kind {
     Dir,
     Console,
     Pipe,
+    /// An epoll instance or an eventfd: Linux's "anonymous inode", with
+    /// no file type in its mode.
+    Anonymous,
 }
 
 /// FAT keeps no permission bits, so a file counts as executable if its
@@ -253,13 +290,40 @@ pub fn console() -> Handle {
 /// A new pipe: (read end, write end).
 pub fn pipe(flags: u64) -> (Handle, Handle) {
     let pipe = Arc::new(Pipe {
-        buffer: Mutex::new(PipeBuffer { bytes: alloc::collections::VecDeque::new(), readers: 1, writers: 1 }),
+        buffer: Mutex::new(PipeBuffer {
+            bytes: alloc::collections::VecDeque::new(),
+            readers: 1,
+            writers: 1,
+            events: EventCounts::default(),
+        }),
     });
     let status = flags & O_NONBLOCK;
     (
         new_handle(Object::PipeRead(PipeEnd { pipe: pipe.clone(), reader: true }), O_RDONLY | status),
         new_handle(Object::PipeWrite(PipeEnd { pipe, reader: false }), O_WRONLY | status),
     )
+}
+
+/// A new epoll instance (`epoll_create1`), open for reading and writing as
+/// on Linux, though neither works on it.
+pub fn epoll() -> Handle {
+    new_handle(Object::Epoll(alloc::boxed::Box::new(crate::epoll::Epoll::new())), O_RDWR)
+}
+
+/// A new eventfd holding `count`, with O_NONBLOCK from `flags` and
+/// EFD_SEMAPHORE if `semaphore`.
+pub fn eventfd(count: u64, flags: u64, semaphore: bool) -> Handle {
+    let state = EventFd { count, semaphore, events: EventCounts::default() };
+    new_handle(Object::EventFd(alloc::boxed::Box::new(state)), O_RDWR | (flags & O_NONBLOCK))
+}
+
+/// Run `f` on the epoll instance `handle` is, under its lock. `None` if
+/// it isn't one.
+pub fn with_epoll<R>(handle: &Description, f: impl FnOnce(&mut crate::epoll::Epoll) -> R) -> Option<R> {
+    match &mut *handle.object.lock() {
+        Object::Epoll(epoll) => Some(f(epoll)),
+        _ => None,
+    }
 }
 
 /// A read-only file over `data`, for Velora's own `open` syscall.
@@ -484,6 +548,24 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
         }
         Object::File(_) | Object::PipeWrite(_) => Err(EBADF),
         Object::Dir(_) => Err(EISDIR),
+        // No read operation: EINVAL, as Linux's `vfs_read`.
+        Object::Epoll(_) => Err(EINVAL),
+        // As Linux's `eventfd_read`: 8 bytes, the count (or 1 for a
+        // semaphore), taken from it; nothing to take waits.
+        Object::EventFd(event) => {
+            if buf.len() < 8 {
+                return Err(EINVAL);
+            }
+            if event.count == 0 {
+                return Err(WOULD_BLOCK);
+            }
+            let value = if event.semaphore { 1 } else { event.count };
+            event.count -= value;
+            event.events.output += 1;
+            buf[..8].copy_from_slice(&value.to_le_bytes());
+            scheduler::wake(event.channel()); // room for a waiting writer
+            Ok(8)
+        }
         Object::PipeRead(end) => {
             let count = {
                 let mut pipe = end.pipe.buffer.lock();
@@ -491,12 +573,18 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
                     // Empty: end of data once every writer has gone.
                     return if pipe.writers == 0 { Ok(0) } else { Err(WOULD_BLOCK) };
                 }
+                // Linux wakes writers only when a read frees room in a
+                // full pipe (all its pages in use: past 15 of the 16).
+                let was_full = pipe.bytes.len() > PIPE_CAPACITY - PIPE_BUF;
                 let count = pipe.bytes.len().min(buf.len());
                 for (byte, from) in buf.iter_mut().zip(pipe.bytes.drain(..count)) {
                     *byte = from;
                 }
                 if pipe.bytes.is_empty() {
                     pipe.bytes = alloc::collections::VecDeque::new();
+                }
+                if was_full {
+                    pipe.events.output += 1;
                 }
                 count
             };
@@ -557,9 +645,28 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
             }
             let count = room.min(data.len());
             pipe.bytes.extend(&data[..count]);
+            pipe.events.input += 1;
             drop(pipe);
             scheduler::wake(end.channel()); // data for a waiting reader
             Ok(Written::Count(count))
+        }
+        Object::Epoll(_) => Err(EINVAL),
+        // As Linux's `eventfd_write`: exactly 8 bytes, a value added to
+        // the count, waiting while it would reach u64::MAX, which can't be
+        // added.
+        Object::EventFd(event) => {
+            let Ok(bytes) = <[u8; 8]>::try_from(data) else { return Err(EINVAL) };
+            let value = u64::from_le_bytes(bytes);
+            if value == u64::MAX {
+                return Err(EINVAL);
+            }
+            if u64::MAX - event.count <= value {
+                return Err(WOULD_BLOCK);
+            }
+            event.count += value;
+            event.events.input += 1;
+            scheduler::wake(event.channel()); // a waiting reader
+            Ok(Written::Count(8))
         }
         _ => Err(EBADF),
     }
@@ -575,6 +682,9 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
             (&mut f.offset, size)
         }
         Object::Dir(d) => (&mut d.next, d.entries.len()),
+        // Seeking does nothing and gives the position, always 0, as
+        // Linux's `noop_llseek`.
+        Object::Epoll(_) | Object::EventFd(_) => return Ok(0),
         _ => return Err(ESPIPE),
     };
     let base = match whence {
@@ -662,6 +772,8 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             inode: Arc::as_ptr(&end.pipe) as u64,
             executable: false,
         },
+        // Every anonymous inode is the same one on Linux.
+        Object::Epoll(_) | Object::EventFd(_) => Stat { kind: Kind::Anonymous, size: 0, inode: 3, executable: false },
     })
 }
 
@@ -678,6 +790,9 @@ pub struct PollStatus {
     /// POLLERR: a pipe's write end whose readers have all gone. A write
     /// then fails with EPIPE.
     pub error: bool,
+    /// How many times it has had new data or room, for edge-triggered
+    /// epoll. Zero for files, which are always ready.
+    pub events: EventCounts,
 }
 
 /// For `poll`: as Linux's `pipe_poll`, an empty read end with no writers
@@ -685,20 +800,56 @@ pub struct PollStatus {
 /// error, writable only while there's room.
 pub fn poll_status(fd: u64) -> Option<PollStatus> {
     let handle = scheduler::fd_get(fd)?;
-    let object = handle.object.lock();
+    Some(status_of(&handle, 0))
+}
+
+/// `poll_status` of a description. `depth` is how many epoll instances
+/// it's being looked at through (see `epoll::Epoll::status`).
+pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
+    let mut object = handle.object.lock();
     let status = PollStatus::default();
-    Some(match &*object {
-        Object::Console => PollStatus { readable: tty::readable(), writable: true, ..status },
+    match &mut *object {
+        Object::Console => PollStatus {
+            readable: tty::readable(),
+            writable: true,
+            events: EventCounts { input: tty::input_events(), output: 0 },
+            ..status
+        },
         Object::File(_) | Object::Dir(_) => PollStatus { readable: true, writable: true, ..status },
         Object::PipeRead(end) => {
             let pipe = end.pipe.buffer.lock();
-            PollStatus { readable: !pipe.bytes.is_empty(), hung_up: pipe.writers == 0, ..status }
+            PollStatus { readable: !pipe.bytes.is_empty(), hung_up: pipe.writers == 0, events: pipe.events, ..status }
         }
         Object::PipeWrite(end) => {
             let pipe = end.pipe.buffer.lock();
-            PollStatus { writable: pipe.bytes.len() < PIPE_CAPACITY, error: pipe.readers == 0, ..status }
+            PollStatus {
+                writable: pipe.bytes.len() < PIPE_CAPACITY,
+                error: pipe.readers == 0,
+                events: pipe.events,
+                ..status
+            }
         }
-    })
+        // As Linux's `eventfd_poll`.
+        Object::EventFd(event) => PollStatus {
+            readable: event.count > 0,
+            writable: u64::MAX - 1 > event.count,
+            error: event.count == u64::MAX,
+            events: event.events,
+            ..status
+        },
+        Object::Epoll(epoll) => epoll.status(depth),
+    }
+}
+
+/// Whether epoll can watch `handle`: as on Linux, not a regular file, a
+/// directory or a device file here (none of them has a poll operation).
+pub fn can_poll(handle: &Description) -> bool {
+    !matches!(&*handle.object.lock(), Object::File(_) | Object::Dir(_))
+}
+
+/// Whether `handle` is an epoll instance.
+pub fn is_epoll(handle: &Description) -> bool {
+    matches!(&*handle.object.lock(), Object::Epoll(_))
 }
 
 /// FIONREAD: how many bytes a read could have at once, as Linux answers
@@ -716,7 +867,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
             Contents::Memory(data) => data.len().saturating_sub(f.offset),
             Contents::Null | Contents::Zero => return Err(ENOTTY),
         }),
-        Object::Dir(_) => Err(ENOTTY),
+        Object::Dir(_) | Object::Epoll(_) | Object::EventFd(_) => Err(ENOTTY),
     }
 }
 
@@ -728,16 +879,32 @@ pub fn is_pipe(fd: u64) -> Result<bool, i64> {
 }
 
 /// What a process waiting to read or write `fd` sleeps on: the terminal's
-/// input, or the pipe. `None` for files and directories, which never make
-/// anyone wait, and for a descriptor that isn't open.
-pub fn wait_channel(fd: u64) -> Option<scheduler::Channel> {
-    let handle = scheduler::fd_get(fd)?;
-    let object = handle.object.lock();
-    match &*object {
-        Object::Console => Some(scheduler::tty_channel()),
-        Object::PipeRead(end) | Object::PipeWrite(end) => Some(end.channel()),
-        Object::File(_) | Object::Dir(_) => None,
+/// input, the pipe, the eventfd, or for an epoll instance everything it
+/// watches. Nothing for files and directories, which never make anyone
+/// wait, nor for a descriptor that isn't open.
+pub fn wait_channels(fd: u64, push: &mut dyn FnMut(scheduler::Channel)) {
+    if let Some(handle) = scheduler::fd_get(fd) {
+        channels_of(&handle, push);
     }
+}
+
+/// `wait_channels` for a description.
+pub fn channels_of(handle: &Description, push: &mut dyn FnMut(scheduler::Channel)) {
+    match &*handle.object.lock() {
+        Object::Console => push(scheduler::tty_channel()),
+        Object::PipeRead(end) | Object::PipeWrite(end) => push(end.channel()),
+        Object::EventFd(event) => push(event.channel()),
+        Object::Epoll(epoll) => epoll.channels(push),
+        Object::File(_) | Object::Dir(_) => {}
+    }
+}
+
+/// The one channel a read or write of `fd` waits on (a pipe, the
+/// terminal or an eventfd: an epoll instance can't be read or written).
+pub fn wait_channel(fd: u64) -> Option<scheduler::Channel> {
+    let mut channel = None;
+    wait_channels(fd, &mut |c| channel = channel.or(Some(c)));
+    channel
 }
 
 /// Whether `fd` is a regular file (one whose reads never wait, and are

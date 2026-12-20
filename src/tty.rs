@@ -181,6 +181,7 @@ impl Tty {
         self.ready[index] = entry;
         self.ready_len += 1;
         self.last_input = crate::time::uptime_nanos();
+        INPUT_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     fn pop_ready(&mut self) -> Option<u16> {
@@ -587,6 +588,15 @@ pub fn read(buf: &mut [u8], started: u64, nonblocking: bool) -> Read {
 pub fn readable() -> bool {
     without_interrupts(|| TTY.lock().ready_len > 0)
 }
+
+/// How many times input has been made ready to read, ever: for
+/// edge-triggered epoll, which reports the terminal again only once more
+/// has arrived.
+pub fn input_events() -> u64 {
+    INPUT_EVENTS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+static INPUT_EVENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// FIONREAD: how many bytes are ready to read.
 pub fn bytes_ready() -> usize {
