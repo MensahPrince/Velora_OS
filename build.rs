@@ -58,7 +58,13 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/linux.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest")];
+
+/// C programs built the same way but without a C library (`-nostdlib`):
+/// they start at their own `_start` and make raw syscalls. `bare` is what
+/// `proctest` execs to see what `execve` leaves behind, which a C library
+/// starting up would hide.
+const BARE_PROGRAMS: &[(&str, &str)] = &[("bare", "bare")];
 
 /// musl's dynamic linker on the build machine, copied to `/lib` on
 /// `fs.img` so dynamically linked programs run (it's also musl's libc.so).
@@ -99,7 +105,7 @@ fn main() {
     for stem in ["dyntest", "vt", "vt2"] {
         println!("cargo:rerun-if-changed={}", manifest_dir.join("disk").join(format!("{stem}.c")).display());
     }
-    for (stem, _) in C_PROGRAMS {
+    for (stem, _) in C_PROGRAMS.iter().chain(BARE_PROGRAMS) {
         println!(
             "cargo:rerun-if-changed={}",
             manifest_dir.join("disk").join(format!("{stem}.c")).display()
@@ -198,6 +204,14 @@ fn build_fs_image(
                     .arg(&elf)
                     .arg(format!("::{disk_name}")))?;
             }
+            for (stem, disk_name) in BARE_PROGRAMS {
+                let elf = build_bare_program(manifest_dir, out_dir, stem)?;
+                run(Command::new("mcopy")
+                    .arg("-i")
+                    .arg(fs_image)
+                    .arg(&elf)
+                    .arg(format!("::{disk_name}")))?;
+            }
             build_pie_and_dynamic(manifest_dir, out_dir, fs_image)?;
         }
         None => println!(
@@ -283,6 +297,17 @@ fn build_c_program(manifest_dir: &Path, out_dir: &Path, stem: &str) -> Result<Pa
     let elf = out_dir.join(stem);
     run(Command::new("musl-gcc")
         .args(["-static", "-no-pie", "-O2", "-Wall", "-s", "-o"])
+        .arg(&elf)
+        .arg(&source))?;
+    Ok(elf)
+}
+
+/// One of `BARE_PROGRAMS`: static, with no C library or startup code.
+fn build_bare_program(manifest_dir: &Path, out_dir: &Path, stem: &str) -> Result<PathBuf, String> {
+    let source = manifest_dir.join("disk").join(format!("{stem}.c"));
+    let elf = out_dir.join(stem);
+    run(Command::new("musl-gcc")
+        .args(["-static", "-no-pie", "-O2", "-Wall", "-s", "-nostdlib", "-ffreestanding", "-fno-stack-protector", "-o"])
         .arg(&elf)
         .arg(&source))?;
     Ok(elf)
