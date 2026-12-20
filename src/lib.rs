@@ -46,6 +46,7 @@ pub mod tty;
 pub mod procfs;
 pub mod signal;
 pub mod power;
+pub mod epoll;
 use core::panic::PanicInfo;
 
 

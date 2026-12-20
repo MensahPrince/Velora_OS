@@ -1491,18 +1491,23 @@ fn revents_of(fd: i32, events: u16) -> u16 {
 /// since boot) passes, or a signal interrupts (EINTR).
 /// `ready(events, revents)` says what one entry counts for.
 fn poll_wait(mut entries: PollEntries, deadline: Option<u64>, ready: impl Fn(u16, u16) -> i64) -> i64 {
-    // Watch every pipe and the terminal named, each once. Kept on the
-    // stack: the heap isn't mapped under the program's page table. One
+    // Watch every pipe, eventfd and epoll instance and the terminal
+    // named, each once. Kept on the stack: the heap isn't mapped under the program's page table. One
     // more than a wait can watch means "too many" (see `Wait`).
     let mut channels = [0 as scheduler::Channel; scheduler::MAX_WAIT_CHANNELS + 1];
     let mut watched = 0;
     entries.for_each(false, |entry| {
         let fd = i32::from_le_bytes(entry[0..4].try_into().unwrap());
-        let Some(channel) = (fd >= 0).then(|| file::wait_channel(fd as u64)).flatten() else { return };
-        if !channels[..watched].contains(&channel) && watched < channels.len() {
-            channels[watched] = channel;
-            watched += 1;
+        if fd < 0 {
+            return;
         }
+        // An epoll instance has a channel for everything it watches.
+        file::wait_channels(fd as u64, &mut |channel| {
+            if !channels[..watched].contains(&channel) && watched < channels.len() {
+                channels[watched] = channel;
+                watched += 1;
+            }
+        });
     });
     let wait = scheduler::Wait::new(&channels[..watched], deadline);
 

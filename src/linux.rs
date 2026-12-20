@@ -139,6 +139,14 @@ const SYS_FUTIMESAT: u64 = 261;
 const SYS_FACCESSAT: u64 = 269;
 const SYS_UTIMENSAT: u64 = 280;
 const SYS_RENAMEAT2: u64 = 316;
+const SYS_EPOLL_CREATE: u64 = 213;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_CTL: u64 = 233;
+const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_EVENTFD: u64 = 284;
+const SYS_EVENTFD2: u64 = 290;
+const SYS_EPOLL_CREATE1: u64 = 291;
+const SYS_EPOLL_PWAIT2: u64 = 441;
 
 // errno values, returned negated. (File-related ones come from src/file.rs.)
 pub(crate) const EINTR: i64 = 4;
@@ -416,6 +424,14 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_PPOLL => linux_ppoll(a1, a2, a3, a4, frame.r8),
         SYS_SELECT => linux_select(a1, a2, a3, a4, frame.r8),
         SYS_PSELECT6 => linux_pselect6(a1, a2, a3, a4, frame.r8, frame.r9),
+        SYS_EPOLL_CREATE => crate::epoll::create_sized(a1),
+        SYS_EPOLL_CREATE1 => crate::epoll::create(a1),
+        SYS_EPOLL_CTL => crate::epoll::ctl(a1, a2, a3, a4),
+        SYS_EPOLL_WAIT => linux_epoll_pwait(a1, a2, a3, a4, 0, 0),
+        SYS_EPOLL_PWAIT => linux_epoll_pwait(a1, a2, a3, a4, frame.r8, frame.r9),
+        SYS_EPOLL_PWAIT2 => linux_epoll_pwait2(a1, a2, a3, a4, frame.r8, frame.r9),
+        SYS_EVENTFD => crate::epoll::eventfd(a1, 0),
+        SYS_EVENTFD2 => crate::epoll::eventfd(a1, a2),
         SYS_PREAD64 => linux_pread(a1, a2, a3, a4),
         SYS_PWRITE64 => linux_pwrite(a1, a2, a3, a4),
         SYS_LSEEK => kernel(|| file::lseek(a1, a2 as i64, a3).map(|p| p as i64)),
@@ -1107,6 +1123,7 @@ fn write_stat(buf: u64, stat: &file::Stat) -> i64 {
     let mode: u32 = match stat.kind {
         file::Kind::Console => 0o020620, // character device
         file::Kind::Pipe => 0o010600,    // FIFO
+        file::Kind::Anonymous => 0o600,
         file::Kind::Dir => 0o040755,
         file::Kind::File if stat.executable => 0o100755,
         file::Kind::File => 0o100644,
@@ -1570,6 +1587,25 @@ fn linux_pselect6(n: u64, read: u64, write: u64, except: u64, timeout_ptr: u64, 
     });
     write_timeout_left(timeout_ptr, timeout, 1);
     result
+}
+
+/// epoll_wait / epoll_pwait(epfd, events, maxevents, timeout_ms, sigmask,
+/// sigsetsize): `epoll::wait` with a timeout in milliseconds (negative
+/// for none), waiting under `sigmask` if given.
+fn linux_epoll_pwait(epfd: u64, events: u64, max: u64, timeout_ms: u64, mask: u64, mask_size: u64) -> i64 {
+    let timeout_ms = timeout_ms as i32;
+    let deadline = (timeout_ms >= 0).then(|| Timeout::after(timeout_ms as u64 * 1_000_000).deadline);
+    with_wait_mask(mask, mask_size, || crate::epoll::wait(epfd, events, max, deadline))
+}
+
+/// epoll_pwait2: epoll_pwait with a `struct timespec` timeout (NULL for
+/// none). The time left isn't written back, as on Linux.
+fn linux_epoll_pwait2(epfd: u64, events: u64, max: u64, timeout_ptr: u64, mask: u64, mask_size: u64) -> i64 {
+    let timeout = match read_timeout(timeout_ptr, 1) {
+        Ok(timeout) => timeout,
+        Err(errno) => return -errno,
+    };
+    with_wait_mask(mask, mask_size, || crate::epoll::wait(epfd, events, max, timeout.map(|t| t.deadline)))
 }
 
 /// getresuid / getresgid: real, effective and saved ids, all 0 (root).
