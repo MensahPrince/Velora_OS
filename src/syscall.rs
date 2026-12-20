@@ -268,7 +268,10 @@ pub(crate) fn sys_read_stdin(ptr: u64, len: usize) -> u64 {
     // Never waits: nothing typed yet reads as 0 bytes. The terminal's
     // state is a static, reachable under any page table.
     let mut staged = [0u8; 256];
-    let read_count = crate::tty::read(&mut staged[..len]).unwrap_or(0);
+    let read_count = match crate::tty::read(&mut staged[..len], crate::time::uptime_nanos(), true) {
+        crate::tty::Read::Done(count) => count,
+        crate::tty::Read::Wait(_) => 0,
+    };
 
     if read_count > 0 {
         copy_to_user(ptr, &staged[..read_count]);
@@ -432,9 +435,10 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> u64 
         unsafe { Cr3::write(caller_page_table, flags) };
     }
 
-    // The new program is what Ctrl+C should reach while it runs.
+    // The new program, a session leader, has the terminal: it's what
+    // Ctrl+C reaches while it runs.
     if let Some(pid) = pid {
-        crate::tty::set_foreground_group(pid);
+        crate::tty::give_to_session(pid);
     }
     pid.unwrap_or(u64::MAX)
 }
@@ -454,7 +458,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> u64 
 /// by name to `ps` and `pidof`, as on Linux).
 pub fn spawn_program(path: &str, name: &str, args: &[u8]) -> Option<scheduler::Pid> {
     let pid = x86_64::instructions::interrupts::without_interrupts(|| spawn_from_path(path, name, args))?;
-    crate::tty::set_foreground_group(pid);
+    crate::tty::give_to_session(pid);
     Some(pid)
 }
 
