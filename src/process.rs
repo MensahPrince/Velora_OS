@@ -18,7 +18,7 @@
 
 use crate::file::{self, EAGAIN, EBADF, EINVAL};
 use crate::interrupts::TrapFrame;
-use crate::linux::{copy_c_string, kernel, SyscallFrame, MMAP_BASE};
+use crate::linux::{kernel, SyscallFrame, MMAP_BASE};
 use crate::memory;
 use crate::scheduler::{self, with_kernel_page_table, UserMemory, WaitResult, FORK_FRAME_WORDS};
 use crate::signal::{self, SigAction, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
@@ -31,6 +31,7 @@ const ESRCH: i64 = 3;
 const EINTR: i64 = 4;
 const E2BIG: i64 = 7;
 const ENOEXEC: i64 = 8;
+const ENAMETOOLONG: i64 = 36;
 const ECHILD: i64 = 10;
 const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
@@ -183,18 +184,54 @@ fn new_thread(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u6
     })
 }
 
-/// The most argument and environment bytes `execve` accepts in total.
-const MAX_EXEC_STRINGS: usize = 64 * 1024;
-/// And the most separate strings.
-const MAX_EXEC_COUNT: usize = 1024;
+/// The longest argument or environment string `execve` takes, its NUL
+/// included: Linux's MAX_ARG_STRLEN (32 pages).
+const MAX_ARG_STRLEN: usize = 32 * 4096;
+/// Room for the arguments, the environment and their pointers together:
+/// a quarter of the stack limit, as Linux's `bprm_stack_limits` gives with
+/// an 8 MiB stack (2 MiB). Over it, `execve` is E2BIG, with the old
+/// program still running.
+const ARG_SPACE: usize = (crate::elf::STACK_LIMIT / 4) as usize;
+/// The longest path `execve` takes, its NUL included (PATH_MAX).
+const PATH_MAX: usize = 4096;
+
+/// Copy a NUL-terminated string from the program onto the end of `out`
+/// (a new entry, so whatever is copied is freed with the list, under the
+/// kernel's page table, even on failure). EFAULT if it isn't all mapped;
+/// `too_long` once it's `max` bytes or more with its NUL.
+fn copy_user_string(ptr: u64, max: usize, too_long: i64, out: &mut Vec<Vec<u8>>) -> Result<usize, i64> {
+    with_kernel_page_table(|| out.push(Vec::new()));
+    let mut chunk = [0u8; 512];
+    let mut len = 0usize;
+    loop {
+        let addr = ptr.checked_add(len as u64).ok_or(EFAULT)?;
+        let n = ((4096 - addr % 4096) as usize).min(chunk.len());
+        if !user_range_ok(addr, n, false) {
+            return Err(EFAULT);
+        }
+        copy_from_user(addr, &mut chunk[..n]);
+        let nul = chunk[..n].iter().position(|&b| b == 0);
+        let take = nul.unwrap_or(n);
+        if len + take + 1 > max {
+            return Err(too_long);
+        }
+        with_kernel_page_table(|| out.last_mut().unwrap().extend_from_slice(&chunk[..take]));
+        len += take;
+        if nul.is_some() {
+            return Ok(len);
+        }
+    }
+}
 
 /// Copy a NULL-terminated array of string pointers (argv or envp) in from
-/// the program, onto the kernel heap.
+/// the program, onto the kernel heap, adding the bytes it takes (strings,
+/// their NULs) to `total`. E2BIG once that's past ARG_SPACE, or a string
+/// is longer than MAX_ARG_STRLEN; EFAULT for a bad pointer.
 fn copy_string_array(array: u64, out: &mut Vec<Vec<u8>>, total: &mut usize) -> Result<(), i64> {
     if array == 0 {
         return Ok(()); // Linux accepts NULL as an empty list
     }
-    for i in 0..MAX_EXEC_COUNT as u64 {
+    for i in 0u64.. {
         let slot = array.checked_add(i * 8).ok_or(EFAULT)?;
         if !user_range_ok(slot, 8, false) {
             return Err(EFAULT);
@@ -205,15 +242,13 @@ fn copy_string_array(array: u64, out: &mut Vec<Vec<u8>>, total: &mut usize) -> R
         if pointer == 0 {
             return Ok(());
         }
-        let mut buf = [0u8; 256];
-        let len = copy_c_string(pointer, &mut buf).map_err(|e| -e)?;
-        *total += len + 1;
-        if *total > MAX_EXEC_STRINGS {
+        // Each pointer takes room on the new stack too.
+        *total += 8 + copy_user_string(pointer, MAX_ARG_STRLEN, E2BIG, out)? + 1;
+        if *total > ARG_SPACE {
             return Err(E2BIG);
         }
-        with_kernel_page_table(|| out.push(buf[..len].to_vec()));
     }
-    Err(E2BIG)
+    unreachable!()
 }
 
 /// execve(path, argv, envp): replace this process's program with the one
@@ -221,27 +256,38 @@ fn copy_string_array(array: u64, out: &mut Vec<Vec<u8>>, total: &mut usize) -> R
 /// pid, parent, directory and ignored signals. Doesn't return on success:
 /// the syscall "returns" into the new program's entry point.
 pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
-    let mut path_buf = [0u8; 256];
-    let path_len = match copy_c_string(path_ptr, &mut path_buf) {
-        Ok(len) => len,
-        Err(errno) => return errno,
-    };
-    let Ok(path) = core::str::from_utf8(&path_buf[..path_len]) else { return -ENOENT };
-
+    // The path, then the arguments and environment, all on the kernel
+    // heap (freed under its page table, below).
+    let mut path: Vec<Vec<u8>> = Vec::new();
     let mut argv: Vec<Vec<u8>> = Vec::new();
     let mut envp: Vec<Vec<u8>> = Vec::new();
     let mut total = 0;
-    let copied = copy_string_array(argv_ptr, &mut argv, &mut total)
-        .and_then(|_| copy_string_array(envp_ptr, &mut envp, &mut total));
+    let copied = copy_user_string(path_ptr, PATH_MAX, ENAMETOOLONG, &mut path)
+        .and_then(|len| {
+            total = len + 1; // the path goes on the new stack too (AT_EXECFN)
+            copy_string_array(argv_ptr, &mut argv, &mut total)
+        })
+        .and_then(|_| copy_string_array(envp_ptr, &mut envp, &mut total))
+        // With no arguments the pointer for argv[0] still takes room.
+        .and_then(|_| if argv.is_empty() && total + 8 > ARG_SPACE { Err(E2BIG) } else { Ok(()) });
 
     let loaded = with_kernel_page_table(|| -> Result<_, i64> {
         copied?;
+        let path = core::str::from_utf8(&path[0]).map_err(|_| ENOENT)?;
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        // No arguments at all: Linux gives the program "" as argv[0], so
+        // argc is never 0.
+        if argv.is_empty() {
+            argv.push(Vec::new());
+        }
         let loaded = load_program(path, &mut argv, &envp)?;
         let args: Vec<&[u8]> = argv.iter().map(|a| a.as_slice()).collect();
         Ok((loaded, scheduler::Identity::new(path.as_bytes(), &args)))
     });
     // The lists are on the kernel heap: free them under its page table.
-    with_kernel_page_table(move || drop((argv, envp)));
+    with_kernel_page_table(move || drop((path, argv, envp)));
     let ((new_table, entry, stack_top, brk_start), identity) = match loaded {
         Ok(loaded) => loaded,
         Err(errno) => return -errno,
@@ -295,48 +341,108 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     0
 }
 
-/// Read and load the program at `path` into a new address space, for
-/// `execve`. A script starting with `#!` runs its interpreter instead,
-/// with the script's path added to the arguments. Returns the new page
-/// table, entry point, initial stack pointer and heap start.
-fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result<(x86_64::structures::paging::PhysFrame, u64, u64, u64), i64> {
+/// How many times a `#!` script's interpreter may itself be a script
+/// before `execve` gives up with ELOOP: Linux's `exec_binprm` allows 5.
+const MAX_SCRIPT_DEPTH: usize = 5;
+/// How much of a script's first line Linux reads (BINPRM_BUF_SIZE).
+const SCRIPT_LINE: usize = 256;
+
+/// Read the file `path` names for `execve`: ENOENT if it isn't there,
+/// EACCES if it's a directory or not executable (`file::looks_executable`,
+/// which `stat` reports as the mode), as Linux's `do_open_execat`.
+fn read_executable(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+    const EACCES: i64 = 13;
     let resolved = file::resolve(path);
     let meta = crate::fs::metadata(&resolved).ok_or(ENOENT)?;
-    if meta.is_dir {
-        return Err(13); // EACCES
+    if meta.is_dir || !file::looks_executable(&resolved) {
+        return Err(EACCES);
     }
-    let mut data = crate::cache::read_whole(&resolved).ok_or(ENOENT)?;
+    crate::cache::read_whole(&resolved).ok_or(ENOENT)
+}
 
-    if data.starts_with(b"#!") {
-        let line_end = data.iter().position(|&b| b == b'\n').unwrap_or(data.len()).min(256);
-        let line = core::str::from_utf8(&data[2..line_end]).map_err(|_| ENOEXEC)?.trim();
-        let (interpreter, argument) = match line.split_once(char::is_whitespace) {
-            Some((interpreter, argument)) => (interpreter, Some(argument.trim())),
-            None => (line, None),
-        };
+/// A script's `#!` line, as Linux's `load_script` reads it from the
+/// script's first SCRIPT_LINE bytes: the interpreter's path, and the
+/// optional argument (everything after the path and the spaces or tabs
+/// after it, trailing ones trimmed). ENOEXEC if there's no interpreter
+/// named, or no newline and the name runs to the end of what's read (it
+/// may be cut short).
+fn parse_shebang(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), i64> {
+    // What's read, zero-padded as Linux's buffer is for a shorter file.
+    let mut buf = [0u8; SCRIPT_LINE];
+    let n = data.len().min(SCRIPT_LINE);
+    buf[..n].copy_from_slice(&data[..n]);
+    let spacetab = |b: u8| b == b' ' || b == b'\t';
+    let terminator = |b: u8| spacetab(b) || b == 0;
+    // The line ends at its newline; failing one, at the last byte read,
+    // as long as the interpreter's name ends before then.
+    let end = match buf.iter().position(|&b| b == b'\n') {
+        Some(newline) => newline,
+        None => {
+            let name = (2..SCRIPT_LINE - 1).find(|&i| !spacetab(buf[i])).ok_or(ENOEXEC)?;
+            (name..SCRIPT_LINE - 1).find(|&i| terminator(buf[i])).ok_or(ENOEXEC)?;
+            SCRIPT_LINE - 1
+        }
+    };
+    let mut end = end.max(2);
+    while end > 2 && spacetab(buf[end - 1]) {
+        end -= 1;
+    }
+    let name = (2..end).find(|&i| !spacetab(buf[i])).ok_or(ENOEXEC)?;
+    let separator = (name..end).find(|&i| terminator(buf[i]));
+    let argument = match separator {
+        Some(at) if buf[at] != 0 => (at..end).find(|&i| !spacetab(buf[i])).map(|from| from..end),
+        _ => None,
+    };
+    let name_end = separator.unwrap_or(end);
+    // Both stop at a NUL, as C strings do.
+    let c_string = |range: core::ops::Range<usize>| {
+        let bytes = &data[range];
+        &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]
+    };
+    Ok((c_string(name..name_end), argument.map(c_string).filter(|a| !a.is_empty())))
+}
+
+/// Read and load the program at `path` into a new address space, for
+/// `execve`. A script starting with `#!` runs its interpreter instead,
+/// with the script's path added to the arguments, and so on if the
+/// interpreter is a script too, MAX_SCRIPT_DEPTH times at most (then
+/// ELOOP). Returns the new page table, entry point, initial stack pointer
+/// and heap start.
+fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result<(x86_64::structures::paging::PhysFrame, u64, u64, u64), i64> {
+    const ELOOP: i64 = 40;
+    let mut data = read_executable(path)?;
+    let mut depth = 0;
+    while data.starts_with(b"#!") {
+        if depth == MAX_SCRIPT_DEPTH {
+            return Err(ELOOP);
+        }
+        depth += 1;
+        let (interpreter, argument) = parse_shebang(&data)?;
+        let interpreter = core::str::from_utf8(interpreter).map_err(|_| ENOENT)?;
         // argv becomes: interpreter [argument] script-path original-argv[1..]
+        let script = if depth == 1 { path.as_bytes().to_vec() } else { argv[0].clone() };
         let mut new_argv = Vec::new();
         new_argv.push(interpreter.as_bytes().to_vec());
-        if let Some(argument) = argument.filter(|a| !a.is_empty()) {
-            new_argv.push(argument.as_bytes().to_vec());
+        if let Some(argument) = argument {
+            new_argv.push(argument.to_vec());
         }
-        new_argv.push(path.as_bytes().to_vec());
+        new_argv.push(script);
         new_argv.extend(argv.drain(..).skip(1));
         *argv = new_argv;
-        let interpreter = file::resolve(interpreter);
-        data = crate::cache::read_whole(&interpreter).ok_or(ENOENT)?;
+        let next = read_executable(interpreter)?;
+        data = next;
     }
 
     // A dynamically linked program names its interpreter (musl's dynamic
     // linker), which is loaded alongside it and runs first.
-    let interpreter = match crate::elf::interpreter_path(&data) {
-        Some(name) => Some(crate::cache::read_whole(&file::resolve(name)).ok_or(ENOENT)?),
+    let interpreter = match crate::elf::interpreter_path(&data)? {
+        Some(name) => Some(read_executable(name)?),
         None => None,
     };
 
     let argv_refs: Vec<&[u8]> = argv.iter().map(|a| a.as_slice()).collect();
     let envp_refs: Vec<&[u8]> = envp.iter().map(|e| e.as_slice()).collect();
-    let start = crate::elf::StartInfo { argv: &argv_refs, envp: &envp_refs };
+    let start = crate::elf::StartInfo { argv: &argv_refs, envp: &envp_refs, execfn: path.as_bytes() };
     let (mut mapper, loaded) = crate::elf::load(
         &data,
         interpreter.as_deref(),
@@ -344,8 +450,7 @@ fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result
         &mut memory::GlobalFrameAllocator,
         &[],
         &start,
-    )
-    .ok_or(ENOEXEC)?;
+    )?;
     if !scheduler::map_current_kernel_stack(&mut mapper, &mut memory::GlobalFrameAllocator) {
         let stack = scheduler::current_kernel_stack();
         unsafe {

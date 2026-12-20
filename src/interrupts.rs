@@ -314,9 +314,11 @@ extern "C" fn fault_body(frame: &mut FaultFrame) {
         if write_to_present_page && crate::memory::resolve_copy_on_write(x86_64::VirtAddr::new_truncate(cr2)) {
             return;
         }
+        // A page of BSS touched for the first time: give it its frame.
         // Below the stack's lowest page, within its limit: grow it.
         if !error.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
-            && crate::memory::populate_stack_page(x86_64::VirtAddr::new_truncate(cr2))
+            && (crate::memory::populate_zero_fill(x86_64::VirtAddr::new_truncate(cr2))
+                || crate::memory::populate_stack_page(x86_64::VirtAddr::new_truncate(cr2)))
         {
             return;
         }
