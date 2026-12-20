@@ -239,9 +239,14 @@ impl SignalState {
         let mut next = *self;
         next.saved_mask = None;
         next.alt_stack = AltStack::default(); // it was in the old program's memory
+        // Handled signals go back to their default action; ignored ones
+        // stay ignored, losing their flags, mask and restorer, as Linux's
+        // `flush_signal_handlers` resets them.
         for action in next.actions.iter_mut() {
-            if action.handler != SIG_IGN {
-                *action = SigAction::default();
+            let ignored = action.handler == SIG_IGN;
+            *action = SigAction::default();
+            if ignored {
+                action.handler = SIG_IGN;
             }
         }
         next

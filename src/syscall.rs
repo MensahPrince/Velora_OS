@@ -474,9 +474,9 @@ pub(crate) fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<sc
     let argv: Vec<&[u8]> = core::iter::once(argv0.as_bytes())
         .chain(args.split(|&b| b == b' ').filter(|w| !w.is_empty()))
         .collect();
-    let start = elf::StartInfo { argv: &argv, envp: DEFAULT_ENVIRONMENT };
+    let start = elf::StartInfo { argv: &argv, envp: DEFAULT_ENVIRONMENT, execfn: path.as_bytes() };
     let (mut isolated_mapper, loaded) =
-        elf::load(&data, None, physical_memory_offset, &mut memory::GlobalFrameAllocator, args, &start)?;
+        elf::load(&data, None, physical_memory_offset, &mut memory::GlobalFrameAllocator, args, &start).ok()?;
 
     // No long-lived mapper of its own to reach for here, unlike
     // kernel_main — memory::current_mapper builds one fresh over whatever

@@ -225,13 +225,18 @@ pub enum Kind {
 }
 
 /// FAT keeps no permission bits, so a file counts as executable if its
-/// name looks like a program's: no extension (`busybox`, `hello`) or
-/// `.elf`. Everything else (`.txt` and so on) is plain data.
+/// name looks like a program's: no extension (`busybox`, `hello`), `.elf`
+/// or `.sh`, or a shared object's (`libvt.so`, `ld-musl-x86_64.so.1`),
+/// which Linux installs executable too. Everything else (`.txt` and so on)
+/// is plain data. `execve` goes by it, as Linux goes by the mode.
 pub fn looks_executable(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
+    let shared_object = name.ends_with(".so") || name.contains(".so.");
     match name.rsplit_once('.') {
         None => true,
-        Some((_, extension)) => extension.eq_ignore_ascii_case("elf"),
+        Some((_, extension)) => {
+            shared_object || extension.eq_ignore_ascii_case("elf") || extension.eq_ignore_ascii_case("sh")
+        }
     }
 }
 

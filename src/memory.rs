@@ -248,8 +248,10 @@ fn page_accessible(physical_memory_offset: VirtAddr, addr: VirtAddr, need_write:
         let entry = &table[index];
 
         if !entry.flags().contains(PageTableFlags::PRESENT) {
-            // Below the stack's lowest page: grow it, as a fault would.
-            return populate_stack_page(addr) && page_accessible(physical_memory_offset, addr, need_write);
+            // A page of BSS not touched yet: give it its frame; below the
+            // stack's lowest page: grow it; as a fault would.
+            return (populate_zero_fill(addr) || populate_stack_page(addr))
+                && page_accessible(physical_memory_offset, addr, need_write);
         }
         if !entry.flags().contains(required) {
             // A copy-on-write page isn't writable until it's copied: do
@@ -805,7 +807,7 @@ pub fn unmap_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_me
             let frame = PhysFrame::containing_address(entry.addr());
             entry.set_unused();
             unsafe { GlobalFrameAllocator.deallocate_frame(frame) };
-        } else if past_end(flags) {
+        } else if past_end(flags) || zero_fill(flags) {
             entry.set_unused();
         }
         true
@@ -1004,6 +1006,29 @@ fn leaf_entry(l4_frame: PhysFrame, addr: u64, offset: VirtAddr) -> Option<&'stat
 /// can't (something's there, the kernel uses the region, or there's no
 /// memory for a page table). Same precondition as `map_user_pages`.
 pub fn map_past_end(l4_frame: PhysFrame, addr: u64, offset: VirtAddr) -> bool {
+    map_marker(l4_frame, addr, offset, PAST_END)
+}
+
+/// Put a `ZERO_FILL` marker at page-aligned `addr` in the address space
+/// rooted at `l4_frame`, which must have nothing there: a page that reads
+/// as zeros, writable and executable as asked, given a frame once
+/// touched. False as for `map_past_end`.
+pub fn map_zero_fill(l4_frame: PhysFrame, addr: u64, offset: VirtAddr, writable: bool, executable: bool) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    let mut flags = ZERO_FILL;
+    if writable {
+        flags |= PageTableFlags::WRITABLE;
+    }
+    if !executable {
+        flags |= no_execute();
+    }
+    map_marker(l4_frame, addr, offset, flags)
+}
+
+/// Put an entry that isn't present, holding `marker`'s bits, at
+/// page-aligned `addr` in the address space rooted at `l4_frame`, which
+/// must have nothing there.
+fn map_marker(l4_frame: PhysFrame, addr: u64, offset: VirtAddr, marker: x86_64::structures::paging::PageTableFlags) -> bool {
     use x86_64::structures::paging::{Mapper, Page, PageTableFlags};
     let Ok(page) = VirtAddr::try_new(addr).map(Page::<Size4KiB>::containing_address) else { return false };
     if kernel_uses_region(addr, offset) {
@@ -1020,8 +1045,41 @@ pub fn map_past_end(l4_frame: PhysFrame, addr: u64, offset: VirtAddr) -> bool {
         Err(_) => return false,
     }
     let Some(entry) = leaf_entry(l4_frame, addr, offset) else { return false };
-    entry.set_addr(PhysAddr::new(0), PAST_END);
+    entry.set_addr(PhysAddr::new(0), marker - PageTableFlags::PRESENT);
     true
+}
+
+/// Give the `ZERO_FILL` page at `addr` in the active address space its
+/// frame: zeroed, with the protection the marker kept. False if there's
+/// no such marker there, it's PROT_NONE, or there's no memory. Called with
+/// the program's page table active, as `populate_stack_page` is: from the
+/// page-fault handler, and before the kernel reads or writes the page.
+pub fn populate_zero_fill(addr: VirtAddr) -> bool {
+    use x86_64::registers::control::Cr3;
+    use x86_64::structures::paging::PageTableFlags;
+
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let offset = physical_memory_offset();
+        let (active, cr3_flags) = Cr3::read();
+        if active == kernel_l4_frame() {
+            return false;
+        }
+        let page = addr.as_u64() & !0xfff;
+        let Some(entry) = leaf_entry(active, page, offset) else { return false };
+        let marker = entry.flags();
+        if !zero_fill(marker) || marker.contains(INACCESSIBLE) {
+            return false;
+        }
+        let mut allocator = KernelCr3Allocator { active, flags: cr3_flags };
+        let Some(frame) = allocator.allocate_frame() else { return false };
+        unsafe { core::ptr::write_bytes((offset + frame.start_address().as_u64()).as_mut_ptr::<u8>(), 0, 4096) };
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::USER_ACCESSIBLE
+            | (marker & (PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE));
+        entry.set_addr(frame.start_address(), flags);
+        x86_64::instructions::tlb::flush(VirtAddr::new(page));
+        true
+    })
 }
 
 /// Whether `addr` falls on a `PAST_END` marker in the active address
@@ -1466,7 +1524,23 @@ fn past_end(flags: x86_64::structures::paging::PageTableFlags) -> bool {
 /// Whether a leaf entry with `flags` is part of a mapping of the
 /// program's: a page of its own (`programs_page`) or a `PAST_END` marker.
 fn programs_entry(flags: x86_64::structures::paging::PageTableFlags) -> bool {
-    programs_page(flags) || past_end(flags)
+    programs_page(flags) || past_end(flags) || zero_fill(flags)
+}
+
+/// Another bit in an entry that isn't present: a page of the program's
+/// that reads as zeros and gets a frame only when first touched (a
+/// program's BSS past its file data, as Linux maps it anonymous and
+/// unpopulated). The entry keeps the page's protection in WRITABLE,
+/// NO_EXECUTE and `INACCESSIBLE`, as a present one would; the CPU ignores
+/// all of it. `populate_zero_fill` turns it into a real page, on a fault
+/// or before the kernel touches it. Like a `PAST_END` marker, it's part of
+/// the program's memory for `munmap`, `mprotect`, `fork` and `mmap`.
+pub const ZERO_FILL: x86_64::structures::paging::PageTableFlags =
+    x86_64::structures::paging::PageTableFlags::BIT_54;
+
+/// Whether a leaf entry with `flags` is a `ZERO_FILL` marker.
+fn zero_fill(flags: x86_64::structures::paging::PageTableFlags) -> bool {
+    !flags.contains(x86_64::structures::paging::PageTableFlags::PRESENT) && flags.contains(ZERO_FILL)
 }
 
 /// How many physical frames `SHARES` covers: 4 GiB worth. A frame above
@@ -1557,6 +1631,9 @@ pub fn fork_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
     let ok = walk_user_pages(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, entry| {
         if past_end(entry.flags()) {
             return map_past_end(child_frame, addr, offset);
+        }
+        if zero_fill(entry.flags()) {
+            return map_marker(child_frame, addr, offset, entry.flags()); // still untouched in both
         }
         let Ok(parent_frame) = entry.frame() else { return false };
         let mut flags = entry.flags() & keep;
@@ -1723,6 +1800,21 @@ pub fn protect_user_pages(
         };
         if past_end(flags) {
             return Ok(None); // part of the mapping, with nothing to protect
+        }
+        if zero_fill(flags) {
+            // Not touched yet: the marker keeps the protection it'll get.
+            let mut new = ZERO_FILL;
+            if !access {
+                new |= INACCESSIBLE | no_execute();
+            } else {
+                if write {
+                    new |= PageTableFlags::WRITABLE;
+                }
+                if !execute {
+                    new |= no_execute();
+                }
+            }
+            return Ok(Some((page, new)));
         }
         if !programs_page(flags) {
             return Err(ENOMEM);
