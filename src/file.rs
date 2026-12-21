@@ -102,6 +102,8 @@ enum Object {
     EventFd(alloc::boxed::Box<EventFd>),
     /// A Unix-domain socket (src/socket.rs).
     Socket(Arc<crate::socket::Core>),
+    /// An IPv4 socket (src/net/inet.rs).
+    Inet(Arc<crate::net::inet::Sock>),
 }
 
 /// An eventfd's state, as Linux's `eventfd_ctx`.
@@ -372,6 +374,21 @@ pub fn socket(core: Arc<crate::socket::Core>, flags: u64) -> Handle {
     new_handle(Object::Socket(core), O_RDWR | (flags & O_NONBLOCK))
 }
 
+/// A description for an IPv4 socket, open for reading and writing.
+pub fn inet_socket(sock: Arc<crate::net::inet::Sock>, flags: u64) -> Handle {
+    new_handle(Object::Inet(sock), O_RDWR | (flags & O_NONBLOCK))
+}
+
+/// The IPv4 socket `fd` refers to, if it is one.
+pub fn inet_of(fd: u64) -> Option<Arc<crate::net::inet::Sock>> {
+    let handle = handle(fd).ok()?;
+    let object = handle.object.lock();
+    match &*object {
+        Object::Inet(sock) => Some(sock.clone()),
+        _ => None,
+    }
+}
+
 /// The socket descriptor `fd` refers to: EBADF if it isn't open, ENOTSOCK
 /// if it isn't a socket.
 pub fn socket_of(fd: u64) -> Result<Arc<crate::socket::Core>, i64> {
@@ -624,7 +641,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
         Object::Dir(_) => Err(EISDIR),
         // No read operation: EINVAL, as Linux's `vfs_read`. Sockets are
         // read through src/socket.rs.
-        Object::Epoll(_) | Object::Socket(_) => Err(EINVAL),
+        Object::Epoll(_) | Object::Socket(_) | Object::Inet(_) => Err(EINVAL),
         // As Linux's `eventfd_read`: 8 bytes, the count (or 1 for a
         // semaphore), taken from it; nothing to take waits.
         Object::EventFd(event) => {
@@ -854,6 +871,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         // Every anonymous inode is the same one on Linux.
         Object::Epoll(_) | Object::EventFd(_) => Stat { kind: Kind::Anonymous, size: 0, inode: 3, executable: false },
         Object::Socket(core) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(core) as u64, executable: false },
+        Object::Inet(sock) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(sock) as u64, executable: false },
     })
 }
 
@@ -928,6 +946,7 @@ pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
         },
         Object::Epoll(epoll) => epoll.status(depth),
         Object::Socket(core) => crate::socket::poll_status(core),
+        Object::Inet(sock) => crate::net::inet::poll_status(sock),
     }
 }
 
@@ -962,6 +981,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
             Contents::Random { .. } => return Err(EINVAL),
         }),
         Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),
+        Object::Inet(sock) => Ok(crate::net::inet::bytes_ready(sock)),
         Object::Dir(_) | Object::Epoll(_) | Object::EventFd(_) => Err(ENOTTY),
     }
 }
@@ -991,6 +1011,7 @@ pub fn channels_of(handle: &Description, push: &mut dyn FnMut(scheduler::Channel
         Object::EventFd(event) => push(event.channel()),
         Object::Epoll(epoll) => epoll.channels(push),
         Object::Socket(core) => crate::socket::channels(core, push),
+        Object::Inet(sock) => push(crate::net::inet::channel_of(sock)),
         Object::File(_) | Object::Dir(_) => {}
     }
 }

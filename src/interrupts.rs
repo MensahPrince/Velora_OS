@@ -375,9 +375,17 @@ impl InterruptIndex {
     }
 }
 
+// The PIC lines with no driver of their own: the network card's, which
+// PCI firmware routes to one of them, is checked for on each (it only
+// reads the card's status register and wakes the network thread: no
+// locks, no heap).
 macro_rules! unhandled_pic_interrupt {
     ($name:ident, $vector:expr) => {
         extern "x86-interrupt" fn $name(_stack_frame: InterruptStackFrame) {
+            let irq = ($vector - PIC_1_OFFSET) as u8;
+            if crate::net::virtio_net::interrupt(irq) {
+                crate::net::wake();
+            }
             unsafe {
                 PICS.lock().notify_end_of_interrupt($vector);
             }

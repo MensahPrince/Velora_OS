@@ -475,7 +475,7 @@ fn named(address: Address) -> Result<Name, i64> {
 /// Give an address back to the program, as Linux's `move_addr_to_user`:
 /// as much as fits at `ptr`, and its real length at `len_ptr`. EINVAL
 /// for a negative length.
-fn write_address(ptr: u64, len_ptr: u64, address: &[u8]) -> Result<(), i64> {
+pub(crate) fn write_address(ptr: u64, len_ptr: u64, address: &[u8]) -> Result<(), i64> {
     if ptr == 0 {
         return Ok(());
     }
@@ -564,7 +564,7 @@ fn install(core: Arc<Core>, flags: u64) -> Result<u64, i64> {
 /// Wait on `channels` until `attempt` gives something, as `scheduler::
 /// Wait`'s pattern: EAGAIN at once if `nonblocking`, ERESTARTSYS (EINTR,
 /// or the call made again under SA_RESTART) on a signal.
-fn blocking<T>(channels: &[Channel], nonblocking: bool, mut attempt: impl FnMut() -> Option<Result<T, i64>>) -> Result<T, i64> {
+pub(crate) fn blocking<T>(channels: &[Channel], nonblocking: bool, mut attempt: impl FnMut() -> Option<Result<T, i64>>) -> Result<T, i64> {
     let wait = scheduler::Wait::new(channels, None);
     loop {
         if let Some(done) = attempt() {
@@ -580,7 +580,7 @@ fn blocking<T>(channels: &[Channel], nonblocking: bool, mut attempt: impl FnMut(
     }
 }
 
-fn nonblocking(fd: u64) -> bool {
+pub(crate) fn nonblocking(fd: u64) -> bool {
     with_kernel_page_table(|| file::nonblocking(fd))
 }
 
@@ -624,6 +624,9 @@ fn kind_of(family: u64, kind: u64, protocol: u64) -> Result<(Kind, u64), i64> {
 
 /// socket(family, type, protocol).
 pub fn socket(family: u64, kind: u64, protocol: u64) -> i64 {
+    if family as i32 == crate::net::inet::AF_INET as i32 {
+        return crate::net::inet::socket(kind, protocol);
+    }
     let (kind, flags) = match kind_of(family, kind as u32 as u64, protocol) {
         Ok(found) => found,
         Err(errno) => return -errno,
@@ -634,6 +637,9 @@ pub fn socket(family: u64, kind: u64, protocol: u64) -> i64 {
 /// socketpair(family, type, protocol, sv): two sockets connected to each
 /// other.
 pub fn socketpair(family: u64, kind: u64, protocol: u64, sv: u64) -> i64 {
+    if family as i32 == crate::net::inet::AF_INET as i32 {
+        return crate::net::inet::socketpair(kind, protocol);
+    }
     let (kind, flags) = match kind_of(family, kind as u32 as u64, protocol) {
         Ok(found) => found,
         Err(errno) => return -errno,
@@ -676,6 +682,9 @@ pub fn socketpair(family: u64, kind: u64, protocol: u64, sv: u64) -> i64 {
 /// bind(fd, addr, len). With just a family, a name is made up (Linux's
 /// autobind): an abstract name of five hex digits.
 pub fn bind(fd: u64, addr: u64, len: u64) -> i64 {
+    if let Some(result) = crate::net::inet::bind(fd, addr, len) {
+        return result;
+    }
     let address = match read_address(addr, len) {
         Ok(Address::Unspecified) => return -EINVAL,
         Ok(address) => address,
@@ -748,6 +757,9 @@ fn autoname(kind: Kind) -> Result<Name, i64> {
 /// listen(fd, backlog): EOPNOTSUPP for a datagram socket, EINVAL if it
 /// has no name or is connected. The backlog is at most SOMAXCONN.
 pub fn listen(fd: u64, backlog: u64) -> i64 {
+    if let Some(result) = crate::net::inet::listen(fd) {
+        return result;
+    }
     let held = match held(fd) {
         Ok(held) => held,
         Err(errno) => return -errno,
@@ -808,6 +820,9 @@ fn find(name: &Name, kind: Kind) -> Result<Arc<Core>, i64> {
 
 /// connect(fd, addr, len).
 pub fn connect(fd: u64, addr: u64, len: u64) -> i64 {
+    if let Some(result) = crate::net::inet::connect(fd, addr, len) {
+        return result;
+    }
     let address = match read_address(addr, len) {
         Ok(address) => address,
         Err(errno) => return -errno,
@@ -922,6 +937,9 @@ fn connect_dgram(core: &Arc<Core>, address: Address) -> Result<i64, i64> {
 
 /// accept4(fd, addr, len, flags).
 pub fn accept(fd: u64, addr: u64, len_ptr: u64, flags: u64) -> i64 {
+    if let Some(result) = crate::net::inet::accept(fd) {
+        return result;
+    }
     let flags = flags as u32 as u64;
     if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
         return -EINVAL;
@@ -1003,6 +1021,9 @@ pub fn accept(fd: u64, addr: u64, len_ptr: u64, flags: u64) -> i64 {
 
 /// getsockname / getpeername(fd, addr, len).
 pub fn name(fd: u64, addr: u64, len_ptr: u64, peer: bool) -> i64 {
+    if let Some(result) = crate::net::inet::name(fd, addr, len_ptr, peer) {
+        return result;
+    }
     let held = match held(fd) {
         Ok(held) => held,
         Err(errno) => return -errno,
@@ -1038,6 +1059,9 @@ pub fn name(fd: u64, addr: u64, len_ptr: u64, peer: bool) -> i64 {
 /// reading shuts the peer's writing and the other way round. Allowed
 /// whether or not it's connected.
 pub fn shutdown(fd: u64, how: u64) -> i64 {
+    if let Some(result) = crate::net::inet::shutdown(fd, how) {
+        return result;
+    }
     let how = how as i32;
     if !(0..=2).contains(&how) {
         return -EINVAL;
@@ -1092,6 +1116,9 @@ fn kept_option(name: u64) -> Option<usize> {
 
 /// getsockopt(fd, level, name, value, len).
 pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> i64 {
+    if let Some(result) = crate::net::inet::getsockopt(fd, level, name, value, len_ptr) {
+        return result;
+    }
     let held = match held(fd) {
         Ok(held) => held,
         Err(errno) => return -errno,
@@ -1159,6 +1186,9 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> i
 
 /// setsockopt(fd, level, name, value, len).
 pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> i64 {
+    if let Some(result) = crate::net::inet::setsockopt(fd, level, name, value, len) {
+        return result;
+    }
     let held = match held(fd) {
         Ok(held) => held,
         Err(errno) => return -errno,
@@ -1274,7 +1304,7 @@ pub fn bytes_ready(core: &Core) -> usize {
 /// Where a send's bytes come from or a receive's go: one buffer, or an
 /// array of iovecs in the program's memory.
 #[derive(Clone, Copy)]
-enum Buffers {
+pub(crate) enum Buffers {
     Single(u64, usize),
     Vector { ptr: u64, count: usize },
 }
@@ -1302,7 +1332,7 @@ impl Buffers {
     /// Check the iovec array and add up the lengths: EFAULT for an array
     /// that isn't there, EINVAL for a length that's negative as a
     /// `ssize_t` or a total past it.
-    fn total(&self) -> Result<usize, i64> {
+    pub(crate) fn total(&self) -> Result<usize, i64> {
         if let Buffers::Vector { ptr, count } = *self {
             if count > 0 && !user_range_ok(ptr, count * 16, false) {
                 return Err(EFAULT);
@@ -1342,7 +1372,7 @@ impl Buffers {
 
     /// Bytes [start, start + len) of what the program gave, into a new
     /// heap buffer. EFAULT if any of it isn't readable.
-    fn gather(&self, start: usize, len: usize) -> Result<Vec<u8>, i64> {
+    pub(crate) fn gather(&self, start: usize, len: usize) -> Result<Vec<u8>, i64> {
         let mut out = with_kernel_page_table(|| Vec::with_capacity(len));
         let result = self.ranges(start, len, |base, n, _| {
             let mut stage = [0u8; 512];
@@ -1368,12 +1398,12 @@ impl Buffers {
     }
 
     /// Whether the first `len` bytes from `start` can be written.
-    fn writable(&self, start: usize, len: usize) -> bool {
+    pub(crate) fn writable(&self, start: usize, len: usize) -> bool {
         self.ranges(start, len, |base, n, _| if user_range_ok(base, n, true) { Ok(()) } else { Err(EFAULT) }).is_ok()
     }
 
     /// Copy `data` (on the heap) to the program, from byte `start` on.
-    fn scatter(&self, start: usize, data: &Vec<u8>) {
+    pub(crate) fn scatter(&self, start: usize, data: &Vec<u8>) {
         let len = with_kernel_page_table(|| data.len());
         let _ = self.ranges(start, len, |base, n, done| {
             let mut stage = [0u8; 512];
@@ -1998,6 +2028,9 @@ fn deliver_control(ptr: u64, room: usize, received: &mut Received, cloexec: bool
 /// sendto(fd, buf, len, flags, addr, addrlen); send is sendto with no
 /// address.
 pub fn sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addr_len: u64) -> i64 {
+    if let Some(result) = crate::net::inet::sendto(fd, buf, len, flags, addr, addr_len) {
+        return result;
+    }
     let dest = if addr != 0 && addr_len != 0 {
         match read_address(addr, addr_len).and_then(named) {
             Ok(name) => Some(name),
@@ -2012,6 +2045,9 @@ pub fn sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addr_len: u64)
 /// recvfrom(fd, buf, len, flags, addr, addrlen); recv is recvfrom with no
 /// address.
 pub fn recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, len_ptr: u64) -> i64 {
+    if let Some(result) = crate::net::inet::recvfrom(fd, buf, len, flags, addr, len_ptr) {
+        return result;
+    }
     let held = match held(fd) {
         Ok(held) => held,
         Err(errno) => return -errno,
@@ -2048,15 +2084,15 @@ fn finish_receive(received: Result<Received, i64>, addr: u64, len_ptr: u64, extr
 }
 
 /// A `struct msghdr` read from the program.
-struct MessageHeader {
-    name: u64,
-    name_len: u64,
-    buffers: Buffers,
+pub(crate) struct MessageHeader {
+    pub(crate) name: u64,
+    pub(crate) name_len: u64,
+    pub(crate) buffers: Buffers,
     control: u64,
     control_len: usize,
 }
 
-fn read_header(ptr: u64) -> Result<MessageHeader, i64> {
+pub(crate) fn read_header(ptr: u64) -> Result<MessageHeader, i64> {
     if !user_range_ok(ptr, 56, false) {
         return Err(EFAULT);
     }
@@ -2086,6 +2122,9 @@ fn read_header(ptr: u64) -> Result<MessageHeader, i64> {
 
 /// sendmsg(fd, msg, flags).
 pub fn sendmsg(fd: u64, msg: u64, flags: u64) -> i64 {
+    if let Some(result) = crate::net::inet::sendmsg(fd, msg, flags) {
+        return result;
+    }
     let header = match read_header(msg) {
         Ok(header) => header,
         Err(errno) => return -errno,
@@ -2139,6 +2178,9 @@ pub fn sendmsg(fd: u64, msg: u64, flags: u64) -> i64 {
 
 /// recvmsg(fd, msg, flags).
 pub fn recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
+    if let Some(result) = crate::net::inet::recvmsg(fd, msg, flags) {
+        return result;
+    }
     let flags = flags as u32 as u64;
     let header = match read_header(msg) {
         Ok(header) => header,
@@ -2197,6 +2239,9 @@ pub fn recvmsg(fd: u64, msg: u64, flags: u64) -> i64 {
 /// read/write/readv/writev on a socket: recv and send with no flags.
 /// `None` if `fd` isn't a socket.
 pub fn read(fd: u64, buf: u64, count: u64) -> Option<i64> {
+    if let Some(result) = crate::net::inet::read(fd, buf, count) {
+        return Some(result);
+    }
     with_kernel_page_table(|| file::socket_of(fd).ok()).map(|core| {
         let held = Held::new(core);
         let received = receive(&held, fd, Buffers::Single(buf, count as usize), 0);
@@ -2205,11 +2250,17 @@ pub fn read(fd: u64, buf: u64, count: u64) -> Option<i64> {
 }
 
 pub fn write(fd: u64, buf: u64, count: u64) -> Option<i64> {
+    if let Some(result) = crate::net::inet::write(fd, buf, count) {
+        return Some(result);
+    }
     let is_socket = with_kernel_page_table(|| file::socket_of(fd).map(drop).is_ok());
     is_socket.then(|| send(fd, Buffers::Single(buf, count as usize), 0, None, Control::default()))
 }
 
 pub fn readv(fd: u64, iov: u64, count: u64) -> Option<i64> {
+    if let Some(result) = crate::net::inet::readv(fd, iov, count) {
+        return Some(result);
+    }
     let core = with_kernel_page_table(|| file::socket_of(fd).ok())?;
     let held = Held::new(core);
     if count > IOV_MAX {
@@ -2220,6 +2271,9 @@ pub fn readv(fd: u64, iov: u64, count: u64) -> Option<i64> {
 }
 
 pub fn writev(fd: u64, iov: u64, count: u64) -> Option<i64> {
+    if let Some(result) = crate::net::inet::writev(fd, iov, count) {
+        return Some(result);
+    }
     let is_socket = with_kernel_page_table(|| file::socket_of(fd).map(drop).is_ok());
     if !is_socket {
         return None;

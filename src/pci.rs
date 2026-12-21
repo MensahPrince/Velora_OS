@@ -1,0 +1,145 @@
+// ============================================================
+// pci.rs
+// The PCI bus: finding the devices on it and reading and writing their
+// configuration space, through the two I/O ports every PC has for it
+// (configuration mechanism #1, as Linux's arch/x86/pci/direct.c uses
+// first): write the address of a 32-bit register to 0xCF8, then read or
+// write it at 0xCFC.
+//
+// Devices are found the simple way, by trying every bus, slot and
+// function, rather than walking bridges: QEMU's machine has only bus 0
+// populated, and an empty slot answers 0xFFFF as its vendor at once.
+// ============================================================
+
+use alloc::vec::Vec;
+use spin::Mutex;
+use x86_64::instructions::interrupts::without_interrupts;
+use x86_64::instructions::port::Port;
+
+const CONFIG_ADDRESS: u16 = 0xCF8;
+const CONFIG_DATA: u16 = 0xCFC;
+
+// Registers in the configuration header (offsets in bytes).
+const VENDOR_ID: u8 = 0x00;
+const DEVICE_ID: u8 = 0x02;
+const COMMAND: u8 = 0x04;
+const REVISION: u8 = 0x08;
+const HEADER_TYPE: u8 = 0x0E;
+const BAR0: u8 = 0x10;
+const SUBSYSTEM_ID: u8 = 0x2E;
+const INTERRUPT_LINE: u8 = 0x3C;
+
+// Command register bits.
+pub const COMMAND_IO: u16 = 1 << 0;
+pub const COMMAND_MEMORY: u16 = 1 << 1;
+pub const COMMAND_BUS_MASTER: u16 = 1 << 2;
+
+/// The two ports are one address register and one data register: a read
+/// is two port accesses that mustn't be split by another.
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// One function of a device on the bus.
+#[derive(Clone, Copy, Debug)]
+pub struct Device {
+    pub bus: u8,
+    pub slot: u8,
+    pub function: u8,
+    pub vendor: u16,
+    pub device: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub subsystem: u16,
+    /// The legacy interrupt line (IRQ 0-15) the firmware routed its INTx
+    /// pin to; 0xFF if none.
+    pub irq_line: u8,
+}
+
+fn address(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
+    0x8000_0000 | (bus as u32) << 16 | (slot as u32) << 11 | (function as u32) << 8 | (offset as u32 & 0xFC)
+}
+
+/// The 32-bit register at `offset` (rounded down to 4).
+pub fn read32(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
+    without_interrupts(|| {
+        let _guard = LOCK.lock();
+        unsafe {
+            Port::<u32>::new(CONFIG_ADDRESS).write(address(bus, slot, function, offset));
+            Port::<u32>::new(CONFIG_DATA).read()
+        }
+    })
+}
+
+pub fn write32(bus: u8, slot: u8, function: u8, offset: u8, value: u32) {
+    without_interrupts(|| {
+        let _guard = LOCK.lock();
+        unsafe {
+            Port::<u32>::new(CONFIG_ADDRESS).write(address(bus, slot, function, offset));
+            Port::<u32>::new(CONFIG_DATA).write(value);
+        }
+    })
+}
+
+pub fn read16(bus: u8, slot: u8, function: u8, offset: u8) -> u16 {
+    (read32(bus, slot, function, offset) >> ((offset & 2) * 8)) as u16
+}
+
+pub fn read8(bus: u8, slot: u8, function: u8, offset: u8) -> u8 {
+    (read32(bus, slot, function, offset) >> ((offset & 3) * 8)) as u8
+}
+
+fn probe(bus: u8, slot: u8, function: u8) -> Option<Device> {
+    let vendor = read16(bus, slot, function, VENDOR_ID);
+    if vendor == 0xFFFF {
+        return None;
+    }
+    let class_word = read32(bus, slot, function, REVISION);
+    Some(Device {
+        bus,
+        slot,
+        function,
+        vendor,
+        device: read16(bus, slot, function, DEVICE_ID),
+        class: (class_word >> 24) as u8,
+        subclass: (class_word >> 16) as u8,
+        subsystem: read16(bus, slot, function, SUBSYSTEM_ID),
+        irq_line: read8(bus, slot, function, INTERRUPT_LINE),
+    })
+}
+
+/// Every device function on the bus.
+pub fn scan() -> Vec<Device> {
+    let mut found = Vec::new();
+    for bus in 0..=255u8 {
+        for slot in 0..32u8 {
+            let Some(first) = probe(bus, slot, 0) else { continue };
+            found.push(first);
+            // Bit 7 of the header type: a multi-function device, whose
+            // functions 1-7 may be there too.
+            if read8(bus, slot, 0, HEADER_TYPE) & 0x80 != 0 {
+                for function in 1..8 {
+                    if let Some(device) = probe(bus, slot, function) {
+                        found.push(device);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+impl Device {
+    /// Base address register `index` (0-5), as it reads.
+    pub fn bar(&self, index: u8) -> u32 {
+        read32(self.bus, self.slot, self.function, BAR0 + index * 4)
+    }
+
+    /// Turn on the command register's `bits` (I/O decoding, memory
+    /// decoding, bus mastering for DMA).
+    pub fn enable(&self, bits: u16) {
+        let word = read32(self.bus, self.slot, self.function, COMMAND);
+        // The status register shares the word: writing its bits back as 1
+        // would clear them, so write 0 there.
+        let command = (word as u16) | bits;
+        write32(self.bus, self.slot, self.function, COMMAND, command as u32);
+    }
+}

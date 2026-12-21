@@ -35,7 +35,10 @@ fatfs = { git = "https://github.com/rafalh/rust-fatfs", rev = "38b3a7950bf0e765e
 # `fs.img` exists (its QEMU boots from the primary drive only). `index=1`
 # pins it to that slave position rather than trusting `-drive` ordering.
 run-args = [
-    "-drive", "format=raw,file=fs.img,if=ide,index=1"
+    "-drive", "format=raw,file=fs.img,if=ide,index=1",
+    # A network card on QEMU's user-mode network: Velora is 10.0.2.15, and
+    # 10.0.2.2 is the gateway (and the host).
+    "-nic", "user,model=virtio-net-pci"
 ]
 test-args = [
     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "stdio",
