@@ -24,6 +24,7 @@ use crate::gdt;
 use crate::memory;
 use alloc::alloc::Layout;
 use alloc::vec::Vec;
+use alloc::sync::Arc;
 use spin::Mutex;
 use x86_64::{
     VirtAddr,
@@ -260,7 +261,10 @@ struct Thread {
     /// dropped at the end of `reap_zombie`, by which point CR3 is already
     /// forced back to the shared kernel table (see that function), so the
     /// heap these `Vec`s are backed by is guaranteed mapped.
-    open_files: [Option<FdEntry>; MAX_OPEN_FILES],
+    ///
+    /// The table itself is shared by the process's threads, as Linux's
+    /// `files_struct` is (`fork` copies it). `None` until first used.
+    open_files: Option<SharedFiles>,
     /// Current working directory, as an absolute path; empty means the
     /// root. Relative paths resolve against it (`file::resolve`).
     cwd: String,
@@ -375,10 +379,90 @@ struct FdEntry {
     cloexec: bool,
 }
 
-/// How many descriptors a process can have open at once — fixed, same
-/// reasoning as `MAX_THREADS`: nothing here needs to grow, so nothing here
-/// needs to allocate a resizable container just to hold the slots.
-pub const MAX_OPEN_FILES: usize = 32;
+/// RLIMIT_NOFILE's defaults, Linux's INR_OPEN_CUR and INR_OPEN_MAX: a
+/// process may have descriptors 0 to 1023 open, and may raise that to
+/// 4096 (or further, being root, up to `NR_OPEN`).
+pub const NOFILE_SOFT: u64 = 1024;
+pub const NOFILE_HARD: u64 = 4096;
+
+/// The most a hard RLIMIT_NOFILE can be: Linux's `fs.nr_open` default.
+pub const NR_OPEN: u64 = 1 << 20;
+
+/// The smallest descriptor table, Linux's NR_OPEN_DEFAULT.
+const TABLE_MIN: usize = 64;
+
+/// A process's descriptor table and its RLIMIT_NOFILE, as Linux's
+/// `files_struct` and the limit kept beside it: shared by the process's
+/// threads, copied by `fork`. Touched only under SCHEDULER's lock and the
+/// kernel's page table; nothing in it is dropped there but by callers
+/// that hand the handles back to be closed after.
+#[derive(Clone)]
+struct Files {
+    /// One slot per descriptor. Its length is the table's size, grown as
+    /// Linux grows its own (`table_size`): `select` reads no further.
+    slots: Vec<Option<FdEntry>>,
+    soft: u64,
+    hard: u64,
+}
+
+type SharedFiles = Arc<spin::Mutex<Files>>;
+
+impl Files {
+    fn new() -> Files {
+        Files { slots: Vec::new(), soft: NOFILE_SOFT, hard: NOFILE_HARD }
+    }
+
+    /// Make room for descriptor `fd`. False if the heap can't.
+    fn grow_to(&mut self, fd: usize) -> bool {
+        if fd < self.slots.len() {
+            return true;
+        }
+        let size = table_size(fd);
+        if self.slots.try_reserve_exact(size - self.slots.len()).is_err() {
+            return false;
+        }
+        self.slots.resize_with(size, || None);
+        true
+    }
+
+    /// A copy for a `fork` child, sized as Linux's `dup_fd` sizes it: to
+    /// the highest descriptor open, not to how big this one grew.
+    fn copy(&self) -> Files {
+        let highest = self.slots.iter().rposition(Option::is_some).map_or(0, |fd| fd + 1);
+        let open = highest.div_ceil(TABLE_MIN) * TABLE_MIN;
+        let size = if open <= TABLE_MIN { TABLE_MIN } else { table_size(open - 1) };
+        let mut slots = Vec::with_capacity(size);
+        slots.extend(self.slots.iter().take(size).cloned());
+        slots.resize_with(size, || None);
+        Files { slots, soft: self.soft, hard: self.hard }
+    }
+
+    /// Every handle, taken out, to be closed by the caller.
+    fn take_all(&mut self) -> Vec<Handle> {
+        self.slots.iter_mut().filter_map(Option::take).map(|entry| entry.handle).collect()
+    }
+}
+
+/// How many slots a table holding descriptor `fd` has, as Linux's
+/// `alloc_fdtable`: at least 64, then the next power of two of 128-slot
+/// blocks.
+fn table_size(fd: usize) -> usize {
+    if fd < TABLE_MIN {
+        return TABLE_MIN;
+    }
+    (fd / 128 + 1).next_power_of_two() * 128
+}
+
+/// The running thread's table, made if it has none yet. Called under the
+/// kernel's page table (`with_current_thread`).
+fn files_of(thread: &mut Thread) -> &SharedFiles {
+    thread.open_files.get_or_insert_with(|| Arc::new(spin::Mutex::new(Files::new())))
+}
+
+/// Run `f` on the running process's descriptor table.
+fn with_files<R>(f: impl FnOnce(&mut Files) -> R) -> R {
+    with_current_thread(|thread| f(&mut files_of(thread).lock()))
+}
 
 /// How many registers a fork child's saved frame holds (src/linux.rs's
 /// `SyscallFrame`).
@@ -456,7 +540,7 @@ impl Thread {
             fpu_state: FpuState::new(),
             user_memory: UserMemory::EMPTY,
             mmap_claim: None,
-            open_files: core::array::from_fn(|_| None),
+            open_files: None,
             cwd: String::new(),
             parent: 0,
             pgid: 0,
@@ -767,7 +851,8 @@ fn sync_group(state: &mut SchedulerState, from: ThreadId, heap: bool) {
     }
     let (memory, actions, parent, pgid, sid, identity) =
         (source.user_memory, source.signals.actions, source.parent, source.pgid, source.sid, source.identity);
-    let files_and_cwd = heap.then(|| (source.open_files.clone(), source.cwd.clone()));
+    // The descriptor table is shared already: only the directory is copied.
+    let cwd = heap.then(|| source.cwd.clone());
     for slot in 0..MAX_THREADS {
         if !is_sibling(state, slot, tgid, from) {
             continue;
@@ -779,8 +864,7 @@ fn sync_group(state: &mut SchedulerState, from: ThreadId, heap: bool) {
         thread.pgid = pgid;
         thread.sid = sid;
         thread.identity = identity;
-        if let Some((files, cwd)) = &files_and_cwd {
-            thread.open_files = files.clone();
+        if let Some(cwd) = &cwd {
             thread.cwd = cwd.clone();
         }
     }
@@ -939,37 +1023,71 @@ pub fn set_current_fs_base(base: VirtAddr) {
 
 /// The description open at descriptor `fd` of the running process.
 pub fn fd_get(fd: u64) -> Option<Handle> {
-    with_current_thread(|thread| {
-        let slot = thread.open_files.get(usize::try_from(fd).ok()?)?;
+    with_files(|files| {
+        let slot = files.slots.get(usize::try_from(fd).ok()?)?;
         slot.as_ref().map(|entry| entry.handle.clone())
     })
 }
 
 /// Give `handle` the lowest free descriptor at or above `min`, as `open`,
-/// `dup` and `F_DUPFD` do. `None` if every slot from there up is taken.
+/// `dup` and `F_DUPFD` do: below the soft RLIMIT_NOFILE. `None` if every
+/// slot from there up to the limit is taken (EMFILE); the handle is
+/// dropped, so call this where that's safe, as for any close.
 pub fn fd_install(handle: Handle, cloexec: bool, min: u64) -> Option<u64> {
-    with_process(|thread| {
+    let mut handle = Some(handle);
+    let installed = with_files(|files| {
+        let limit = files.soft.min(NR_OPEN) as usize;
         let start = usize::try_from(min).ok()?;
-        let slot = (start..MAX_OPEN_FILES).find(|&i| thread.open_files[i].is_none())?;
-        thread.open_files[slot] = Some(FdEntry { handle, cloexec });
+        let free = (start..files.slots.len().min(limit)).find(|&i| files.slots[i].is_none());
+        let slot = match free {
+            Some(slot) => slot,
+            None => {
+                // Past the table: grow it, if the limit allows.
+                let slot = start.max(files.slots.len());
+                if slot >= limit || !files.grow_to(slot) {
+                    return None;
+                }
+                slot
+            }
+        };
+        files.slots[slot] = Some(FdEntry { handle: handle.take()?, cloexec });
         Some(slot as u64)
-    })
+    });
+    // Not installed: closed here, outside the lock.
+    with_kernel_page_table(|| drop(handle));
+    installed
 }
 
 /// Put `handle` at exactly descriptor `fd` (`dup2`), returning whatever was
-/// there before so the caller can close it. `Err(())` if `fd` is out of
-/// range.
-pub fn fd_set(fd: u64, handle: Handle, cloexec: bool) -> Result<Option<Handle>, ()> {
-    with_process(|thread| {
-        let slot = thread.open_files.get_mut(usize::try_from(fd).map_err(|_| ())?).ok_or(())?;
-        Ok(slot.replace(FdEntry { handle, cloexec }).map(|old| old.handle))
-    })
+/// there before so the caller can close it. `Err(EBADF)` if `fd` is at or
+/// past the soft RLIMIT_NOFILE, `Err(EMFILE)` if the table can't grow to
+/// it (the handle is then closed, outside the lock).
+pub fn fd_set(fd: u64, handle: Handle, cloexec: bool) -> Result<Option<Handle>, i64> {
+    const EBADF: i64 = 9;
+    const EMFILE: i64 = 24;
+    let result = with_files(|files| {
+        let Ok(slot) = usize::try_from(fd) else { return Err((EBADF, handle)) };
+        if fd >= files.soft {
+            return Err((EBADF, handle));
+        }
+        if !files.grow_to(slot) {
+            return Err((EMFILE, handle));
+        }
+        Ok(files.slots[slot].replace(FdEntry { handle, cloexec }).map(|old| old.handle))
+    });
+    match result {
+        Ok(old) => Ok(old),
+        Err((errno, handle)) => {
+            with_kernel_page_table(|| drop(handle));
+            Err(errno)
+        }
+    }
 }
 
 /// Free descriptor `fd`, handing back its description.
 pub fn fd_take(fd: u64) -> Option<Handle> {
-    with_process(|thread| {
-        let slot = thread.open_files.get_mut(usize::try_from(fd).ok()?)?;
+    with_files(|files| {
+        let slot = files.slots.get_mut(usize::try_from(fd).ok()?)?;
         slot.take().map(|entry| entry.handle)
     })
 }
@@ -977,25 +1095,25 @@ pub fn fd_take(fd: u64) -> Option<Handle> {
 /// Free every descriptor of the running process (all its threads),
 /// handing back their descriptions.
 pub fn fd_take_all() -> Vec<Handle> {
-    with_process(|thread| {
-        thread.open_files.iter_mut().filter_map(Option::take).map(|entry| entry.handle).collect()
-    })
+    with_files(Files::take_all)
 }
 
-/// Free the running thread's own copies of its process's descriptors, for
-/// a thread exiting while others go on: they keep theirs, so nothing
-/// closes unless this was the last thread after all.
+/// Let go of the running thread's hold on its process's table, for a
+/// thread exiting while others may go on: the descriptors close (handed
+/// back here) only if it was the last thread holding the table.
 pub fn fd_take_own() -> Vec<Handle> {
-    with_current_thread(|thread| {
-        thread.open_files.iter_mut().filter_map(Option::take).map(|entry| entry.handle).collect()
+    with_current_thread(|thread| match thread.open_files.take().map(Arc::try_unwrap) {
+        Some(Ok(files)) => files.into_inner().take_all(),
+        // Another thread still has it: only a count goes down.
+        _ => Vec::new(),
     })
 }
 
 /// Free every descriptor marked close-on-exec (for `execve`).
 pub fn fd_take_cloexec() -> Vec<Handle> {
-    with_process(|thread| {
-        thread
-            .open_files
+    with_files(|files| {
+        files
+            .slots
             .iter_mut()
             .filter(|slot| slot.as_ref().is_some_and(|entry| entry.cloexec))
             .filter_map(Option::take)
@@ -1006,22 +1124,82 @@ pub fn fd_take_cloexec() -> Vec<Handle> {
 
 /// FD_CLOEXEC for descriptor `fd`: `Some(flag)`, or `None` if it isn't open.
 pub fn fd_cloexec(fd: u64) -> Option<bool> {
-    with_current_thread(|thread| {
-        thread.open_files.get(usize::try_from(fd).ok()?)?.as_ref().map(|entry| entry.cloexec)
-    })
+    with_files(|files| files.slots.get(usize::try_from(fd).ok()?)?.as_ref().map(|entry| entry.cloexec))
 }
 
 /// Set FD_CLOEXEC on descriptor `fd`. False if it isn't open.
 pub fn fd_set_cloexec(fd: u64, cloexec: bool) -> bool {
-    with_process(|thread| {
-        match thread.open_files.get_mut(fd as usize).and_then(Option::as_mut) {
-            Some(entry) => {
-                entry.cloexec = cloexec;
-                true
-            }
-            None => false,
+    with_files(|files| match usize::try_from(fd).ok().and_then(|fd| files.slots.get_mut(fd)).and_then(Option::as_mut) {
+        Some(entry) => {
+            entry.cloexec = cloexec;
+            true
         }
+        None => false,
     })
+}
+
+/// How many slots the running process's descriptor table has: `select`
+/// looks no further, as Linux's looks no further than its `max_fds`.
+pub fn fd_table_size() -> usize {
+    with_files(|files| files.slots.len().max(TABLE_MIN))
+}
+
+/// The running process's soft RLIMIT_NOFILE.
+pub fn nofile_limit() -> u64 {
+    with_files(|files| files.soft)
+}
+
+/// RLIMIT_NOFILE of process (or thread) `pid`, 0 for the caller: its
+/// (soft, hard) limits, then set to `new` if given (already checked).
+/// ESRCH if there's no such process.
+pub fn nofile(pid: Pid, new: Option<(u64, u64)>) -> Result<(u64, u64), i64> {
+    const ESRCH: i64 = 3;
+    if pid == 0 {
+        return Ok(with_files(|files| {
+            let old = (files.soft, files.hard);
+            if let Some((soft, hard)) = new {
+                (files.soft, files.hard) = (soft, hard);
+            }
+            old
+        }));
+    }
+    interrupts::without_interrupts(|| {
+        let (caller_page_table, flags) = Cr3::read();
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let needs_switch = caller_page_table != state.kernel_page_table;
+        if needs_switch {
+            unsafe { Cr3::write(state.kernel_page_table, flags) };
+        }
+        let result = (|| {
+            let (slot, generation) = unpack_pid(pid);
+            let slot = if slot < MAX_THREADS
+                && state.slot_generations[slot] == generation
+                && state.threads[slot].is_some()
+            {
+                slot
+            } else {
+                process_slot(state, pid).ok_or(ESRCH)?
+            };
+            let thread = state.threads[slot].as_mut().ok_or(ESRCH)?;
+            let mut files = files_of(thread).lock();
+            let old = (files.soft, files.hard);
+            if let Some((soft, hard)) = new {
+                (files.soft, files.hard) = (soft, hard);
+            }
+            Ok(old)
+        })();
+        if needs_switch {
+            unsafe { Cr3::write(caller_page_table, flags) };
+        }
+        result
+    })
+}
+
+/// Whether `pid` names a thread or process that exists, a zombie not yet
+/// reaped included (as Linux finds them by pid).
+pub fn pid_exists(pid: Pid) -> bool {
+    thread_alive(pid) || zombie_exists(pid, false) || zombie_exists(pid, true)
 }
 
 /// The running thread's current directory, as an absolute path.
@@ -1225,9 +1403,12 @@ fn spawn_isolated_inner(
         if user_entry.is_some() || entry as *const () == fork_trampoline as *const () {
             // A user process: descriptors 0, 1 and 2 are the console. (A
             // fork child's are replaced with copies of its parent's.)
+            let mut files = Files::new();
+            files.grow_to(0);
             for fd in 0..3 {
-                thread.open_files[fd] = Some(FdEntry { handle: crate::file::console(), cloexec: false });
+                files.slots[fd] = Some(FdEntry { handle: crate::file::console(), cloexec: false });
             }
+            thread.open_files = Some(Arc::new(spin::Mutex::new(files)));
         }
         let pid = pack_pid(id, generation);
         thread.pgid = pid;
@@ -2870,8 +3051,9 @@ pub fn fork_current(
         let current = state.current;
         let (child_slot, _) = unpack_pid(child);
         let (files, cwd, user_memory, pgid, sid, signals, identity, grandparent, own_exit_signal) = {
-            let me = state.threads[current].as_ref().expect("current thread missing");
-            (me.open_files.clone(), me.cwd.clone(), me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity, me.parent, me.exit_signal)
+            let me = state.threads[current].as_mut().expect("current thread missing");
+            let files = files_of(me).lock().copy();
+            (Some(Arc::new(spin::Mutex::new(files))), me.cwd.clone(), me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity, me.parent, me.exit_signal)
         };
         let thread = state.threads[child_slot].as_mut().expect("fork child missing");
         thread.open_files = files; // the console defaults it was given are dropped here
@@ -2958,9 +3140,10 @@ pub fn spawn_thread(
         unsafe { Cr3::write(state.kernel_page_table, flags) };
         let current = state.current;
         let (child_slot, _) = unpack_pid(child);
-        let me = state.threads[current].as_ref().expect("current thread missing");
+        let me = state.threads[current].as_mut().expect("current thread missing");
+        let files = Some(files_of(me).clone()); // the same table
         let (files, cwd, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
-            (me.open_files.clone(), me.cwd.clone(), me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
+            (files, me.cwd.clone(), me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
         let signals = me.signals.for_thread();
         let thread = state.threads[child_slot].as_mut().expect("new thread missing");
         thread.open_files = files;
