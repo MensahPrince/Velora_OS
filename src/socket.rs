@@ -685,13 +685,15 @@ pub fn bind(fd: u64, addr: u64, len: u64) -> i64 {
     if let Some(result) = crate::net::inet::bind(fd, addr, len) {
         return result;
     }
+    // The descriptor first, as Linux: a name read already would be on the
+    // heap, which can't be freed here, outside the kernel's page table.
+    let held = match held(fd) {
+        Ok(held) => held,
+        Err(errno) => return -errno,
+    };
     let address = match read_address(addr, len) {
         Ok(Address::Unspecified) => return -EINVAL,
         Ok(address) => address,
-        Err(errno) => return -errno,
-    };
-    let held = match held(fd) {
-        Ok(held) => held,
         Err(errno) => return -errno,
     };
     kernel(|| {
@@ -823,12 +825,14 @@ pub fn connect(fd: u64, addr: u64, len: u64) -> i64 {
     if let Some(result) = crate::net::inet::connect(fd, addr, len) {
         return result;
     }
-    let address = match read_address(addr, len) {
-        Ok(address) => address,
-        Err(errno) => return -errno,
-    };
+    // The descriptor first, as Linux: a name read already would be on the
+    // heap, which can't be freed here, outside the kernel's page table.
     let held = match held(fd) {
         Ok(held) => held,
+        Err(errno) => return -errno,
+    };
+    let address = match read_address(addr, len) {
+        Ok(address) => address,
         Err(errno) => return -errno,
     };
     let kind = held.kind;

@@ -91,6 +91,20 @@ static int listener(const char *name, int backlog) {
 // ---- create ----
 
 static void test_create(void) {
+    // An address with a name, on what isn't a socket: this once
+    // panicked Velora (udp.md).
+    struct sockaddr_un nowhere = {.sun_family = AF_UNIX, .sun_path = "/tmp/a-name-long-enough-to-matter"};
+    int not_socket = open("/", O_RDONLY);
+    for (int i = 0; i < 20; i++) {
+        bind(-1, (struct sockaddr *)&nowhere, sizeof nowhere);
+        connect(-1, (struct sockaddr *)&nowhere, sizeof nowhere);
+    }
+    check(err(bind(-1, (struct sockaddr *)&nowhere, sizeof nowhere)) == -EBADF, "bind on no descriptor: EBADF");
+    check(err(connect(-1, (struct sockaddr *)&nowhere, sizeof nowhere)) == -EBADF, "connect on no descriptor: EBADF");
+    check(err(bind(not_socket, (struct sockaddr *)&nowhere, sizeof nowhere)) == -ENOTSOCK, "bind on a directory: ENOTSOCK");
+    check(err(connect(not_socket, (struct sockaddr *)&nowhere, sizeof nowhere)) == -ENOTSOCK, "connect on a directory: ENOTSOCK");
+    check(err(sendto(not_socket, "x", 1, 0, (struct sockaddr *)&nowhere, sizeof nowhere)) == -ENOTSOCK, "sendto on a directory: ENOTSOCK");
+    close(not_socket);
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     check(s >= 0, "a stream socket");
     check(option(s, SO_TYPE) == SOCK_STREAM, "SO_TYPE: SOCK_STREAM");
