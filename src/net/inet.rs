@@ -1,8 +1,9 @@
 // ============================================================
 // net/inet.rs
 // IPv4 sockets (AF_INET), as Linux has them (net/ipv4/af_inet.c, raw.c,
-// ping.c, udp.c, ip_sockglue.c, datagram.c), and packet sockets (packet.rs), which share this code. Four
-// kinds of IPv4's:
+// ping.c, udp.c, ip_sockglue.c, datagram.c), and packet sockets (packet.rs)
+// and netlink sockets (netlink.rs), which share this code. Four kinds of
+// IPv4's:
 //
 // - TCP sockets (SOCK_STREAM): what's particular to them is in tcp.rs.
 // - UDP sockets (SOCK_DGRAM): datagrams between ports. DNS, and so every
@@ -22,16 +23,19 @@
 // ============================================================
 
 use super::tcp::{self, Tcb};
-use super::{iface, packet, Ip};
+use super::{iface, netlink, packet, Ip};
 use crate::file::{self, EventCounts, PollStatus};
 use crate::linux::kernel;
 use crate::scheduler::{self, with_kernel_page_table, Channel};
 use crate::socket::{blocking, nonblocking, read_header, write_address, Buffers};
 use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
@@ -89,6 +93,7 @@ const MSG_MORE: u64 = 0x8000;
 const SOL_SOCKET: i32 = 1;
 const SOL_IP: i32 = 0;
 const SOL_UDP: i32 = 17;
+const SOL_NETLINK: i32 = 270;
 const SOL_RAW: i32 = 255;
 
 const SO_REUSEADDR: u64 = 2;
@@ -167,17 +172,20 @@ pub enum Kind {
     Tcp,
     /// AF_PACKET: see packet.rs.
     Packet,
+    /// AF_NETLINK: see netlink.rs.
+    Netlink,
 }
 
 /// One packet waiting in a socket's queue
 /// (for UDP, what the datagram carries, without its header), and who
 /// it's from.
-struct Datagram {
-    data: Vec<u8>,
+pub(super) struct Datagram {
+    pub(super) data: Vec<u8>,
     from: Name,
 }
 
-/// An address as programs have it: a sockaddr_in, or a sockaddr_ll.
+/// An address as programs have it: a sockaddr_in, a sockaddr_ll or a
+/// sockaddr_nl.
 #[derive(Clone, Copy)]
 pub(super) struct Name {
     pub(super) raw: [u8; 20],
@@ -201,7 +209,7 @@ struct Corked {
 }
 
 pub struct State {
-    queue: VecDeque<Datagram>,
+    pub(super) queue: VecDeque<Datagram>,
     /// What the queue holds, as it counts against SO_RCVBUF.
     pub(super) queued: usize,
     /// The address bound to (inet_rcv_saddr), and the source address to
@@ -254,6 +262,8 @@ pub struct State {
     pub(super) device: u32,
     /// What a packet socket is for.
     pub(super) link: packet::Link,
+    /// A netlink socket's number, groups and options.
+    pub(super) port_nl: netlink::Port,
     /// A TCP socket's connection.
     pub(super) tcp: Option<Box<Tcb>>,
 }
@@ -306,6 +316,7 @@ impl Sock {
                 events: EventCounts::default(),
                 device: 0,
                 link: packet::Link::default(),
+                port_nl: netlink::Port::default(),
                 tcp: (kind == Kind::Tcp).then(Tcb::new),
             }),
         }
@@ -429,10 +440,14 @@ impl SockFile {
 
 impl Drop for SockFile {
     fn drop(&mut self) {
-        match self.0.kind {
-            Kind::Tcp => tcp::close(&self.0),
-            Kind::Packet => packet::closed(),
-            _ => {}
+        if self.0.kind == Kind::Tcp {
+            return tcp::close(&self.0);
+        }
+        // Gone at once, its port free: the network thread may be holding
+        // the socket for a moment yet.
+        SOCKETS.lock().retain(|weak| !core::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.0)));
+        if self.0.kind == Kind::Packet {
+            packet::closed();
         }
     }
 }
@@ -597,6 +612,30 @@ pub fn packet_socket(kind: u64, protocol: u64) -> i64 {
     })
 }
 
+/// socket(AF_NETLINK, type, protocol), as `netlink_create`: only
+/// NETLINK_ROUTE (0) is there.
+pub fn netlink_socket(kind: u64, protocol: u64) -> i64 {
+    let flags = kind as u32 as u64 & !SOCK_TYPE_MASK;
+    let datagrams = match kind & SOCK_TYPE_MASK {
+        _ if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => return -EINVAL,
+        SOCK_DGRAM => true,
+        SOCK_RAW => false,
+        other if other >= SOCK_MAX => return -EINVAL,
+        _ => return -ESOCKTNOSUPPORT,
+    };
+    if protocol as i32 != 0 {
+        return -EPROTONOSUPPORT;
+    }
+    kernel(|| {
+        let sock = Arc::new(Sock::new(Kind::Netlink, 0));
+        // Only for SO_TYPE: the two are the same.
+        sock.state.lock().link.cooked = datagrams;
+        register(&sock);
+        let handle = file::inet_socket(sock, flags);
+        scheduler::fd_install(handle, flags & SOCK_CLOEXEC != 0, 0).ok_or(EMFILE).map(|fd| fd as i64)
+    })
+}
+
 /// socketpair(AF_INET, ...): IPv4 sockets can't be made in pairs
 /// (EOPNOTSUPP), once the type and protocol have passed as `socket`'s.
 pub fn socketpair(kind: u64, protocol: u64) -> i64 {
@@ -727,6 +766,9 @@ pub fn bind(fd: u64, addr: u64, len: u64) -> Option<i64> {
     if held.kind == Kind::Packet {
         return Some(result(packet::bind(&held, addr, len)));
     }
+    if held.kind == Kind::Netlink {
+        return Some(result(netlink::bind(&held, addr, len)));
+    }
     let (family, port, ip) = match read_sockaddr(addr, len) {
         Ok(found) => found,
         Err(errno) => return Some(-errno),
@@ -771,7 +813,7 @@ pub fn bind(fd: u64, addr: u64, len: u64) -> Option<i64> {
                 })
             }
         }
-        Kind::Packet => unreachable!(),
+        Kind::Packet | Kind::Netlink => unreachable!(),
         Kind::Ping => {
             if family != AF_INET && !(family == AF_UNSPEC && any) {
                 Err(EAFNOSUPPORT)
@@ -807,6 +849,9 @@ pub fn connect(fd: u64, addr: u64, len: u64) -> Option<i64> {
     let held = held(fd)?;
     if held.kind == Kind::Packet {
         return Some(-EOPNOTSUPP);
+    }
+    if held.kind == Kind::Netlink {
+        return Some(result(netlink::connect(&held, addr, len)));
     }
     let len_i = len as i32;
     if len_i >= 2 && user_range_ok(addr, 2, false) {
@@ -866,6 +911,10 @@ pub fn name(fd: u64, addr: u64, len_ptr: u64, peer: bool) -> Option<i64> {
     let held = held(fd)?;
     let protocol = held.protocol;
     let kind = held.kind;
+    if kind == Kind::Netlink {
+        let name = netlink::name(&held, peer);
+        return Some(result(write_address(addr, len_ptr, &name.raw[..name.len]).map(|()| 0)));
+    }
     if kind == Kind::Packet {
         if peer {
             return Some(-EOPNOTSUPP);
@@ -927,7 +976,7 @@ pub fn accept(fd: u64, addr: u64, len_ptr: u64, flags: u64) -> Option<i64> {
 /// socket that isn't connected it's ENOTCONN, but takes effect anyway.
 pub fn shutdown(fd: u64, how: u64) -> Option<i64> {
     let held = held(fd)?;
-    if held.kind == Kind::Packet {
+    if matches!(held.kind, Kind::Packet | Kind::Netlink) {
         return Some(-EOPNOTSUPP);
     }
     let how = how as i32;
@@ -1039,6 +1088,9 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> O
     if level as i32 == IPPROTO_TCP && kind == Kind::Tcp {
         return Some(result(tcp::getsockopt(&held, name, value, len_ptr, room as usize)));
     }
+    if level as i32 == SOL_NETLINK && kind == Kind::Netlink {
+        return Some(result(netlink::getsockopt(&held, name, value, len_ptr, room as usize)));
+    }
     if level as i32 == SOL_SOCKET && name == SO_BINDTODEVICE {
         return Some(result(bound_device(&held, value, len_ptr, room as usize)));
     }
@@ -1055,11 +1107,15 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> O
                     SO_TYPE => int(match kind {
                         Kind::Raw => SOCK_RAW,
                         Kind::Tcp => SOCK_STREAM,
-                        Kind::Packet if !state.link.cooked => SOCK_RAW,
+                        Kind::Packet | Kind::Netlink if !state.link.cooked => SOCK_RAW,
                         _ => SOCK_DGRAM,
                     } as i64),
                     SO_PROTOCOL => int(protocol as i64),
-                    SO_DOMAIN => int(if kind == Kind::Packet { packet::AF_PACKET } else { AF_INET } as i64),
+                    SO_DOMAIN => int(match kind {
+                        Kind::Packet => packet::AF_PACKET,
+                        Kind::Netlink => netlink::AF_NETLINK,
+                        _ => AF_INET,
+                    } as i64),
                     SO_ERROR => int(core::mem::take(&mut state.error)),
                     SO_BROADCAST => int(state.broadcast as i64),
                     SO_SNDBUF => int(state.sndbuf as i64),
@@ -1088,7 +1144,7 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> O
                 },
                 false,
             )),
-            SOL_IP => {
+            SOL_IP if !matches!(kind, Kind::Packet | Kind::Netlink) => {
                 let v = match name {
                     IP_TTL => if state.ttl < 0 { super::DEFAULT_TTL as i32 } else { state.ttl },
                     IP_TOS => state.tos as i32,
@@ -1154,6 +1210,9 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> Optio
         }
         held.with(|state| state.filter = u32::from_le_bytes(raw));
         return Some(0);
+    }
+    if level == SOL_NETLINK && kind == Kind::Netlink {
+        return Some(result(netlink::setsockopt(&held, name, value, len as usize)));
     }
     if level == SOL_SOCKET && name == SO_BINDTODEVICE {
         return Some(result(bind_to_device(&held, value, len as usize)));
@@ -1223,7 +1282,7 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> Optio
                     None => return Err(ENOPROTOOPT),
                 },
             },
-            SOL_IP if kind != Kind::Packet => match name {
+            SOL_IP if !matches!(kind, Kind::Packet | Kind::Netlink) => match name {
                 IP_TTL => {
                     if int != -1 && !(1..=255).contains(&int) {
                         return Err(EINVAL);
@@ -1295,6 +1354,9 @@ fn send(fd: u64, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> i64 {
     let Some(held) = held(fd) else { return -ENOTSOCK };
     if held.kind == Kind::Packet {
         return result(packet::send(&held, buffers, flags, None)); // write
+    }
+    if held.kind == Kind::Netlink {
+        return result(netlink::send(&held, buffers, flags, None));
     }
     if held.kind == Kind::Tcp {
         return result(tcp::send(&held, fd, buffers, flags, dest));
@@ -1626,6 +1688,10 @@ pub fn sendto(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addr_len: u64)
         let dest = (addr != 0).then_some((addr, addr_len));
         return Some(result(packet::send(&held, Buffers::Single(buf, len as usize), flags, dest)));
     }
+    if held.kind == Kind::Netlink {
+        let dest = (addr != 0).then_some((addr, addr_len));
+        return Some(result(netlink::send(&held, Buffers::Single(buf, len as usize), flags, dest)));
+    }
     Some(send(fd, Buffers::Single(buf, len as usize), flags as u32 as u64, read_dest(addr, addr_len)))
 }
 
@@ -1644,6 +1710,10 @@ pub fn sendmsg(fd: u64, msg: u64, flags: u64) -> Option<i64> {
     if held.kind == Kind::Packet {
         let dest = (header.name != 0).then_some((header.name, header.name_len));
         return Some(result(packet::send(&held, header.buffers, flags, dest)));
+    }
+    if held.kind == Kind::Netlink {
+        let dest = (header.name != 0 && header.name_len != 0).then_some((header.name, header.name_len));
+        return Some(result(netlink::send(&held, header.buffers, flags, dest)));
     }
     // Unlike sendto's, an address of no length is none here.
     let dest = read_dest(if header.name_len == 0 { 0 } else { header.name }, header.name_len);
@@ -1766,8 +1836,8 @@ pub fn bytes_unsent(sock: &Sock) -> Result<usize, i64> {
 /// Queue a copy of `data` on `sock`, if its receive buffer has room (as
 /// `__sock_queue_rcv_skb`: dropped when what's queued already reaches
 /// SO_RCVBUF; for UDP, as `__udp_enqueue_schedule_skb`: dropped when it
-/// would go past it, unless nothing's queued).
-pub(super) fn queue(sock: &Sock, data: &[u8], from: Name) {
+/// would go past it, unless nothing's queued). Whether it did.
+pub(super) fn queue(sock: &Sock, data: &[u8], from: Name) -> bool {
     {
         let mut state = sock.state.lock();
         let size = data.len() + PACKET_OVERHEAD;
@@ -1776,13 +1846,74 @@ pub(super) fn queue(sock: &Sock, data: &[u8], from: Name) {
             _ => state.queued >= state.rcvbuf,
         };
         if full {
-            return;
+            return false;
         }
         state.queued += size;
         state.queue.push_back(Datagram { data: data.to_vec(), from });
         state.events.input += 1;
     }
     scheduler::wake(sock.channel());
+    true
+}
+
+/// Queue all of `packets`, whatever room there is.
+pub(super) fn queue_all(sock: &Sock, packets: Vec<Vec<u8>>, from: Name) {
+    {
+        let mut state = sock.state.lock();
+        for data in packets {
+            state.queued += data.len() + PACKET_OVERHEAD;
+            state.queue.push_back(Datagram { data, from });
+        }
+        state.events.input += 1;
+    }
+    scheduler::wake(sock.channel());
+}
+
+/// /proc/net/udp and /proc/net/raw. An unconnected socket is in state 7
+/// (Linux's TCP_CLOSE), a connected one in 1.
+pub fn proc_datagrams(kind: Kind) -> String {
+    let mut out = String::from("   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops            \n");
+    for sock in all_sockets() {
+        let state = sock.state.lock();
+        let port = if kind == Kind::Raw { sock.protocol } else { state.port };
+        if sock.kind != kind || port == 0 {
+            continue;
+        }
+        let peer = state.peer.unwrap_or((super::ANY, 0));
+        let _ = writeln!(
+            out,
+            "{port:5}: {} {} {:02X} {:08X}:{:08X} 00:00000000 00000000     0        0 0 2 0000000000000000 0",
+            proc_end(state.rcv_saddr, port), proc_end(peer.0, peer.1), if state.peer.is_some() { 1 } else { 7 }, 0, state.queued
+        );
+    }
+    out
+}
+
+/// An address and port as /proc/net has them: the address as a
+/// little-endian machine reads it.
+fn proc_end(ip: Ip, port: u16) -> String {
+    format!("{:08X}:{port:04X}", u32::from_le_bytes(ip))
+}
+
+/// /proc/net/tcp: listeners, then the others.
+pub fn proc_tcp() -> String {
+    let mut out = String::from("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode                                                     \n");
+    let mut sockets = all_sockets();
+    sockets.retain(|sock| sock.kind == Kind::Tcp);
+    sockets.sort_by_key(|sock| sock.state.lock().tcp.as_ref().is_none_or(|tcb| tcb.phase != tcp::Phase::Listen));
+    let mut line = 0;
+    for sock in sockets {
+        let mut state = sock.state.lock();
+        let Some((phase, unsent, unread)) = tcp::proc_state(&mut state) else { continue };
+        let peer = state.peer.unwrap_or((super::ANY, 0));
+        let _ = writeln!(
+            out,
+            "{line:4}: {} {} {:02X} {unsent:08X}:{unread:08X} 00:00000000 00000000     0        0 0 1 0000000000000000 100 0 0 10 0",
+            proc_end(state.rcv_saddr, state.port), proc_end(peer.0, peer.1), phase as u8
+        );
+        line += 1;
+    }
+    out
 }
 
 /// Every raw socket of `protocol` that matches gets the whole packet, as

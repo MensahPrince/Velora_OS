@@ -2216,3 +2216,14 @@ pub(super) fn bytes_unsent(state: &mut State) -> Result<usize, i64> {
     }
 }
 
+/// What /proc/net/tcp says of one: its phase, what's sent and not
+/// acknowledged, and what's not read yet (for a listener, how many wait for
+/// `accept`). None for one that's closed.
+pub(super) fn proc_state(state: &mut State) -> Option<(Phase, usize, usize)> {
+    let phase = state.tcb().phase;
+    match phase {
+        Phase::Closed => None,
+        Phase::Listen => Some((phase, 0, state.tcb().ready.len())),
+        _ => Some((phase, bytes_unsent(state).unwrap_or(0), bytes_ready(state).unwrap_or(0))),
+    }
+}

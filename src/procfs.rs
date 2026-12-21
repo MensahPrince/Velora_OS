@@ -44,7 +44,9 @@ pub fn is_proc_path(path: &str) -> bool {
 }
 
 const SYSTEM_FILES: [&str; 8] = ["meminfo", "stat", "uptime", "loadavg", "mounts", "cpuinfo", "version", "filesystems"];
-const NET_FILES: [&str; 2] = ["dev", "route"];
+const NET_FILES: [&str; 10] = ["arp", "dev", "raw", "raw6", "route", "tcp", "tcp6", "udp", "udp6", "unix"];
+/// What the ones for IPv6 have, of which there are no sockets.
+const NO_SOCKETS: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 const PROCESS_FILES: [&str; 5] = ["stat", "status", "statm", "cmdline", "comm"];
 
 /// Look up `path` (for which `is_proc_path` holds), producing its listing
@@ -69,8 +71,14 @@ pub fn lookup(path: &str) -> Option<Node> {
     if first == "net" {
         return match second {
             None => Some(Node::Dir(NET_FILES.iter().map(|name| file_entry(name)).collect())),
+            Some("arp") => Some(Node::File(crate::net::iface::proc_arp().into_bytes())),
             Some("dev") => Some(Node::File(crate::net::iface::proc_dev().into_bytes())),
+            Some("raw") => Some(Node::File(crate::net::inet::proc_datagrams(crate::net::inet::Kind::Raw).into_bytes())),
             Some("route") => Some(Node::File(crate::net::iface::proc_route().into_bytes())),
+            Some("tcp") => Some(Node::File(crate::net::inet::proc_tcp().into_bytes())),
+            Some("udp") => Some(Node::File(crate::net::inet::proc_datagrams(crate::net::inet::Kind::Udp).into_bytes())),
+            Some("tcp6" | "udp6" | "raw6") => Some(Node::File(NO_SOCKETS.as_bytes().to_vec())),
+            Some("unix") => Some(Node::File(crate::socket::proc_unix().into_bytes())),
             Some(_) => None,
         };
     }
