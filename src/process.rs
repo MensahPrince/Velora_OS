@@ -1408,6 +1408,7 @@ const POLLHUP: u16 = 0x10;
 const POLLNVAL: u16 = 0x20;
 
 const POLLRDNORM: u16 = 0x40;
+const POLLRDHUP: u16 = 0x2000;
 const POLLWRNORM: u16 = 0x100;
 
 /// The most entries one poll takes: Linux's limit is RLIMIT_NOFILE, which
@@ -1482,6 +1483,9 @@ fn revents_of(fd: i32, events: u16) -> u16 {
     }
     if status.error {
         mask |= POLLERR;
+    }
+    if status.read_hung_up {
+        mask |= POLLRDHUP;
     }
     mask & (events | POLLERR | POLLHUP)
 }

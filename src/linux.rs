@@ -147,6 +147,22 @@ const SYS_EVENTFD: u64 = 284;
 const SYS_EVENTFD2: u64 = 290;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_EPOLL_PWAIT2: u64 = 441;
+const SYS_SOCKET: u64 = 41;
+const SYS_CONNECT: u64 = 42;
+const SYS_ACCEPT: u64 = 43;
+const SYS_SENDTO: u64 = 44;
+const SYS_RECVFROM: u64 = 45;
+const SYS_SENDMSG: u64 = 46;
+const SYS_RECVMSG: u64 = 47;
+const SYS_SHUTDOWN: u64 = 48;
+const SYS_BIND: u64 = 49;
+const SYS_LISTEN: u64 = 50;
+const SYS_GETSOCKNAME: u64 = 51;
+const SYS_GETPEERNAME: u64 = 52;
+const SYS_SOCKETPAIR: u64 = 53;
+const SYS_SETSOCKOPT: u64 = 54;
+const SYS_GETSOCKOPT: u64 = 55;
+const SYS_ACCEPT4: u64 = 288;
 
 // errno values, returned negated. (File-related ones come from src/file.rs.)
 pub(crate) const EINTR: i64 = 4;
@@ -432,6 +448,22 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_EPOLL_PWAIT2 => linux_epoll_pwait2(a1, a2, a3, a4, frame.r8, frame.r9),
         SYS_EVENTFD => crate::epoll::eventfd(a1, 0),
         SYS_EVENTFD2 => crate::epoll::eventfd(a1, a2),
+        SYS_SOCKET => crate::socket::socket(a1, a2, a3),
+        SYS_SOCKETPAIR => crate::socket::socketpair(a1, a2, a3, a4),
+        SYS_BIND => crate::socket::bind(a1, a2, a3),
+        SYS_LISTEN => crate::socket::listen(a1, a2),
+        SYS_CONNECT => crate::socket::connect(a1, a2, a3),
+        SYS_ACCEPT => crate::socket::accept(a1, a2, a3, 0),
+        SYS_ACCEPT4 => crate::socket::accept(a1, a2, a3, a4),
+        SYS_SENDTO => crate::socket::sendto(a1, a2, a3, a4, frame.r8, frame.r9),
+        SYS_RECVFROM => crate::socket::recvfrom(a1, a2, a3, a4, frame.r8, frame.r9),
+        SYS_SENDMSG => crate::socket::sendmsg(a1, a2, a3),
+        SYS_RECVMSG => crate::socket::recvmsg(a1, a2, a3),
+        SYS_SHUTDOWN => crate::socket::shutdown(a1, a2),
+        SYS_GETSOCKNAME => crate::socket::name(a1, a2, a3, false),
+        SYS_GETPEERNAME => crate::socket::name(a1, a2, a3, true),
+        SYS_SETSOCKOPT => crate::socket::setsockopt(a1, a2, a3, a4, frame.r8),
+        SYS_GETSOCKOPT => crate::socket::getsockopt(a1, a2, a3, a4, frame.r8),
         SYS_PREAD64 => linux_pread(a1, a2, a3, a4),
         SYS_PWRITE64 => linux_pwrite(a1, a2, a3, a4),
         SYS_LSEEK => kernel(|| file::lseek(a1, a2 as i64, a3).map(|p| p as i64)),
@@ -677,6 +709,9 @@ fn not_a_link(path: &str) -> i64 {
 /// the descriptor is non-blocking), giving up with EINTR if a signal
 /// arrives meanwhile.
 fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
+    if let Some(result) = crate::socket::read(fd, buf, count) {
+        return result;
+    }
     if count == 0 {
         return 0;
     }
@@ -790,6 +825,9 @@ fn read_rest_of_file(fd: u64, buf: u64, count: u64) -> i64 {
 /// first read waits; after that it stops as soon as nothing more is ready,
 /// or a read comes back short.
 fn linux_readv(fd: u64, iov: u64, iovcnt: u64) -> i64 {
+    if let Some(result) = crate::socket::readv(fd, iov, iovcnt) {
+        return result;
+    }
     if iovcnt > 1024 || !user_range_ok(iov, iovcnt as usize * 16, false) {
         return -EINVAL;
     }
@@ -858,6 +896,9 @@ fn linux_pwrite(fd: u64, buf: u64, count: u64, offset: u64) -> i64 {
 /// write(fd, buf, count): to the screen for the console, otherwise into
 /// an open file or pipe.
 fn linux_write(fd: u64, buf: u64, count: u64) -> i64 {
+    if let Some(result) = crate::socket::write(fd, buf, count) {
+        return result;
+    }
     let mut written = 0u64;
     let mut staged = [0u8; 4096];
     while written < count {
@@ -1009,6 +1050,9 @@ fn print_bytes(bytes: &[u8]) {
 /// writev(fd, iov, iovcnt): `write` for each `struct iovec { void *base;
 /// size_t len; }` in turn. musl's printf goes through this.
 fn linux_writev(fd: u64, iov: u64, iovcnt: u64) -> i64 {
+    if let Some(result) = crate::socket::writev(fd, iov, iovcnt) {
+        return result;
+    }
     if iovcnt > 1024 {
         return -EINVAL;
     }
@@ -1124,6 +1168,7 @@ fn write_stat(buf: u64, stat: &file::Stat) -> i64 {
         file::Kind::Console => 0o020620, // character device
         file::Kind::Pipe => 0o010600,    // FIFO
         file::Kind::Anonymous => 0o600,
+        file::Kind::Socket => 0o140755,
         file::Kind::Dir => 0o040755,
         file::Kind::File if stat.executable => 0o100755,
         file::Kind::File => 0o100644,
