@@ -8,6 +8,7 @@
 //   /proc/self/    the same, for whoever is asking
 //   /proc/meminfo, stat, uptime, loadavg, mounts, cpuinfo, version,
 //   filesystems
+//   /proc/net/     dev, route (src/net/iface.rs)
 //
 // The formats are the ones documented in proc(5), so programs written for
 // Linux parse them unchanged. Times are in clock ticks of 1/100 s (what
@@ -43,6 +44,7 @@ pub fn is_proc_path(path: &str) -> bool {
 }
 
 const SYSTEM_FILES: [&str; 8] = ["meminfo", "stat", "uptime", "loadavg", "mounts", "cpuinfo", "version", "filesystems"];
+const NET_FILES: [&str; 2] = ["dev", "route"];
 const PROCESS_FILES: [&str; 5] = ["stat", "status", "statm", "cmdline", "comm"];
 
 /// Look up `path` (for which `is_proc_path` holds), producing its listing
@@ -62,6 +64,14 @@ pub fn lookup(path: &str) -> Option<Node> {
         return match second {
             None => Some(Node::Dir(PROCESS_FILES.iter().map(|name| file_entry(name)).collect())),
             Some(name) => process_file(&process, name).map(Node::File),
+        };
+    }
+    if first == "net" {
+        return match second {
+            None => Some(Node::Dir(NET_FILES.iter().map(|name| file_entry(name)).collect())),
+            Some("dev") => Some(Node::File(crate::net::iface::proc_dev().into_bytes())),
+            Some("route") => Some(Node::File(crate::net::iface::proc_route().into_bytes())),
+            Some(_) => None,
         };
     }
     if second.is_some() {
@@ -102,6 +112,7 @@ fn root_listing() -> Vec<DirEntry> {
         .map(|p| DirEntry { name: p.pid.to_string(), is_dir: true, size: 0 })
         .collect();
     entries.push(DirEntry { name: "self".to_string(), is_dir: true, size: 0 });
+    entries.push(DirEntry { name: "net".to_string(), is_dir: true, size: 0 });
     entries.extend(SYSTEM_FILES.iter().map(|name| file_entry(name)));
     entries
 }

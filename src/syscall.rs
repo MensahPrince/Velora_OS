@@ -468,7 +468,7 @@ pub fn spawn_program(path: &str, name: &str, args: &[u8]) -> Option<scheduler::P
 /// src/vga_buffer.rs).
 pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/", b"HOME=/", b"TERM=linux", b"PWD=/"];
 
-pub(crate) fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler::Pid> {
+pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler::Pid> {
     let data = crate::fs::read_file(path)?;
     let physical_memory_offset = memory::physical_memory_offset();
     // argv: `argv0`, then each space-separated word of `args`.

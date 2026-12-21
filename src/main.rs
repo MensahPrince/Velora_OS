@@ -658,6 +658,11 @@ fn init_loop() -> ! {
     println!("`poweroff`, `reboot` or `halt` (or `shutdown`) stops or restarts Velora.");
     scheduler::set_current_name(b"init");
     power::become_init();
+    // The network is set up beside the shell: with no DHCP server about,
+    // asking takes a while. (Before the shell, which takes the terminal.)
+    if velora_os::net::has_card() {
+        velora_os::syscall::spawn_from_path("/busybox", "sh", b"/etc/network");
+    }
     loop {
         match velora_os::syscall::spawn_program("/busybox", "sh", b"") {
             Some(pid) => {

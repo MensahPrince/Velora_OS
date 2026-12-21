@@ -313,8 +313,8 @@ pub enum Kind {
 }
 
 /// FAT keeps no permission bits, so a file counts as executable if its
-/// name looks like a program's: no extension (`busybox`, `hello`), `.elf`
-/// or `.sh`, or a shared object's (`libvt.so`, `ld-musl-x86_64.so.1`),
+/// name looks like a program's: no extension (`busybox`, `hello`), `.elf`,
+/// `.sh` or `.script` (udhcpc's `default.script`), or a shared object's (`libvt.so`, `ld-musl-x86_64.so.1`),
 /// which Linux installs executable too. Everything else (`.txt` and so on)
 /// is plain data. `execve` goes by it, as Linux goes by the mode.
 pub fn looks_executable(path: &str) -> bool {
@@ -323,7 +323,7 @@ pub fn looks_executable(path: &str) -> bool {
     match name.rsplit_once('.') {
         None => true,
         Some((_, extension)) => {
-            shared_object || extension.eq_ignore_ascii_case("elf") || extension.eq_ignore_ascii_case("sh")
+            shared_object || ["elf", "sh", "script"].iter().any(|known| extension.eq_ignore_ascii_case(known))
         }
     }
 }
@@ -379,7 +379,12 @@ pub fn inet_socket(sock: Arc<crate::net::inet::Sock>, flags: u64) -> Handle {
     new_handle(Object::Inet(Arc::new(crate::net::inet::SockFile::new(sock))), O_RDWR | (flags & O_NONBLOCK))
 }
 
-/// The IPv4 socket `fd` refers to, if it is one.
+/// Whether `fd` is a Unix-domain socket.
+pub fn is_unix_socket(fd: u64) -> bool {
+    handle(fd).is_ok_and(|handle| matches!(&*handle.object.lock(), Object::Socket(_)))
+}
+
+/// The IPv4 (or packet) socket `fd` refers to, if it is one.
 pub fn inet_of(fd: u64) -> Option<Arc<crate::net::inet::SockFile>> {
     let handle = handle(fd).ok()?;
     let object = handle.object.lock();

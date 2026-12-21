@@ -18,7 +18,7 @@ It was written against RFC 9293 and Linux's own code, read as reference only (`n
 - **On the old kernel:** there are no TCP sockets; nearly every check fails.
 - **On Velora:** all 185 pass, and wire passes.
 - **Against a real Linux:** Velora on a tap device, with Linux's TCP at the other end. `tcptest serve` and `tcptest fetch` moved 5 MB each way, with each end as client, and every byte was compared. No segment had a bad checksum, and Linux retransmitted nothing.
-- **With losses:** the same with 1 MB, 5% of packets dropped in each direction, a 10 ms delay and some reordering. Everything arrived intact, in 2 to 5 seconds per transfer.
+- **With losses:** the same with 1 MB, 5% of packets dropped in each direction, a 10 ms delay and some reordering. Everything arrived intact. Most transfers took 1 to 5 seconds and the slowest 16; Linux to Linux over the same kind of link, without SACK, took from under 1 to 27.
 - **BusyBox:** 3 MB from `httpd` with `wget`, over 127.0.0.1 and 10.0.2.15, is the same file. A line through `nc` arrives.
 - **DNS over TCP:** QEMU's resolver answers a query.
 - **Without a card:** TCP over the loopback works.
@@ -52,4 +52,5 @@ It was written against RFC 9293 and Linux's own code, read as reference only (`n
 - The timers run every 50 ms, so a delayed acknowledgement can take up to 90 ms.
 - SO_LINGER with a time doesn't make `close` wait. TCP_DEFER_ACCEPT is kept and read back, and changes nothing.
 - The only congestion control is "reno" (Linux's default is cubic).
+- SO_BINDTODEVICE works (see `dhcp.md`), but two connections that differ only in it can't share their ports and addresses.
 - There's no `/proc/net/tcp`, so no `netstat`.

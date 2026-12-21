@@ -627,6 +627,9 @@ pub fn socket(family: u64, kind: u64, protocol: u64) -> i64 {
     if family as i32 == crate::net::inet::AF_INET as i32 {
         return crate::net::inet::socket(kind, protocol);
     }
+    if family as i32 == crate::net::packet::AF_PACKET as i32 {
+        return crate::net::inet::packet_socket(kind, protocol);
+    }
     let (kind, flags) = match kind_of(family, kind as u32 as u64, protocol) {
         Ok(found) => found,
         Err(errno) => return -errno,

@@ -1475,6 +1475,14 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         _ => {}
     }
 
+    // The network interfaces' (src/net/iface.rs), on any socket.
+    if (0x8900..0x89FF).contains(&request) {
+        let inet = with_kernel_page_table(|| file::inet_of(fd).is_some());
+        if inet || with_kernel_page_table(|| file::is_unix_socket(fd)) {
+            return crate::net::iface::ioctl(request, arg, inet);
+        }
+    }
+
     // SIOCOUTQ, which is TIOCOUTQ on a terminal.
     if request == 0x5411 {
         if let Some(unsent) = with_kernel_page_table(|| file::bytes_unsent(fd)) {
