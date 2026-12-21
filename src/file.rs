@@ -100,6 +100,8 @@ enum Object {
     Epoll(alloc::boxed::Box<crate::epoll::Epoll>),
     /// An eventfd: a 64-bit counter. Boxed for the same reason.
     EventFd(alloc::boxed::Box<EventFd>),
+    /// A Unix-domain socket (src/socket.rs).
+    Socket(Arc<crate::socket::Core>),
 }
 
 /// An eventfd's state, as Linux's `eventfd_ctx`.
@@ -259,6 +261,8 @@ pub enum Kind {
     /// An epoll instance or an eventfd: Linux's "anonymous inode", with
     /// no file type in its mode.
     Anonymous,
+    /// A socket, or the file a socket is bound to.
+    Socket,
 }
 
 /// FAT keeps no permission bits, so a file counts as executable if its
@@ -315,6 +319,29 @@ pub fn epoll() -> Handle {
 pub fn eventfd(count: u64, flags: u64, semaphore: bool) -> Handle {
     let state = EventFd { count, semaphore, events: EventCounts::default() };
     new_handle(Object::EventFd(alloc::boxed::Box::new(state)), O_RDWR | (flags & O_NONBLOCK))
+}
+
+/// A description for a socket, open for reading and writing, with
+/// O_NONBLOCK from `flags`.
+pub fn socket(core: Arc<crate::socket::Core>, flags: u64) -> Handle {
+    new_handle(Object::Socket(core), O_RDWR | (flags & O_NONBLOCK))
+}
+
+/// The socket descriptor `fd` refers to: EBADF if it isn't open, ENOTSOCK
+/// if it isn't a socket.
+pub fn socket_of(fd: u64) -> Result<Arc<crate::socket::Core>, i64> {
+    let handle = handle(fd)?;
+    let object = handle.object.lock();
+    match &*object {
+        Object::Socket(core) => Ok(core.clone()),
+        _ => Err(88), // ENOTSOCK
+    }
+}
+
+/// The canonical path (each part's 8.3 name) of what's at `path`, as the
+/// page cache keys files: FAT names ignore case.
+pub fn canonical(path: &str) -> Option<String> {
+    fs::metadata(&resolve(path)).map(|meta| meta.canonical)
 }
 
 /// Run `f` on the epoll instance `handle` is, under its lock. `None` if
@@ -548,8 +575,9 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
         }
         Object::File(_) | Object::PipeWrite(_) => Err(EBADF),
         Object::Dir(_) => Err(EISDIR),
-        // No read operation: EINVAL, as Linux's `vfs_read`.
-        Object::Epoll(_) => Err(EINVAL),
+        // No read operation: EINVAL, as Linux's `vfs_read`. Sockets are
+        // read through src/socket.rs.
+        Object::Epoll(_) | Object::Socket(_) => Err(EINVAL),
         // As Linux's `eventfd_read`: 8 bytes, the count (or 1 for a
         // semaphore), taken from it; nothing to take waits.
         Object::EventFd(event) => {
@@ -774,6 +802,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         },
         // Every anonymous inode is the same one on Linux.
         Object::Epoll(_) | Object::EventFd(_) => Stat { kind: Kind::Anonymous, size: 0, inode: 3, executable: false },
+        Object::Socket(core) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(core) as u64, executable: false },
     })
 }
 
@@ -790,6 +819,9 @@ pub struct PollStatus {
     /// POLLERR: a pipe's write end whose readers have all gone. A write
     /// then fails with EPIPE.
     pub error: bool,
+    /// POLLRDHUP: a socket whose reading is shut (by its peer's writing
+    /// side, or itself).
+    pub read_hung_up: bool,
     /// How many times it has had new data or room, for edge-triggered
     /// epoll. Zero for files, which are always ready.
     pub events: EventCounts,
@@ -838,6 +870,7 @@ pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
             ..status
         },
         Object::Epoll(epoll) => epoll.status(depth),
+        Object::Socket(core) => crate::socket::poll_status(core),
     }
 }
 
@@ -867,6 +900,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
             Contents::Memory(data) => data.len().saturating_sub(f.offset),
             Contents::Null | Contents::Zero => return Err(ENOTTY),
         }),
+        Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),
         Object::Dir(_) | Object::Epoll(_) | Object::EventFd(_) => Err(ENOTTY),
     }
 }
@@ -895,6 +929,7 @@ pub fn channels_of(handle: &Description, push: &mut dyn FnMut(scheduler::Channel
         Object::PipeRead(end) | Object::PipeWrite(end) => push(end.channel()),
         Object::EventFd(event) => push(event.channel()),
         Object::Epoll(epoll) => epoll.channels(push),
+        Object::Socket(core) => crate::socket::channels(core, push),
         Object::File(_) | Object::Dir(_) => {}
     }
 }
@@ -937,6 +972,9 @@ pub fn stat(path: &str) -> Result<Stat, i64> {
         return Err(ENOTDIR);
     }
     let size = if meta.is_dir { 0 } else { cache::size_of(&meta.canonical).unwrap_or(meta.size) };
+    if !meta.is_dir && crate::socket::is_socket_path(&meta.canonical) {
+        return Ok(Stat { kind: Kind::Socket, size: 0, inode: inode_of(&path), executable: false });
+    }
     Ok(Stat {
         kind: if meta.is_dir { Kind::Dir } else { Kind::File },
         size,
@@ -1087,6 +1125,8 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
         cache::relink(unlinked);
         return Err(EIO);
     }
+    // A socket bound there can't be found by it any more.
+    crate::socket::forget_path(&meta.canonical);
     Ok(())
 }
 

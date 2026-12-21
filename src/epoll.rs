@@ -62,6 +62,7 @@ pub const EPOLLERR: u32 = 0x8;
 pub const EPOLLHUP: u32 = 0x10;
 pub const EPOLLRDNORM: u32 = 0x40;
 pub const EPOLLWRNORM: u32 = 0x100;
+pub const EPOLLRDHUP: u32 = 0x2000;
 pub const EPOLLEXCLUSIVE: u32 = 1 << 28;
 pub const EPOLLWAKEUP: u32 = 1 << 29;
 pub const EPOLLONESHOT: u32 = 1 << 30;
@@ -163,6 +164,9 @@ impl Entry {
         }
         if status.error {
             mask |= EPOLLERR;
+        }
+        if status.read_hung_up {
+            mask |= EPOLLRDHUP;
         }
         Some((mask & self.events, status.events))
     }
