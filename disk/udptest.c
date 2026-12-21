@@ -725,7 +725,7 @@ static int resolves(const char *name, const char *want) {
 static void hosts_part(void) {
     check(resolves("10.1.2.3", "10.1.2.3"), "getaddrinfo of a number");
     check(resolves("localhost", "127.0.0.1"), "localhost, from /etc/hosts");
-    check(resolves("velora", "10.0.2.15"), "velora, from /etc/hosts");
+    check(resolves("velora", "127.0.0.1"), "velora, from /etc/hosts");
 }
 
 // ---- wire (named only): DNS through QEMU's resolver ----

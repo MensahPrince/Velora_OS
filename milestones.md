@@ -12,10 +12,11 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Networking, first round: PCI, virtio-net, ARP, IPv4, ICMP, ping and raw sockets, interval timers. `ping` works (see `networking.md`).
 - Networking, second round: UDP sockets, DNS and `/etc/hosts`. `nslookup`, and names in `ping`, work (see `udp.md`).
 - Networking, third round: TCP, our own. BusyBox's `wget`, `nc` and `httpd` work (see `tcp.md`).
+- Networking, fourth round: DHCP with BusyBox's `udhcpc`, `ifconfig` and `route`, packet sockets (see `dhcp.md`).
 
 ## Where we are
 
-TCP was done on 2026-12-21 (branch `feat/tcp`). `wget http://example.com/` works from Velora's shell. Next is networking step 2 below: DHCP.
+DHCP was done on 2026-12-21 (branch `feat/dhcp`). Velora gets its address at boot, on QEMU's network or another. Next is networking step 2 below: netlink.
 
 ## Known bugs
 
@@ -24,12 +25,11 @@ TCP was done on 2026-12-21 (branch `feat/tcp`). `wget http://example.com/` works
 ## Networking
 
 1. **More TCP**, when something needs it: SACK and timestamps (faster recovery from losses), urgent data, buffers that grow, SYN cookies. See the end of `tcp.md`.
-2. **DHCP**, instead of the fixed 10.0.2.15, so Velora works on networks other than QEMU's.
-3. **Interface configuration:** the `SIOCGIFADDR`/`SIOCSIFADDR` family of ioctls and netlink (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`), so `ifconfig`, `ip addr` and `ip route` work. Also `/proc/net/dev`, `/proc/net/route`, `/proc/net/tcp` and `/proc/net/udp`, for `netstat`.
-4. **IP details:** fragmentation and reassembly, the error queue (IP_RECVERR, MSG_ERRQUEUE), control messages (IP_RECVTTL, IP_PKTINFO, SO_TIMESTAMP), rate limiting of ICMP errors, and multicast.
-5. **TLS programs:** `curl` and `git` over HTTPS, built statically with a TLS library (BearSSL or mbedTLS). They need TCP (done), DNS (done), the time (done), `getrandom` (done) and certificates in `/etc/ssl`.
-6. **IPv6**, perhaps: neighbour discovery, ICMPv6 and SLAAC.
-7. **Other cards and real hardware:** virtio's modern interface (MSI-X), then e1000 (QEMU's default, and common real hardware), then perhaps an RTL8139 or Intel's newer cards. Wi-Fi is a separate project of months (firmware, 802.11, WPA), and is a long way off.
+2. **Netlink** (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` and the requests that change them), so `ip addr` and `ip route` work. Also `/proc/net/tcp` and `/proc/net/udp`, for `netstat`.
+3. **IP details:** fragmentation and reassembly, the error queue (IP_RECVERR, MSG_ERRQUEUE), control messages (IP_RECVTTL, IP_PKTINFO, SO_TIMESTAMP), rate limiting of ICMP errors, and multicast.
+4. **TLS programs:** `curl` and `git` over HTTPS, built statically with a TLS library (BearSSL or mbedTLS). They need TCP (done), DNS (done), the time (done), `getrandom` (done) and certificates in `/etc/ssl`.
+5. **IPv6**, perhaps: neighbour discovery, ICMPv6 and SLAAC.
+6. **Other cards and real hardware:** virtio's modern interface (MSI-X), then e1000 (QEMU's default, and common real hardware), then perhaps an RTL8139 or Intel's newer cards. Wi-Fi is a separate project of months (firmware, 802.11, WPA), and is a long way off.
 
 ## Terminal apps
 

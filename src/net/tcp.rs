@@ -568,13 +568,15 @@ struct Path {
     ttl: u8,
     tos: u8,
     df: bool,
+    /// The interface the socket is bound to (0: none).
+    device: u32,
 }
 
 impl Path {
     /// Send one segment. Losing it (no route, say) is what
     /// retransmission is for.
     fn send(&self, flags: u8, seq: u32, ack: u32, window: u16, options: &[u8], data: &[u8]) -> Result<(), i64> {
-        let route = super::route(self.dst.0)?;
+        let route = super::route(self.dst.0, self.src.0, self.device)?;
         let header = HEADER + options.len();
         let mut segment = Vec::with_capacity(header + data.len());
         segment.extend_from_slice(&self.src.1.to_be_bytes());
@@ -633,7 +635,7 @@ impl State {
 
     fn path(&self) -> Path {
         let (ip, port) = self.peer.unwrap_or((super::ANY, 0));
-        Path { src: (self.saddr, self.port), dst: (ip, port), ttl: self.ttl_for(ip), tos: self.tos, df: self.pmtu_discover != 0 }
+        Path { src: (self.saddr, self.port), dst: (ip, port), ttl: self.ttl_for(ip), tos: self.tos, df: self.pmtu_discover != 0, device: self.device }
     }
 
     /// Something changed for whoever's waiting: `input` is something to
@@ -1348,7 +1350,7 @@ fn parse(raw: &[u8]) -> Option<(u16, u16, Segment<'_>)> {
 /// The connection between these two ends, or else the listener for `dst`:
 /// the one on that very address before one on 0.0.0.0, the latest bound,
 /// or one of those sharing by SO_REUSEPORT.
-fn lookup(src: (Ip, u16), dst: (Ip, u16)) -> Option<Arc<Sock>> {
+fn lookup(src: (Ip, u16), dst: (Ip, u16), device: u32) -> Option<Arc<Sock>> {
     let mut listeners: Vec<(bool, u64, bool, Arc<Sock>)> = Vec::new();
     for sock in inet::all_sockets() {
         if sock.kind != Kind::Tcp {
@@ -1356,7 +1358,7 @@ fn lookup(src: (Ip, u16), dst: (Ip, u16)) -> Option<Arc<Sock>> {
         }
         let state = sock.state.lock();
         let Some(tcb) = &state.tcp else { continue };
-        if state.port != dst.1 {
+        if state.port != dst.1 || (state.device != 0 && state.device != device) {
             continue;
         }
         match tcb.phase {
@@ -1383,7 +1385,7 @@ fn lookup(src: (Ip, u16), dst: (Ip, u16)) -> Option<Arc<Sock>> {
 }
 
 /// A TCP segment for Velora, its IP header taken off (`tcp_v4_rcv`).
-pub fn input(raw: &[u8], src: Ip, dst: Ip) {
+pub fn input(raw: &[u8], src: Ip, dst: Ip, device: u32) {
     if super::transport_checksum(super::PROTO_TCP, raw, src, dst) != 0 {
         return;
     }
@@ -1391,7 +1393,7 @@ pub fn input(raw: &[u8], src: Ip, dst: Ip) {
     let (src, dst) = ((src, src_port), (dst, dst_port));
     // Twice at most: a SYN can end a TIME_WAIT and then open anew.
     for _ in 0..2 {
-        let Some(sock) = lookup(src, dst) else { break };
+        let Some(sock) = lookup(src, dst, device) else { break };
         let (outcome, listening, changed) = {
             let mut state = sock.state.lock();
             let events = (state.events.input, state.events.output);
@@ -1433,7 +1435,7 @@ fn refuse(segment: &Segment, src: (Ip, u16), dst: (Ip, u16)) {
     if segment.has(RST) {
         return;
     }
-    let path = Path { src: dst, dst: src, ttl: super::DEFAULT_TTL, tos: 0, df: true };
+    let path = Path { src: dst, dst: src, ttl: super::DEFAULT_TTL, tos: 0, df: true, device: 0 };
     let _ = if segment.has(ACK) {
         path.send(RST, segment.ack, 0, 0, &[], &[])
     } else {
@@ -1445,7 +1447,8 @@ fn refuse(segment: &Segment, src: (Ip, u16), dst: (Ip, u16)) {
 /// options. Dropped if as many as the backlog allows are waiting (the
 /// peer tries again).
 fn open(listener: &Arc<Sock>, segment: &Segment, src: (Ip, u16), dst: (Ip, u16)) {
-    let Ok(route) = super::route(src.0) else { return };
+    let bound_to = listener.state.lock().device;
+    let Ok(route) = super::route(src.0, dst.0, bound_to) else { return };
     let child = Arc::new(Sock::new(Kind::Tcp, super::PROTO_TCP as u16));
     {
         let mut child_state = child.state.lock();
@@ -1555,8 +1558,8 @@ pub fn timers() {
 /// number `seq`, as `tcp_v4_err`: it ends a connection being opened, and
 /// is remembered in case one that's open times out. `mtu` is what a
 /// router said fits (0: nothing).
-pub fn error(errno: i64, src: (Ip, u16), dst: (Ip, u16), seq: u32, mtu: usize) {
-    let Some(sock) = lookup(dst, src) else { return };
+pub fn error(errno: i64, src: (Ip, u16), dst: (Ip, u16), device: u32, seq: u32, mtu: usize) {
+    let Some(sock) = lookup(dst, src, device) else { return };
     {
         let mut state = sock.state.lock();
         let receive_errors = state.receive_errors;
@@ -1665,6 +1668,11 @@ pub(super) fn connect(held: &Held, fd: u64, dest: impl FnOnce() -> Result<(Ip, u
         }
     }
     let timeout = held.with(|state| state.send_timeout);
+    // Even if the answer's here already (the network thread may have run
+    // since): on Linux the socket is locked until this returns.
+    if errno == EINPROGRESS && (nonblock || timeout == Some(0)) {
+        return Err(EINPROGRESS);
+    }
     let done = held.wait(nonblock, timeout, || held.with(|state| (!state.tcb().opening_phase()).then_some(Ok(()))));
     match done {
         Ok(()) => {}
@@ -1693,8 +1701,11 @@ fn reset_socket(state: &mut State) {
 
 /// Choose the addresses and the port, and send the SYN.
 fn begin(sock: &Arc<Sock>, ip: Ip, port: u16) -> Result<(), i64> {
-    let source = sock.state.lock().saddr;
-    let route = super::route_from(ip, source)?;
+    let (source, device) = {
+        let state = sock.state.lock();
+        (state.saddr, state.device)
+    };
+    let route = super::route(ip, source, device)?;
     if route.broadcast || super::is_multicast(route.dst) {
         return Err(ENETUNREACH);
     }
