@@ -586,7 +586,7 @@ pub(crate) fn nonblocking(fd: u64) -> bool {
 
 /// Raise SIGPIPE on the calling thread, as a write to a closed socket
 /// does unless MSG_NOSIGNAL.
-fn raise_sigpipe() {
+pub(crate) fn raise_sigpipe() {
     let info = crate::signal::SigInfo::from_process(crate::signal::SI_USER, scheduler::current_tgid());
     scheduler::signal_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE, info);
 }
@@ -759,7 +759,7 @@ fn autoname(kind: Kind) -> Result<Name, i64> {
 /// listen(fd, backlog): EOPNOTSUPP for a datagram socket, EINVAL if it
 /// has no name or is connected. The backlog is at most SOMAXCONN.
 pub fn listen(fd: u64, backlog: u64) -> i64 {
-    if let Some(result) = crate::net::inet::listen(fd) {
+    if let Some(result) = crate::net::inet::listen(fd, backlog) {
         return result;
     }
     let held = match held(fd) {
@@ -941,7 +941,7 @@ fn connect_dgram(core: &Arc<Core>, address: Address) -> Result<i64, i64> {
 
 /// accept4(fd, addr, len, flags).
 pub fn accept(fd: u64, addr: u64, len_ptr: u64, flags: u64) -> i64 {
-    if let Some(result) = crate::net::inet::accept(fd) {
+    if let Some(result) = crate::net::inet::accept(fd, addr, len_ptr, flags) {
         return result;
     }
     let flags = flags as u32 as u64;

@@ -14,18 +14,19 @@
 // requests and pings, hands packets to sockets, and retries ARP.
 // Everything here runs under the kernel's page table.
 //
-// Not yet: TCP (dropped), fragments (dropped
+// Not yet: fragments (dropped
 // when received, and a packet bigger than the card's MTU is EMSGSIZE
 // instead of being split), routing between interfaces, and IPv6.
 // ============================================================
 
 pub mod inet;
+pub mod tcp;
 pub mod virtio_net;
 
 use crate::scheduler::{self, Channel};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU16, Ordering, AtomicUsize};
 
 /// The identification of the next packet sent.
 static IP_ID: AtomicU16 = AtomicU16::new(1);
@@ -46,7 +47,7 @@ pub const BROADCAST: Ip = [255, 255, 255, 255];
 const BROADCAST_MAC: Mac = [0xFF; 6];
 
 pub const PROTO_ICMP: u8 = 1;
-const PROTO_TCP: u8 = 6;
+pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
 
 const ETH_IP: u16 = 0x0800;
@@ -114,6 +115,19 @@ static IFACE: Mutex<Option<Interface>> = Mutex::new(None);
 static ARP: Mutex<Arp> = Mutex::new(Arp { entries: Vec::new(), pending: Vec::new() });
 /// Packets sent to a local address, waiting for the network thread.
 static LOOPBACK_QUEUE: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+/// The bytes in it, and the most there may be: past that packets are lost,
+/// as Linux drops them when its backlog is full.
+static LOOPBACK_QUEUED: AtomicUsize = AtomicUsize::new(0);
+const LOOPBACK_QUEUED_MAX: usize = 2 << 20;
+
+fn loop_back(packet: Vec<u8>) {
+    if LOOPBACK_QUEUED.load(Ordering::Relaxed) + packet.len() > LOOPBACK_QUEUED_MAX {
+        return;
+    }
+    LOOPBACK_QUEUED.fetch_add(packet.len(), Ordering::Relaxed);
+    LOOPBACK_QUEUE.lock().push_back(packet);
+    wake();
+}
 /// What the network thread sleeps on (its address is the channel).
 static WAKE: u8 = 0;
 
@@ -190,9 +204,11 @@ fn network_thread() -> ! {
         // Bounded, so a flood to the loopback can't keep the card waiting.
         for _ in 0..256 {
             let Some(packet) = LOOPBACK_QUEUE.lock().pop_front() else { break };
+            LOOPBACK_QUEUED.fetch_sub(packet.len(), Ordering::Relaxed);
             ip_input(&packet, true);
         }
         arp_timers();
+        tcp::timers();
         if LOOPBACK_QUEUE.lock().is_empty() {
             wait.sleep();
         }
@@ -327,15 +343,13 @@ pub fn send_packet(route: &Route, packet: Vec<u8>) -> Result<(), i64> {
         return Err(EMSGSIZE);
     }
     if route.local {
-        LOOPBACK_QUEUE.lock().push_back(packet);
-        wake();
+        loop_back(packet);
         return Ok(());
     }
     let mac = if route.broadcast {
         // Velora is one of everyone: it hears its own broadcasts, as
         // `ip_mc_output` loops them back.
-        LOOPBACK_QUEUE.lock().push_back(packet.clone());
-        wake();
+        loop_back(packet.clone());
         BROADCAST_MAC
     } else if is_multicast(route.dst) {
         // RFC 1112's mapping: 01:00:5e and the address's low 23 bits.
@@ -567,7 +581,11 @@ fn ip_input(packet: &[u8], from_loopback: bool) {
                 icmp_error(packet, ICMP_DEST_UNREACH, ICMP_PORT_UNREACH);
             }
         }
-        PROTO_TCP => {}
+        PROTO_TCP => {
+            if !broadcast {
+                tcp::input(&packet[ihl..], src, dst);
+            }
+        }
         _ => {
             if !raw_took_it && !broadcast {
                 icmp_error(packet, ICMP_DEST_UNREACH, ICMP_PROT_UNREACH);
@@ -576,12 +594,12 @@ fn ip_input(packet: &[u8], from_loopback: bool) {
     }
 }
 
-/// The checksum of a UDP datagram, which covers the addresses too: 0 over
-/// one that holds its own correct checksum.
-pub fn udp_checksum(udp: &[u8], src: Ip, dst: Ip) -> u16 {
+/// The checksum of a UDP datagram or TCP segment, which covers the
+/// addresses too: 0 over one that holds its own correct checksum.
+pub fn transport_checksum(protocol: u8, udp: &[u8], src: Ip, dst: Ip) -> u16 {
     let mut sum = sum_words(&src, 0);
     sum = sum_words(&dst, sum);
-    sum += PROTO_UDP as u32 + udp.len() as u32;
+    sum += protocol as u32 + udp.len() as u32;
     fold(sum_words(udp, sum))
 }
 
@@ -592,13 +610,13 @@ fn udp_ok(udp: &[u8], src: Ip, dst: Ip) -> bool {
         return false;
     }
     let len = be16(udp, 4) as usize;
-    (8..=udp.len()).contains(&len) && (be16(udp, 6) == 0 || udp_checksum(&udp[..len], src, dst) == 0)
+    (8..=udp.len()).contains(&len) && (be16(udp, 6) == 0 || transport_checksum(PROTO_UDP, &udp[..len], src, dst) == 0)
 }
 
 /// An ICMP message for Velora: an echo request is answered (not a
 /// broadcast one: icmp_echo_ignore_broadcasts), an echo reply goes to the
-/// ping socket it's for, and an error to the UDP socket whose datagram it
-/// quotes.
+/// ping socket it's for, and an error to the UDP or TCP socket whose packet
+/// it quotes.
 fn icmp_input(packet: &[u8], ihl: usize, src: Ip, dst: Ip, broadcast: bool) {
     let icmp = &packet[ihl..];
     if icmp.len() < 8 || checksum(icmp) != 0 {
@@ -622,18 +640,28 @@ fn icmp_input(packet: &[u8], ihl: usize, src: Ip, dst: Ip, broadcast: bool) {
         ICMP_ECHO_REPLY => inet::deliver_echo_reply(icmp, src, dst),
         ICMP_DEST_UNREACH | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM => {
             // The IP header of what was sent, and at least 8 bytes more:
-            // for UDP, its whole header.
+            // for UDP its whole header, for TCP the ports and number.
             let quoted = &icmp[8..];
             if quoted.len() < 20 {
                 return;
             }
             let ihl = (quoted[0] & 0x0F) as usize * 4;
-            if ihl < 20 || quoted.len() < ihl + 8 || quoted[9] != PROTO_UDP || is_broadcast(ip(quoted, 16)) {
+            if ihl < 20 || quoted.len() < ihl + 8 || is_broadcast(ip(quoted, 16)) {
                 return;
             }
             let from = (ip(quoted, 12), be16(quoted, ihl));
             let to = (ip(quoted, 16), be16(quoted, ihl + 2));
-            inet::udp_error(icmp[0], icmp[1], from, to);
+            let Some((errno, hard)) = inet::icmp_errno(icmp[0], icmp[1]) else { return };
+            match quoted[9] {
+                PROTO_UDP => inet::udp_error(errno, hard, from, to),
+                PROTO_TCP => {
+                    let seq = u32::from_be_bytes(ip(quoted, ihl + 4));
+                    // "Fragmentation needed" says what would have fit.
+                    let too_big = icmp[0] == ICMP_DEST_UNREACH && icmp[1] == 4;
+                    tcp::error(errno, from, to, seq, if too_big { (be16(icmp, 6) as usize).max(576) } else { 0 });
+                }
+                _ => {}
+            }
         }
         _ => {}
     }
