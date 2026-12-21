@@ -61,7 +61,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/linux.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest")];
 
 /// C programs built the same way but without a C library (`-nostdlib`):
 /// they start at their own `_start` and make raw syscalls. `bare` is what
@@ -213,6 +213,15 @@ fn build_fs_image(
         .arg(&long_name_txt)
         .arg(format!("::docs/{LONG_NAME_TXT_NAME}")))?;
 
+    // Where programs look names up: QEMU's resolver, and Velora's own
+    // names (src/net/mod.rs has the same address).
+    run(Command::new("mmd").arg("-i").arg(fs_image).arg("::etc"))?;
+    for (name, contents) in ETC_FILES {
+        let file = out_dir.join(format!("etc-{name}"));
+        std::fs::write(&file, contents).map_err(|e| format!("failed to write {}: {e}", file.display()))?;
+        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&file).arg(format!("::etc/{name}")))?;
+    }
+
     match which("musl-gcc") {
         Some(_) => {
             for (stem, disk_name) in C_PROGRAMS {
@@ -358,6 +367,12 @@ const HELLO_TXT_CONTENTS: &[u8] = b"hello from the on-disk filesystem, opened vi
 /// file back by path and compares it byte for byte.
 const LONG_NAME_TXT_NAME: &str = "a long file name.txt";
 const LONG_NAME_TXT_CONTENTS: &[u8] = b"read from a subdirectory, by its long name\n";
+
+/// The files in /etc, as (name, contents).
+const ETC_FILES: &[(&str, &str)] = &[
+    ("resolv.conf", "nameserver 10.0.2.3\n"),
+    ("hosts", "127.0.0.1\tlocalhost\n10.0.2.15\tvelora\n"),
+];
 
 /// A fixed-size, all-zero file — not a valid FAT16 volume (its "boot
 /// sector" reads back as `bytes_per_sector == 0`), but enough for QEMU to
