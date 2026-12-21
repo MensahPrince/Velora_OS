@@ -11,6 +11,10 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - BusyBox as the shell, and Neovim.
 - Networking, first round: PCI, virtio-net, ARP, IPv4, ICMP, ping and raw sockets, interval timers. `ping` works (see `networking.md`).
 
+## Where we paused
+
+Paused on 2026-12-21, after the first networking round (merged and pushed as 6a2910d). Velora boots with `cargo run`, gets QEMU's network card, and `ping 10.0.2.2` and `ping 1.1.1.1` work from its shell. Names don't resolve yet (`ping google.com` fails), since there's no UDP or DNS. Picking up from here means networking step 1 below: UDP sockets and DNS.
+
 ## Known bugs
 
 - **signaltest's "SIGSTOP, two threads: runs on after SIGCONT"** fails about one run in five to eight, on main too (seen 2026-12-21, while testing networking). A process stops while a second thread is blocked in `read` on a pipe. After SIGCONT it sometimes doesn't exit in time: the blocked thread seems not to be woken, or misses its byte. A race in how a stop and continue reach a thread sleeping in a syscall.
