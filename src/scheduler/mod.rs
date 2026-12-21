@@ -694,7 +694,27 @@ struct SchedulerState {
     loads: [u64; 3],
     /// The TSC at the last load sample.
     load_sampled: u64,
+    /// Processes' interval timers (`setitimer`), one entry per process
+    /// that has set one.
+    itimers: [Itimers; MAX_THREADS],
 }
+
+/// A process's interval timers, as Linux keeps them in its signal_struct:
+/// ITIMER_REAL counts down in real time and sends SIGALRM; ITIMER_VIRTUAL
+/// and ITIMER_PROF are kept and read back but don't count down, since
+/// Velora doesn't charge CPU time to processes. All in nanoseconds.
+#[derive(Clone, Copy)]
+struct Itimers {
+    /// Whose (its pid), 0 for an unused entry.
+    tgid: Pid,
+    /// When ITIMER_REAL fires (uptime), 0 when it's disarmed.
+    real_at: u64,
+    real_interval: u64,
+    /// ITIMER_VIRTUAL's and ITIMER_PROF's (value, interval).
+    cpu: [(u64, u64); 2],
+}
+
+const NO_ITIMERS: Itimers = Itimers { tgid: 0, real_at: 0, real_interval: 0, cpu: [(0, 0); 2] };
 
 /// An opaque handle to a specific thread, returned by `spawn_isolated`/
 /// `spawn_user` and consumed by `thread_alive` (which `syscall::sys_wait`
@@ -753,6 +773,7 @@ pub fn init() {
             cpu_totals: [0; 3],
             loads: [0; 3],
             load_sampled: 0,
+            itimers: [NO_ITIMERS; MAX_THREADS],
         });
     });
 }
@@ -1878,7 +1899,99 @@ fn wake_expired() {
                 wake_slot(state, slot);
             }
         }
+        fire_itimers(state, now);
     })
+}
+
+/// Send SIGALRM to every process whose ITIMER_REAL is due, as
+/// `it_real_fn` does, and set it going again by its interval. (Linux sets
+/// it going again once the signal is taken; here it's at once.) A timer
+/// whose process is gone is dropped.
+fn fire_itimers(state: &mut SchedulerState, now: u64) {
+    for i in 0..MAX_THREADS {
+        let timer = state.itimers[i];
+        if timer.tgid == 0 || timer.real_at == 0 || now < timer.real_at {
+            continue;
+        }
+        let Some(target) = signal_target(state, timer.tgid, crate::signal::SIGALRM) else {
+            state.itimers[i] = NO_ITIMERS;
+            continue;
+        };
+        let info = SigInfo::from_process(crate::signal::SI_KERNEL, 0);
+        post_signal(state, target, crate::signal::SIGALRM, info);
+        let entry = &mut state.itimers[i];
+        entry.real_at = if timer.real_interval == 0 {
+            0
+        } else {
+            let next = timer.real_at.saturating_add(timer.real_interval);
+            if next <= now { now.saturating_add(timer.real_interval) } else { next }
+        };
+    }
+}
+
+/// The running process's interval timer `which` (0 ITIMER_REAL, 1
+/// ITIMER_VIRTUAL, 2 ITIMER_PROF): (time left, interval), in nanoseconds.
+/// A real timer that's due but hasn't fired yet has 1 µs left, as
+/// `itimer_get_remtime` says.
+pub fn get_itimer(which: usize) -> (u64, u64) {
+    let now = crate::time::uptime_nanos();
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref().expect("scheduler not initialized");
+        let tgid = running_tgid(state);
+        let Some(timer) = state.itimers.iter().find(|t| t.tgid == tgid) else { return (0, 0) };
+        match which {
+            0 if timer.real_at == 0 => (0, timer.real_interval),
+            0 => (timer.real_at.saturating_sub(now).max(1000), timer.real_interval),
+            _ => timer.cpu[which - 1],
+        }
+    })
+}
+
+/// Set the running process's interval timer `which` to `value` (0
+/// disarms it), going again every `interval`; returns what it was, as
+/// `get_itimer` gives it.
+pub fn set_itimer(which: usize, value: u64, interval: u64) -> (u64, u64) {
+    let old = get_itimer(which);
+    let now = crate::time::uptime_nanos();
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let tgid = running_tgid(state);
+        let index = match state.itimers.iter().position(|t| t.tgid == tgid) {
+            Some(index) => index,
+            None if value == 0 => return,
+            None => {
+                // An unused entry, or one whose process has gone.
+                let free = (0..MAX_THREADS).find(|&i| {
+                    let t = state.itimers[i].tgid;
+                    t == 0 || process_slot(state, t).is_none()
+                });
+                let Some(free) = free else { return };
+                state.itimers[free] = Itimers { tgid, ..NO_ITIMERS };
+                free
+            }
+        };
+        let entry = &mut state.itimers[index];
+        match which {
+            0 => {
+                entry.real_at = if value == 0 { 0 } else { now.saturating_add(value).max(1) };
+                entry.real_interval = if value == 0 { 0 } else { interval };
+            }
+            _ => entry.cpu[which - 1] = (value, interval),
+        }
+    });
+    old
+}
+
+/// The running thread's process id, under the scheduler's lock.
+fn running_tgid(state: &SchedulerState) -> Pid {
+    let current = state.current;
+    state.threads[current]
+        .as_ref()
+        .map(|t| t.tgid)
+        .filter(|&t| t != 0)
+        .unwrap_or_else(|| pack_pid(current, state.slot_generations[current]))
 }
 
 /// Terminate the calling thread involuntarily — a fault, not a clean

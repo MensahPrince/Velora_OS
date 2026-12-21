@@ -101,6 +101,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // This exercises the new mapper and confirms the paging setup is correct.
 
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("init_heap failed");
+    // fork's copy-on-write share counts.
+    memory::init_shares();
     // Keep what scrolls off the top of the screen, for Shift+PageUp.
     velora_os::vga_buffer::enable_scrollback(phys_mem_offset, &mut frame_allocator);
 
@@ -376,6 +378,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         velora_os::scheduler::yield_now();
     }
     serial_println!("[sched] 20 isolated address spaces spawned/exited and fully reclaimed OK");
+
+    // The network (src/net): the card, if QEMU gave one, and the thread
+    // that handles packets, before anything that might use a socket.
+    velora_os::net::init();
 
     // The interactive shell. With BusyBox on the disk, that's its `sh`,
     // run (and re-run whenever it exits) by `init_loop` below, a kernel

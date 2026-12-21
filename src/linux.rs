@@ -131,6 +131,9 @@ const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_CLOCK_GETRES: u64 = 229;
+const SYS_GETITIMER: u64 = 36;
+const SYS_ALARM: u64 = 37;
+const SYS_SETITIMER: u64 = 38;
 const SYS_GETRANDOM: u64 = 318;
 const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_EXIT_GROUP: u64 = 231;
@@ -453,6 +456,9 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_EPOLL_PWAIT2 => linux_epoll_pwait2(a1, a2, a3, a4, frame.r8, frame.r9),
         SYS_EVENTFD => crate::epoll::eventfd(a1, 0),
         SYS_EVENTFD2 => crate::epoll::eventfd(a1, a2),
+        SYS_GETITIMER => linux_getitimer(a1, a2),
+        SYS_ALARM => linux_alarm(a1),
+        SYS_SETITIMER => linux_setitimer(a1, a2, a3),
         SYS_SOCKET => crate::socket::socket(a1, a2, a3),
         SYS_SOCKETPAIR => crate::socket::socketpair(a1, a2, a3, a4),
         SYS_BIND => crate::socket::bind(a1, a2, a3),
@@ -579,8 +585,8 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_CLOCK_GETRES => linux_clock_getres(a1, a2),
         SYS_GETRANDOM => linux_getrandom(a1, a2, a3),
         SYS_GETTIMEOFDAY => linux_gettimeofday(a1),
-        SYS_NANOSLEEP => linux_nanosleep(0, 0, a1),
-        SYS_CLOCK_NANOSLEEP => linux_nanosleep(a1, a2, a3),
+        SYS_NANOSLEEP => linux_nanosleep(1, 0, a1, a2),
+        SYS_CLOCK_NANOSLEEP => linux_nanosleep(a1, a2, a3, a4),
         SYS_SYSINFO => linux_sysinfo(a1),
         // File times aren't kept (FAT's are coarse, and nothing reads them
         // back yet), so setting them only has to check the file exists.
@@ -1966,6 +1972,90 @@ fn linux_clock_getres(clock: u64, res: u64) -> i64 {
     0
 }
 
+/// An itimerval from the program: its (value, interval) in nanoseconds.
+/// EINVAL for a negative second count or microseconds past 999999, as
+/// `get_itimerval` checks.
+fn read_itimerval(ptr: u64) -> Result<(u64, u64), i64> {
+    if !user_range_ok(ptr, 32, false) {
+        return Err(EFAULT);
+    }
+    let mut raw = [0u8; 32];
+    copy_from_user(ptr, &mut raw);
+    let word = |at: usize| i64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+    let nanos = |sec: i64, usec: i64| -> Result<u64, i64> {
+        if sec < 0 || !(0..1_000_000).contains(&usec) {
+            return Err(EINVAL);
+        }
+        Ok((sec as u64).saturating_mul(1_000_000_000).saturating_add(usec as u64 * 1000))
+    };
+    let interval = nanos(word(0), word(8))?;
+    let value = nanos(word(16), word(24))?;
+    Ok((value, interval))
+}
+
+fn write_itimerval(ptr: u64, (value, interval): (u64, u64)) -> Result<(), i64> {
+    if !user_range_ok(ptr, 32, true) {
+        return Err(EFAULT);
+    }
+    let mut out = [0u8; 32];
+    let put = |out: &mut [u8; 32], at: usize, ns: u64| {
+        out[at..at + 8].copy_from_slice(&((ns / 1_000_000_000) as i64).to_le_bytes());
+        out[at + 8..at + 16].copy_from_slice(&((ns % 1_000_000_000 / 1000) as i64).to_le_bytes());
+    };
+    put(&mut out, 0, interval);
+    put(&mut out, 16, value);
+    copy_to_user(ptr, &out);
+    Ok(())
+}
+
+/// getitimer(which, value): EINVAL for a `which` other than ITIMER_REAL,
+/// ITIMER_VIRTUAL and ITIMER_PROF, then EFAULT.
+fn linux_getitimer(which: u64, value: u64) -> i64 {
+    let which = which as i32;
+    if !(0..=2).contains(&which) {
+        return -EINVAL;
+    }
+    match write_itimerval(value, crate::scheduler::get_itimer(which as usize)) {
+        Ok(()) => 0,
+        Err(errno) => -errno,
+    }
+}
+
+/// setitimer(which, new, old), as Linux's: the new value is read and
+/// checked first (no new value, NULL, means 0: disarm), then `which`,
+/// and the old value is written back after the timer is set.
+fn linux_setitimer(which: u64, new: u64, old: u64) -> i64 {
+    let (value, interval) = if new == 0 {
+        (0, 0)
+    } else {
+        match read_itimerval(new) {
+            Ok(found) => found,
+            Err(errno) => return -errno,
+        }
+    };
+    let which = which as i32;
+    if !(0..=2).contains(&which) {
+        return -EINVAL;
+    }
+    let previous = crate::scheduler::set_itimer(which as usize, value, interval);
+    if old != 0 {
+        if let Err(errno) = write_itimerval(old, previous) {
+            return -errno;
+        }
+    }
+    0
+}
+
+/// alarm(seconds): ITIMER_REAL set to `seconds` with no interval. It
+/// returns the seconds that were left, rounded to the nearest, and never
+/// 0 for an alarm that was still due (`alarm_setitimer`).
+fn linux_alarm(seconds: u64) -> i64 {
+    let seconds = seconds as u32 as u64;
+    let (left, _) = crate::scheduler::set_itimer(0, seconds * 1_000_000_000, 0);
+    let (sec, nsec) = (left / 1_000_000_000, left % 1_000_000_000);
+    (if (sec == 0 && nsec != 0) || nsec >= 500_000_000 { sec + 1 } else { sec }) as i64
+}
+
 /// getrandom's flags.
 const GRND_NONBLOCK: u64 = 1;
 const GRND_RANDOM: u64 = 2;
@@ -2043,8 +2133,10 @@ fn exists(path: &str) -> i64 {
 /// nanosleep(req, rem) and clock_nanosleep(clock, flags, req, rem): wait
 /// until the requested time has passed, letting other threads run
 /// meanwhile. With TIMER_ABSTIME in `flags`, `req` is a time on `clock` to
-/// wait until rather than a duration. A signal cuts it short with EINTR.
-fn linux_nanosleep(clock: u64, flags: u64, req: u64) -> i64 {
+/// wait until rather than a duration. A signal cuts it short with EINTR,
+/// and then a relative sleep writes the time it had left to `rem` (if
+/// there is one), as `hrtimer_nanosleep`; EFAULT if it can't.
+fn linux_nanosleep(clock: u64, flags: u64, req: u64, rem: u64) -> i64 {
     const TIMER_ABSTIME: u64 = 1;
     let mut ts = [0u8; 16];
     if !user_range_ok(req, 16, false) {
@@ -2073,8 +2165,16 @@ fn linux_nanosleep(clock: u64, flags: u64, req: u64) -> i64 {
     let wait = scheduler::Wait::new(&[], Some(deadline));
     while crate::time::uptime_nanos() < deadline {
         if process::interrupted() {
-            // Linux would also write the time left to `rem`; callers that
-            // care (sleep loops) just see EINTR and the signal's effect.
+            if rem != 0 && flags & TIMER_ABSTIME == 0 {
+                if !user_range_ok(rem, 16, true) {
+                    return -EFAULT;
+                }
+                let left = deadline.saturating_sub(crate::time::uptime_nanos());
+                let mut out = [0u8; 16];
+                out[0..8].copy_from_slice(&(left / 1_000_000_000).to_le_bytes());
+                out[8..16].copy_from_slice(&(left % 1_000_000_000).to_le_bytes());
+                copy_to_user(rem, &out);
+            }
             return -EINTR;
         }
         wait.sleep();

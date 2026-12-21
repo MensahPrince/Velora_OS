@@ -49,6 +49,8 @@ pub mod power;
 pub mod epoll;
 pub mod socket;
 pub mod random;
+pub mod pci;
+pub mod net;
 use core::panic::PanicInfo;
 
 

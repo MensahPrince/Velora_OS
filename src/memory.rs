@@ -403,6 +403,44 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
     }
 }
 
+impl BootInfoFrameAllocator {
+    /// `count` physically contiguous frames, for a device that reads
+    /// memory by physical address (a virtio queue). They come from the
+    /// part of memory never handed out yet; frames skipped at the end of
+    /// a region too small for them go on the free list.
+    fn allocate_contiguous(&mut self, count: u64) -> Option<PhysFrame> {
+        while self.region_index < self.memory_map.len() {
+            let end = self.memory_map[self.region_index].range.end_addr();
+            let start = self.next_frame_addr;
+            if start + count * 4096 <= end {
+                self.next_frame_addr += count * 4096;
+                if self.next_frame_addr >= end {
+                    self.region_index += 1;
+                    self.skip_to_next_usable_region();
+                }
+                return Some(PhysFrame::containing_address(PhysAddr::new(start)));
+            }
+            let free_list = self.free_list.get_or_insert_with(Vec::new);
+            let mut addr = start;
+            while addr < end {
+                free_list.push(PhysFrame::containing_address(PhysAddr::new(addr)));
+                addr += 4096;
+            }
+            self.region_index += 1;
+            self.skip_to_next_usable_region();
+        }
+        None
+    }
+}
+
+/// `count` physically contiguous frames (see `allocate_contiguous`), the
+/// first of them returned. They're never freed.
+pub fn allocate_contiguous(count: u64) -> Option<PhysFrame> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        FRAME_ALLOCATOR.lock().as_mut().expect("memory::init_frame_allocator was never called").allocate_contiguous(count)
+    })
+}
+
 impl FrameDeallocator<Size4KiB> for BootInfoFrameAllocator {
     unsafe fn deallocate_frame(&mut self, frame: PhysFrame) {
         // A frame still mapped copy-on-write by another address space
@@ -1554,13 +1592,36 @@ const TRACKED_FRAMES: usize = 1 << 20;
 /// copy-on-write fault on a frame at 0 just makes it writable again,
 /// since nobody else has it any more.
 ///
-/// A static, not a heap table: the page-fault handler reads it while a
-/// process's page table, which doesn't map the heap, is active. One byte
-/// per frame is plenty: at most `MAX_THREADS` (16) address spaces exist.
-static SHARES: [AtomicU8; TRACKED_FRAMES] = [const { AtomicU8::new(0) }; TRACKED_FRAMES];
+/// Not on the heap: the page-fault handler reads it while a process's
+/// page table, which doesn't map the heap, is active. It's 256 frames of
+/// memory reached through the map of all physical memory, which every
+/// address space has; not a static, which made the kernel's image a
+/// megabyte bigger, into the 2 MiB region programs load at (0x400000).
+/// One byte per frame is plenty: at most `MAX_THREADS` (32) address
+/// spaces exist. Until it's set up (`init_shares`) nothing is shared.
+static SHARES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Set up `SHARES`, all zero. Once, at boot, after the frame allocator,
+/// the physical-memory offset and the heap (taking contiguous frames can
+/// put skipped ones on the free list, which is on the heap), and before
+/// any `fork`.
+pub fn init_shares() {
+    let physical_memory_offset = physical_memory_offset();
+    let pages = (TRACKED_FRAMES / 4096) as u64;
+    if let Some(frame) = allocate_contiguous(pages) {
+        let base = physical_memory_offset.as_u64() + frame.start_address().as_u64();
+        unsafe { core::ptr::write_bytes(base as *mut u8, 0, TRACKED_FRAMES) };
+        SHARES.store(base, Ordering::SeqCst);
+    }
+}
 
 fn shares_of(frame: PhysFrame) -> Option<&'static AtomicU8> {
-    SHARES.get((frame.start_address().as_u64() / 4096) as usize)
+    let index = (frame.start_address().as_u64() / 4096) as usize;
+    let base = SHARES.load(Ordering::Relaxed);
+    if base == 0 || index >= TRACKED_FRAMES {
+        return None;
+    }
+    Some(unsafe { &*((base as *const AtomicU8).add(index)) })
 }
 
 /// Record one more address space mapping `frame`. False if it can't be
