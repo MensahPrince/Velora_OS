@@ -1,8 +1,10 @@
 // ============================================================
 // net/inet.rs
 // IPv4 sockets (AF_INET), as Linux has them (net/ipv4/af_inet.c, raw.c,
-// ping.c, ip_sockglue.c, datagram.c). Two kinds so far:
+// ping.c, udp.c, ip_sockglue.c, datagram.c). Three kinds so far:
 //
+// - UDP sockets (SOCK_DGRAM): datagrams between ports. DNS, and so every
+//   program that looks names up, uses them.
 // - Raw sockets (SOCK_RAW, any protocol): what's sent is the protocol's
 //   own header and data, and the kernel adds the IP header (or the
 //   program gives that too, with IP_HDRINCL); what's received is every
@@ -13,8 +15,7 @@
 //   only the replies to them received, without the IP header. They need
 //   no privilege on Linux; Velora has no other user than root anyway.
 //
-// UDP and TCP aren't there yet: SOCK_DGRAM and SOCK_STREAM for them are
-// EPROTONOSUPPORT.
+// TCP isn't there yet: SOCK_STREAM is EPROTONOSUPPORT.
 //
 // The rules of socket.rs hold here too: the heap only under the kernel's
 // page table, user memory only outside it, through stack buffers.
@@ -29,13 +30,18 @@ use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 const EAGAIN: i64 = 11;
 const EACCES: i64 = 13;
 const EFAULT: i64 = 14;
+const EINTR: i64 = 4;
 const EINVAL: i64 = 22;
 const EMFILE: i64 = 24;
+const EPIPE: i64 = 32;
+const EDOM: i64 = 33;
+const EPROTO: i64 = 71;
 const ENOTSOCK: i64 = 88;
 const EDESTADDRREQ: i64 = 89;
 const EMSGSIZE: i64 = 90;
@@ -46,7 +52,12 @@ const EOPNOTSUPP: i64 = 95;
 const EAFNOSUPPORT: i64 = 97;
 const EADDRINUSE: i64 = 98;
 const EADDRNOTAVAIL: i64 = 99;
+const ENETUNREACH: i64 = 101;
+const ENONET: i64 = 64;
 const ENOTCONN: i64 = 107;
+const ECONNREFUSED: i64 = 111;
+const EHOSTDOWN: i64 = 112;
+const EHOSTUNREACH: i64 = 113;
 
 pub const AF_INET: u16 = 2;
 const AF_UNSPEC: u16 = 0;
@@ -62,7 +73,6 @@ const IPPROTO_IP: i32 = 0;
 const IPPROTO_ICMP: i32 = 1;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
-const IPPROTO_UDPLITE: i32 = 136;
 const IPPROTO_RAW: i32 = 255;
 const IPPROTO_MPTCP: i32 = 262;
 const IPPROTO_MAX: i32 = 263;
@@ -72,9 +82,11 @@ const MSG_PEEK: u64 = 0x2;
 const MSG_TRUNC: u64 = 0x20;
 const MSG_DONTWAIT: u64 = 0x40;
 const MSG_ERRQUEUE: u64 = 0x2000;
+const MSG_MORE: u64 = 0x8000;
 
 const SOL_SOCKET: i32 = 1;
 const SOL_IP: i32 = 0;
+const SOL_UDP: i32 = 17;
 const SOL_RAW: i32 = 255;
 
 const SO_REUSEADDR: u64 = 2;
@@ -86,8 +98,10 @@ const SO_SNDBUF: u64 = 7;
 const SO_RCVBUF: u64 = 8;
 const SO_KEEPALIVE: u64 = 9;
 const SO_OOBINLINE: u64 = 10;
+const SO_NO_CHECK: u64 = 11;
 const SO_PRIORITY: u64 = 12;
 const SO_LINGER: u64 = 13;
+const SO_REUSEPORT: u64 = 15;
 const SO_RCVLOWAT: u64 = 18;
 const SO_SNDLOWAT: u64 = 19;
 const SO_RCVTIMEO: u64 = 20;
@@ -108,10 +122,21 @@ const IP_RECVTOS: u64 = 13;
 const IP_MULTICAST_TTL: u64 = 33;
 const IP_MULTICAST_LOOP: u64 = 34;
 const ICMP_FILTER: u64 = 1;
+const UDP_CORK: u64 = 1;
 
 /// Socket options that are kept and read back, and change nothing.
-const KEPT_SOCKET: [u64; 8] = [SO_REUSEADDR, SO_DONTROUTE, SO_KEEPALIVE, SO_OOBINLINE, SO_PRIORITY, SO_RCVLOWAT, SO_SNDLOWAT, SO_TIMESTAMP];
-const KEPT_IP: [u64; 7] = [IP_PKTINFO, IP_MTU_DISCOVER, IP_RECVERR, IP_RECVTTL, IP_RECVTOS, IP_MULTICAST_TTL, IP_MULTICAST_LOOP];
+const KEPT_SOCKET: [u64; 7] = [SO_DONTROUTE, SO_KEEPALIVE, SO_OOBINLINE, SO_PRIORITY, SO_RCVLOWAT, SO_SNDLOWAT, SO_TIMESTAMP];
+const KEPT_IP: [u64; 4] = [IP_PKTINFO, IP_RECVTTL, IP_RECVTOS, IP_MULTICAST_LOOP];
+
+const IP_PMTUDISC_DONT: i32 = 0;
+const IP_PMTUDISC_WANT: i32 = 1;
+
+/// net.ipv4.ip_local_port_range: the ports handed out for port 0.
+const PORT_FIRST: u16 = 32768;
+const PORT_LAST: u16 = 60999;
+const UDP_HEADER: usize = 8;
+/// The most data a UDP datagram carries: 65535 less the two headers.
+const UDP_MAX: usize = 65535 - 20 - UDP_HEADER;
 
 /// net.core.rmem_default/wmem_default and their maximums, as socket.rs.
 const BUFFER_DEFAULT: usize = 212_992;
@@ -122,6 +147,7 @@ const RCVBUF_MIN: usize = 2304;
 const PACKET_OVERHEAD: usize = 256;
 
 const RCV_SHUTDOWN: u8 = 1;
+const SEND_SHUTDOWN: u8 = 2;
 const SHUTDOWN_MASK: u8 = 3;
 
 const ICMP_ECHO: u8 = 8;
@@ -131,12 +157,24 @@ const ICMP_EXT_ECHO: u8 = 42;
 pub enum Kind {
     Raw,
     Ping,
+    Udp,
 }
 
-/// One packet waiting in a socket's queue.
+/// One packet waiting in a socket's queue
+/// (for UDP, what the datagram carries, without its header).
 struct Datagram {
     data: Vec<u8>,
     from: Ip,
+    /// The sender's port (0 but for UDP).
+    port: u16,
+}
+
+/// A UDP datagram being put together by several sends (MSG_MORE,
+/// UDP_CORK): where the first of them was going, and the data so far.
+struct Corked {
+    dst: Ip,
+    port: u16,
+    data: Vec<u8>,
 }
 
 struct State {
@@ -147,23 +185,47 @@ struct State {
     /// send from (inet_saddr; 0 for a broadcast or multicast bind).
     rcv_saddr: Ip,
     saddr: Ip,
-    /// A ping socket's identifier (its "port"; 0 until bound).
-    ident: u16,
-    /// The address connected to, if any.
-    peer: Option<Ip>,
+    /// The port (inet_num): a UDP socket's, or a ping socket's
+    /// identifier. 0 until bound.
+    port: u16,
+    /// Whether `bind` gave the address and the port, so disconnecting
+    /// keeps them (SOCK_BINDADDR_LOCK, SOCK_BINDPORT_LOCK).
+    address_locked: bool,
+    port_locked: bool,
+    /// The address and port connected to, if any.
+    peer: Option<(Ip, u16)>,
+    /// When it last got its port or address, for choosing between UDP
+    /// sockets that match as well: the latest is first in Linux's hash
+    /// chains.
+    bound_at: u64,
+    corked: Option<Corked>,
+    cork: bool,
+    reuse_addr: bool,
+    reuse_port: bool,
+    no_check: bool,
     shutdown: u8,
     error: i64,
     rcvbuf: usize,
     sndbuf: usize,
+    /// SO_RCVTIMEO and SO_SNDTIMEO in milliseconds (Linux's jiffies, at
+    /// 1000 a second); None is no limit, 0 (from a negative one) not
+    /// waiting at all.
+    receive_timeout: Option<u64>,
+    send_timeout: Option<u64>,
     broadcast: bool,
     /// IP_TTL: -1 for the default.
     ttl: i32,
+    multicast_ttl: i32,
+    /// IP_MTU_DISCOVER: IP_PMTUDISC_DONT sends without DF.
+    pmtu_discover: i32,
+    /// IP_RECVERR: report every ICMP error, connected or not.
+    receive_errors: bool,
     tos: u8,
     hdrincl: bool,
     /// ICMP_FILTER: ICMP types (below 32) a raw ICMP socket doesn't get.
     filter: u32,
-    kept_socket: [i32; 8],
-    kept_ip: [i32; 7],
+    kept_socket: [i32; 7],
+    kept_ip: [i32; 4],
     events: EventCounts,
 }
 
@@ -184,21 +246,34 @@ impl Sock {
                 queued: 0,
                 rcv_saddr: super::ANY,
                 saddr: super::ANY,
-                ident: 0,
+                port: 0,
+                address_locked: false,
+                port_locked: false,
                 peer: None,
+                bound_at: 0,
+                corked: None,
+                cork: false,
+                // On for raw and ping sockets, as their
+                // INET_PROTOSW_REUSE entries have it.
+                reuse_addr: kind != Kind::Udp,
+                reuse_port: false,
+                no_check: false,
                 shutdown: 0,
                 error: 0,
                 rcvbuf: BUFFER_DEFAULT,
                 sndbuf: BUFFER_DEFAULT,
+                receive_timeout: None,
+                send_timeout: None,
                 broadcast: false,
                 ttl: -1,
+                multicast_ttl: 1,
+                pmtu_discover: IP_PMTUDISC_WANT,
+                receive_errors: false,
                 tos: 0,
                 hdrincl: protocol as i32 == IPPROTO_RAW,
                 filter: 0,
-                // SO_REUSEADDR starts on for raw and ping sockets, as
-                // their INET_PROTOSW_REUSE entries have it.
-                kept_socket: [1, 0, 0, 0, 0, 0, 0, 0],
-                kept_ip: [0; 7],
+                kept_socket: [0; 7],
+                kept_ip: [0, 0, 0, 1],
                 events: EventCounts::default(),
             }),
         }
@@ -206,6 +281,52 @@ impl Sock {
 
     fn channel(&self) -> Channel {
         self as *const Sock as Channel
+    }
+}
+
+impl State {
+    /// The peer's or the socket's own address changed: it goes to the
+    /// front of the choice (see `bound_at`).
+    fn rehash(&mut self) {
+        static CLOCK: AtomicU64 = AtomicU64::new(1);
+        self.bound_at = CLOCK.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Forget the peer, and what `connect` (or a send) chose rather than
+    /// `bind`, as `__udp_disconnect`.
+    fn disconnect(&mut self) {
+        self.peer = None;
+        if !self.address_locked {
+            self.saddr = super::ANY;
+            self.rcv_saddr = super::ANY;
+        }
+        if !self.port_locked {
+            self.port = 0;
+        }
+        self.rehash();
+    }
+
+    /// The TTL of a packet to `dst`: multicast has its own option.
+    fn ttl_for(&self, dst: Ip) -> u8 {
+        if super::is_multicast(dst) {
+            self.multicast_ttl as u8
+        } else if self.ttl < 0 {
+            super::DEFAULT_TTL
+        } else {
+            self.ttl as u8
+        }
+    }
+
+    /// What a send meets first: an error reported since the last call
+    /// (told once), or the sending side shut (`sock_alloc_send_pskb`).
+    fn send_error(&mut self) -> Result<(), i64> {
+        if self.error != 0 {
+            return Err(core::mem::take(&mut self.error));
+        }
+        if self.shutdown & SEND_SHUTDOWN != 0 {
+            return Err(EPIPE);
+        }
+        Ok(())
     }
 }
 
@@ -317,10 +438,9 @@ fn kind_of(kind: u64, protocol: u64) -> Result<(Kind, u16, u64), i64> {
         return Err(EINVAL);
     }
     match kind {
-        // TCP (and MPTCP) and UDP (and UDP-Lite) are Linux's, not yet
-        // Velora's.
+        // TCP (and MPTCP) are Linux's, not yet Velora's.
         SOCK_STREAM if matches!(protocol, IPPROTO_IP | IPPROTO_TCP | IPPROTO_MPTCP) => Err(EPROTONOSUPPORT),
-        SOCK_DGRAM if matches!(protocol, IPPROTO_IP | IPPROTO_UDP | IPPROTO_UDPLITE) => Err(EPROTONOSUPPORT),
+        SOCK_DGRAM if matches!(protocol, IPPROTO_IP | IPPROTO_UDP) => Ok((Kind::Udp, IPPROTO_UDP as u16, flags)),
         SOCK_DGRAM if protocol == IPPROTO_ICMP => Ok((Kind::Ping, IPPROTO_ICMP as u16, flags)),
         SOCK_STREAM | SOCK_DGRAM => Err(EPROTONOSUPPORT),
         // The raw protocol is a wildcard: any protocol but 0, which
@@ -352,19 +472,14 @@ pub fn socket(kind: u64, protocol: u64) -> i64 {
 pub fn socketpair(kind: u64, protocol: u64) -> i64 {
     match kind_of(kind as u32 as u64, protocol) {
         Ok(_) => -EOPNOTSUPP,
-        // TCP and UDP would be made on Linux, then refused.
-        Err(EPROTONOSUPPORT) if is_tcp_or_udp(kind, protocol) => -EOPNOTSUPP,
+        // TCP would be made on Linux, then refused.
+        Err(EPROTONOSUPPORT) if is_tcp(kind, protocol) => -EOPNOTSUPP,
         Err(errno) => -errno,
     }
 }
 
-fn is_tcp_or_udp(kind: u64, protocol: u64) -> bool {
-    let protocol = protocol as i32;
-    match kind as u32 as u64 & SOCK_TYPE_MASK {
-        SOCK_STREAM => matches!(protocol, IPPROTO_IP | IPPROTO_TCP | IPPROTO_MPTCP),
-        SOCK_DGRAM => matches!(protocol, IPPROTO_IP | IPPROTO_UDP | IPPROTO_UDPLITE),
-        _ => false,
-    }
+fn is_tcp(kind: u64, protocol: u64) -> bool {
+    kind as u32 as u64 & SOCK_TYPE_MASK == SOCK_STREAM && matches!(protocol as i32, IPPROTO_IP | IPPROTO_TCP | IPPROTO_MPTCP)
 }
 
 // ------------------------------------------------------------------
@@ -381,7 +496,7 @@ fn ping_ident(me: &Sock, wanted: u16, reuse: bool) -> Result<u16, i64> {
         SOCKETS.lock().iter().filter_map(Weak::upgrade).any(|other| {
             !core::ptr::eq(&*other, me) && other.kind == Kind::Ping && {
                 let state = other.state.lock();
-                state.ident == ident && !(reuse && state.kept_socket[0] != 0)
+                state.port == ident && !(reuse && state.reuse_addr)
             }
         })
     };
@@ -400,24 +515,85 @@ fn ping_ident(me: &Sock, wanted: u16, reuse: bool) -> Result<u16, i64> {
     Err(EAGAIN)
 }
 
-/// Give a ping socket an identifier if it has none (inet_autobind).
+/// Held while a UDP port is chosen and taken, so two sockets can't both
+/// find the same one free.
+static CHOOSING: Mutex<()> = Mutex::new(());
+
+/// Give `me` a UDP port on the address `ip`: `wanted`, or (0) a random
+/// free one of the ephemeral range, as `udp_lib_get_port`. Two sockets
+/// clash on a port if their addresses are the same or either is
+/// 0.0.0.0. EADDRINUSE if `wanted` is taken, unless both sockets have
+/// SO_REUSEADDR, or both SO_REUSEPORT; a port chosen here is one nobody
+/// has, whatever their options. `saddr` is the address to send from.
+fn take_udp_port(me: &Sock, ip: Ip, saddr: Ip, wanted: u16) -> Result<(), i64> {
+    let _choosing = CHOOSING.lock();
+    let (reuse_addr, reuse_port) = {
+        let state = me.state.lock();
+        (state.reuse_addr, state.reuse_port)
+    };
+    let mut taken: Vec<u16> = Vec::new();
+    let sockets: Vec<Arc<Sock>> = SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
+    for other in &sockets {
+        if other.kind != Kind::Udp || core::ptr::eq(&**other, me) {
+            continue;
+        }
+        let state = other.state.lock();
+        let clash = state.rcv_saddr == ip || state.rcv_saddr == super::ANY || ip == super::ANY;
+        if state.port == 0 || !clash {
+            continue;
+        }
+        if wanted == 0 {
+            taken.push(state.port);
+        } else if state.port == wanted && !(reuse_addr && state.reuse_addr) && !(reuse_port && state.reuse_port) {
+            return Err(EADDRINUSE);
+        }
+    }
+    let port = if wanted != 0 {
+        wanted
+    } else {
+        taken.sort_unstable();
+        let count = (PORT_LAST - PORT_FIRST) as u32 + 1;
+        let mut random = [0u8; 4];
+        crate::random::fill(&mut random);
+        let start = u32::from_le_bytes(random) % count;
+        (0..count)
+            .map(|i| PORT_FIRST + ((start + i) % count) as u16)
+            .find(|port| taken.binary_search(port).is_err())
+            .ok_or(EADDRINUSE)?
+    };
+    let mut state = me.state.lock();
+    state.port = port;
+    state.rcv_saddr = ip;
+    state.saddr = saddr;
+    state.rehash();
+    Ok(())
+}
+
+/// Give a UDP or ping socket a port if it has none (inet_autobind).
 fn autobind(held: &Held) -> Result<(), i64> {
-    if held.kind != Kind::Ping {
+    if held.kind == Kind::Raw {
         return Ok(());
     }
     with_kernel_page_table(|| {
         let sock = held.sock();
-        if sock.state.lock().ident != 0 {
+        let (port, reuse, rcv_saddr, saddr) = {
+            let state = sock.state.lock();
+            (state.port, state.reuse_addr, state.rcv_saddr, state.saddr)
+        };
+        if port != 0 {
             return Ok(());
         }
-        let reuse = sock.state.lock().kept_socket[0] != 0;
+        if held.kind == Kind::Udp {
+            return take_udp_port(sock, rcv_saddr, saddr, 0).map_err(|_| EAGAIN);
+        }
         let ident = ping_ident(sock, 0, reuse).map_err(|_| EAGAIN)?;
-        sock.state.lock().ident = ident;
+        sock.state.lock().port = ident;
         Ok(())
     })
 }
 
-/// bind(fd, addr, len) on an IPv4 socket, as `raw_bind` and `ping_bind`.
+/// bind(fd, addr, len) on an IPv4 socket, as `raw_bind`,
+/// `ping_bind` and (for UDP) `__inet_bind`.
 pub fn bind(fd: u64, addr: u64, len: u64) -> Option<i64> {
     let held = held(fd)?;
     let (family, port, ip) = match read_sockaddr(addr, len) {
@@ -442,6 +618,28 @@ pub fn bind(fd: u64, addr: u64, len: u64) -> Option<i64> {
                 Ok(0)
             }
         }
+        Kind::Udp => {
+            if family != AF_INET && !(family == AF_UNSPEC && any) {
+                Err(EAFNOSUPPORT)
+            } else if !(any || local || special) {
+                Err(EADDRNOTAVAIL)
+            } else {
+                with_kernel_page_table(|| {
+                    let sock = held.sock();
+                    {
+                        let state = sock.state.lock();
+                        if state.port != 0 || state.peer.is_some() {
+                            return Err(EINVAL);
+                        }
+                    }
+                    take_udp_port(sock, ip, if special { super::ANY } else { ip }, port)?;
+                    let mut state = sock.state.lock();
+                    state.address_locked |= !any;
+                    state.port_locked |= port != 0;
+                    Ok(0)
+                })
+            }
+        }
         Kind::Ping => {
             if family != AF_INET && !(family == AF_UNSPEC && any) {
                 Err(EAFNOSUPPORT)
@@ -450,15 +648,17 @@ pub fn bind(fd: u64, addr: u64, len: u64) -> Option<i64> {
             } else {
                 with_kernel_page_table(|| {
                     let sock = held.sock();
-                    if sock.state.lock().ident != 0 {
+                    if sock.state.lock().port != 0 {
                         return Err(EINVAL);
                     }
-                    let reuse = sock.state.lock().kept_socket[0] != 0;
+                    let reuse = sock.state.lock().reuse_addr;
                     let ident = ping_ident(sock, port, reuse)?;
                     let mut state = sock.state.lock();
-                    state.ident = ident;
+                    state.port = ident;
                     state.rcv_saddr = ip;
                     state.saddr = ip;
+                    state.address_locked |= !any;
+                    state.port_locked |= port != 0;
                     state.peer = None;
                     Ok(0)
                 })
@@ -478,18 +678,13 @@ pub fn connect(fd: u64, addr: u64, len: u64) -> Option<i64> {
         let mut family = [0u8; 2];
         copy_from_user(addr, &mut family);
         if u16::from_le_bytes(family) == AF_UNSPEC {
-            held.with(|state| {
-                state.peer = None;
-                if state.rcv_saddr == super::ANY {
-                    state.saddr = super::ANY;
-                }
-            });
+            held.with(State::disconnect);
             return Some(0);
         }
     } else if len_i < 2 {
         return Some(-EINVAL);
     }
-    let (family, _port, ip) = match read_sockaddr(addr, len) {
+    let (family, port, ip) = match read_sockaddr(addr, len) {
         Ok(found) => found,
         Err(errno) => return Some(-errno),
     };
@@ -499,7 +694,8 @@ pub fn connect(fd: u64, addr: u64, len: u64) -> Option<i64> {
     if let Err(errno) = autobind(&held) {
         return Some(-errno);
     }
-    let route = match with_kernel_page_table(|| super::route(ip)) {
+    let source = held.with(|state| state.saddr);
+    let route = match with_kernel_page_table(|| super::route_from(ip, source)) {
         Ok(route) => route,
         Err(errno) => return Some(-errno),
     };
@@ -513,24 +709,26 @@ pub fn connect(fd: u64, addr: u64, len: u64) -> Option<i64> {
                 state.rcv_saddr = route.src;
             }
         }
-        state.peer = Some(route.dst);
+        state.peer = Some((route.dst, port));
+        state.rehash();
         Ok(0)
     })))
 }
 
 /// getsockname / getpeername: the address bound to (or the source
-/// address), with a ping socket's identifier or a raw socket's protocol
-/// as the port, as `inet_getname`; the peer, ENOTCONN without one.
+/// address) and the port (a ping socket's identifier, a raw socket's
+/// protocol), as `inet_getname`; the peer, ENOTCONN without one or if its
+/// port is 0.
 pub fn name(fd: u64, addr: u64, len_ptr: u64, peer: bool) -> Option<i64> {
     let held = held(fd)?;
     let protocol = held.protocol;
     let kind = held.kind;
     let answer = held.with(|state| {
         if peer {
-            return state.peer.map(|ip| sockaddr(0, ip)).ok_or(ENOTCONN);
+            return state.peer.filter(|&(_, port)| port != 0).map(|(ip, port)| sockaddr(port, ip)).ok_or(ENOTCONN);
         }
         let ip = if state.rcv_saddr != super::ANY { state.rcv_saddr } else { state.saddr };
-        let port = if kind == Kind::Ping { state.ident } else { protocol };
+        let port = if kind == Kind::Raw { protocol } else { state.port };
         Ok(sockaddr(port, ip))
     });
     Some(match answer {
@@ -573,6 +771,42 @@ pub fn shutdown(fd: u64, how: u64) -> Option<i64> {
 // Options.
 // ------------------------------------------------------------------
 
+/// A timeout as the `struct timeval` SO_RCVTIMEO reads back: none is 0.
+fn timeval(timeout: Option<u64>) -> [u8; 16] {
+    let ms = timeout.unwrap_or(0);
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&(ms / 1000).to_le_bytes());
+    out[8..16].copy_from_slice(&(ms % 1000 * 1000).to_le_bytes());
+    out
+}
+
+/// SO_RCVTIMEO or SO_SNDTIMEO from the program, as `sock_set_timeout`:
+/// EINVAL if too short, EDOM for microseconds out of range; zero is no
+/// timeout, a negative one is not waiting.
+fn read_timeout(value: u64, len: usize) -> Result<Option<u64>, i64> {
+    if len < 16 {
+        return Err(EINVAL);
+    }
+    if !user_range_ok(value, 16, false) {
+        return Err(EFAULT);
+    }
+    let mut raw = [0u8; 16];
+    copy_from_user(value, &mut raw);
+    let seconds = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let micros = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    if !(0..1_000_000).contains(&micros) {
+        return Err(EDOM);
+    }
+    if seconds < 0 {
+        return Ok(Some(0));
+    }
+    // As long as the clock's nanoseconds can count: past that, forever.
+    if (seconds == 0 && micros == 0) || seconds > (i64::MAX / 2_000_000_000) {
+        return Ok(None);
+    }
+    Ok(Some(seconds as u64 * 1000 + (micros as u64).div_ceil(1000)))
+}
+
 /// getsockopt(fd, level, name, value, len) on an IPv4 socket.
 pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> Option<i64> {
     let held = held(fd)?;
@@ -605,7 +839,12 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> O
                     SO_SNDBUF => int(state.sndbuf as i64),
                     SO_RCVBUF => int(state.rcvbuf as i64),
                     SO_ACCEPTCONN => int(0),
-                    SO_LINGER | SO_RCVTIMEO | SO_SNDTIMEO => [0u8; 16],
+                    SO_REUSEADDR => int(state.reuse_addr as i64),
+                    SO_REUSEPORT => int(state.reuse_port as i64),
+                    SO_NO_CHECK => int(state.no_check as i64),
+                    SO_RCVTIMEO => timeval(state.receive_timeout),
+                    SO_SNDTIMEO => timeval(state.send_timeout),
+                    SO_LINGER => [0u8; 16],
                     other => match KEPT_SOCKET.iter().position(|&o| o == other) {
                         Some(slot) => int(state.kept_socket[slot] as i64),
                         None => return Err(ENOPROTOOPT),
@@ -623,6 +862,9 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> O
                     IP_TTL => if state.ttl < 0 { super::DEFAULT_TTL as i32 } else { state.ttl },
                     IP_TOS => state.tos as i32,
                     IP_HDRINCL => state.hdrincl as i32,
+                    IP_MULTICAST_TTL => state.multicast_ttl,
+                    IP_MTU_DISCOVER => state.pmtu_discover,
+                    IP_RECVERR => state.receive_errors as i32,
                     other => match KEPT_IP.iter().position(|&o| o == other) {
                         Some(slot) => state.kept_ip[slot],
                         None => return Err(ENOPROTOOPT),
@@ -636,6 +878,7 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> O
                 }
                 Ok((int(state.filter as i32 as i64), 4, false))
             }
+            SOL_UDP if kind == Kind::Udp && name == UDP_CORK => Ok((int(state.cork as i64), 4, false)),
             _ => Err(ENOPROTOOPT),
         }
     });
@@ -681,13 +924,19 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> Optio
         held.with(|state| state.filter = u32::from_le_bytes(raw));
         return Some(0);
     }
-    if level == SOL_SOCKET && matches!(name, SO_RCVTIMEO | SO_SNDTIMEO | SO_LINGER) {
+    if level == SOL_SOCKET && matches!(name, SO_RCVTIMEO | SO_SNDTIMEO) {
+        return Some(result(read_timeout(value, len as usize).map(|timeout| {
+            held.with(|state| if name == SO_RCVTIMEO { state.receive_timeout = timeout } else { state.send_timeout = timeout });
+            0
+        })));
+    }
+    if level == SOL_SOCKET && name == SO_LINGER {
         return Some(if user_range_ok(value, len as usize, false) { 0 } else { -EFAULT });
     }
     // An int, or for an IP option a single byte will do.
     let need = if level == SOL_IP { 1 } else { 4 };
     if (len as usize) < need {
-        return Some(if level == SOL_SOCKET || level == SOL_IP { -EINVAL } else { -ENOPROTOOPT });
+        return Some(if matches!(level, SOL_SOCKET | SOL_IP) || (level == SOL_UDP && kind == Kind::Udp) { -EINVAL } else { -ENOPROTOOPT });
     }
     let count = (len as usize).min(4);
     if !user_range_ok(value, count, false) {
@@ -696,14 +945,17 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> Optio
     let mut raw = [0u8; 4];
     copy_from_user(value, &mut raw[..count]);
     let int = if count >= 4 { i32::from_le_bytes(raw) } else { raw[0] as i32 };
-    Some(result(held.with(|state| {
+    let set = held.with(|state| {
         match level {
             SOL_SOCKET => match name {
+                SO_REUSEADDR => state.reuse_addr = int != 0,
+                SO_REUSEPORT => state.reuse_port = int != 0,
+                SO_NO_CHECK => state.no_check = int != 0,
                 SO_BROADCAST => state.broadcast = int != 0,
                 SO_SNDBUF => state.sndbuf = ((int.max(0) as usize).min(BUFFER_MAX) * 2).max(SNDBUF_MIN),
                 SO_RCVBUF => state.rcvbuf = ((int.max(0) as usize).min(BUFFER_MAX) * 2).max(RCVBUF_MIN),
                 other => match KEPT_SOCKET.iter().position(|&o| o == other) {
-                    Some(slot) => state.kept_socket[slot] = if other == SO_REUSEADDR { (int != 0) as i32 } else { int },
+                    Some(slot) => state.kept_socket[slot] = int,
                     None => return Err(ENOPROTOOPT),
                 },
             },
@@ -715,6 +967,19 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> Optio
                     state.ttl = int;
                 }
                 IP_TOS => state.tos = int as u8,
+                IP_MULTICAST_TTL => {
+                    if !(-1..=255).contains(&int) {
+                        return Err(EINVAL);
+                    }
+                    state.multicast_ttl = if int == -1 { 1 } else { int };
+                }
+                IP_MTU_DISCOVER => {
+                    if !(0..=5).contains(&int) {
+                        return Err(EINVAL);
+                    }
+                    state.pmtu_discover = int;
+                }
+                IP_RECVERR => state.receive_errors = int != 0,
                 IP_HDRINCL => {
                     if kind != Kind::Raw {
                         return Err(ENOPROTOOPT);
@@ -726,10 +991,21 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> Optio
                     None => return Err(ENOPROTOOPT),
                 },
             },
+            SOL_UDP if kind == Kind::Udp && name == UDP_CORK => state.cork = int != 0,
             _ => return Err(ENOPROTOOPT),
         }
         Ok(0)
-    })))
+    });
+    // Uncorked: what was held goes out (its own errors aren't told).
+    if set.is_ok() && level == SOL_UDP && int == 0 {
+        with_kernel_page_table(|| {
+            let corked = held.sock().state.lock().corked.take();
+            if let Some(corked) = corked {
+                let _ = transmit(held.sock(), corked);
+            }
+        });
+    }
+    Some(result(set))
 }
 
 // ------------------------------------------------------------------
@@ -738,17 +1014,17 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> Optio
 
 /// Where a send goes: the address given, or the one connected to.
 enum Dest {
-    Given { family: u16, ip: Ip },
+    Given { family: u16, ip: Ip, port: u16 },
     Connected,
 }
 
-/// Read a send's destination: none (`len` 0) means the connected one.
+/// Read a send's destination: no address means the connected one.
 fn read_dest(addr: u64, len: u64) -> Result<Dest, i64> {
-    if addr == 0 || len == 0 {
+    if addr == 0 {
         return Ok(Dest::Connected);
     }
-    let (family, _, ip) = read_sockaddr(addr, len)?;
-    Ok(Dest::Given { family, ip })
+    let (family, port, ip) = read_sockaddr(addr, len)?;
+    Ok(Dest::Given { family, ip, port })
 }
 
 fn send(fd: u64, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> i64 {
@@ -758,6 +1034,9 @@ fn send(fd: u64, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> i64 {
 
 /// raw_sendmsg and ping_v4_sendmsg.
 fn send_inner(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> Result<i64, i64> {
+    if held.kind == Kind::Udp {
+        return send_udp(held, buffers, flags, dest);
+    }
     let len = buffers.total()?;
     if len > 0xFFFF {
         return Err(EMSGSIZE);
@@ -783,7 +1062,7 @@ fn send_inner(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, i64>
     // Ping sockets are bound before the destination is looked at.
     autobind(held)?;
     let dst = match dest? {
-        Dest::Given { family, ip } => {
+        Dest::Given { family, ip, .. } => {
             // A raw socket takes AF_UNSPEC as AF_INET, a ping socket
             // doesn't.
             if family != AF_INET && !(held.kind == Kind::Raw && family == AF_UNSPEC) {
@@ -791,17 +1070,18 @@ fn send_inner(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, i64>
             }
             ip
         }
-        Dest::Connected => held.with(|state| state.peer).ok_or(EDESTADDRREQ)?,
+        Dest::Connected => held.with(|state| state.peer).ok_or(EDESTADDRREQ)?.0,
     };
-    let route = with_kernel_page_table(|| super::route(dst))?;
-    let (src, ttl, tos, ident, hdrincl) = held.with(|state| {
-        let src = if state.saddr != super::ANY { state.saddr } else { route.src };
-        let ttl = if state.ttl < 0 { super::DEFAULT_TTL } else { state.ttl as u8 };
-        (src, ttl, state.tos, state.ident, state.hdrincl)
+    let source = held.with(|state| state.saddr);
+    let route = with_kernel_page_table(|| super::route_from(dst, source))?;
+    let src = if source != super::ANY { source } else { route.src };
+    let (ttl, tos, df, ident, hdrincl) = held.with(|state| {
+        (state.ttl_for(route.dst), state.tos, state.pmtu_discover != IP_PMTUDISC_DONT, state.port, state.hdrincl)
     });
     if route.broadcast && !held.with(|state| state.broadcast) {
         return Err(EACCES);
     }
+    held.with(State::send_error)?;
     let data = buffers.gather(0, len)?;
     let sent = with_kernel_page_table(|| {
         let mut data = data;
@@ -812,15 +1092,118 @@ fn send_inner(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, i64>
             data[3] = 0;
             let sum = super::checksum(&data);
             data[2..4].copy_from_slice(&sum.to_be_bytes());
-            super::send(&route, src, protocol, ttl, tos, true, &data)
+            super::send(&route, src, protocol, ttl, tos, df, &data)
         } else if hdrincl {
             send_with_header(&route, src, data)
         } else {
-            super::send(&route, src, protocol, ttl, tos, true, &data)
+            super::send(&route, src, protocol, ttl, tos, df, &data)
         };
         outcome
     });
     sent.map(|()| len as i64)
+}
+
+/// udp_sendmsg: the socket gets a port if it has none, then the
+/// destination is checked (port 0 is EINVAL, a broadcast one needs
+/// SO_BROADCAST). With MSG_MORE or UDP_CORK the data is only held, and
+/// later sends add to it, whatever address they give, until one without.
+fn send_udp(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> Result<i64, i64> {
+    autobind(held)?;
+    let len = buffers.total()?;
+    if len > 0xFFFF {
+        return Err(EMSGSIZE);
+    }
+    if flags & MSG_OOB != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let corked = held.with(|state| state.corked.as_ref().map(|corked| (corked.dst, corked.port)));
+    let (dst, port) = match corked {
+        Some(to) => {
+            dest?; // still has to be readable
+            to
+        }
+        None => {
+            let (dst, port) = match dest? {
+                Dest::Given { family, .. } if family != AF_INET && family != AF_UNSPEC => return Err(EAFNOSUPPORT),
+                Dest::Given { port: 0, .. } => return Err(EINVAL),
+                Dest::Given { ip, port, .. } => (ip, port),
+                Dest::Connected => held.with(|state| state.peer).ok_or(EDESTADDRREQ)?,
+            };
+            let (source, broadcast) = held.with(|state| (state.saddr, state.broadcast));
+            let route = with_kernel_page_table(|| super::route_from(dst, source))?;
+            if route.broadcast && !broadcast {
+                return Err(EACCES);
+            }
+            (route.dst, port)
+        }
+    };
+    let more = flags & MSG_MORE != 0 || held.with(|state| state.cork);
+    // A send that fails while data is held drops all of it.
+    let added = held.with(|state| {
+        let before = state.corked.as_ref().map_or(0, |corked| corked.data.len());
+        if before + len > UDP_MAX {
+            return Err(EMSGSIZE);
+        }
+        state.send_error()
+    });
+    let data = match added.and_then(|()| buffers.gather(0, len)) {
+        Ok(data) => data,
+        Err(errno) => {
+            held.with(|state| state.corked = None);
+            return Err(errno);
+        }
+    };
+    with_kernel_page_table(|| {
+        let whole = {
+            let mut state = held.sock().state.lock();
+            let whole = match state.corked.take() {
+                Some(mut corked) => {
+                    // Checked again: another thread may have added some.
+                    if corked.data.len() + data.len() > UDP_MAX {
+                        return Err(EMSGSIZE);
+                    }
+                    corked.data.extend_from_slice(&data);
+                    drop(data);
+                    corked
+                }
+                None => Corked { dst, port, data },
+            };
+            if more {
+                state.corked = Some(whole);
+                return Ok(());
+            }
+            whole
+        };
+        transmit(held.sock(), whole)
+    })?;
+    Ok(len as i64)
+}
+
+/// Send one whole UDP datagram, header and checksum added, as
+/// `udp_send_skb`. A checksum that comes out as 0 is sent as 0xFFFF,
+/// since 0 means there's none (SO_NO_CHECK).
+fn transmit(sock: &Sock, datagram: Corked) -> Result<(), i64> {
+    let (source, from_port, ttl, tos, df, no_check) = {
+        let state = sock.state.lock();
+        (state.saddr, state.port, state.ttl_for(datagram.dst), state.tos, state.pmtu_discover != IP_PMTUDISC_DONT, state.no_check)
+    };
+    let route = super::route_from(datagram.dst, source)?;
+    let src = if source != super::ANY { source } else { route.src };
+    let len = UDP_HEADER + datagram.data.len();
+    let mut udp = Vec::with_capacity(len);
+    udp.extend_from_slice(&from_port.to_be_bytes());
+    udp.extend_from_slice(&datagram.port.to_be_bytes());
+    udp.extend_from_slice(&(len as u16).to_be_bytes());
+    udp.extend_from_slice(&[0, 0]);
+    udp.extend_from_slice(&datagram.data);
+    if !no_check {
+        let sum = match super::udp_checksum(&udp, src, route.dst) {
+            0 => 0xFFFF,
+            sum => sum,
+        };
+        udp[6..8].copy_from_slice(&sum.to_be_bytes());
+    }
+    super::send(&route, src, super::PROTO_UDP, ttl, tos, df, &udp)
 }
 
 /// A raw packet with its own IP header (IP_HDRINCL), as
@@ -860,12 +1243,13 @@ fn send_with_header(route: &super::Route, src: Ip, mut packet: Vec<u8>) -> Resul
 struct Received {
     count: usize,
     flags: u32,
-    from: Ip,
+    /// The sender; none when it's only that the socket was shut down.
+    from: Option<(Ip, u16)>,
 }
 
-/// raw_recvmsg and ping_recvmsg: the next packet, as much as fits; the
-/// rest is dropped (MSG_TRUNC in the flags). With MSG_TRUNC asked for, a
-/// raw socket says how long it really was.
+/// raw_recvmsg, ping_recvmsg and udp_recvmsg: the next packet, as much as
+/// fits; the rest is dropped (MSG_TRUNC in the flags). With MSG_TRUNC
+/// asked for, a raw or UDP socket says how long it really was.
 fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Received, i64> {
     if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
@@ -874,32 +1258,37 @@ fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Receive
         return Err(EAGAIN); // no errors are queued
     }
     let room = buffers.total()?;
-    let nonblock = flags & MSG_DONTWAIT != 0 || nonblocking(fd);
+    let timeout = held.with(|state| state.receive_timeout);
+    let nonblock = flags & MSG_DONTWAIT != 0 || nonblocking(fd) || timeout == Some(0);
+    let deadline = timeout.map(|ms| crate::time::uptime_nanos().saturating_add(ms.saturating_mul(1_000_000)));
     let channel = held.channel();
-    let packet = blocking(&[channel], nonblock, || {
+    let packet = wait_for(channel, nonblock, deadline, || {
         held.with(|state| {
             if state.error != 0 {
                 return Some(Err(core::mem::take(&mut state.error)));
             }
             if flags & MSG_PEEK != 0 {
                 if let Some(front) = state.queue.front() {
-                    return Some(Ok(Some(Datagram { data: front.data.clone(), from: front.from })));
+                    return Some(Ok(Some(Datagram { data: front.data.clone(), from: front.from, port: front.port })));
                 }
             } else if let Some(packet) = state.queue.pop_front() {
                 state.queued = state.queued.saturating_sub(packet.data.len() + PACKET_OVERHEAD);
                 state.events.output += 1;
                 return Some(Ok(Some(packet)));
             }
-            if state.shutdown & RCV_SHUTDOWN != 0 {
+            // Only a receive that would wait sees the shutdown: without
+            // waiting it's EAGAIN, as `__skb_wait_for_more_packets` is
+            // never asked.
+            if state.shutdown & RCV_SHUTDOWN != 0 && !nonblock {
                 return Some(Ok(None));
             }
             None
         })
     })?;
     let Some(packet) = packet else {
-        return Ok(Received { count: 0, flags: 0, from: super::ANY });
+        return Ok(Received { count: 0, flags: 0, from: None });
     };
-    let (len, from) = with_kernel_page_table(|| (packet.data.len(), packet.from));
+    let (len, from) = with_kernel_page_table(|| (packet.data.len(), (packet.from, packet.port)));
     if !buffers.writable(0, len.min(room)) {
         with_kernel_page_table(|| drop(packet));
         return Err(EFAULT);
@@ -912,15 +1301,39 @@ fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Receive
     buffers.scatter(0, &data);
     with_kernel_page_table(|| drop(data));
     let truncated = len > room;
-    let count = if truncated && held.kind == Kind::Raw && flags & MSG_TRUNC != 0 { len } else { len.min(room) };
-    Ok(Received { count, flags: if truncated { MSG_TRUNC as u32 } else { 0 }, from })
+    let count = if truncated && held.kind != Kind::Ping && flags & MSG_TRUNC != 0 { len } else { len.min(room) };
+    Ok(Received { count, flags: if truncated { MSG_TRUNC as u32 } else { 0 }, from: Some(from) })
+}
+
+/// Wait on `channel` as socket.rs's `blocking`, but only until `deadline`
+/// if there is one (EAGAIN then). With one, a signal is EINTR whatever
+/// SA_RESTART says, as `sock_intr_errno`: the call made again would wait
+/// the whole time over.
+fn wait_for<T>(channel: Channel, nonblock: bool, deadline: Option<u64>, mut attempt: impl FnMut() -> Option<Result<T, i64>>) -> Result<T, i64> {
+    if nonblock || deadline.is_none() {
+        return blocking(&[channel], nonblock, attempt);
+    }
+    let wait = scheduler::Wait::new(&[channel], deadline);
+    loop {
+        if let Some(done) = attempt() {
+            return done;
+        }
+        if crate::process::interrupted() {
+            return Err(EINTR);
+        }
+        if deadline.is_some_and(|deadline| crate::time::uptime_nanos() >= deadline) {
+            return Err(EAGAIN);
+        }
+        wait.sleep();
+    }
 }
 
 fn finish(received: Result<Received, i64>, addr: u64, len_ptr: u64) -> i64 {
     match received {
         Ok(received) => {
             if addr != 0 {
-                if let Err(errno) = write_address(addr, len_ptr, &sockaddr(0, received.from)) {
+                let raw = received.from.map(|(ip, port)| sockaddr(port, ip));
+                if let Err(errno) = write_address(addr, len_ptr, raw.as_ref().map_or(&[], |raw| &raw[..])) {
                     return -errno;
                 }
             }
@@ -947,7 +1360,8 @@ pub fn sendmsg(fd: u64, msg: u64, flags: u64) -> Option<i64> {
         Ok(header) => header,
         Err(errno) => return Some(-errno),
     };
-    let dest = read_dest(header.name, header.name_len);
+    // Unlike sendto's, an address of no length is none here.
+    let dest = read_dest(if header.name_len == 0 { 0 } else { header.name }, header.name_len);
     Some(send(fd, header.buffers, flags as u32 as u64, dest))
 }
 
@@ -965,8 +1379,8 @@ pub fn recvmsg(fd: u64, msg: u64, flags: u64) -> Option<i64> {
         Err(errno) => return Some(-errno),
     };
     let mut name_len = 0u32;
-    if header.name != 0 {
-        let raw = sockaddr(0, received.from);
+    if let (true, Some((ip, port))) = (header.name != 0, received.from) {
+        let raw = sockaddr(port, ip);
         let count = 16.min(header.name_len as usize);
         if count > 0 && user_range_ok(header.name, count, true) {
             copy_to_user(header.name, &raw[..count]);
@@ -980,9 +1394,13 @@ pub fn recvmsg(fd: u64, msg: u64, flags: u64) -> Option<i64> {
 }
 
 /// read/write/readv/writev: recv and send with no flags (and no address,
-/// so a send must be connected).
+/// so a send must be connected). A read of nothing is 0 at once, as
+/// `sock_read_iter`, where a recv of nothing waits for a packet.
 pub fn read(fd: u64, buf: u64, count: u64) -> Option<i64> {
     let held = held(fd)?;
+    if count == 0 {
+        return Some(0);
+    }
     Some(finish(receive(&held, fd, Buffers::Single(buf, count as usize), 0), 0, 0))
 }
 
@@ -996,7 +1414,12 @@ pub fn readv(fd: u64, iov: u64, count: u64) -> Option<i64> {
     if count > 1024 {
         return Some(-EINVAL);
     }
-    Some(finish(receive(&held, fd, Buffers::Vector { ptr: iov, count: count as usize }, 0), 0, 0))
+    let buffers = Buffers::Vector { ptr: iov, count: count as usize };
+    match buffers.total() {
+        Ok(0) => Some(0),
+        Ok(_) => Some(finish(receive(&held, fd, buffers, 0), 0, 0)),
+        Err(errno) => Some(-errno),
+    }
 }
 
 pub fn writev(fd: u64, iov: u64, count: u64) -> Option<i64> {
@@ -1043,15 +1466,21 @@ pub fn bytes_ready(sock: &Sock) -> usize {
 
 /// Queue a copy of `data` on `sock`, if its receive buffer has room (as
 /// `__sock_queue_rcv_skb`: dropped when what's queued already reaches
-/// SO_RCVBUF).
-fn queue(sock: &Sock, data: &[u8], from: Ip) {
+/// SO_RCVBUF; for UDP, as `__udp_enqueue_schedule_skb`: dropped when it
+/// would go past it, unless nothing's queued).
+fn queue(sock: &Sock, data: &[u8], from: Ip, port: u16) {
     {
         let mut state = sock.state.lock();
-        if state.queued >= state.rcvbuf {
+        let size = data.len() + PACKET_OVERHEAD;
+        let full = match sock.kind {
+            Kind::Udp => state.queued != 0 && state.queued + size > state.rcvbuf,
+            _ => state.queued >= state.rcvbuf,
+        };
+        if full {
             return;
         }
-        state.queued += data.len() + PACKET_OVERHEAD;
-        state.queue.push_back(Datagram { data: data.to_vec(), from });
+        state.queued += size;
+        state.queue.push_back(Datagram { data: data.to_vec(), from, port });
         state.events.input += 1;
     }
     scheduler::wake(sock.channel());
@@ -1070,7 +1499,7 @@ pub fn deliver_raw(packet: &[u8], protocol: u8, src: Ip, dst: Ip) -> bool {
         }
         let wanted = {
             let state = sock.state.lock();
-            let peer_ok = state.peer.is_none_or(|peer| peer == src);
+            let peer_ok = state.peer.is_none_or(|(peer, _)| peer == src);
             let bound_ok = state.rcv_saddr == super::ANY || state.rcv_saddr == dst;
             let ihl = (packet[0] & 0x0F) as usize * 4;
             let filtered = protocol == super::PROTO_ICMP
@@ -1079,7 +1508,7 @@ pub fn deliver_raw(packet: &[u8], protocol: u8, src: Ip, dst: Ip) -> bool {
         };
         if wanted {
             delivered = true;
-            queue(sock, packet, src);
+            queue(sock, packet, src, 0);
         }
     }
     delivered
@@ -1096,11 +1525,128 @@ pub fn deliver_echo_reply(icmp: &[u8], src: Ip, dst: Ip) {
         }
         let matches = {
             let state = sock.state.lock();
-            state.ident == ident && (state.rcv_saddr == super::ANY || state.rcv_saddr == dst)
+            state.port == ident && (state.rcv_saddr == super::ANY || state.rcv_saddr == dst)
         };
         if matches {
-            queue(sock, icmp, src);
+            queue(sock, icmp, src, 0);
             return;
         }
     }
+}
+
+/// The UDP socket a datagram from `src` to `dst` (each with its port) is
+/// for, as `__udp4_lib_lookup`. One bound to the very address comes
+/// before one on 0.0.0.0, and then the one connected to the sender, then
+/// the latest bound. Unconnected sockets with SO_REUSEPORT share the
+/// datagrams out by the sender's address and port instead.
+fn udp_lookup(src: (Ip, u16), dst: (Ip, u16)) -> Option<Arc<Sock>> {
+    let mut best: Option<((bool, u8, u64), Arc<Sock>)> = None;
+    let mut group: Vec<((bool, u8), u64, Arc<Sock>)> = Vec::new();
+    let sockets: Vec<Arc<Sock>> = SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
+    for sock in sockets {
+        if sock.kind != Kind::Udp {
+            continue;
+        }
+        let (rank, bound_at, shares) = {
+            let state = sock.state.lock();
+            if state.port != dst.1 || !(state.rcv_saddr == super::ANY || state.rcv_saddr == dst.0) {
+                continue;
+            }
+            // Connected to port 0 is to any port of that address.
+            let connected = match state.peer {
+                None => 0,
+                Some((ip, port)) if ip == src.0 && (port == 0 || port == src.1) => 1 + (port != 0) as u8,
+                Some(_) => continue,
+            };
+            ((state.rcv_saddr == dst.0, connected), state.bound_at, state.reuse_port && connected == 0)
+        };
+        if shares {
+            group.push((rank, bound_at, sock.clone()));
+        }
+        let score = (rank.0, rank.1, bound_at);
+        if best.as_ref().is_none_or(|(top, _)| score > *top) {
+            best = Some((score, sock));
+        }
+    }
+    let ((exact, connected, bound_at), sock) = best?;
+    if group.iter().any(|(_, at, _)| *at == bound_at) {
+        group.retain(|(rank, _, _)| *rank == (exact, connected));
+        group.sort_unstable_by_key(|(_, at, _)| *at);
+        let index = flow_hash(src, dst) as u64 * group.len() as u64 >> 32;
+        return Some(group.swap_remove(index as usize).2);
+    }
+    Some(sock)
+}
+
+/// A hash of a datagram's two ends, spread over all 32 bits.
+fn flow_hash(src: (Ip, u16), dst: (Ip, u16)) -> u32 {
+    let mut hash = u32::from_be_bytes(src.0) as u64;
+    for part in [src.1 as u64, u32::from_be_bytes(dst.0) as u64, dst.1 as u64] {
+        hash = (hash ^ part).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        hash ^= hash >> 32;
+    }
+    hash as u32
+}
+
+/// Hand a UDP datagram (checked, `data` without its header) to the
+/// socket it's for, or a broadcast one to every socket it matches, as
+/// `__udp4_lib_rcv`. False if there's none.
+pub fn deliver_udp(data: &[u8], src: (Ip, u16), dst: (Ip, u16), broadcast: bool) -> bool {
+    if !broadcast {
+        let Some(sock) = udp_lookup(src, dst) else { return false };
+        queue(&sock, data, src.0, src.1);
+        return true;
+    }
+    let sockets: Vec<Arc<Sock>> = SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
+    let mut delivered = false;
+    for sock in &sockets {
+        let wanted = sock.kind == Kind::Udp && {
+            let state = sock.state.lock();
+            state.port == dst.1
+                && (state.rcv_saddr == super::ANY || state.rcv_saddr == dst.0)
+                && state.peer.is_none_or(|(ip, port)| ip == src.0 && (port == 0 || port == src.1))
+        };
+        if wanted {
+            delivered = true;
+            queue(sock, data, src.0, src.1);
+        }
+    }
+    delivered
+}
+
+/// An ICMP error came back about a datagram a UDP socket sent from `src`
+/// to `dst`, as `udp_err`: a connected socket is told about the errors
+/// that won't go away by themselves, one with IP_RECVERR about all of
+/// them, by its next call (and poll's POLLERR).
+pub fn udp_error(kind: u8, code: u8, src: (Ip, u16), dst: (Ip, u16)) {
+    let (errno, hard) = match (kind, code) {
+        (3, 0) => (ENETUNREACH, false),
+        (3, 1) => (EHOSTUNREACH, false),
+        (3, 2) => (ENOPROTOOPT, true),
+        (3, 3) => (ECONNREFUSED, true),
+        (3, 4) => (EMSGSIZE, true),
+        (3, 5) => (EOPNOTSUPP, false),
+        (3, 6) | (3, 9) => (ENETUNREACH, true),
+        (3, 7) => (EHOSTDOWN, true),
+        (3, 8) => (ENONET, true),
+        (3, 10) | (3, 13..=15) => (EHOSTUNREACH, true),
+        (3, 11) => (ENETUNREACH, false),
+        (3, 12) | (11, 0) => (EHOSTUNREACH, false),
+        (12, _) => (EPROTO, true),
+        _ => return,
+    };
+    // The socket that would hear from the other end.
+    let Some(sock) = udp_lookup(dst, src) else { return };
+    {
+        let mut state = sock.state.lock();
+        if errno == EMSGSIZE && state.pmtu_discover == IP_PMTUDISC_DONT {
+            return;
+        }
+        if !state.receive_errors && !(hard && state.peer.is_some()) {
+            return;
+        }
+        state.error = errno;
+        state.events.input += 1;
+    }
+    scheduler::wake(sock.channel());
 }

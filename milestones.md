@@ -10,10 +10,11 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - epoll and eventfd, Unix-domain sockets, descriptor limits, `getrandom`.
 - BusyBox as the shell, and Neovim.
 - Networking, first round: PCI, virtio-net, ARP, IPv4, ICMP, ping and raw sockets, interval timers. `ping` works (see `networking.md`).
+- Networking, second round: UDP sockets, DNS and `/etc/hosts`. `nslookup`, and names in `ping`, work (see `udp.md`).
 
-## Where we paused
+## Where we are
 
-Paused on 2026-12-21, after the first networking round (merged and pushed as 6a2910d). Velora boots with `cargo run`, gets QEMU's network card, and `ping 10.0.2.2` and `ping 1.1.1.1` work from its shell. Names don't resolve yet (`ping google.com` fails), since there's no UDP or DNS. Picking up from here means networking step 1 below: UDP sockets and DNS.
+UDP and DNS were done on 2026-12-21 (branch `feat/udp`). `ping google.com` works from Velora's shell. Next is networking step 1 below: TCP.
 
 ## Known bugs
 
@@ -21,14 +22,13 @@ Paused on 2026-12-21, after the first networking round (merged and pushed as 6a2
 
 ## Networking
 
-1. **UDP sockets and DNS.** `SOCK_DGRAM` over UDP: ports, `bind`/`connect`, and ICMP port unreachable turned into ECONNREFUSED. Also `/etc/resolv.conf` (QEMU's resolver is 10.0.2.3) and `/etc/hosts`, so `nslookup`, and names in `ping`, work. About one round.
-2. **TCP.** The state machine, retransmission with timers, the receive window, slow start, resets, `listen`/`accept`, and keepalive. It could be our own, or the `smoltcp` crate behind Velora's socket layer. Our own is two or three rounds, `smoltcp` is about one. Then `wget`/`nc` from BusyBox, and an HTTP fetch.
-3. **DHCP**, instead of the fixed 10.0.2.15, so Velora works on networks other than QEMU's.
-4. **Interface configuration:** the `SIOCGIFADDR`/`SIOCSIFADDR` family of ioctls and netlink (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`), so `ifconfig`, `ip addr` and `ip route` work. Also `/proc/net/dev`, `/proc/net/route`, `/proc/net/tcp` and `/proc/net/udp`, for `netstat`.
-5. **IP details:** fragmentation and reassembly, ICMP errors delivered to sockets (IP_RECVERR), control messages (IP_RECVTTL, IP_PKTINFO, SO_TIMESTAMP), rate limiting of ICMP errors, and multicast.
-6. **TLS programs:** `curl` and `git` over HTTPS, built statically with a TLS library (BearSSL or mbedTLS). They need TCP, DNS, the time (done), `getrandom` (done) and certificates in `/etc/ssl`.
-7. **IPv6**, perhaps: neighbour discovery, ICMPv6 and SLAAC.
-8. **Other cards and real hardware:** virtio's modern interface (MSI-X), then e1000 (QEMU's default, and common real hardware), then perhaps an RTL8139 or Intel's newer cards. Wi-Fi is a separate project of months (firmware, 802.11, WPA), and is a long way off.
+1. **TCP.** The state machine, retransmission with timers, the receive window, slow start, resets, `listen`/`accept`, and keepalive. It could be our own, or the `smoltcp` crate behind Velora's socket layer. Our own is two or three rounds, `smoltcp` is about one. Then `wget`/`nc` from BusyBox, and an HTTP fetch.
+2. **DHCP**, instead of the fixed 10.0.2.15, so Velora works on networks other than QEMU's.
+3. **Interface configuration:** the `SIOCGIFADDR`/`SIOCSIFADDR` family of ioctls and netlink (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`), so `ifconfig`, `ip addr` and `ip route` work. Also `/proc/net/dev`, `/proc/net/route`, `/proc/net/tcp` and `/proc/net/udp`, for `netstat`.
+4. **IP details:** fragmentation and reassembly, the error queue (IP_RECVERR, MSG_ERRQUEUE), control messages (IP_RECVTTL, IP_PKTINFO, SO_TIMESTAMP), rate limiting of ICMP errors, and multicast.
+5. **TLS programs:** `curl` and `git` over HTTPS, built statically with a TLS library (BearSSL or mbedTLS). They need TCP, DNS (done), the time (done), `getrandom` (done) and certificates in `/etc/ssl`.
+6. **IPv6**, perhaps: neighbour discovery, ICMPv6 and SLAAC.
+7. **Other cards and real hardware:** virtio's modern interface (MSI-X), then e1000 (QEMU's default, and common real hardware), then perhaps an RTL8139 or Intel's newer cards. Wi-Fi is a separate project of months (firmware, 802.11, WPA), and is a long way off.
 
 ## Terminal apps
 

@@ -14,8 +14,7 @@
 // requests and pings, hands packets to sockets, and retries ARP.
 // Everything here runs under the kernel's page table.
 //
-// Not yet: UDP and TCP (a UDP packet to Velora gets ICMP port
-// unreachable, as for a closed port; TCP is dropped), fragments (dropped
+// Not yet: TCP (dropped), fragments (dropped
 // when received, and a packet bigger than the card's MTU is EMSGSIZE
 // instead of being split), routing between interfaces, and IPv6.
 // ============================================================
@@ -48,7 +47,7 @@ const BROADCAST_MAC: Mac = [0xFF; 6];
 
 pub const PROTO_ICMP: u8 = 1;
 const PROTO_TCP: u8 = 6;
-const PROTO_UDP: u8 = 17;
+pub const PROTO_UDP: u8 = 17;
 
 const ETH_IP: u16 = 0x0800;
 const ETH_ARP: u16 = 0x0806;
@@ -71,6 +70,8 @@ const TOS_MASK: u8 = 0x1E;
 const ICMP_ECHO_REPLY: u8 = 0;
 const ICMP_DEST_UNREACH: u8 = 3;
 const ICMP_ECHO: u8 = 8;
+const ICMP_TIME_EXCEEDED: u8 = 11;
+const ICMP_PARAMETER_PROBLEM: u8 = 12;
 const ICMP_PROT_UNREACH: u8 = 2;
 const ICMP_PORT_UNREACH: u8 = 3;
 
@@ -283,6 +284,12 @@ pub fn route(dst: Ip) -> Result<Route, i64> {
     Ok(Route { dst, src: iface.ip, local: false, broadcast, next_hop, mtu: MTU })
 }
 
+/// The route to `dst` for a socket sending from `src` (0.0.0.0 if it
+/// hasn't an address): one that has sends to 0.0.0.0 as to itself.
+pub fn route_from(dst: Ip, src: Ip) -> Result<Route, i64> {
+    route(if dst == ANY { src } else { dst })
+}
+
 // ------------------------------------------------------------------
 // Sending.
 // ------------------------------------------------------------------
@@ -325,6 +332,10 @@ pub fn send_packet(route: &Route, packet: Vec<u8>) -> Result<(), i64> {
         return Ok(());
     }
     let mac = if route.broadcast {
+        // Velora is one of everyone: it hears its own broadcasts, as
+        // `ip_mc_output` loops them back.
+        LOOPBACK_QUEUE.lock().push_back(packet.clone());
+        wake();
         BROADCAST_MAC
     } else if is_multicast(route.dst) {
         // RFC 1112's mapping: 01:00:5e and the address's low 23 bits.
@@ -544,10 +555,15 @@ fn ip_input(packet: &[u8], from_loopback: bool) {
     match protocol {
         PROTO_ICMP => icmp_input(packet, ihl, src, dst, broadcast),
         PROTO_UDP => {
-            // No UDP sockets yet: every port is closed. A bad checksum is
-            // dropped first, as `__udp4_lib_rcv` does.
+            // Of a wrong length or checksum: dropped. To a port nobody
+            // has: port unreachable (a broadcast, nothing).
             let udp = &packet[ihl..];
-            if !broadcast && udp.len() >= 8 && udp_checksum_ok(udp, src, dst) {
+            if !udp_ok(udp, src, dst) {
+                return;
+            }
+            let data = &udp[8..be16(udp, 4) as usize];
+            let taken = inet::deliver_udp(data, (src, be16(udp, 0)), (dst, be16(udp, 2)), broadcast);
+            if !taken && !broadcast {
                 icmp_error(packet, ICMP_DEST_UNREACH, ICMP_PORT_UNREACH);
             }
         }
@@ -560,23 +576,29 @@ fn ip_input(packet: &[u8], from_loopback: bool) {
     }
 }
 
-fn udp_checksum_ok(udp: &[u8], src: Ip, dst: Ip) -> bool {
-    let len = be16(udp, 4) as usize;
-    if len < 8 || len > udp.len() {
-        return false;
-    }
-    if be16(udp, 6) == 0 {
-        return true; // no checksum
-    }
+/// The checksum of a UDP datagram, which covers the addresses too: 0 over
+/// one that holds its own correct checksum.
+pub fn udp_checksum(udp: &[u8], src: Ip, dst: Ip) -> u16 {
     let mut sum = sum_words(&src, 0);
     sum = sum_words(&dst, sum);
-    sum += PROTO_UDP as u32 + len as u32;
-    fold(sum_words(&udp[..len], sum)) == 0
+    sum += PROTO_UDP as u32 + udp.len() as u32;
+    fold(sum_words(udp, sum))
+}
+
+/// Whether a UDP datagram is whole: its length fits what came, and its
+/// checksum is right (or 0: it has none).
+fn udp_ok(udp: &[u8], src: Ip, dst: Ip) -> bool {
+    if udp.len() < 8 {
+        return false;
+    }
+    let len = be16(udp, 4) as usize;
+    (8..=udp.len()).contains(&len) && (be16(udp, 6) == 0 || udp_checksum(&udp[..len], src, dst) == 0)
 }
 
 /// An ICMP message for Velora: an echo request is answered (not a
 /// broadcast one: icmp_echo_ignore_broadcasts), an echo reply goes to the
-/// ping socket it's for.
+/// ping socket it's for, and an error to the UDP socket whose datagram it
+/// quotes.
 fn icmp_input(packet: &[u8], ihl: usize, src: Ip, dst: Ip, broadcast: bool) {
     let icmp = &packet[ihl..];
     if icmp.len() < 8 || checksum(icmp) != 0 {
@@ -598,6 +620,21 @@ fn icmp_input(packet: &[u8], ihl: usize, src: Ip, dst: Ip, broadcast: bool) {
             }
         }
         ICMP_ECHO_REPLY => inet::deliver_echo_reply(icmp, src, dst),
+        ICMP_DEST_UNREACH | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM => {
+            // The IP header of what was sent, and at least 8 bytes more:
+            // for UDP, its whole header.
+            let quoted = &icmp[8..];
+            if quoted.len() < 20 {
+                return;
+            }
+            let ihl = (quoted[0] & 0x0F) as usize * 4;
+            if ihl < 20 || quoted.len() < ihl + 8 || quoted[9] != PROTO_UDP || is_broadcast(ip(quoted, 16)) {
+                return;
+            }
+            let from = (ip(quoted, 12), be16(quoted, ihl));
+            let to = (ip(quoted, 16), be16(quoted, ihl + 2));
+            inet::udp_error(icmp[0], icmp[1], from, to);
+        }
         _ => {}
     }
 }

@@ -1,5 +1,7 @@
 # Networking, first round: virtio-net and ping
 
+(This is how it stood after the first round. UDP came next: see `udp.md`.)
+
 Velora had no network. This branch, `feat/net`, adds a network card driver, IPv4 with ARP and ICMP, and the two kinds of IPv4 socket `ping` uses. BusyBox's `ping` now works, to Velora itself, to QEMU's gateway, and out to the internet:
 
 ```
