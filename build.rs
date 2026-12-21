@@ -40,6 +40,9 @@ use std::process::Command;
 /// while staying small enough that formatting and copying a single small
 /// test binary onto it is effectively instant on every build.
 const FS_IMAGE_SIZE_BYTES: u64 = 16 * 1024 * 1024;
+/// With Neovim on it (8 MiB of program and 28 MiB of runtime files in
+/// some 2200 files, most smaller than a cluster), the image is bigger.
+const FS_IMAGE_SIZE_WITH_NEOVIM: u64 = 128 * 1024 * 1024;
 
 /// Every disk-resident assembly program this kernel ships, as (source file
 /// stem, 8.3 name to give it on `fs.img`) — all built the same way (`as`,
@@ -58,7 +61,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/linux.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest")];
 
 /// C programs built the same way but without a C library (`-nostdlib`):
 /// they start at their own `_start` and make raw syscalls. `bare` is what
@@ -77,6 +80,14 @@ const MUSL_INTERPRETER: &str = "/lib/ld-musl-x86_64.so.1";
 const BUSYBOX: &str = "disk/busybox";
 /// Shell scripts in `disk/` that go in `/bin` on `fs.img`, with BusyBox.
 const SCRIPTS: &[&str] = &["shutdown"];
+/// A prebuilt Neovim, its runtime files and its tree-sitter parsers,
+/// copied onto `fs.img` as `/bin/nvim`, `/usr/local/share/nvim/runtime`
+/// and `/usr/local/lib/nvim/parser` (where it looks for them) if they're
+/// there. `scripts/build-neovim.sh` builds them. It's linked against musl
+/// dynamically, so it also needs MUSL_INTERPRETER.
+const NEOVIM: &str = "disk/nvim";
+const NEOVIM_RUNTIME: &str = "disk/nvim-runtime";
+const NEOVIM_PARSERS: &str = "disk/nvim-parser";
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -113,6 +124,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", link_script.display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(BUSYBOX).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(NEOVIM).display());
     for script in SCRIPTS {
         println!("cargo:rerun-if-changed={}", manifest_dir.join("disk").join(script).display());
     }
@@ -139,7 +151,14 @@ fn build_fs_image(
         which(tool).ok_or_else(|| format!("`{tool}` not found on PATH"))?;
     }
 
-    write_placeholder_image(fs_image);
+    let neovim = manifest_dir.join(NEOVIM);
+    let neovim_runtime = manifest_dir.join(NEOVIM_RUNTIME);
+    let neovim_parsers = manifest_dir.join(NEOVIM_PARSERS);
+    let with_neovim = neovim.exists() && neovim_runtime.is_dir() && neovim_parsers.is_dir();
+    if neovim.exists() && !Path::new(MUSL_INTERPRETER).exists() {
+        println!("cargo:warning=fs.img: Neovim won't run: it needs {MUSL_INTERPRETER}, which isn't there.");
+    }
+    write_image(fs_image, if with_neovim { FS_IMAGE_SIZE_WITH_NEOVIM } else { FS_IMAGE_SIZE_BYTES });
     run(Command::new("mkfs.fat")
         .args(["-F", "16", "-n", "VELORAFS"])
         .arg(fs_image))?;
@@ -233,6 +252,23 @@ fn build_fs_image(
                 .arg(fs_image)
                 .arg(manifest_dir.join("disk").join(script))
                 .arg(format!("::bin/{script}")))?;
+        }
+        // And /bin/sh, which programs run commands with (`system`,
+        // `popen`, Neovim's `:!`): BusyBox again, as `sh` (its name picks
+        // the applet). FAT has no links, so it's a second copy.
+        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&busybox).arg("::bin/sh"))?;
+    }
+
+    if with_neovim {
+        if !busybox.exists() {
+            run(Command::new("mmd").arg("-i").arg(fs_image).arg("::bin"))?; // BusyBox's block makes it otherwise
+        }
+        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&neovim).arg("::bin/nvim"))?;
+        for dir in ["usr", "usr/local", "usr/local/share", "usr/local/share/nvim", "usr/local/lib", "usr/local/lib/nvim"] {
+            run(Command::new("mmd").arg("-i").arg(fs_image).arg(format!("::{dir}")))?;
+        }
+        for (from, to) in [(&neovim_runtime, "usr/local/share/nvim/runtime"), (&neovim_parsers, "usr/local/lib/nvim/parser")] {
+            run(Command::new("mcopy").arg("-i").arg(fs_image).arg("-s").arg(from).arg(format!("::{to}")))?;
         }
     }
 
@@ -328,9 +364,14 @@ const LONG_NAME_TXT_CONTENTS: &[u8] = b"read from a subdirectory, by its long na
 /// attach as a `-drive` without erroring, and the starting point
 /// `mkfs.fat` itself formats in place.
 fn write_placeholder_image(path: &Path) {
+    write_image(path, FS_IMAGE_SIZE_BYTES);
+}
+
+/// A fixed-size, all-zero file of `size` bytes, for `mkfs.fat` to format.
+fn write_image(path: &Path, size: u64) {
     let file = std::fs::File::create(path)
         .unwrap_or_else(|e| panic!("fs.img: failed to create {}: {e}", path.display()));
-    file.set_len(FS_IMAGE_SIZE_BYTES)
+    file.set_len(size)
         .unwrap_or_else(|e| panic!("fs.img: failed to size {}: {e}", path.display()));
 }
 

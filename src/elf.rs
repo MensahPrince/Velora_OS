@@ -25,6 +25,9 @@
 // ============================================================
 
 use crate::memory;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use x86_64::{
     VirtAddr,
     structures::paging::{
@@ -157,20 +160,111 @@ pub struct LoadedElf {
 /// plain `+` so a `base`/`offset` combination near `usize::MAX` (fully
 /// attacker-controlled: `base` is usually a program-header offset read
 /// straight out of the file) fails cleanly instead of overflowing.
-fn read_u16(bytes: &[u8], base: usize, offset: usize) -> Option<u16> {
-    let start = base.checked_add(offset)?;
-    let end = start.checked_add(2)?;
-    Some(u16::from_le_bytes(bytes.get(start..end)?.try_into().ok()?))
+fn read_u16(elf: &ElfFile, base: usize, offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(elf.header_bytes(base.checked_add(offset)?, 2)?.try_into().ok()?))
 }
-fn read_u32(bytes: &[u8], base: usize, offset: usize) -> Option<u32> {
-    let start = base.checked_add(offset)?;
-    let end = start.checked_add(4)?;
-    Some(u32::from_le_bytes(bytes.get(start..end)?.try_into().ok()?))
+fn read_u32(elf: &ElfFile, base: usize, offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(elf.header_bytes(base.checked_add(offset)?, 4)?.try_into().ok()?))
 }
-fn read_u64(bytes: &[u8], base: usize, offset: usize) -> Option<u64> {
-    let start = base.checked_add(offset)?;
-    let end = start.checked_add(8)?;
-    Some(u64::from_le_bytes(bytes.get(start..end)?.try_into().ok()?))
+fn read_u64(elf: &ElfFile, base: usize, offset: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(elf.header_bytes(base.checked_add(offset)?, 8)?.try_into().ok()?))
+}
+
+/// Where an ELF file's bytes come from: memory (a program Velora built
+/// itself, or read whole), or a file in the page cache.
+pub enum Source<'a> {
+    Bytes(&'a [u8]),
+    File(Arc<crate::cache::Inode>),
+}
+
+/// An ELF file being loaded. Its ELF header and program header table are
+/// read once, into memory; everything else (the interpreter's name, each
+/// segment's contents) is read from the file when needed, a page at a
+/// time, straight into the new program's pages. A program never has to
+/// fit in the kernel heap whole (Neovim is 8 MiB of a 16 MiB heap).
+/// Anything here runs under the kernel's page table: the page cache's
+/// bookkeeping is on its heap.
+pub struct ElfFile<'a> {
+    source: Source<'a>,
+    size: u64,
+    /// The file's first bytes, up to the ELF header's 64.
+    header: Vec<u8>,
+    /// The program header table, as far as it's in the file, and where
+    /// in the file it starts.
+    phdrs: Vec<u8>,
+    phoff: usize,
+}
+
+impl<'a> ElfFile<'a> {
+    pub fn new(source: Source<'a>) -> ElfFile<'a> {
+        let size = match &source {
+            Source::Bytes(bytes) => bytes.len() as u64,
+            Source::File(inode) => inode.size(),
+        };
+        let mut elf = ElfFile { source, size, header: Vec::new(), phdrs: Vec::new(), phoff: 0 };
+        elf.header = elf.read_vec(0, size.min(64) as usize).unwrap_or_default();
+        // The table's place and size from the header, if it has them;
+        // `elf_type` checks they're sensible, so only a 64 KiB table at
+        // most is read here.
+        let (Some(phoff), Some(phentsize), Some(phnum)) =
+            (read_u64(&elf, 0, 32), read_u16(&elf, 0, 54), read_u16(&elf, 0, 56))
+        else {
+            return elf;
+        };
+        let length = (phentsize as u64 * phnum as u64).min(65536);
+        if phoff < size {
+            let end = phoff.saturating_add(length).min(size);
+            elf.phoff = phoff as usize;
+            elf.phdrs = elf.read_vec(phoff, (end - phoff) as usize).unwrap_or_default();
+        }
+        elf
+    }
+
+    /// `len` bytes at `offset` from the header or the program header
+    /// table: None if they're not all in one of them (or past the end of
+    /// the file).
+    fn header_bytes(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        let end = offset.checked_add(len)?;
+        if end <= self.header.len() {
+            return Some(&self.header[offset..end]);
+        }
+        let within = offset.checked_sub(self.phoff)?;
+        self.phdrs.get(within..within.checked_add(len)?)
+    }
+
+    /// Fill `out` from the file at `offset`: None if that runs past its
+    /// end (or the disk fails).
+    fn read(&self, offset: u64, out: &mut [u8]) -> Option<()> {
+        let end = offset.checked_add(out.len() as u64)?;
+        if end > self.size {
+            return None;
+        }
+        match &self.source {
+            Source::Bytes(bytes) => out.copy_from_slice(&bytes[offset as usize..end as usize]),
+            Source::File(inode) => {
+                if inode.read(offset, out).ok()? != out.len() {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn read_vec(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let mut out = alloc::vec![0u8; len];
+        self.read(offset, &mut out)?;
+        Some(out)
+    }
+
+    /// Whether the file starts with `prefix` (`#!`, for a script).
+    pub fn starts_with(&self, prefix: &[u8]) -> bool {
+        self.header.starts_with(prefix)
+    }
+
+    /// The file's first `len` bytes, or all of it if it's shorter.
+    pub fn first_bytes(&self, len: usize) -> Vec<u8> {
+        self.read_vec(0, (self.size as usize).min(len)).unwrap_or_default()
+    }
 }
 
 /// `path` becomes `argv[0]`; `args` is split on spaces into the rest of
@@ -218,16 +312,17 @@ pub struct StartInfo<'a> {
 /// accepts; ENOEXEC otherwise. As Linux's `load_elf_binary`, the program
 /// headers must be ELF64's size (`e_phentsize` 56), and there must be at
 /// least one and at most 64 KiB of them.
-fn elf_type(bytes: &[u8]) -> Result<u16, i64> {
-    if bytes.len() < 64 || bytes[0..4] != EI_MAG || bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
+fn elf_type(elf: &ElfFile) -> Result<u16, i64> {
+    let header = &elf.header;
+    if header.len() < 64 || header[0..4] != EI_MAG || header[4] != ELFCLASS64 || header[5] != ELFDATA2LSB {
         return Err(ENOEXEC);
     }
-    let kind = read_u16(bytes, 0, 16).or_noexec()?;
-    if (kind != ET_EXEC && kind != ET_DYN) || read_u16(bytes, 0, 18).or_noexec()? != EM_X86_64 {
+    let kind = read_u16(elf, 0, 16).or_noexec()?;
+    if (kind != ET_EXEC && kind != ET_DYN) || read_u16(elf, 0, 18).or_noexec()? != EM_X86_64 {
         return Err(ENOEXEC);
     }
-    let phentsize = read_u16(bytes, 0, 54).or_noexec()?;
-    let phnum = read_u16(bytes, 0, 56).or_noexec()? as u64;
+    let phentsize = read_u16(elf, 0, 54).or_noexec()?;
+    let phnum = read_u16(elf, 0, 56).or_noexec()? as u64;
     if phentsize != PHDR_SIZE || phnum == 0 || phnum * PHDR_SIZE as u64 > 65536 {
         return Err(ENOEXEC);
     }
@@ -241,41 +336,40 @@ fn elf_type(bytes: &[u8]) -> Result<u16, i64> {
 /// PATH_MAX bytes or doesn't end in a NUL, EIO if it's past the end of
 /// the file. A name that isn't UTF-8, or is empty, can't name a file
 /// (ENOENT).
-pub fn interpreter_path(bytes: &[u8]) -> Result<Option<&str>, i64> {
-    elf_type(bytes)?;
-    let phoff = read_u64(bytes, 0, 32).or_noexec()? as usize;
-    let phnum = read_u16(bytes, 0, 56).or_noexec()? as usize;
+pub fn interpreter_path(elf: &ElfFile) -> Result<Option<String>, i64> {
+    elf_type(elf)?;
+    let phoff = read_u64(elf, 0, 32).or_noexec()? as usize;
+    let phnum = read_u16(elf, 0, 56).or_noexec()? as usize;
     for i in 0..phnum {
         let ph = phoff.checked_add(i * PHDR_SIZE as usize).or_noexec()?;
-        if read_u32(bytes, ph, 0).ok_or(EIO)? != PT_INTERP {
+        if read_u32(elf, ph, 0).ok_or(EIO)? != PT_INTERP {
             continue;
         }
-        let offset = read_u64(bytes, ph, 8).ok_or(EIO)?;
-        let size = read_u64(bytes, ph, 32).ok_or(EIO)?;
+        let offset = read_u64(elf, ph, 8).ok_or(EIO)?;
+        let size = read_u64(elf, ph, 32).ok_or(EIO)?;
         if !(2..=INTERP_MAX).contains(&size) {
             return Err(ENOEXEC);
         }
-        let end = offset.checked_add(size).ok_or(EIO)?;
-        let name = bytes.get(offset as usize..end as usize).ok_or(EIO)?;
+        let name = elf.read_vec(offset, size as usize).ok_or(EIO)?;
         if name[name.len() - 1] != 0 {
             return Err(ENOEXEC);
         }
         let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
         let name = core::str::from_utf8(name).map_err(|_| ENOENT)?;
-        return if name.is_empty() { Err(ENOENT) } else { Ok(Some(name)) };
+        return if name.is_empty() { Err(ENOENT) } else { Ok(Some(String::from(name))) };
     }
     Ok(None)
 }
 
 pub fn load(
-    bytes: &[u8],
-    interpreter: Option<&[u8]>,
+    elf: &ElfFile,
+    interpreter: Option<&ElfFile>,
     physical_memory_offset: VirtAddr,
     frame_allocator: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     args: &[u8],
     start: &StartInfo,
 ) -> Result<(OffsetPageTable<'static>, LoadedElf), i64> {
-    elf_type(bytes)?;
+    elf_type(elf)?;
     // An interpreter is a shared object (musl's is its libc.so), loaded at
     // its own base. A PT_INTERP of its own is ignored, as Linux ignores it.
     if let Some(interpreter) = interpreter {
@@ -287,7 +381,7 @@ pub fn load(
     let (l4_frame, mut mapper) =
         unsafe { memory::new_address_space(physical_memory_offset, frame_allocator) };
 
-    match load_segments_and_stack(bytes, interpreter, l4_frame, &mut mapper, physical_memory_offset, frame_allocator, args, start) {
+    match load_segments_and_stack(elf, interpreter, l4_frame, &mut mapper, physical_memory_offset, frame_allocator, args, start) {
         Ok((entry, stack_top, args_ptr, args_len, brk_start)) => Ok((
             mapper,
             LoadedElf {
@@ -314,8 +408,8 @@ pub fn load(
 /// leaking it.
 #[allow(clippy::too_many_arguments)]
 fn load_segments_and_stack(
-    bytes: &[u8],
-    interpreter: Option<&[u8]>,
+    elf: &ElfFile,
+    interpreter: Option<&ElfFile>,
     l4_frame: PhysFrame,
     mapper: &mut OffsetPageTable<'_>,
     physical_memory_offset: VirtAddr,
@@ -325,9 +419,9 @@ fn load_segments_and_stack(
 ) -> Result<(VirtAddr, VirtAddr, VirtAddr, u64, u64), i64> {
     // A position-independent program goes at PIE_BASE; a fixed-address
     // one where it says. Either must end below the interpreter, if any.
-    let base = if elf_type(bytes)? == ET_DYN { PIE_BASE } else { 0 };
+    let base = if elf_type(elf)? == ET_DYN { PIE_BASE } else { 0 };
     let limit = if interpreter.is_some() { INTERPRETER_BASE } else { PROGRAM_LIMIT };
-    let program = map_image(bytes, base, limit, l4_frame, mapper, physical_memory_offset, frame_allocator)?;
+    let program = map_image(elf, base, limit, l4_frame, mapper, physical_memory_offset, frame_allocator)?;
     let (entry, interpreter_base) = match interpreter {
         Some(interpreter) => {
             let image = map_image(
@@ -416,11 +510,11 @@ struct Image {
     executable_stack: bool,
 }
 
-/// Map every PT_LOAD segment of `bytes` at `base` plus its p_vaddr: a
+/// Map every PT_LOAD segment of `elf` at `base` plus its p_vaddr: a
 /// program (`base` 0 for ET_EXEC) or an interpreter. Everything has to end
 /// at or below `limit`.
 fn map_image(
-    bytes: &[u8],
+    elf: &ElfFile,
     base: u64,
     limit: u64,
     l4_frame: PhysFrame,
@@ -428,10 +522,10 @@ fn map_image(
     physical_memory_offset: VirtAddr,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<Image, i64> {
-    let entry = base.checked_add(read_u64(bytes, 0, 24).or_noexec()?).or_noexec()?;
-    let phoff = read_u64(bytes, 0, 32).or_noexec()?;
-    let phentsize = read_u16(bytes, 0, 54).or_noexec()? as usize;
-    let phnum = read_u16(bytes, 0, 56).or_noexec()? as usize;
+    let entry = base.checked_add(read_u64(elf, 0, 24).or_noexec()?).or_noexec()?;
+    let phoff = read_u64(elf, 0, 32).or_noexec()?;
+    let phentsize = read_u16(elf, 0, 54).or_noexec()? as usize;
+    let phnum = read_u16(elf, 0, 56).or_noexec()? as usize;
     // BSS pages past each segment's file data, given ZERO_FILL markers
     // once every segment is mapped (a later segment may start in one).
     let mut zero_fill: alloc::vec::Vec<(u64, u64, bool, bool)> = alloc::vec::Vec::new();
@@ -445,21 +539,21 @@ fn map_image(
 
     for i in 0..phnum {
         let ph = (phoff as usize).checked_add(i.checked_mul(phentsize).or_noexec()?).or_noexec()?;
-        let p_type = read_u32(bytes, ph, 0).or_noexec()?;
-        let p_offset = read_u64(bytes, ph, 8).or_noexec()?;
-        let p_vaddr = read_u64(bytes, ph, 16).or_noexec()?;
+        let p_type = read_u32(elf, ph, 0).or_noexec()?;
+        let p_offset = read_u64(elf, ph, 8).or_noexec()?;
+        let p_vaddr = read_u64(elf, ph, 16).or_noexec()?;
         if p_type == PT_PHDR {
             phdr = Some(base.checked_add(p_vaddr).or_noexec()?);
         }
         if p_type == PT_GNU_STACK {
-            executable_stack = read_u32(bytes, ph, 4).or_noexec()? & PF_X != 0;
+            executable_stack = read_u32(elf, ph, 4).or_noexec()? & PF_X != 0;
         }
         if p_type != PT_LOAD {
             continue;
         }
-        let p_flags = read_u32(bytes, ph, 4).or_noexec()?;
-        let p_filesz = read_u64(bytes, ph, 32).or_noexec()?;
-        let p_memsz = read_u64(bytes, ph, 40).or_noexec()?;
+        let p_flags = read_u32(elf, ph, 4).or_noexec()?;
+        let p_filesz = read_u64(elf, ph, 32).or_noexec()?;
+        let p_memsz = read_u64(elf, ph, 40).or_noexec()?;
         if p_filesz > p_memsz {
             return Err(ENOEXEC);
         }
@@ -476,13 +570,16 @@ fn map_image(
 
         let writable = p_flags & PF_W != 0;
         let executable = p_flags & PF_X != 0;
-        let file_end = (p_offset as usize).checked_add(p_filesz as usize).or_noexec()?;
-        let file_bytes = bytes.get(p_offset as usize..file_end).or_noexec()?;
+        // The segment's file bytes must all be in the file.
+        if p_offset.checked_add(p_filesz).is_none_or(|file_end| file_end > elf.size) {
+            return Err(ENOEXEC);
+        }
         // Frames for the pages the file's bytes are in (the last one's
         // tail zeroed); the pages after them only when touched.
         let eager_end = if p_filesz == 0 { vaddr & !(PAGE_SIZE - 1) } else { align_up(vaddr + p_filesz, PAGE_SIZE).or_noexec()? };
         let eager_size = eager_end.saturating_sub(vaddr).min(p_memsz);
-        map_segment(mapper, physical_memory_offset, frame_allocator, file_bytes, vaddr, eager_size, writable, executable)?;
+        map_segment(mapper, physical_memory_offset, frame_allocator, &[], vaddr, eager_size, writable, executable)?;
+        copy_segment(elf, p_offset, p_filesz, vaddr, mapper, physical_memory_offset)?;
         let lazy_start = eager_end.max(vaddr & !(PAGE_SIZE - 1));
         let lazy_end = align_up(end, PAGE_SIZE).or_noexec()?;
         if lazy_start < lazy_end {
@@ -646,18 +743,11 @@ fn build_initial_stack(
 }
 
 /// 16 bytes for AT_RANDOM, which C libraries use to seed stack-protector
-/// canaries and pointer mangling. From the CPU's timestamp counter, so not
-/// secure, but different every run, which is all anything here relies on.
+/// canaries and pointer mangling: from the kernel's generator
+/// (src/random.rs), as on Linux.
 fn random_bytes() -> [u8; 16] {
-    let mut state = unsafe { core::arch::x86_64::_rdtsc() } | 1;
     let mut out = [0u8; 16];
-    for chunk in out.chunks_exact_mut(8) {
-        // xorshift64
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        chunk.copy_from_slice(&state.to_le_bytes());
-    }
+    crate::random::fill(&mut out);
     out
 }
 
@@ -687,6 +777,29 @@ fn write_user(
 
 fn align_up(addr: u64, align: u64) -> Option<u64> {
     Some(addr.checked_add(align - 1)? & !(align - 1))
+}
+
+/// Copy `len` bytes of `elf` from `offset` into the (already mapped) pages
+/// at `vaddr` of the address space behind `mapper`, a page at a time.
+fn copy_segment(
+    elf: &ElfFile,
+    offset: u64,
+    len: u64,
+    vaddr: u64,
+    mapper: &OffsetPageTable<'_>,
+    physical_memory_offset: VirtAddr,
+) -> Result<(), i64> {
+    let mut chunk = alloc::vec![0u8; PAGE_SIZE as usize];
+    let mut done = 0;
+    while done < len {
+        // Up to the next page boundary of the destination.
+        let at = vaddr + done;
+        let count = (len - done).min(PAGE_SIZE - at % PAGE_SIZE) as usize;
+        elf.read(offset + done, &mut chunk[..count]).or_noexec()?;
+        write_user(mapper, physical_memory_offset, at, &chunk[..count]).or_noexec()?;
+        done += count as u64;
+    }
+    Ok(())
 }
 
 /// Map the pages covering `[vaddr, vaddr + mem_size)`, copy `file_bytes`

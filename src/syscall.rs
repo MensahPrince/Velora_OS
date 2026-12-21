@@ -464,8 +464,9 @@ pub fn spawn_program(path: &str, name: &str, args: &[u8]) -> Option<scheduler::P
 
 /// The environment a program started by Velora's own `spawn` gets: where
 /// to find programs, the home directory, and what kind of terminal this
-/// is (one that understands VT100 escape sequences).
-pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/", b"HOME=/", b"TERM=vt100", b"PWD=/"];
+/// is (one that understands the Linux console's escape sequences: see
+/// src/vga_buffer.rs).
+pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/", b"HOME=/", b"TERM=linux", b"PWD=/"];
 
 pub(crate) fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler::Pid> {
     let data = crate::fs::read_file(path)?;
@@ -476,7 +477,7 @@ pub(crate) fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<sc
         .collect();
     let start = elf::StartInfo { argv: &argv, envp: DEFAULT_ENVIRONMENT, execfn: path.as_bytes() };
     let (mut isolated_mapper, loaded) =
-        elf::load(&data, None, physical_memory_offset, &mut memory::GlobalFrameAllocator, args, &start).ok()?;
+        elf::load(&elf::ElfFile::new(elf::Source::Bytes(&data)), None, physical_memory_offset, &mut memory::GlobalFrameAllocator, args, &start).ok()?;
 
     // No long-lived mapper of its own to reach for here, unlike
     // kernel_main — memory::current_mapper builds one fresh over whatever

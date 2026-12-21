@@ -148,8 +148,22 @@ pub struct Writer {
     saved: SavedCursor,     // ESC 7 / ESC [ s, restored by ESC 8 / ESC [ u
     scroll_top: usize,      // the scrolling region (ESC [ top ; bottom r):
     scroll_bottom: usize,   //   line feeds at its bottom scroll only these rows
-    report: [u8; 16],       // a reply the terminal owes the program (ESC [ 6 n),
-    report_len: usize,      //   collected by take_report()
+    report: [u8; REPORT_SIZE], // replies the terminal owes the program (ESC [ 6 n, ESC [ c),
+    report_len: usize,         //   in order, collected by take_report()
+    utf8: Utf8,             // a character whose UTF-8 bytes are still arriving
+}
+
+/// A UTF-8 decoder's state between bytes, so a character split across two
+/// writes still comes out whole.
+#[derive(Debug, Clone, Copy)]
+struct Utf8 {
+    code: u32,  // the bits so far
+    needed: u8, // continuation bytes still to come
+    min: u32,   // the smallest code point this many bytes may hold (less is overlong)
+}
+
+impl Utf8 {
+    const EMPTY: Utf8 = Utf8 { code: 0, needed: 0, min: 0 };
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -161,29 +175,75 @@ struct SavedCursor {
     reverse: bool,
 }
 
-// The writer understands the VT100 escape sequences that full-screen
-// programs (vi, less, top) and line editors use, as the Linux console
-// does (console_codes(4)): cursor movement and positioning, erasing,
-// inserting and deleting characters and lines, scrolling regions,
-// colours and reverse video, saving the cursor, and reporting its
-// position. Anything else is swallowed whole rather than printed.
+// The writer understands the escape sequences that full-screen programs
+// (vi, less, top, Neovim) and line editors use, as the Linux console does
+// (console_codes(4)), which is why programs are told TERM=linux: cursor
+// movement and positioning, erasing, inserting and deleting characters
+// and lines, scrolling regions, colours (8 and 16, and 256-colour and
+// 24-bit ones brought down to those) and reverse video, saving the
+// cursor, and reporting its position. As on Linux, anything else is
+// swallowed whole rather than printed: a CSI sequence with a byte it
+// can't have, and the string sequences (OSC, DCS, APC, PM: ESC ], P, _,
+// ^), which run until BEL or ESC \. Control characters inside a sequence
+// still do what they do (a line feed moves down), and ESC starts over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EscapeState {
     Ground,             // not in a sequence: bytes are ordinary output
     Escape,             // just saw ESC (0x1B)
+    CsiStart,           // just saw ESC [: a ? > = < may follow, marking a private sequence
     Csi,                // inside ESC [ ..., collecting parameters into `csi`
-    Charset,            // ESC ( or ESC ): one more byte (the character set) to swallow
+    CsiIgnore,          // a CSI sequence that can't be valid: swallowed up to its final byte
+    FunctionKey,        // ESC [ [: one more byte to swallow
+    Charset,            // ESC ( or ESC ), ESC % or ESC #: one more byte to swallow
+    Osc,                // just saw ESC ]: P (a palette entry), R (reset), or a number
+    Palette(u8),        // ESC ] P: seven hex digits, this many seen
+    String,             // an OSC, DCS, APC or PM string: swallowed up to BEL or ESC
 }
+
+/// What came right after ESC [: nothing (an ordinary sequence), ? (a DEC
+/// private mode), or > = < (other private sequences, which Linux ignores).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Private {
+    No,
+    Dec,
+    Other,
+}
+
+/// Room for the replies one write can ask for (a cursor report is at most
+/// 10 bytes).
+pub const REPORT_SIZE: usize = 64;
+
+/// How many parameters a CSI sequence keeps, as Linux's NPAR; more just
+/// overwrite the last.
+const CSI_PARAMS: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
 struct CsiParams {
-    values: [u16; 8],
-    count: usize,  // how many have been started (the last may still be growing)
-    private: bool, // ESC [ ? ...: a DEC private mode
+    values: [u16; CSI_PARAMS],
+    count: usize, // how many have been started (the last may still be growing)
+    private: Private,
+    /// Inside a 38, 48 or 58 (a colour) followed by ':': its parts may be
+    /// separated by ':' as well as ';' (ITU-T T.416).
+    colour_parts: bool,
 }
 
 impl CsiParams {
-    const EMPTY: CsiParams = CsiParams { values: [0; 8], count: 0, private: false };
+    const EMPTY: CsiParams = CsiParams { values: [0; CSI_PARAMS], count: 0, private: Private::No, colour_parts: false };
+
+    /// The parameter being collected: 0 if none has started.
+    fn current(&self) -> u16 {
+        if self.count == 0 { 0 } else { self.values[self.count - 1] }
+    }
+
+    /// ';' (or a ':' within a colour): on to the next parameter.
+    fn next(&mut self) {
+        if self.count == 0 {
+            self.count = 1; // a leading ';' means an empty first parameter
+        }
+        if self.count < self.values.len() {
+            self.count += 1;
+        }
+    }
 
     fn params(&self) -> &[u16] {
         &self.values[..self.count]
@@ -207,17 +267,69 @@ const DEFAULT_FOREGROUND: u8 = Color::Yellow as u8;
 const DEFAULT_BACKGROUND: u8 = Color::Black as u8;
 
 impl Writer {
+    /// One byte of a program's output, which is UTF-8: a character is
+    /// shown once all its bytes are in. A byte that can't be part of one,
+    /// or a sequence cut short, shows as U+FFFD.
+    pub fn write_utf8_byte(&mut self, byte: u8) {
+        if self.utf8.needed > 0 {
+            if byte & 0xC0 == 0x80 {
+                self.utf8.code = (self.utf8.code << 6) | (byte & 0x3F) as u32;
+                self.utf8.needed -= 1;
+                if self.utf8.needed == 0 {
+                    let Utf8 { code, min, .. } = self.utf8;
+                    self.utf8 = Utf8::EMPTY;
+                    let decoded = if code >= min { char::from_u32(code) } else { None };
+                    self.write_char(decoded.unwrap_or('\u{FFFD}'));
+                }
+                return;
+            }
+            // Cut short: the replacement, then this byte afresh.
+            self.utf8 = Utf8::EMPTY;
+            self.write_char('\u{FFFD}');
+        }
+        match byte {
+            0x00..=0x7F => self.write_byte(byte),
+            0xC2..=0xDF => self.utf8 = Utf8 { code: (byte & 0x1F) as u32, needed: 1, min: 0x80 },
+            0xE0..=0xEF => self.utf8 = Utf8 { code: (byte & 0x0F) as u32, needed: 2, min: 0x800 },
+            0xF0..=0xF4 => self.utf8 = Utf8 { code: (byte & 0x07) as u32, needed: 3, min: 0x1_0000 },
+            _ => self.write_char('\u{FFFD}'), // a stray continuation byte, or never valid
+        }
+    }
+
+    /// One character: ASCII as itself (controls and sequences included);
+    /// anything else as its glyph in the VGA font, code page 437, or the
+    /// square if it has none, as Linux's console font map does
+    /// (`cp437_glyph`). Inside a string sequence it's swallowed; inside
+    /// any other, it ends the sequence.
+    pub fn write_char(&mut self, c: char) {
+        if c.is_ascii() {
+            self.write_byte(c as u8);
+        } else if self.escape == EscapeState::Ground {
+            self.put_glyph(cp437_glyph(c));
+        } else if self.escape != EscapeState::String {
+            self.escape = EscapeState::Ground;
+        }
+    }
+
+    /// One ASCII byte: a control character, part of an escape sequence,
+    /// or a character to show.
     pub fn write_byte(&mut self, byte: u8) {
+        if byte < 0x20 || byte == 0x7F {
+            self.control(byte);
+            return;
+        }
         match self.escape {
-            EscapeState::Ground => {}
+            EscapeState::Ground => self.put_glyph(byte),
             EscapeState::Escape => {
                 self.escape = EscapeState::Ground;
                 match byte {
                     b'[' => {
                         self.csi = CsiParams::EMPTY;
-                        self.escape = EscapeState::Csi;
+                        self.escape = EscapeState::CsiStart;
                     }
-                    b'(' | b')' => self.escape = EscapeState::Charset,
+                    b']' => self.escape = EscapeState::Osc,
+                    b'P' | b'_' | b'^' => self.escape = EscapeState::String,
+                    b'(' | b')' | b'%' | b'#' => self.escape = EscapeState::Charset,
                     b'7' => self.save_cursor(),
                     b'8' => self.restore_cursor(),
                     b'D' => self.line_feed(),
@@ -226,16 +338,52 @@ impl Writer {
                         self.line_feed();
                     }
                     b'M' => self.reverse_index(),
+                    b'Z' => self.set_report(format_args!("\x1b[?1;2c")), // as ESC [ c
                     b'c' => self.reset(),
-                    _ => {} // not a sequence we know; drop it
+                    _ => {} // not a sequence we know (ESC \ ends a string): drop it
                 }
-                return;
             }
-            EscapeState::Charset => {
-                self.escape = EscapeState::Ground;
-                return;
+            EscapeState::Charset | EscapeState::FunctionKey => self.escape = EscapeState::Ground,
+            EscapeState::Osc => {
+                self.escape = match byte {
+                    b'P' => EscapeState::Palette(0),
+                    b'0'..=b'9' => EscapeState::String,
+                    // R resets the palette, which never changes here.
+                    _ => EscapeState::Ground,
+                };
             }
-            EscapeState::Csi => {
+            EscapeState::Palette(seen) => {
+                // Taken and dropped: the VGA palette stays as it is.
+                self.escape = match byte {
+                    b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' if seen < 6 => EscapeState::Palette(seen + 1),
+                    _ => EscapeState::Ground,
+                };
+            }
+            EscapeState::String => {}
+            EscapeState::CsiIgnore => {
+                if !(0x20..=0x3F).contains(&byte) {
+                    self.escape = EscapeState::Ground;
+                }
+            }
+            EscapeState::CsiStart | EscapeState::Csi => {
+                if self.escape == EscapeState::CsiStart {
+                    self.escape = EscapeState::Csi;
+                    match byte {
+                        b'[' => {
+                            self.escape = EscapeState::FunctionKey;
+                            return;
+                        }
+                        b'?' => {
+                            self.csi.private = Private::Dec;
+                            return;
+                        }
+                        b'>' | b'=' | b'<' => {
+                            self.csi.private = Private::Other;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let csi = &mut self.csi;
                 match byte {
                     b'0'..=b'9' => {
@@ -245,32 +393,44 @@ impl Writer {
                         let slot = &mut csi.values[csi.count - 1];
                         *slot = (*slot * 10 + (byte - b'0') as u16).min(9999);
                     }
-                    b';' => {
-                        if csi.count == 0 {
-                            csi.count = 1; // a leading ';' means an empty first parameter
-                        }
-                        if csi.count < csi.values.len() {
-                            csi.count += 1;
-                        }
+                    b';' => csi.next(),
+                    // ITU-T T.416 colours: 38:2::r:g:b. Anywhere else, ':'
+                    // makes the sequence one to ignore.
+                    b':' if csi.colour_parts || matches!(csi.current(), 38 | 48 | 58) => {
+                        csi.colour_parts = true;
+                        csi.next();
                     }
-                    b'?' | b'>' | b'=' => csi.private = true,
-                    0x20..=0x3F => {}
+                    0x20..=0x3F => self.escape = EscapeState::CsiIgnore,
                     _ => {
                         self.escape = EscapeState::Ground;
                         let params = self.csi;
-                        self.apply_csi(byte, &params);
+                        match params.private {
+                            Private::No => self.apply_csi(byte, &params),
+                            Private::Dec => self.apply_dec(byte, &params),
+                            Private::Other => {}
+                        }
                     }
                 }
-                return;
             }
         }
+    }
 
+    /// A control character, which does the same inside a sequence as out
+    /// of one (Linux's `handle_ascii`), except in a string, where BEL
+    /// ends it and the rest are ignored. ESC starts a sequence over; CAN
+    /// and SUB cancel one.
+    fn control(&mut self, byte: u8) {
+        let in_string = matches!(self.escape, EscapeState::String | EscapeState::Osc | EscapeState::Palette(_));
         match byte {
             0x1B => self.escape = EscapeState::Escape,
+            0x18 | 0x1A => self.escape = EscapeState::Ground,
+            0x07 if in_string => self.escape = EscapeState::Ground,
+            _ if in_string => {}
 
             // A newline also returns to column 0, as the console's output
-            // processing (ONLCR) would.
-            b'\n' => self.new_line(),
+            // processing (ONLCR) would. Vertical tab and form feed are
+            // line feeds too.
+            b'\n' | 0x0B | 0x0C => self.new_line(),
 
             b'\r' => self.column_position = 0,
 
@@ -285,21 +445,23 @@ impl Writer {
                 self.column_position = self.column_position.min(BUFFER_WIDTH - 1).saturating_sub(1);
             }
 
-            // Other control characters (the bell, ...) do nothing.
-            0x00..=0x1F | 0x7F => {}
-
-            byte => {
-                if self.column_position >= BUFFER_WIDTH {
-                    self.new_line();
-                }
-                let attribute = self.attribute();
-                self.buffer.chars[self.row][self.column_position].write(ScreenChar {
-                    ascii_character: byte,
-                    color_code: attribute,
-                });
-                self.column_position += 1;
-            }
+            // Other control characters (the bell, SO and SI, ...) do nothing.
+            _ => {}
         }
+    }
+
+    /// Show `glyph` (a byte of the VGA font) at the cursor and move on,
+    /// wrapping to the next line first if the last one filled up.
+    fn put_glyph(&mut self, glyph: u8) {
+        if self.column_position >= BUFFER_WIDTH {
+            self.new_line();
+        }
+        let attribute = self.attribute();
+        self.buffer.chars[self.row][self.column_position].write(ScreenChar {
+            ascii_character: glyph,
+            color_code: attribute,
+        });
+        self.column_position += 1;
     }
 
     /// The colours characters are written in: `color_code`, swapped if
@@ -318,19 +480,21 @@ impl Writer {
         ScreenChar { ascii_character: b' ', color_code: self.attribute() }
     }
 
-    fn apply_csi(&mut self, final_byte: u8, csi: &CsiParams) {
-        if csi.private {
-            // ESC [ ? 25 h / l: show or hide the cursor. Other private modes
-            // (alternate screen, auto-wrap, ...) are accepted and ignored.
-            if csi.params().contains(&25) {
-                match final_byte {
-                    b'h' => self.cursor_visible = true,
-                    b'l' => self.cursor_visible = false,
-                    _ => {}
-                }
+    /// A DEC private sequence (ESC [ ? ...).
+    fn apply_dec(&mut self, final_byte: u8, csi: &CsiParams) {
+        // ESC [ ? 25 h / l: show or hide the cursor. Other private modes
+        // (alternate screen, auto-wrap, ...) are accepted and ignored, as
+        // is ESC [ ? n c (the cursor's shape, on Linux).
+        if csi.params().contains(&25) {
+            match final_byte {
+                b'h' => self.cursor_visible = true,
+                b'l' => self.cursor_visible = false,
+                _ => {}
             }
-            return;
         }
+    }
+
+    fn apply_csi(&mut self, final_byte: u8, csi: &CsiParams) {
         let n = csi.get(0, 1); // a missing count means 1
         let column = self.column_position.min(BUFFER_WIDTH - 1);
         match final_byte {
@@ -442,8 +606,40 @@ impl Writer {
     fn apply_sgr(&mut self, params: &[u16]) {
         let mut foreground = self.color_code.0 & 0x0F;
         let mut background = (self.color_code.0 >> 4) & 0x07;
-        for &param in if params.is_empty() { &[0][..] } else { params } {
+        let params = if params.is_empty() { &[0][..] } else { params };
+        let mut i = 0;
+        while i < params.len() {
+            let param = params[i];
+            i += 1;
             match param {
+                // 38;5;n and 48;5;n pick one of 256 colours, 38;2;r;g;b and
+                // 48;2;r;g;b any colour. VGA has 16 (and 8 backgrounds), so
+                // it's the nearest of those, as Linux works it out. A
+                // colour with too few parts is skipped.
+                38 | 48 => {
+                    let rgb = match params.get(i) {
+                        Some(5) if i + 1 < params.len() => {
+                            i += 2;
+                            rgb_of_256(params[i - 1])
+                        }
+                        Some(2) if i + 3 < params.len() => {
+                            i += 4;
+                            let channel = |v: u16| v.min(255) as u8;
+                            (channel(params[i - 3]), channel(params[i - 2]), channel(params[i - 1]))
+                        }
+                        _ => {
+                            i += 1;
+                            continue;
+                        }
+                    };
+                    if param == 38 {
+                        let (hue, bright) = foreground_of_rgb(rgb);
+                        self.bold = bright;
+                        foreground = hue | if bright { 0x08 } else { 0 };
+                    } else {
+                        background = background_of_rgb(rgb);
+                    }
+                }
                 0 => {
                     self.bold = false;
                     self.reverse = false;
@@ -474,21 +670,30 @@ impl Writer {
         self.color_code = ColorCode((background << 4) | foreground);
     }
 
-    /// Queue a reply for the program (see `take_report`).
+    /// Queue a reply for the program, after any still waiting (see
+    /// `take_report`): one write can ask several things. A reply that
+    /// doesn't fit is dropped whole, never cut short.
     fn set_report(&mut self, args: fmt::Arguments) {
-        struct Buf<'a>(&'a mut [u8; 16], usize);
-        impl fmt::Write for Buf<'_> {
+        struct Buf([u8; 16], usize, bool);
+        impl fmt::Write for Buf {
             fn write_str(&mut self, s: &str) -> fmt::Result {
                 let bytes = s.as_bytes();
-                let end = (self.1 + bytes.len()).min(self.0.len());
-                self.0[self.1..end].copy_from_slice(&bytes[..end - self.1]);
-                self.1 = end;
+                if self.1 + bytes.len() > self.0.len() {
+                    self.2 = false;
+                    return Err(fmt::Error);
+                }
+                self.0[self.1..self.1 + bytes.len()].copy_from_slice(bytes);
+                self.1 += bytes.len();
                 Ok(())
             }
         }
-        let mut buf = Buf(&mut self.report, 0);
-        let _ = fmt::write(&mut buf, args);
-        self.report_len = buf.1;
+        let mut reply = Buf([0; 16], 0, true);
+        let _ = fmt::write(&mut reply, args);
+        let (start, len) = (self.report_len, reply.1);
+        if reply.2 && start + len <= REPORT_SIZE {
+            self.report[start..start + len].copy_from_slice(&reply.0[..len]);
+            self.report_len = start + len;
+        }
     }
 
     fn save_cursor(&mut self) {
@@ -555,10 +760,7 @@ impl Writer {
 
     pub fn write_string(&mut self, s: &str) {
         for c in s.chars() {
-            match c {
-                '\u{0}'..='\u{7f}' => self.write_byte(c as u8),
-                _ => self.write_byte(0xfe),
-            }
+            self.write_char(c);
         }
     }
 
@@ -817,6 +1019,94 @@ pub fn scroll_to_live() {
 
 /// A colour code with VGA's blink bit cleared (it would blink, not show a
 /// bright background).
+/// One of the 256 colours of 38;5;n as red, green and blue: the 16 basic
+/// ones, then a 6x6x6 cube, then 24 greys, with the values Linux's
+/// console gives them.
+fn rgb_of_256(index: u16) -> (u8, u8, u8) {
+    let i = index.min(255) as u32;
+    let level = |v: u32| (v * 255 / 6) as u8;
+    match i {
+        0..=7 => {
+            let on = |bit: u32| if i & bit != 0 { 0xAA } else { 0 };
+            (on(1), on(2), on(4))
+        }
+        8..=15 => {
+            let on = |bit: u32| if i & bit != 0 { 0xFF } else { 0x55 };
+            (on(1), on(2), on(4))
+        }
+        16..=231 => {
+            let cube = i - 16;
+            (level(cube / 36), level(cube / 6 % 6), level(cube % 6))
+        }
+        _ => {
+            let grey = (i * 10 - 2312) as u8;
+            (grey, grey, grey)
+        }
+    }
+}
+
+/// The nearest of VGA's 8 foreground hues (red 4, green 2, blue 1) to a
+/// colour, and whether it needs the bright version: a channel counts if
+/// it's more than half the brightest one; a dim grey is bright black, and
+/// anything with a channel past 0xAA is bright (as Linux's
+/// `rgb_foreground` decides).
+fn foreground_of_rgb((r, g, b): (u8, u8, u8)) -> (u8, bool) {
+    let max = r.max(g).max(b);
+    let hue = (if r > max / 2 { 4 } else { 0 }) | (if g > max / 2 { 2 } else { 0 }) | (if b > max / 2 { 1 } else { 0 });
+    if hue == 7 && max <= 0x55 {
+        (0, true)
+    } else {
+        (hue, max > 0xAA)
+    }
+}
+
+/// The nearest of VGA's 8 backgrounds, erring dark: a channel counts from
+/// half up.
+fn background_of_rgb((r, g, b): (u8, u8, u8)) -> u8 {
+    ((r >> 7) << 2) | ((g >> 7) << 1) | (b >> 7)
+}
+
+/// The characters of code page 437, the VGA text font, from 0x80 up.
+const CP437_HIGH: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+    'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
+    'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
+    '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+    '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+    '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+    'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
+    '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{A0}',
+];
+
+/// The pictures code page 437 has at 0x01-0x1F (and 0x7F), which the
+/// font can show though those bytes are control characters.
+const CP437_LOW: [(char, u8); 32] = [
+    ('☺', 0x01), ('☻', 0x02), ('♥', 0x03), ('♦', 0x04), ('♣', 0x05), ('♠', 0x06), ('•', 0x07), ('◘', 0x08),
+    ('○', 0x09), ('◙', 0x0A), ('♂', 0x0B), ('♀', 0x0C), ('♪', 0x0D), ('♫', 0x0E), ('☼', 0x0F), ('►', 0x10),
+    ('◄', 0x11), ('↕', 0x12), ('‼', 0x13), ('¶', 0x14), ('§', 0x15), ('▬', 0x16), ('↨', 0x17), ('↑', 0x18),
+    ('↓', 0x19), ('→', 0x1A), ('←', 0x1B), ('∟', 0x1C), ('↔', 0x1D), ('▲', 0x1E), ('▼', 0x1F), ('⌂', 0x7F),
+];
+
+/// Other characters Linux's map for this font (cp437.uni) shows with one
+/// of its glyphs: accented capitals as the plain letter, a few lookalikes,
+/// and U+FFFD as the square.
+const CP437_ALIASES: [(char, u8); 46] = [
+    ('◆', 0x04), ('¤', 0x0F), ('▶', 0x10), ('◀', 0x11), ('¨', b'"'), ('´', b'\''), ('¸', b','), ('\u{AD}', b'-'),
+    ('À', b'A'), ('Á', b'A'), ('Â', b'A'), ('Ã', b'A'), ('©', b'C'), ('Ð', b'D'), ('È', b'E'), ('Ê', b'E'),
+    ('Ë', b'E'), ('Ì', b'I'), ('Í', b'I'), ('Î', b'I'), ('Ï', b'I'), ('\u{212A}', b'K'), ('Ò', b'O'), ('Ó', b'O'),
+    ('Ô', b'O'), ('Õ', b'O'), ('®', b'R'), ('Ù', b'U'), ('Ú', b'U'), ('Û', b'U'), ('Ý', b'Y'), ('⎽', b'_'),
+    ('ã', b'a'), ('õ', b'o'), ('×', b'x'), ('ý', b'y'), ('¦', b'|'), ('\u{212B}', 0x8F), ('β', 0xE1), ('μ', 0xE6),
+    ('Ø', 0xE8), ('\u{2126}', 0xEA), ('ð', 0xEB), ('ø', 0xED), ('∈', 0xEE), ('\u{FFFD}', 0xFE),
+];
+
+/// The VGA font's glyph for `c`, or the square (0xFE) if it has none.
+fn cp437_glyph(c: char) -> u8 {
+    if let Some(i) = CP437_HIGH.iter().position(|&h| h == c) {
+        return 0x80 + i as u8;
+    }
+    CP437_LOW.iter().chain(&CP437_ALIASES).find(|&&(u, _)| u == c).map_or(0xFE, |&(_, glyph)| glyph)
+}
+
 fn code_without_blink(code: u8) -> ColorCode {
     ColorCode(code & 0x7F)
 }
@@ -872,8 +1162,9 @@ lazy_static! {
         },
         scroll_top: 0,
         scroll_bottom: BUFFER_HEIGHT - 1,
-        report: [0; 16],
+        report: [0; REPORT_SIZE],
         report_len: 0,
+        utf8: Utf8::EMPTY,
     });
 }
 
@@ -909,12 +1200,25 @@ pub fn cursor_column() -> usize {
 /// A reply the screen owes the program that wrote to it (the answer to
 /// ESC [ 6 n, "where is the cursor?"), if any: the terminal feeds it back
 /// as input, as a real terminal would.
-pub fn take_report() -> Option<([u8; 16], usize)> {
+pub fn take_report() -> Option<([u8; REPORT_SIZE], usize)> {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut writer = WRITER.lock();
         let len = core::mem::take(&mut writer.report_len);
         (len > 0).then_some((writer.report, len))
     })
+}
+
+/// A program's output, as bytes: UTF-8, decoded across calls
+/// (`Writer::write_utf8_byte`).
+pub fn write_bytes(bytes: &[u8]) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        writer.scroll_to_live();
+        for &byte in bytes {
+            writer.write_utf8_byte(byte);
+        }
+        writer.update_hardware_cursor();
+    });
 }
 
 pub fn _print(args: fmt::Arguments) {
@@ -1131,6 +1435,117 @@ fn test_full_screen_sequences() {
         assert_eq!(cell(&writer, 4, 0), b' ');
 
         // Leave the cursor on the bottom row, where the other tests expect it.
+        writer.write_string("\x1b[25;1H");
+    });
+}
+
+// What Neovim sends a terminal, as the Linux console takes it: string
+// sequences (OSC, DCS, APC, PM) swallowed up to BEL or ESC \, a ':' that
+// isn't in a colour making the whole sequence one to ignore, a sequence
+// with an intermediate byte ignored, private ones with > ignored, control
+// characters working inside a sequence, and two queries in one write
+// both answered, in order.
+#[test_case]
+fn test_sequences_swallowed() {
+    use x86_64::instructions::interrupts;
+
+    interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        let cell = |writer: &Writer, col: usize| writer.buffer.chars[0][col].read();
+        let normal = ColorCode::new(Color::Yellow, Color::Black);
+        writer.write_string("\x1b[H\x1b[2J");
+        writer.write_string("a\x1bP+q4D73\x1b\\b\x1b]11;?\x07c\x1b]0;title \u{263A}\x1b\\d\x1b_apc\x1b\\e\x1b^pm\x07f");
+        assert_eq!((cell(&writer, 0).ascii_character, cell(&writer, 5).ascii_character), (b'a', b'f'));
+        assert_eq!(writer.column_position, 6);
+        writer.write_string("\x1b]P0ff8800g\x1b]Rh\x1b]xi"); // palette, reset, and ESC ] x (just ends)
+        assert_eq!(cell(&writer, 6).ascii_character, b'g');
+        assert_eq!(cell(&writer, 7).ascii_character, b'h');
+        assert_eq!(cell(&writer, 8).ascii_character, b'i');
+
+        writer.write_string("\x1b[4:3mj"); // underline style: ignored, colours unchanged
+        assert_eq!(cell(&writer, 9).color_code, normal);
+        writer.write_string("\x1b[2 qk\x1b[>4;0ml\x1b[?2026$pm"); // DECSCUSR, XTMODKEYS, DECRQM
+        assert_eq!(cell(&writer, 10).ascii_character, b'k');
+        assert_eq!(cell(&writer, 11).ascii_character, b'l');
+        assert_eq!(cell(&writer, 12).ascii_character, b'm');
+        assert_eq!(cell(&writer, 12).color_code, normal);
+
+        writer.write_string("\x1b[1\x08;2Hn"); // backspace inside, still row 1 column 2
+        assert_eq!((writer.row, writer.column_position), (0, 2));
+        assert_eq!(cell(&writer, 1).ascii_character, b'n');
+        writer.write_string("\x1b[3\x18o"); // CAN cancels: 'o' is printed
+        assert_eq!(cell(&writer, 2).ascii_character, b'o');
+
+        writer.report_len = 0;
+        writer.write_string("\x1b[c\x1b[5n\x1b[6n");
+        assert_eq!(&writer.report[..writer.report_len], b"\x1b[?1;2c\x1b[0n\x1b[1;4R");
+        writer.report_len = 0;
+        writer.write_string("\x1b[25;1H");
+    });
+}
+
+// Colours past VGA's 16: 256-colour and 24-bit ones, with ';' or ':'
+// between their parts, come out as the nearest VGA colour, as on Linux;
+// one with too few parts is skipped.
+#[test_case]
+fn test_extended_colours() {
+    use x86_64::instructions::interrupts;
+
+    interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        let colour = |writer: &Writer, col: usize| writer.buffer.chars[0][col].read().color_code;
+        writer.write_string("\x1b[H\x1b[2J");
+        writer.write_string("\x1b[38;2;224;226;234;48;2;20;22;27ma"); // Neovim's default: bright white on black
+        assert_eq!(colour(&writer, 0), ColorCode::new(Color::White, Color::Black));
+        writer.write_string("\x1b[38:2:255:0:0mb"); // ':' between the parts
+        assert_eq!(colour(&writer, 1), ColorCode::new(Color::LightRed, Color::Black));
+        writer.write_string("\x1b[0;38;5;2;48;5;4mc"); // 256-colour green on blue
+        assert_eq!(colour(&writer, 2), ColorCode::new(Color::Green, Color::Blue));
+        writer.write_string("\x1b[38;5;244md"); // a mid grey
+        assert_eq!(colour(&writer, 3), ColorCode::new(Color::LightGray, Color::Blue));
+        writer.write_string("\x1b[38;5;236me"); // a dark grey: bright black
+        assert_eq!(colour(&writer, 4), ColorCode::new(Color::DarkGray, Color::Blue));
+        writer.write_string("\x1b[0;48;2;200;0;0;31mf"); // red background, then 31 still applies
+        assert_eq!(colour(&writer, 5), ColorCode::new(Color::Red, Color::Red));
+        writer.write_string("\x1b[0;38;2;9;9m\x1b[32mg"); // too few parts: skipped
+        assert_eq!(colour(&writer, 6), ColorCode::new(Color::Green, Color::Black));
+        writer.write_string("\x1b[0m\x1b[25;1H");
+    });
+}
+
+// Text that isn't ASCII: UTF-8, split anywhere between writes, shown with
+// the VGA font's own glyph for it (code page 437), the square for one it
+// hasn't got, and U+FFFD (the square) for bytes that aren't UTF-8.
+#[test_case]
+fn test_utf8_glyphs() {
+    use x86_64::instructions::interrupts;
+
+    interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        let glyph = |writer: &Writer, col: usize| writer.buffer.chars[0][col].read().ascii_character;
+        writer.write_string("\x1b[H\x1b[2J");
+        for &byte in "─│é■".as_bytes() {
+            writer.write_utf8_byte(byte);
+        }
+        assert_eq!([glyph(&writer, 0), glyph(&writer, 1), glyph(&writer, 2), glyph(&writer, 3)], [0xC4, 0xB3, 0x82, 0xFE]);
+        // A character split across two writes, then one there's no glyph for.
+        writer.write_utf8_byte(0xE2);
+        writer.write_utf8_byte(0x94);
+        assert_eq!(writer.column_position, 4);
+        writer.write_utf8_byte(0x80); // U+2500 again
+        assert_eq!(glyph(&writer, 4), 0xC4);
+        writer.write_string("\u{4E2D}☺À");
+        assert_eq!([glyph(&writer, 5), glyph(&writer, 6), glyph(&writer, 7)], [0xFE, 0x01, b'A']);
+        // Not UTF-8: a stray continuation byte, an overlong form, and a
+        // sequence cut short by an ASCII byte (which still shows).
+        for &byte in &[0x80u8, 0xC0, 0xAF, 0xE2, 0x94, b'z'] {
+            writer.write_utf8_byte(byte);
+        }
+        assert_eq!(glyph(&writer, 8), 0xFE);
+        assert_eq!(glyph(&writer, 9), 0xFE);
+        assert_eq!(glyph(&writer, 10), 0xFE);
+        assert_eq!(glyph(&writer, 11), 0xFE);
+        assert_eq!(glyph(&writer, 12), b'z');
         writer.write_string("\x1b[25;1H");
     });
 }

@@ -7,3 +7,8 @@
 
 # Built by scripts/build-busybox.sh, copied onto fs.img by build.rs.
 /disk/busybox
+
+# Built by scripts/build-neovim.sh, copied onto fs.img by build.rs.
+/disk/nvim
+/disk/nvim-runtime/
+/disk/nvim-parser/

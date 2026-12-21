@@ -4,15 +4,18 @@
 // siginfo, SA_RESTART restarts read and wait, children of a parent that
 // ignores SIGCHLD are reaped at once, a handler starts with a clean FPU,
 // sigaltstack works (a stack overflow is caught on it), siginfo names the
-// sender, and the argument checks. Prints one line per check and
+// sender, the argument checks, and stopping and continuing: a process that
+// stops itself, with nothing else to wake it, runs on after SIGCONT. Prints one line per check and
 // "signaltest: OK" if every one passed; `signaltest NAME` runs one part.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <ucontext.h>
@@ -362,6 +365,115 @@ static void checks_part(void) {
     check(kill(-1, 0) == 0, "kill(-1, 0) succeeds");
 }
 
+// ---- stop: stop signals and SIGCONT. A process that stops itself
+//      (kill(getpid()), kill(0) on its own group, raise, SIGTSTP) is
+//      seen stopped by its parent, doesn't run while stopped, and runs
+//      on after SIGCONT, which wakes it even though SIGCONT is ignored by
+//      default; WCONTINUED reports it; a handler for SIGCONT runs; every
+//      thread of the process stops and continues ----
+
+// waitpid that gives up after about 3 seconds: -2 if the child hadn't
+// changed state by then.
+static int wait_for(pid_t pid, int *status, int flags) {
+    for (int i = 0; i < 300; i++) {
+        int r = waitpid(pid, status, flags | WNOHANG);
+        if (r != 0) return r;
+        usleep(10000);
+    }
+    return -2;
+}
+
+static int stop_pipe[2], go_pipe[2];
+static volatile sig_atomic_t cont_seen;
+static void on_cont(int sig) { (void)sig; cont_seen = 1; }
+
+static void *stop_reader(void *arg) {
+    (void)arg;
+    char c;
+    return read(stop_pipe[0], &c, 1) == 1 && c == 'g' ? (void *)1 : NULL;
+}
+
+// The child for one way of stopping: stops itself, then once continued
+// writes "r" to the pipe and exits 7 (or 8 if a check inside failed),
+// once the parent says go: if it exited at once, its parent's wait could
+// see the exit before the continue, which then isn't reported.
+static void stop_child(int how) {
+    switch (how) {
+    case 0: kill(getpid(), SIGSTOP); break;
+    case 1: setpgid(0, 0); kill(0, SIGSTOP); break;
+    case 2: raise(SIGSTOP); break;
+    case 3: kill(getpid(), SIGTSTP); break;
+    case 4: {
+        signal(SIGCONT, on_cont);
+        kill(getpid(), SIGSTOP);
+        if (!cont_seen) _exit(8);
+        break;
+    }
+    case 5: {
+        // Another thread blocked in read when the process stops: it
+        // stops too, and both run on.
+        pthread_t t;
+        pthread_create(&t, NULL, stop_reader, NULL);
+        usleep(50000);
+        kill(getpid(), SIGSTOP);
+        write(stop_pipe[1], "g", 1);
+        void *ok;
+        pthread_join(t, &ok);
+        if (!ok) _exit(8);
+        break;
+    }
+    }
+    write(stop_pipe[1], "r", 1);
+    char c;
+    read(go_pipe[0], &c, 1);
+    _exit(7);
+}
+
+static void stop_part(void) {
+    static const char *ways[] = {"kill(getpid(), SIGSTOP)", "kill(0, SIGSTOP), own group", "raise(SIGSTOP)",
+                                 "kill(getpid(), SIGTSTP)", "SIGSTOP, SIGCONT handled", "SIGSTOP, two threads"};
+    char what[100];
+    for (int how = 0; how < 6; how++) {
+        pipe(stop_pipe);
+        pipe(go_pipe);
+        pid_t pid = fork();
+        if (pid == 0) stop_child(how);
+        if (how == 1) setpgid(pid, pid);
+        int status = 0;
+        int r = wait_for(pid, &status, WUNTRACED);
+        int sig = how == 3 ? SIGTSTP : SIGSTOP;
+        snprintf(what, sizeof what, "%s: parent sees it stopped", ways[how]);
+        check(r == pid && WIFSTOPPED(status) && WSTOPSIG(status) == sig, what);
+        // Stopped, it doesn't run: nothing comes down the pipe. (Not
+        // with two threads: one of them reads that pipe, and O_NONBLOCK
+        // is shared with it.)
+        usleep(100000);
+        if (how != 5) {
+            char c = 0;
+            fcntl(stop_pipe[0], F_SETFL, O_NONBLOCK);
+            snprintf(what, sizeof what, "%s: doesn't run while stopped", ways[how]);
+            check(read(stop_pipe[0], &c, 1) == -1, what);
+            fcntl(stop_pipe[0], F_SETFL, 0);
+        }
+        check(kill(how == 1 ? -pid : pid, SIGCONT) == 0, "SIGCONT sent");
+        r = wait_for(pid, &status, WCONTINUED);
+        snprintf(what, sizeof what, "%s: WCONTINUED reports it", ways[how]);
+        check(r == pid && WIFCONTINUED(status), what);
+        write(go_pipe[1], "g", 1);
+        r = wait_for(pid, &status, 0);
+        snprintf(what, sizeof what, "%s: runs on after SIGCONT", ways[how]);
+        check(r == pid && WIFEXITED(status) && WEXITSTATUS(status) == 7, what);
+        if (r != pid) {
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
+        }
+        close(stop_pipe[0]);
+        close(stop_pipe[1]);
+        close(go_pipe[0]);
+        close(go_pipe[1]);
+    }
+}
+
 // ---- kill(-1): not run on a real Linux machine, where it reaches
 //      every process of the user ----
 
@@ -398,6 +510,7 @@ int main(int argc, char **argv) {
         {"ucontext", ucontext_part}, {"faults", faults_part}, {"restart", restart_part},
         {"reap", reap_part}, {"fpu", fpu_part}, {"altstack", altstack_part},
         {"siginfo", siginfo_part}, {"checks", checks_part}, {"killall", killall_part},
+        {"stop", stop_part},
     };
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         int chosen = 0;
