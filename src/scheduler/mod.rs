@@ -2719,6 +2719,12 @@ fn post_signal(state: &mut SchedulerState, slot: ThreadId, signal: u8, info: Sig
         notify_parent(state, slot);
     }
     if ignored {
+        // Ignored (SIGCONT is, by default), it goes no further, but a
+        // thread it continued still has to wake to run on, as its
+        // siblings did above.
+        if continued {
+            wake_slot(state, slot);
+        }
         return;
     }
     // Whatever it's waiting for, it has to look at the signal: one it

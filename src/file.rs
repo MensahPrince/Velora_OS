@@ -150,6 +150,48 @@ enum Contents {
     Null,
     /// /dev/zero: reads fill the buffer with zeros, writes vanish.
     Zero,
+    /// /dev/random (`blocking`) or /dev/urandom: reads are random bytes
+    /// (src/random.rs), writes are mixed into the generator. They differ
+    /// only in `poll`: Velora's generator is ready from the start, so
+    /// /dev/random never waits.
+    Random { blocking: bool },
+}
+
+/// Device numbers (`st_rdev`) of the memory devices, as Linux numbers
+/// them: major 1, and the minor for each.
+const DEV_NULL: u64 = makedev(1, 3);
+const DEV_ZERO: u64 = makedev(1, 5);
+const DEV_RANDOM: u64 = makedev(1, 8);
+const DEV_URANDOM: u64 = makedev(1, 9);
+
+/// A device number from its major and minor, as glibc's and musl's
+/// `makedev` make one.
+pub const fn makedev(major: u64, minor: u64) -> u64 {
+    ((major & 0xfffff000) << 32) | ((major & 0xfff) << 8) | ((minor & 0xffffff00) << 12) | (minor & 0xff)
+}
+
+/// The device a memory-device path names: its contents and number.
+fn memory_device(path: &str) -> Option<(Contents, u64)> {
+    Some(match path {
+        "/dev/null" => (Contents::Null, DEV_NULL),
+        "/dev/zero" => (Contents::Zero, DEV_ZERO),
+        "/dev/random" => (Contents::Random { blocking: true }, DEV_RANDOM),
+        "/dev/urandom" => (Contents::Random { blocking: false }, DEV_URANDOM),
+        _ => return None,
+    })
+}
+
+impl Contents {
+    /// Its device number, if it's a device.
+    fn device(&self) -> Option<u64> {
+        match self {
+            Contents::Null => Some(DEV_NULL),
+            Contents::Zero => Some(DEV_ZERO),
+            Contents::Random { blocking: true } => Some(DEV_RANDOM),
+            Contents::Random { blocking: false } => Some(DEV_URANDOM),
+            Contents::Cached(_) | Contents::Memory(_) => None,
+        }
+    }
 }
 
 impl Drop for RegularFile {
@@ -172,7 +214,7 @@ impl RegularFile {
         match &self.contents {
             Contents::Cached(inode) => inode.size() as usize,
             Contents::Memory(data) => data.len(),
-            Contents::Null | Contents::Zero => 0,
+            Contents::Null | Contents::Zero | Contents::Random { .. } => 0,
         }
     }
 }
@@ -263,6 +305,9 @@ pub enum Kind {
     Anonymous,
     /// A socket, or the file a socket is bound to.
     Socket,
+    /// A character device other than the terminal (/dev/null, /dev/zero,
+    /// /dev/random, /dev/urandom), and its device number.
+    Device(u64),
 }
 
 /// FAT keeps no permission bits, so a file counts as executable if its
@@ -485,14 +530,11 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
             )),
         };
     }
-    if path == "/dev/zero" {
-        let zero = RegularFile { path: String::new(), contents: Contents::Zero, offset: 0, readable: true, writable };
-        return Ok(new_handle(Object::File(zero), kept_flags));
-    }
-    if path == "/dev/null" {
-        // Reads see end-of-file, writes vanish: an empty file nobody saves.
-        let null = RegularFile { path: String::new(), contents: Contents::Null, offset: 0, readable: true, writable };
-        return Ok(new_handle(Object::File(null), kept_flags));
+    if let Some((contents, _)) = memory_device(&path) {
+        // /dev/null is an empty file nobody saves: reads see end-of-file,
+        // writes vanish.
+        let device = RegularFile { path: String::new(), contents, offset: 0, readable: true, writable };
+        return Ok(new_handle(Object::File(device), kept_flags));
     }
 
     let object = match fs::metadata(&path) {
@@ -564,10 +606,15 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
                     buf[..count].copy_from_slice(&data[start..start + count]);
                     count
                 }
-                Contents::Null => 0,
+                // A device has no position: reading doesn't move it.
+                Contents::Null => return Ok(0),
                 Contents::Zero => {
                     buf.fill(0);
-                    buf.len()
+                    return Ok(buf.len());
+                }
+                Contents::Random { .. } => {
+                    crate::random::fill(buf);
+                    return Ok(buf.len());
                 }
             };
             f.offset += count;
@@ -645,7 +692,10 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
         Object::Console => Ok(Written::ToConsole),
         Object::File(f) if f.writable => {
             let Contents::Cached(inode) = &f.contents else {
-                return Ok(Written::Count(data.len())); // /dev/null, /dev/zero
+                if let Contents::Random { .. } = f.contents {
+                    crate::random::mix(data);
+                }
+                return Ok(Written::Count(data.len())); // a device
             };
             if flags & O_APPEND != 0 {
                 f.offset = inode.size() as usize;
@@ -705,6 +755,9 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
     let handle = handle(fd)?;
     let mut object = handle.object.lock();
     let (position, length) = match &mut *object {
+        // A device has no position: seeking gives 0, as Linux's
+        // `null_lseek` and `noop_llseek`.
+        Object::File(f) if f.contents.device().is_some() => return Ok(0),
         Object::File(f) => {
             let size = f.size();
             (&mut f.offset, size)
@@ -780,11 +833,9 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     let object = handle.object.lock();
     Ok(match &*object {
         // As `stat` reports them: devices, not files.
-        Object::File(RegularFile { contents: Contents::Null, .. }) => {
-            Stat { kind: Kind::Console, size: 0, inode: inode_of("/dev/null"), executable: false }
-        }
-        Object::File(RegularFile { contents: Contents::Zero, .. }) => {
-            Stat { kind: Kind::Console, size: 0, inode: inode_of("/dev/zero"), executable: false }
+        Object::File(RegularFile { contents, .. }) if contents.device().is_some() => {
+            let device = contents.device().unwrap_or(0);
+            Stat { kind: Kind::Device(device), size: 0, inode: device, executable: false }
         }
         Object::File(f) => Stat {
             kind: Kind::File,
@@ -847,6 +898,12 @@ pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
             events: EventCounts { input: tty::input_events(), output: 0 },
             ..status
         },
+        // /dev/random polls readable once the generator is ready (it
+        // always is) and never writable; everything else has no poll of
+        // its own, and is both.
+        Object::File(RegularFile { contents: Contents::Random { blocking: true }, .. }) => {
+            PollStatus { readable: true, ..status }
+        }
         Object::File(_) | Object::Dir(_) => PollStatus { readable: true, writable: true, ..status },
         Object::PipeRead(end) => {
             let pipe = end.pipe.buffer.lock();
@@ -898,7 +955,11 @@ pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
         Object::File(f) => Ok(match &f.contents {
             Contents::Cached(inode) => (inode.size() as usize).saturating_sub(f.offset),
             Contents::Memory(data) => data.len().saturating_sub(f.offset),
+            // Linux's FIONREAD only answers for regular files, leaving the
+            // rest to the device: /dev/null and /dev/zero have no ioctl
+            // (ENOTTY), and the random devices' say EINVAL.
             Contents::Null | Contents::Zero => return Err(ENOTTY),
+            Contents::Random { .. } => return Err(EINVAL),
         }),
         Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),
         Object::Dir(_) | Object::Epoll(_) | Object::EventFd(_) => Err(ENOTTY),
@@ -948,6 +1009,13 @@ pub fn is_regular_file(fd: u64) -> bool {
     scheduler::fd_get(fd).is_some_and(|h| matches!(&*h.object.lock(), Object::File(_)))
 }
 
+/// Whether `fd` is /dev/random or /dev/urandom, for their ioctls.
+pub fn is_random_device(fd: u64) -> Result<bool, i64> {
+    let handle = handle(fd)?;
+    let object = handle.object.lock();
+    Ok(matches!(&*object, Object::File(RegularFile { contents: Contents::Random { .. }, .. })))
+}
+
 /// Whether `fd` is the console (for `isatty`, i.e. the terminal ioctls).
 pub fn is_console(fd: u64) -> Result<bool, i64> {
     let handle = handle(fd)?;
@@ -959,8 +1027,11 @@ pub fn is_console(fd: u64) -> Result<bool, i64> {
 pub fn stat(path: &str) -> Result<Stat, i64> {
     let written = path;
     let path = resolve(path);
-    if is_console_path(&path) || path == "/dev/null" || path == "/dev/zero" {
+    if is_console_path(&path) {
         return Ok(Stat { kind: Kind::Console, size: 0, inode: inode_of(&path), executable: false });
+    }
+    if let Some((_, device)) = memory_device(&path) {
+        return Ok(Stat { kind: Kind::Device(device), size: 0, inode: device, executable: false });
     }
     if procfs::is_proc_path(&path) {
         // Sizes are 0, as on Linux: the contents are made when read.
@@ -1007,7 +1078,9 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
     match &mut *object {
         Object::File(f) if f.writable => match &f.contents {
             Contents::Cached(inode) => inode.set_size(length),
-            _ => Ok(()), // /dev/null, /dev/zero
+            // Not a regular file: EINVAL, as Linux's `do_ftruncate`.
+            Contents::Memory(_) => Ok(()),
+            _ => Err(EINVAL),
         },
         Object::Dir(_) => Err(EISDIR),
         _ => Err(EINVAL),

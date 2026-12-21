@@ -130,6 +130,8 @@ const SYS_GETTID: u64 = 186;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_CLOCK_GETRES: u64 = 229;
+const SYS_GETRANDOM: u64 = 318;
 const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_UTIMES: u64 = 235;
@@ -574,6 +576,8 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
 
         // Time.
         SYS_CLOCK_GETTIME => linux_clock_gettime(a1, a2),
+        SYS_CLOCK_GETRES => linux_clock_getres(a1, a2),
+        SYS_GETRANDOM => linux_getrandom(a1, a2, a3),
         SYS_GETTIMEOFDAY => linux_gettimeofday(a1),
         SYS_NANOSLEEP => linux_nanosleep(0, 0, a1),
         SYS_CLOCK_NANOSLEEP => linux_nanosleep(a1, a2, a3),
@@ -1039,12 +1043,9 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
 /// be refused the way Velora's own `write` does; it's shown as U+FFFD
 /// (which the VGA writer draws as its placeholder block).
 fn print_bytes(bytes: &[u8]) {
-    for chunk in bytes.utf8_chunks() {
-        crate::print!("{}", chunk.valid());
-        if !chunk.invalid().is_empty() {
-            crate::print!("\u{FFFD}");
-        }
-    }
+    // UTF-8, decoded by the screen itself, so a character split between
+    // two writes still comes out whole.
+    crate::vga_buffer::write_bytes(bytes);
     // A query (where's the cursor?) is answered on the terminal's input.
     if let Some((reply, len)) = crate::vga_buffer::take_report() {
         for &byte in &reply[..len] {
@@ -1162,6 +1163,76 @@ fn linux_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
     }
 }
 
+/// The ioctls of /dev/random and /dev/urandom, as Linux's `random_ioctl`
+/// (every caller is root, so the privileged ones are allowed):
+/// RNDGETENTCNT says how many bits the pool is credited with; RNDADDENTROPY
+/// mixes in a buffer (`int count, int size, bytes[size]`), and it and
+/// RNDADDTOENTCNT check their count isn't negative; RNDZAPENTCNT and
+/// RNDCLEARPOOL do nothing now; RNDRESEEDCRNG reseeds. Anything else is
+/// EINVAL.
+fn random_ioctl(request: u64, arg: u64) -> i64 {
+    const RNDGETENTCNT: u64 = 0x8004_5200;
+    const RNDADDTOENTCNT: u64 = 0x4004_5201;
+    const RNDADDENTROPY: u64 = 0x4008_5203;
+    const RNDZAPENTCNT: u64 = 0x5204;
+    const RNDCLEARPOOL: u64 = 0x5206;
+    const RNDRESEEDCRNG: u64 = 0x5207;
+    let read_int = |at: u64| -> Result<i32, i64> {
+        if !user_range_ok(at, 4, false) {
+            return Err(EFAULT);
+        }
+        let mut raw = [0u8; 4];
+        copy_from_user(at, &mut raw);
+        Ok(i32::from_le_bytes(raw))
+    };
+    match request {
+        RNDGETENTCNT => {
+            if !user_range_ok(arg, 4, true) {
+                return -EFAULT;
+            }
+            copy_to_user(arg, &crate::random::ENTROPY_BITS.to_le_bytes());
+            0
+        }
+        RNDADDTOENTCNT => match read_int(arg) {
+            Err(errno) => -errno,
+            Ok(count) if count < 0 => -EINVAL,
+            Ok(_) => 0,
+        },
+        RNDADDENTROPY => {
+            let count = match read_int(arg) {
+                Err(errno) => return -errno,
+                Ok(count) => count,
+            };
+            if count < 0 {
+                return -EINVAL;
+            }
+            let size = match read_int(arg + 4) {
+                Err(errno) => return -errno,
+                // A negative size is a huge one, past what can be read.
+                Ok(size) => (size as u32 as u64).min(MAX_RW_COUNT),
+            };
+            let mut staged = [0u8; 4096];
+            let mut done = 0u64;
+            while done < size {
+                let count = (size - done).min(staged.len() as u64) as usize;
+                if !user_range_ok(arg + 8 + done, count, false) {
+                    return -EFAULT; // not all of it went in
+                }
+                copy_from_user(arg + 8 + done, &mut staged[..count]);
+                crate::random::mix(&staged[..count]);
+                done += count as u64;
+            }
+            0
+        }
+        RNDZAPENTCNT | RNDCLEARPOOL => 0,
+        RNDRESEEDCRNG => {
+            crate::random::reseed();
+            0
+        }
+        _ => -EINVAL,
+    }
+}
+
 /// Fill in a `struct stat` (x86-64 layout, 144 bytes) at `buf`. Every file
 /// is reported as owned by root and readable by everyone; programs (see
 /// `file::looks_executable`) and directories are executable too. Times are
@@ -1172,6 +1243,7 @@ fn write_stat(buf: u64, stat: &file::Stat) -> i64 {
     }
     let mode: u32 = match stat.kind {
         file::Kind::Console => 0o020620, // character device
+        file::Kind::Device(_) => 0o020666,
         file::Kind::Pipe => 0o010600,    // FIFO
         file::Kind::Anonymous => 0o600,
         file::Kind::Socket => 0o140755,
@@ -1188,6 +1260,9 @@ fn write_stat(buf: u64, stat: &file::Stat) -> i64 {
     // st_uid, st_gid, padding stay 0.
     if stat.kind == file::Kind::Console {
         out[40..48].copy_from_slice(&((4u64 << 8) | 1).to_le_bytes()); // st_rdev: tty1
+    }
+    if let file::Kind::Device(device) = stat.kind {
+        out[40..48].copy_from_slice(&device.to_le_bytes()); // st_rdev
     }
     out[48..56].copy_from_slice(&stat.size.to_le_bytes()); // st_size
     out[56..64].copy_from_slice(&512u64.to_le_bytes()); // st_blksize
@@ -1350,6 +1425,9 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     const FIONBIO: u64 = 0x5421;
     const FIONCLEX: u64 = 0x5450;
     const FIOCLEX: u64 = 0x5451;
+    // The request is an `unsigned int`: C libraries pass an int, so one
+    // with the top bit set (any _IOR) can arrive sign-extended.
+    let request = request & 0xffff_ffff;
 
     // On any descriptor, as Linux's do_vfs_ioctl: FIONBIO turns O_NONBLOCK
     // on or off (an int, nonzero for on), FIOCLEX and FIONCLEX set and
@@ -1385,6 +1463,9 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         _ => {}
     }
 
+    if with_kernel_page_table(|| file::is_random_device(fd)) == Ok(true) {
+        return random_ioctl(request, arg);
+    }
     match with_kernel_page_table(|| file::is_console(fd)) {
         Err(errno) => return -errno,
         Ok(false) => return -ENOTTY,
@@ -1818,20 +1899,128 @@ fn linux_uname(buf: u64) -> i64 {
     0
 }
 
-/// clock_gettime(clock, ts): CLOCK_REALTIME (0) is the wall clock; every
-/// other clock (MONOTONIC, BOOTTIME, ...) is time since boot.
+/// The clocks there are, by id (a `clockid_t`, an int), as Linux's
+/// `posix_clocks` table has them: REALTIME 0, MONOTONIC 1,
+/// PROCESS_CPUTIME_ID 2, THREAD_CPUTIME_ID 3, MONOTONIC_RAW 4,
+/// REALTIME_COARSE 5, MONOTONIC_COARSE 6, BOOTTIME 7, REALTIME_ALARM 8,
+/// BOOTTIME_ALARM 9 and TAI 11; 10 was SGI_CYCLE, and is gone. Negative
+/// ids name another process's or thread's CPU clock, or a clock device;
+/// Velora has neither, so they're EINVAL too.
+#[derive(Clone, Copy, PartialEq)]
+enum Clock {
+    /// The wall clock: REALTIME, REALTIME_COARSE, REALTIME_ALARM, and TAI
+    /// (which is the wall clock plus the TAI offset, 0 until NTP sets it).
+    Wall,
+    /// Time since boot: the rest. Velora doesn't stop while suspended
+    /// (BOOTTIME) or count CPU time yet (the CPUTIME clocks).
+    SinceBoot,
+}
+
+fn clock_of(id: u64) -> Result<Clock, i64> {
+    match id as i32 {
+        0 | 5 | 8 | 11 => Ok(Clock::Wall),
+        1..=4 | 6 | 7 | 9 => Ok(Clock::SinceBoot),
+        _ => Err(EINVAL),
+    }
+}
+
+/// clock_gettime(clock, ts): EINVAL for a clock there isn't (`clock_of`),
+/// EFAULT if `ts` can't be written.
 fn linux_clock_gettime(clock: u64, ts: u64) -> i64 {
-    let (seconds, nanos) = if clock == 0 {
-        crate::time::now()
-    } else {
-        let uptime = crate::time::uptime_nanos();
-        (uptime / 1_000_000_000, uptime % 1_000_000_000)
+    let (seconds, nanos) = match clock_of(clock) {
+        Err(errno) => return -errno,
+        Ok(Clock::Wall) => crate::time::now(),
+        Ok(Clock::SinceBoot) => {
+            let uptime = crate::time::uptime_nanos();
+            (uptime / 1_000_000_000, uptime % 1_000_000_000)
+        }
     };
     let mut out = [0u8; 16];
     out[0..8].copy_from_slice(&seconds.to_le_bytes());
     out[8..16].copy_from_slice(&nanos.to_le_bytes());
+    if !user_range_ok(ts, 16, true) {
+        return -EFAULT;
+    }
     copy_to_user(ts, &out);
     0
+}
+
+/// clock_getres(clock, res): every clock reads the timestamp counter, to
+/// the nanosecond, so each one's resolution is 1 ns. (Linux's COARSE
+/// clocks only move at its timer tick, and report its period; Velora's
+/// move with the others.) EINVAL for a clock there isn't, before `res` is
+/// looked at; no `res` is fine; EFAULT if it can't be written.
+fn linux_clock_getres(clock: u64, res: u64) -> i64 {
+    if let Err(errno) = clock_of(clock) {
+        return -errno;
+    }
+    if res == 0 {
+        return 0;
+    }
+    if !user_range_ok(res, 16, true) {
+        return -EFAULT;
+    }
+    let mut out = [0u8; 16];
+    out[8..16].copy_from_slice(&1u64.to_le_bytes());
+    copy_to_user(res, &out);
+    0
+}
+
+/// getrandom's flags.
+const GRND_NONBLOCK: u64 = 1;
+const GRND_RANDOM: u64 = 2;
+const GRND_INSECURE: u64 = 4;
+/// The most one read or write moves, as Linux's MAX_RW_COUNT (INT_MAX
+/// rounded down to a page).
+const MAX_RW_COUNT: u64 = 0x7fff_f000;
+/// Where the user half of the address space ends (TASK_SIZE_MAX).
+const USER_END: u64 = 0x7fff_ffff_f000;
+
+/// getrandom(buf, len, flags): `len` random bytes into `buf`
+/// (src/random.rs), as Linux's: EINVAL for an unknown flag, or
+/// GRND_INSECURE with GRND_RANDOM (insecure and blocking); the generator
+/// is always ready, so the others change nothing. At most MAX_RW_COUNT
+/// bytes; EFAULT if the range isn't in the user half at all. Otherwise
+/// bytes go in until a page can't be written (EFAULT if that's the
+/// first), or a signal arrives after a page or more (a short count).
+fn linux_getrandom(buf: u64, len: u64, flags: u64) -> i64 {
+    if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0
+        || flags & (GRND_INSECURE | GRND_RANDOM) == GRND_INSECURE | GRND_RANDOM
+    {
+        return -EINVAL;
+    }
+    let len = len.min(MAX_RW_COUNT);
+    match buf.checked_add(len) {
+        Some(end) if end <= USER_END => {}
+        _ => return -EFAULT,
+    }
+    if len == 0 {
+        return 0;
+    }
+    let mut stream = crate::random::Stream::new();
+    let mut staged = [0u8; 4096];
+    let mut done = 0u64;
+    while done < len {
+        // A piece at a time, each within one page, so what's written
+        // stops exactly where the unwritable page starts.
+        let at = buf + done;
+        let count = (len - done).min(4096 - at % 4096) as usize;
+        if !user_range_ok(at, count, true) {
+            break;
+        }
+        stream.fill(&mut staged[..count]);
+        copy_to_user(at, &staged[..count]);
+        done += count as u64;
+        if done < len && done % 4096 < count as u64 && process::interrupted() {
+            break; // a page or more done, and a signal waiting
+        }
+    }
+    staged.fill(0);
+    if done == 0 {
+        -EFAULT
+    } else {
+        done as i64
+    }
 }
 
 /// gettimeofday(tv, tz): the wall clock in seconds and microseconds.

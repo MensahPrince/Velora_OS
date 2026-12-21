@@ -347,17 +347,20 @@ const MAX_SCRIPT_DEPTH: usize = 5;
 /// How much of a script's first line Linux reads (BINPRM_BUF_SIZE).
 const SCRIPT_LINE: usize = 256;
 
-/// Read the file `path` names for `execve`: ENOENT if it isn't there,
-/// EACCES if it's a directory or not executable (`file::looks_executable`,
-/// which `stat` reports as the mode), as Linux's `do_open_execat`.
-fn read_executable(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+/// Open the file `path` names for `execve`, through the page cache (it's
+/// read a page at a time as it's loaded, never whole: see
+/// `elf::ElfFile`): ENOENT if it isn't there, EACCES if it's a directory
+/// or not executable (`file::looks_executable`, which `stat` reports as
+/// the mode), as Linux's `do_open_execat`.
+fn open_executable(path: &str) -> Result<crate::elf::ElfFile<'static>, i64> {
     const EACCES: i64 = 13;
     let resolved = file::resolve(path);
     let meta = crate::fs::metadata(&resolved).ok_or(ENOENT)?;
     if meta.is_dir || !file::looks_executable(&resolved) {
         return Err(EACCES);
     }
-    crate::cache::read_whole(&resolved).ok_or(ENOENT)
+    let inode = crate::cache::open(&meta.canonical, meta.size);
+    Ok(crate::elf::ElfFile::new(crate::elf::Source::File(inode)))
 }
 
 /// A script's `#!` line, as Linux's `load_script` reads it from the
@@ -410,14 +413,15 @@ fn parse_shebang(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), i64> {
 /// and heap start.
 fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result<(x86_64::structures::paging::PhysFrame, u64, u64, u64), i64> {
     const ELOOP: i64 = 40;
-    let mut data = read_executable(path)?;
+    let mut elf = open_executable(path)?;
     let mut depth = 0;
-    while data.starts_with(b"#!") {
+    while elf.starts_with(b"#!") {
         if depth == MAX_SCRIPT_DEPTH {
             return Err(ELOOP);
         }
         depth += 1;
-        let (interpreter, argument) = parse_shebang(&data)?;
+        let line = elf.first_bytes(SCRIPT_LINE);
+        let (interpreter, argument) = parse_shebang(&line)?;
         let interpreter = core::str::from_utf8(interpreter).map_err(|_| ENOENT)?;
         // argv becomes: interpreter [argument] script-path original-argv[1..]
         let script = if depth == 1 { path.as_bytes().to_vec() } else { argv[0].clone() };
@@ -429,14 +433,14 @@ fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result
         new_argv.push(script);
         new_argv.extend(argv.drain(..).skip(1));
         *argv = new_argv;
-        let next = read_executable(interpreter)?;
-        data = next;
+        let next = open_executable(interpreter)?;
+        elf = next;
     }
 
     // A dynamically linked program names its interpreter (musl's dynamic
     // linker), which is loaded alongside it and runs first.
-    let interpreter = match crate::elf::interpreter_path(&data)? {
-        Some(name) => Some(read_executable(name)?),
+    let interpreter = match crate::elf::interpreter_path(&elf)? {
+        Some(name) => Some(open_executable(&name)?),
         None => None,
     };
 
@@ -444,8 +448,8 @@ fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result
     let envp_refs: Vec<&[u8]> = envp.iter().map(|e| e.as_slice()).collect();
     let start = crate::elf::StartInfo { argv: &argv_refs, envp: &envp_refs, execfn: path.as_bytes() };
     let (mut mapper, loaded) = crate::elf::load(
-        &data,
-        interpreter.as_deref(),
+        &elf,
+        interpreter.as_ref(),
         memory::physical_memory_offset(),
         &mut memory::GlobalFrameAllocator,
         &[],
