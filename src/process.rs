@@ -1373,10 +1373,16 @@ pub fn pipe(fds_ptr: u64, flags: u64) -> i64 {
 }
 
 /// dup(fd), and fcntl's F_DUPFD / F_DUPFD_CLOEXEC (lowest free at or above
-/// `min`).
+/// `min`, an `int`: EINVAL if that's at or past the soft RLIMIT_NOFILE,
+/// as Linux's `f_dupfd`). EMFILE if nothing's free below the limit.
 pub fn dup(fd: u64, min: u64, cloexec: bool) -> i64 {
+    let (fd, min) = (fd as u32 as u64, min as u32 as u64);
     kernel(|| {
         let handle = scheduler::fd_get(fd).ok_or(EBADF)?;
+        if min >= scheduler::nofile_limit() {
+            drop(handle);
+            return Err(EINVAL);
+        }
         scheduler::fd_install(handle, cloexec, min).map(|new| new as i64).ok_or(file::EMFILE)
     })
 }
@@ -1384,6 +1390,8 @@ pub fn dup(fd: u64, min: u64, cloexec: bool) -> i64 {
 /// dup2(old, new) / dup3(old, new, flags): make `new` refer to what `old`
 /// does, closing whatever `new` was first.
 pub fn dup2(old: u64, new: u64, flags: u64, is_dup3: bool) -> i64 {
+    // Both are `unsigned int`s.
+    let (old, new) = (old as u32 as u64, new as u32 as u64);
     // dup3 takes O_CLOEXEC and nothing else, and refuses old == new
     // (EINVAL), as Linux's ksys_dup3.
     if is_dup3 && (flags as u32 as u64 & !file::O_CLOEXEC != 0 || old == new) {
@@ -1394,6 +1402,7 @@ pub fn dup2(old: u64, new: u64, flags: u64, is_dup3: bool) -> i64 {
         if old == new {
             return Ok(new as i64);
         }
+        // EBADF at or past the soft RLIMIT_NOFILE, as Linux's `ksys_dup3`.
         let previous = scheduler::fd_set(new, handle, flags & file::O_CLOEXEC != 0).map_err(|_| EBADF)?;
         drop(previous); // closes it, if that was its last descriptor
         Ok(new as i64)
@@ -1411,11 +1420,6 @@ const POLLRDNORM: u16 = 0x40;
 const POLLRDHUP: u16 = 0x2000;
 const POLLWRNORM: u16 = 0x100;
 
-/// The most entries one poll takes: Linux's limit is RLIMIT_NOFILE, which
-/// Velora reports as unlimited, leaving the most descriptors a Linux
-/// process can ever have (`fs.nr_open`'s default). Repeats and negative
-/// descriptors are how a list gets longer than what's open.
-const MAX_POLL_ENTRIES: u64 = 1 << 20;
 
 /// How many `struct pollfd`s are looked at at a time, on the stack.
 const POLL_CHUNK: usize = 64;
@@ -1551,8 +1555,11 @@ pub fn poll(fds_ptr: u64, count: u64, timeout_ms: i64) -> i64 {
 /// poll's body, with the timeout already a deadline (`None`: forever).
 pub fn poll_until(fds_ptr: u64, count: u64, deadline: Option<u64>) -> i64 {
     // `nfds` is an unsigned int.
+    // At most the soft RLIMIT_NOFILE of entries, as Linux's `do_sys_poll`.
+    // Repeats and negative descriptors are how a list gets longer than
+    // what's open.
     let count = count as u32 as u64;
-    if count > MAX_POLL_ENTRIES {
+    if count > scheduler::nofile_limit() {
         return -EINVAL;
     }
     let count = count as usize;
@@ -1563,14 +1570,12 @@ pub fn poll_until(fds_ptr: u64, count: u64, deadline: Option<u64>) -> i64 {
 }
 
 /// The most descriptors `select` looks at: FD_SETSIZE, the size of an
-/// `fd_set`. Higher bits are never read, as Linux ignores bits past its
-/// descriptor table.
+/// `fd_set`. Linux reads as far as its descriptor table goes, which can
+/// be further; Velora reads no further than this.
 const FD_SETSIZE: usize = 1024;
 
-/// The most descriptors one select call watches: more than a process can
-/// have open (`scheduler::MAX_OPEN_FILES`), so a set naming more names
-/// some that aren't open (EBADF).
-const SELECT_MAX: usize = 64;
+/// The most descriptors one select call watches: all of an `fd_set`.
+const SELECT_MAX: usize = FD_SETSIZE;
 
 /// select(n, readfds, writefds, exceptfds, timeout), with the timeout
 /// already a deadline: wait until a descriptor among the first `n` in the
@@ -1585,7 +1590,9 @@ pub fn select(n: u64, sets: [u64; 3], deadline: Option<u64>) -> i64 {
     if n < 0 {
         return -EINVAL;
     }
-    let n = (n as usize).min(FD_SETSIZE);
+    // No further than the descriptor table goes, as Linux's
+    // `core_sys_select` (bits past it are ignored, not EBADF).
+    let n = (n as usize).min(FD_SETSIZE).min(with_kernel_page_table(scheduler::fd_table_size));
     // Read whole 64-bit words, as the C library's fd_set is made of them.
     let bytes = n.div_ceil(64) * 8;
     let mut bits = [[0u8; FD_SETSIZE / 8]; 3];

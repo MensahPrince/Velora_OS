@@ -307,8 +307,8 @@ pub(crate) fn sys_read_file(fd: u64, ptr: u64, len: usize) -> u64 {
 
 /// open(path_ptr, path_len) -> fd, or u64::MAX if the path isn't valid
 /// UTF-8, isn't representable as an 8.3 name, doesn't exist on the FAT16
-/// disk (`fs::read_file`), or the calling thread already has
-/// `scheduler::MAX_OPEN_FILES` other files open. Reads the *entire* file
+/// disk (`fs::read_file`), or the calling process has no descriptor free
+/// below its RLIMIT_NOFILE. Reads the *entire* file
 /// into a kernel-owned buffer immediately — `fs::read_file` has no
 /// partial/streaming read of its own — so later `read(fd, ...)` calls just
 /// copy out of that buffer.
@@ -362,7 +362,7 @@ fn sys_open(path_ptr: u64, path_len: u64) -> u64 {
 /// thread currently had open. Frees the file's buffered contents
 /// immediately (`scheduler::close_file`) rather than waiting for the
 /// thread to exit — purely a courtesy to a caller that wants to free up a
-/// slot in its own `scheduler::MAX_OPEN_FILES`-sized table without exiting;
+/// slot in its descriptor table without exiting;
 /// nothing about correctness depends on a program ever calling this, since
 /// `reap_zombie` frees every still-open file at exit regardless.
 pub(crate) fn sys_close(fd: u64) -> u64 {

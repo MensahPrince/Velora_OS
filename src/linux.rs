@@ -49,6 +49,9 @@ const SYS_EXECVE: u64 = 59;
 const SYS_WAIT4: u64 = 61;
 const SYS_KILL: u64 = 62;
 const SYS_GETRLIMIT: u64 = 97;
+const SYS_SETRLIMIT: u64 = 160;
+const SYS_SCHED_SETAFFINITY: u64 = 203;
+const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_SETUID: u64 = 105;
 const SYS_SETGID: u64 = 106;
 const SYS_SETPGID: u64 = 109;
@@ -558,8 +561,11 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID | SYS_SETUID | SYS_SETGID => 0,
         SYS_GETRESUID | SYS_GETRESGID => linux_getresid(a1, a2, a3),
         SYS_GETGROUPS => 0,
-        SYS_GETRLIMIT => linux_getrlimit(a1, a2),
-        SYS_PRLIMIT64 => if a3 == 0 { linux_getrlimit(a2, a4) } else { 0 },
+        SYS_GETRLIMIT => linux_prlimit(0, a1, 0, a2, true),
+        SYS_SETRLIMIT => linux_prlimit(0, a1, a2, 0, false),
+        SYS_PRLIMIT64 => linux_prlimit(a1, a2, a3, a4, false),
+        SYS_SCHED_GETAFFINITY => linux_sched_getaffinity(a1, a2, a3),
+        SYS_SCHED_SETAFFINITY => linux_sched_setaffinity(a1, a2, a3),
         SYS_UMASK => 0o022,
         SYS_ARCH_PRCTL => linux_arch_prctl(a1, a2),
         SYS_UNAME => linux_uname(a1),
@@ -1663,22 +1669,120 @@ fn linux_getresid(a: u64, b: u64, c: u64) -> i64 {
     0
 }
 
-/// getrlimit / prlimit64 reading a limit: everything is unlimited but the
-/// stack, which grows to `elf::STACK_LIMIT` (8 MiB, Linux's default soft
-/// limit; the hard limit is unlimited there too). Setting a limit is
-/// accepted and changes nothing.
-fn linux_getrlimit(resource: u64, out: u64) -> i64 {
+/// getrlimit, setrlimit and prlimit64(pid, resource, new, old), as Linux's
+/// `do_prlimit`. RLIMIT_NOFILE is real: 1024 soft and 4096 hard to start
+/// with, inherited by `fork`, kept by `execve`, and what every call that
+/// makes a descriptor is held to. Of the rest, the stack's soft limit is
+/// `elf::STACK_LIMIT` (8 MiB) and everything else is unlimited; setting
+/// them is checked and accepted, and changes nothing. Velora runs
+/// everything as root, so a hard limit may be raised, up to
+/// `scheduler::NR_OPEN` for RLIMIT_NOFILE (EPERM past it).
+///
+/// `new` is read first (EFAULT), then the process found (ESRCH), then the
+/// resource and values checked (EINVAL), then `old` written (EFAULT).
+/// `getrlimit` (`old_required`) faults on a NULL `old`.
+fn linux_prlimit(pid: u64, resource: u64, new: u64, old: u64, old_required: bool) -> i64 {
     const RLIMIT_STACK: u64 = 3;
-    if out == 0 {
-        return 0;
+    const RLIMIT_NOFILE: u64 = 7;
+    const RLIM_NLIMITS: u64 = 16;
+    const ESRCH: i64 = 3;
+    const EPERM: i64 = 1;
+    let resource = resource as u32 as u64;
+    let pid = pid as i32;
+    let wanted = if new != 0 {
+        if !user_range_ok(new, 16, false) {
+            return -EFAULT;
+        }
+        let mut raw = [0u8; 16];
+        copy_from_user(new, &mut raw);
+        Some((u64::from_le_bytes(raw[0..8].try_into().unwrap()), u64::from_le_bytes(raw[8..16].try_into().unwrap())))
+    } else {
+        None
+    };
+    if pid < 0 || (pid != 0 && !scheduler::pid_exists(pid as u64)) {
+        return -ESRCH;
     }
-    if !user_range_ok(out, 16, true) {
+    if resource >= RLIM_NLIMITS {
+        return -EINVAL;
+    }
+    if let Some((soft, hard)) = wanted {
+        if soft > hard {
+            return -EINVAL;
+        }
+        if resource == RLIMIT_NOFILE && hard > scheduler::NR_OPEN {
+            return -EPERM;
+        }
+    }
+    let current = match resource {
+        RLIMIT_NOFILE => match scheduler::nofile(pid as u64, wanted) {
+            Ok(limits) => limits,
+            Err(errno) => return -errno,
+        },
+        RLIMIT_STACK => (crate::elf::STACK_LIMIT, u64::MAX),
+        _ => (u64::MAX, u64::MAX), // RLIM_INFINITY
+    };
+    if old != 0 || old_required {
+        if !user_range_ok(old, 16, true) {
+            return -EFAULT;
+        }
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&current.0.to_le_bytes());
+        out[8..16].copy_from_slice(&current.1.to_le_bytes());
+        copy_to_user(old, &out);
+    }
+    0
+}
+
+/// How many CPUs Velora runs on: one, CPU 0.
+const NR_CPUS: u64 = 1;
+/// The size of a CPU mask in bytes, as Linux's `cpumask_size()`: enough
+/// whole `long`s for `NR_CPUS` bits.
+const CPUMASK_SIZE: u64 = NR_CPUS.div_ceil(64) * 8;
+
+/// sched_getaffinity(pid, len, mask): which CPUs `pid` (a thread, or 0
+/// for the caller) may run on, as Linux's: EINVAL if `len` is too small
+/// for every CPU or not a whole number of `long`s, ESRCH for no such
+/// thread; writes and returns min(len, the mask's size) bytes.
+fn linux_sched_getaffinity(pid: u64, len: u64, mask: u64) -> i64 {
+    const ESRCH: i64 = 3;
+    let (pid, len) = (pid as i32, len as u32 as u64);
+    if len * 8 < NR_CPUS || len & 7 != 0 {
+        return -EINVAL;
+    }
+    if pid < 0 || (pid != 0 && !scheduler::pid_exists(pid as u64)) {
+        return -ESRCH;
+    }
+    let size = len.min(CPUMASK_SIZE) as usize;
+    let mut bits = [0u8; CPUMASK_SIZE as usize];
+    bits[0] = 1; // CPU 0
+    if !user_range_ok(mask, size, true) {
         return -EFAULT;
     }
-    let soft = if resource == RLIMIT_STACK { crate::elf::STACK_LIMIT } else { u64::MAX };
-    let mut limits = [0xFFu8; 16]; // RLIM_INFINITY for both soft and hard
-    limits[0..8].copy_from_slice(&soft.to_le_bytes());
-    copy_to_user(out, &limits);
+    copy_to_user(mask, &bits[..size]);
+    size as i64
+}
+
+/// sched_setaffinity(pid, len, mask): as Linux's, the mask is read first
+/// (a short one counts as zeros past its end, a long one is cut to the
+/// mask's size; EFAULT), then the thread found (ESRCH); EINVAL unless it
+/// names a CPU there is. With one CPU, nothing changes.
+fn linux_sched_setaffinity(pid: u64, len: u64, mask: u64) -> i64 {
+    const ESRCH: i64 = 3;
+    let (pid, len) = (pid as i32, len as u32 as u64);
+    let size = len.min(CPUMASK_SIZE) as usize;
+    let mut bits = [0u8; CPUMASK_SIZE as usize];
+    if size > 0 {
+        if !user_range_ok(mask, size, false) {
+            return -EFAULT;
+        }
+        copy_from_user(mask, &mut bits[..size]);
+    }
+    if pid < 0 || (pid != 0 && !scheduler::pid_exists(pid as u64)) {
+        return -ESRCH;
+    }
+    if bits[0] & 1 == 0 {
+        return -EINVAL; // no CPU it may run on
+    }
     0
 }
 
