@@ -1,8 +1,9 @@
 // ============================================================
 // net/inet.rs
 // IPv4 sockets (AF_INET), as Linux has them (net/ipv4/af_inet.c, raw.c,
-// ping.c, udp.c, ip_sockglue.c, datagram.c). Three kinds so far:
+// ping.c, udp.c, ip_sockglue.c, datagram.c). Four kinds:
 //
+// - TCP sockets (SOCK_STREAM): what's particular to them is in tcp.rs.
 // - UDP sockets (SOCK_DGRAM): datagrams between ports. DNS, and so every
 //   program that looks names up, uses them.
 // - Raw sockets (SOCK_RAW, any protocol): what's sent is the protocol's
@@ -15,18 +16,18 @@
 //   only the replies to them received, without the IP header. They need
 //   no privilege on Linux; Velora has no other user than root anyway.
 //
-// TCP isn't there yet: SOCK_STREAM is EPROTONOSUPPORT.
-//
 // The rules of socket.rs hold here too: the heap only under the kernel's
 // page table, user memory only outside it, through stack buffers.
 // ============================================================
 
+use super::tcp::{self, Tcb};
 use super::Ip;
 use crate::file::{self, EventCounts, PollStatus};
 use crate::linux::kernel;
 use crate::scheduler::{self, with_kernel_page_table, Channel};
 use crate::socket::{blocking, nonblocking, read_header, write_address, Buffers};
 use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -74,7 +75,6 @@ const IPPROTO_ICMP: i32 = 1;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
 const IPPROTO_RAW: i32 = 255;
-const IPPROTO_MPTCP: i32 = 262;
 const IPPROTO_MAX: i32 = 263;
 
 const MSG_OOB: u64 = 0x1;
@@ -124,8 +124,11 @@ const IP_MULTICAST_LOOP: u64 = 34;
 const ICMP_FILTER: u64 = 1;
 const UDP_CORK: u64 = 1;
 
-/// Socket options that are kept and read back, and change nothing.
+/// Socket options that are kept and read back, and change nothing here.
 const KEPT_SOCKET: [u64; 7] = [SO_DONTROUTE, SO_KEEPALIVE, SO_OOBINLINE, SO_PRIORITY, SO_RCVLOWAT, SO_SNDLOWAT, SO_TIMESTAMP];
+/// Where two that do matter to TCP are among them.
+const KEPT_KEEPALIVE: usize = 1;
+const KEPT_RCVLOWAT: usize = 4;
 const KEPT_IP: [u64; 4] = [IP_PKTINFO, IP_RECVTTL, IP_RECVTOS, IP_MULTICAST_LOOP];
 
 const IP_PMTUDISC_DONT: i32 = 0;
@@ -158,6 +161,7 @@ pub enum Kind {
     Raw,
     Ping,
     Udp,
+    Tcp,
 }
 
 /// One packet waiting in a socket's queue
@@ -177,67 +181,69 @@ struct Corked {
     data: Vec<u8>,
 }
 
-struct State {
+pub struct State {
     queue: VecDeque<Datagram>,
     /// What the queue holds, as it counts against SO_RCVBUF.
-    queued: usize,
+    pub(super) queued: usize,
     /// The address bound to (inet_rcv_saddr), and the source address to
     /// send from (inet_saddr; 0 for a broadcast or multicast bind).
-    rcv_saddr: Ip,
-    saddr: Ip,
+    pub(super) rcv_saddr: Ip,
+    pub(super) saddr: Ip,
     /// The port (inet_num): a UDP socket's, or a ping socket's
     /// identifier. 0 until bound.
-    port: u16,
+    pub(super) port: u16,
     /// Whether `bind` gave the address and the port, so disconnecting
     /// keeps them (SOCK_BINDADDR_LOCK, SOCK_BINDPORT_LOCK).
-    address_locked: bool,
-    port_locked: bool,
+    pub(super) address_locked: bool,
+    pub(super) port_locked: bool,
     /// The address and port connected to, if any.
-    peer: Option<(Ip, u16)>,
+    pub(super) peer: Option<(Ip, u16)>,
     /// When it last got its port or address, for choosing between UDP
     /// sockets that match as well: the latest is first in Linux's hash
     /// chains.
-    bound_at: u64,
+    pub(super) bound_at: u64,
     corked: Option<Corked>,
-    cork: bool,
-    reuse_addr: bool,
-    reuse_port: bool,
-    no_check: bool,
-    shutdown: u8,
-    error: i64,
-    rcvbuf: usize,
-    sndbuf: usize,
+    pub(super) cork: bool,
+    pub(super) reuse_addr: bool,
+    pub(super) reuse_port: bool,
+    pub(super) no_check: bool,
+    pub(super) shutdown: u8,
+    pub(super) error: i64,
+    pub(super) rcvbuf: usize,
+    pub(super) sndbuf: usize,
     /// SO_RCVTIMEO and SO_SNDTIMEO in milliseconds (Linux's jiffies, at
     /// 1000 a second); None is no limit, 0 (from a negative one) not
     /// waiting at all.
-    receive_timeout: Option<u64>,
-    send_timeout: Option<u64>,
-    broadcast: bool,
+    pub(super) receive_timeout: Option<u64>,
+    pub(super) send_timeout: Option<u64>,
+    pub(super) broadcast: bool,
     /// IP_TTL: -1 for the default.
-    ttl: i32,
-    multicast_ttl: i32,
+    pub(super) ttl: i32,
+    pub(super) multicast_ttl: i32,
     /// IP_MTU_DISCOVER: IP_PMTUDISC_DONT sends without DF.
-    pmtu_discover: i32,
+    pub(super) pmtu_discover: i32,
     /// IP_RECVERR: report every ICMP error, connected or not.
-    receive_errors: bool,
-    tos: u8,
-    hdrincl: bool,
+    pub(super) receive_errors: bool,
+    pub(super) tos: u8,
+    pub(super) hdrincl: bool,
     /// ICMP_FILTER: ICMP types (below 32) a raw ICMP socket doesn't get.
-    filter: u32,
-    kept_socket: [i32; 7],
-    kept_ip: [i32; 4],
-    events: EventCounts,
+    pub(super) filter: u32,
+    pub(super) kept_socket: [i32; 7],
+    pub(super) kept_ip: [i32; 4],
+    pub(super) events: EventCounts,
+    /// A TCP socket's connection.
+    pub(super) tcp: Option<Box<Tcb>>,
 }
 
 pub struct Sock {
-    kind: Kind,
+    pub(super) kind: Kind,
     /// The protocol (a raw socket's inet_num; ICMP for a ping socket).
     protocol: u16,
-    state: Mutex<State>,
+    pub(super) state: Mutex<State>,
 }
 
 impl Sock {
-    fn new(kind: Kind, protocol: u16) -> Sock {
+    pub(super) fn new(kind: Kind, protocol: u16) -> Sock {
         Sock {
             kind,
             protocol,
@@ -255,13 +261,13 @@ impl Sock {
                 cork: false,
                 // On for raw and ping sockets, as their
                 // INET_PROTOSW_REUSE entries have it.
-                reuse_addr: kind != Kind::Udp,
+                reuse_addr: matches!(kind, Kind::Raw | Kind::Ping),
                 reuse_port: false,
                 no_check: false,
                 shutdown: 0,
                 error: 0,
-                rcvbuf: BUFFER_DEFAULT,
-                sndbuf: BUFFER_DEFAULT,
+                rcvbuf: if kind == Kind::Tcp { tcp::RCVBUF_DEFAULT } else { BUFFER_DEFAULT },
+                sndbuf: if kind == Kind::Tcp { tcp::SNDBUF_DEFAULT } else { BUFFER_DEFAULT },
                 receive_timeout: None,
                 send_timeout: None,
                 broadcast: false,
@@ -275,11 +281,16 @@ impl Sock {
                 kept_socket: [0; 7],
                 kept_ip: [0, 0, 0, 1],
                 events: EventCounts::default(),
+                tcp: (kind == Kind::Tcp).then(Tcb::new),
             }),
         }
     }
 
-    fn channel(&self) -> Channel {
+    pub fn is_stream(&self) -> bool {
+        self.kind == Kind::Tcp
+    }
+
+    pub(super) fn channel(&self) -> Channel {
         self as *const Sock as Channel
     }
 }
@@ -294,7 +305,7 @@ impl State {
 
     /// Forget the peer, and what `connect` (or a send) chose rather than
     /// `bind`, as `__udp_disconnect`.
-    fn disconnect(&mut self) {
+    pub(super) fn disconnect(&mut self) {
         self.peer = None;
         if !self.address_locked {
             self.saddr = super::ANY;
@@ -306,8 +317,35 @@ impl State {
         self.rehash();
     }
 
+    /// What an accepted socket has from its listener.
+    pub(super) fn inherit(&mut self, from: &State) {
+        self.rcvbuf = from.rcvbuf;
+        self.sndbuf = from.sndbuf;
+        self.receive_timeout = from.receive_timeout;
+        self.send_timeout = from.send_timeout;
+        self.reuse_addr = from.reuse_addr;
+        self.reuse_port = from.reuse_port;
+        self.broadcast = from.broadcast;
+        self.ttl = from.ttl;
+        self.tos = from.tos;
+        self.pmtu_discover = from.pmtu_discover;
+        self.receive_errors = from.receive_errors;
+        self.kept_socket = from.kept_socket;
+        self.kept_ip = from.kept_ip;
+    }
+
+    /// SO_KEEPALIVE.
+    pub(super) fn keepalive(&self) -> bool {
+        self.kept_socket[KEPT_KEEPALIVE] != 0
+    }
+
+    /// SO_RCVLOWAT: how much makes a socket readable (at least 1).
+    pub(super) fn receive_least(&self) -> usize {
+        self.kept_socket[KEPT_RCVLOWAT].max(1) as usize
+    }
+
     /// The TTL of a packet to `dst`: multicast has its own option.
-    fn ttl_for(&self, dst: Ip) -> u8 {
+    pub(super) fn ttl_for(&self, dst: Ip) -> u8 {
         if super::is_multicast(dst) {
             self.multicast_ttl as u8
         } else if self.ttl < 0 {
@@ -333,28 +371,67 @@ impl State {
 /// Every IPv4 socket, for handing packets out.
 static SOCKETS: Mutex<Vec<Weak<Sock>>> = Mutex::new(Vec::new());
 
+/// The sockets there are now, each held so it can't go meanwhile.
+pub(super) fn all_sockets() -> Vec<Arc<Sock>> {
+    SOCKETS.lock().iter().filter_map(Weak::upgrade).collect()
+}
+
+pub(super) fn register(sock: &Arc<Sock>) {
+    let mut sockets = SOCKETS.lock();
+    sockets.retain(|weak| weak.strong_count() > 0);
+    sockets.push(Arc::downgrade(sock));
+}
+
+/// A socket as an open file has it. A TCP connection outlives its
+/// descriptors, so it has to be told when the last one closes.
+pub struct SockFile(Arc<Sock>);
+
+impl SockFile {
+    pub fn new(sock: Arc<Sock>) -> SockFile {
+        SockFile(sock)
+    }
+
+    pub fn sock(&self) -> &Arc<Sock> {
+        &self.0
+    }
+}
+
+impl Drop for SockFile {
+    fn drop(&mut self) {
+        if self.0.kind == Kind::Tcp {
+            tcp::close(&self.0);
+        }
+    }
+}
+
 /// The socket behind a descriptor, held by a syscall: made and dropped
 /// under the kernel's page table.
-struct Held {
-    sock: Option<Arc<Sock>>,
+pub struct Held {
+    sock: Option<Arc<SockFile>>,
     kind: Kind,
     protocol: u16,
 }
 
 impl Held {
-    fn sock(&self) -> &Arc<Sock> {
-        self.sock.as_ref().unwrap()
+    pub(super) fn sock(&self) -> &Arc<Sock> {
+        self.sock.as_ref().unwrap().sock()
     }
 
     fn channel(&self) -> Channel {
-        Arc::as_ptr(self.sock()) as Channel
+        with_kernel_page_table(|| self.sock().channel())
     }
 
-    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+    /// Wait on the socket until `attempt` gives something: not at all if
+    /// `nonblock`, and only so long with a timeout (EAGAIN either way).
+    pub(super) fn wait<T>(&self, nonblock: bool, timeout: Option<u64>, attempt: impl FnMut() -> Option<Result<T, i64>>) -> Result<T, i64> {
+        wait_for(self.channel(), nonblock || timeout == Some(0), deadline_of(timeout), attempt)
+    }
+
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         with_kernel_page_table(|| f(&mut self.sock().state.lock()))
     }
 
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         let channel = self.channel();
         scheduler::wake(channel);
     }
@@ -374,7 +451,7 @@ fn held(fd: u64) -> Option<Held> {
         return None;
     }
     with_kernel_page_table(|| file::inet_of(fd).map(|sock| {
-        let (kind, protocol) = (sock.kind, sock.protocol);
+        let (kind, protocol) = (sock.sock().kind, sock.sock().protocol);
         Held { sock: Some(sock), kind, protocol }
     }))
 }
@@ -438,8 +515,7 @@ fn kind_of(kind: u64, protocol: u64) -> Result<(Kind, u16, u64), i64> {
         return Err(EINVAL);
     }
     match kind {
-        // TCP (and MPTCP) are Linux's, not yet Velora's.
-        SOCK_STREAM if matches!(protocol, IPPROTO_IP | IPPROTO_TCP | IPPROTO_MPTCP) => Err(EPROTONOSUPPORT),
+        SOCK_STREAM if matches!(protocol, IPPROTO_IP | IPPROTO_TCP) => Ok((Kind::Tcp, IPPROTO_TCP as u16, flags)),
         SOCK_DGRAM if matches!(protocol, IPPROTO_IP | IPPROTO_UDP) => Ok((Kind::Udp, IPPROTO_UDP as u16, flags)),
         SOCK_DGRAM if protocol == IPPROTO_ICMP => Ok((Kind::Ping, IPPROTO_ICMP as u16, flags)),
         SOCK_STREAM | SOCK_DGRAM => Err(EPROTONOSUPPORT),
@@ -460,8 +536,7 @@ pub fn socket(kind: u64, protocol: u64) -> i64 {
     };
     kernel(|| {
         let sock = Arc::new(Sock::new(kind, protocol));
-        SOCKETS.lock().retain(|weak| weak.strong_count() > 0);
-        SOCKETS.lock().push(Arc::downgrade(&sock));
+        register(&sock);
         let handle = file::inet_socket(sock, flags);
         scheduler::fd_install(handle, flags & SOCK_CLOEXEC != 0, 0).ok_or(EMFILE).map(|fd| fd as i64)
     })
@@ -472,14 +547,8 @@ pub fn socket(kind: u64, protocol: u64) -> i64 {
 pub fn socketpair(kind: u64, protocol: u64) -> i64 {
     match kind_of(kind as u32 as u64, protocol) {
         Ok(_) => -EOPNOTSUPP,
-        // TCP would be made on Linux, then refused.
-        Err(EPROTONOSUPPORT) if is_tcp(kind, protocol) => -EOPNOTSUPP,
         Err(errno) => -errno,
     }
-}
-
-fn is_tcp(kind: u64, protocol: u64) -> bool {
-    kind as u32 as u64 & SOCK_TYPE_MASK == SOCK_STREAM && matches!(protocol as i32, IPPROTO_IP | IPPROTO_TCP | IPPROTO_MPTCP)
 }
 
 // ------------------------------------------------------------------
@@ -515,36 +584,39 @@ fn ping_ident(me: &Sock, wanted: u16, reuse: bool) -> Result<u16, i64> {
     Err(EAGAIN)
 }
 
-/// Held while a UDP port is chosen and taken, so two sockets can't both
+/// Held while a port is chosen and taken, so two sockets can't both
 /// find the same one free.
 static CHOOSING: Mutex<()> = Mutex::new(());
 
-/// Give `me` a UDP port on the address `ip`: `wanted`, or (0) a random
-/// free one of the ephemeral range, as `udp_lib_get_port`. Two sockets
+/// Give a UDP or TCP socket `me` a port on the address `ip`: `wanted`, or (0) a random
+/// free one of the ephemeral range, as `udp_lib_get_port`
+/// and `inet_csk_get_port`. Two sockets
 /// clash on a port if their addresses are the same or either is
 /// 0.0.0.0. EADDRINUSE if `wanted` is taken, unless both sockets have
 /// SO_REUSEADDR, or both SO_REUSEPORT; a port chosen here is one nobody
-/// has, whatever their options. `saddr` is the address to send from.
-fn take_udp_port(me: &Sock, ip: Ip, saddr: Ip, wanted: u16) -> Result<(), i64> {
+/// has, whatever their options. `saddr` is the address to send from. For
+/// TCP, SO_REUSEADDR doesn't let anyone in beside a listener.
+pub(super) fn take_port(me: &Sock, ip: Ip, saddr: Ip, wanted: u16) -> Result<(), i64> {
     let _choosing = CHOOSING.lock();
     let (reuse_addr, reuse_port) = {
         let state = me.state.lock();
         (state.reuse_addr, state.reuse_port)
     };
     let mut taken: Vec<u16> = Vec::new();
-    let sockets: Vec<Arc<Sock>> = SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
+    let sockets = all_sockets();
     for other in &sockets {
-        if other.kind != Kind::Udp || core::ptr::eq(&**other, me) {
+        if other.kind != me.kind || core::ptr::eq(&**other, me) {
             continue;
         }
         let state = other.state.lock();
+        let listening = state.tcp.as_ref().is_some_and(|tcb| tcb.phase == tcp::Phase::Listen);
         let clash = state.rcv_saddr == ip || state.rcv_saddr == super::ANY || ip == super::ANY;
         if state.port == 0 || !clash {
             continue;
         }
         if wanted == 0 {
             taken.push(state.port);
-        } else if state.port == wanted && !(reuse_addr && state.reuse_addr) && !(reuse_port && state.reuse_port) {
+        } else if state.port == wanted && !(reuse_addr && state.reuse_addr && !listening) && !(reuse_port && state.reuse_port) {
             return Err(EADDRINUSE);
         }
     }
@@ -571,7 +643,7 @@ fn take_udp_port(me: &Sock, ip: Ip, saddr: Ip, wanted: u16) -> Result<(), i64> {
 
 /// Give a UDP or ping socket a port if it has none (inet_autobind).
 fn autobind(held: &Held) -> Result<(), i64> {
-    if held.kind == Kind::Raw {
+    if matches!(held.kind, Kind::Raw | Kind::Tcp) {
         return Ok(());
     }
     with_kernel_page_table(|| {
@@ -584,7 +656,7 @@ fn autobind(held: &Held) -> Result<(), i64> {
             return Ok(());
         }
         if held.kind == Kind::Udp {
-            return take_udp_port(sock, rcv_saddr, saddr, 0).map_err(|_| EAGAIN);
+            return take_port(sock, rcv_saddr, saddr, 0).map_err(|_| EAGAIN);
         }
         let ident = ping_ident(sock, 0, reuse).map_err(|_| EAGAIN)?;
         sock.state.lock().port = ident;
@@ -593,7 +665,7 @@ fn autobind(held: &Held) -> Result<(), i64> {
 }
 
 /// bind(fd, addr, len) on an IPv4 socket, as `raw_bind`,
-/// `ping_bind` and (for UDP) `__inet_bind`.
+/// `ping_bind` and (for UDP and TCP) `__inet_bind`.
 pub fn bind(fd: u64, addr: u64, len: u64) -> Option<i64> {
     let held = held(fd)?;
     let (family, port, ip) = match read_sockaddr(addr, len) {
@@ -618,7 +690,7 @@ pub fn bind(fd: u64, addr: u64, len: u64) -> Option<i64> {
                 Ok(0)
             }
         }
-        Kind::Udp => {
+        Kind::Udp | Kind::Tcp => {
             if family != AF_INET && !(family == AF_UNSPEC && any) {
                 Err(EAFNOSUPPORT)
             } else if !(any || local || special) {
@@ -632,7 +704,7 @@ pub fn bind(fd: u64, addr: u64, len: u64) -> Option<i64> {
                             return Err(EINVAL);
                         }
                     }
-                    take_udp_port(sock, ip, if special { super::ANY } else { ip }, port)?;
+                    take_port(sock, ip, if special { super::ANY } else { ip }, port)?;
                     let mut state = sock.state.lock();
                     state.address_locked |= !any;
                     state.port_locked |= port != 0;
@@ -678,19 +750,27 @@ pub fn connect(fd: u64, addr: u64, len: u64) -> Option<i64> {
         let mut family = [0u8; 2];
         copy_from_user(addr, &mut family);
         if u16::from_le_bytes(family) == AF_UNSPEC {
-            held.with(State::disconnect);
+            if held.kind == Kind::Tcp {
+                tcp::disconnect(&held);
+            } else {
+                held.with(State::disconnect);
+            }
             return Some(0);
         }
     } else if len_i < 2 {
         return Some(-EINVAL);
     }
-    let (family, port, ip) = match read_sockaddr(addr, len) {
+    let dest = || match read_sockaddr(addr, len)? {
+        (AF_INET, port, ip) => Ok((ip, port)),
+        _ => Err(EAFNOSUPPORT),
+    };
+    if held.kind == Kind::Tcp {
+        return Some(result(tcp::connect(&held, fd, dest)));
+    }
+    let (ip, port) = match dest() {
         Ok(found) => found,
         Err(errno) => return Some(-errno),
     };
-    if family != AF_INET {
-        return Some(-EAFNOSUPPORT);
-    }
     if let Err(errno) = autobind(&held) {
         return Some(-errno);
     }
@@ -725,6 +805,10 @@ pub fn name(fd: u64, addr: u64, len_ptr: u64, peer: bool) -> Option<i64> {
     let kind = held.kind;
     let answer = held.with(|state| {
         if peer {
+            // One being connected hasn't a peer yet, one closed no longer.
+            if state.tcp.as_ref().is_some_and(|t| matches!(t.phase, tcp::Phase::Closed | tcp::Phase::SynSent | tcp::Phase::Listen)) {
+                return Err(ENOTCONN);
+            }
             return state.peer.filter(|&(_, port)| port != 0).map(|(ip, port)| sockaddr(port, ip)).ok_or(ENOTCONN);
         }
         let ip = if state.rcv_saddr != super::ANY { state.rcv_saddr } else { state.saddr };
@@ -740,13 +824,33 @@ pub fn name(fd: u64, addr: u64, len_ptr: u64, peer: bool) -> Option<i64> {
     })
 }
 
-/// listen and accept: not for datagram sockets (EOPNOTSUPP).
-pub fn listen(fd: u64) -> Option<i64> {
-    held(fd).map(|_| -EOPNOTSUPP)
+/// listen(fd, backlog): TCP's; EOPNOTSUPP for the others.
+pub fn listen(fd: u64, backlog: u64) -> Option<i64> {
+    let held = held(fd)?;
+    Some(if held.kind == Kind::Tcp { result(tcp::listen(&held, backlog)) } else { -EOPNOTSUPP })
 }
 
-pub fn accept(fd: u64) -> Option<i64> {
-    held(fd).map(|_| -EOPNOTSUPP)
+/// accept4(fd, addr, len, flags), likewise.
+pub fn accept(fd: u64, addr: u64, len_ptr: u64, flags: u64) -> Option<i64> {
+    let held = held(fd)?;
+    let flags = flags as u32 as u64;
+    if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
+        return Some(-EINVAL);
+    }
+    if held.kind != Kind::Tcp {
+        return Some(-EOPNOTSUPP);
+    }
+    Some(match tcp::accept(&held, fd, flags) {
+        Ok((new, (ip, port))) => match write_address(addr, len_ptr, &sockaddr(port, ip)) {
+            Ok(()) => new as i64,
+            Err(errno) => {
+                // As Linux: the connection is lost with its descriptor.
+                with_kernel_page_table(|| drop(scheduler::fd_take(new)));
+                -errno
+            }
+        },
+        Err(errno) => -errno,
+    })
 }
 
 /// shutdown(fd, how), as `inet_shutdown`: EINVAL for a bad `how`; on a
@@ -758,6 +862,9 @@ pub fn shutdown(fd: u64, how: u64) -> Option<i64> {
         return Some(-EINVAL);
     }
     let flags = (how + 1) as u8 & SHUTDOWN_MASK;
+    if held.kind == Kind::Tcp {
+        return Some(result(tcp::shutdown(&held, flags)));
+    }
     let connected = held.with(|state| {
         state.shutdown |= flags;
         state.events.input += 1;
@@ -821,6 +928,9 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> O
     }
     let (kind, protocol) = (held.kind, held.protocol);
     let name = name as u32 as u64;
+    if level as i32 == IPPROTO_TCP && kind == Kind::Tcp {
+        return Some(result(tcp::getsockopt(&held, name, value, len_ptr, room as usize)));
+    }
     // (value, size, a small int an IP option may give as one byte)
     let answer: Result<([u8; 16], usize, bool), i64> = held.with(|state| {
         let int = |v: i64| {
@@ -831,20 +941,29 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> O
         match level as i32 {
             SOL_SOCKET => Ok((
                 match name {
-                    SO_TYPE => int(if kind == Kind::Raw { SOCK_RAW } else { SOCK_DGRAM } as i64),
+                    SO_TYPE => int(match kind {
+                        Kind::Raw => SOCK_RAW,
+                        Kind::Tcp => SOCK_STREAM,
+                        _ => SOCK_DGRAM,
+                    } as i64),
                     SO_PROTOCOL => int(protocol as i64),
                     SO_DOMAIN => int(AF_INET as i64),
                     SO_ERROR => int(core::mem::take(&mut state.error)),
                     SO_BROADCAST => int(state.broadcast as i64),
                     SO_SNDBUF => int(state.sndbuf as i64),
                     SO_RCVBUF => int(state.rcvbuf as i64),
-                    SO_ACCEPTCONN => int(0),
+                    SO_ACCEPTCONN => int(state.tcp.as_ref().is_some_and(|t| t.phase == tcp::Phase::Listen) as i64),
                     SO_REUSEADDR => int(state.reuse_addr as i64),
                     SO_REUSEPORT => int(state.reuse_port as i64),
                     SO_NO_CHECK => int(state.no_check as i64),
                     SO_RCVTIMEO => timeval(state.receive_timeout),
                     SO_SNDTIMEO => timeval(state.send_timeout),
-                    SO_LINGER => [0u8; 16],
+                    SO_LINGER => {
+                        let linger = state.tcp.as_ref().and_then(|t| t.linger);
+                        let mut out = int(linger.is_some() as i64);
+                        out[4..8].copy_from_slice(&linger.unwrap_or(0).to_le_bytes());
+                        out
+                    }
                     other => match KEPT_SOCKET.iter().position(|&o| o == other) {
                         Some(slot) => int(state.kept_socket[slot] as i64),
                         None => return Err(ENOPROTOOPT),
@@ -931,7 +1050,25 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> Optio
         })));
     }
     if level == SOL_SOCKET && name == SO_LINGER {
-        return Some(if user_range_ok(value, len as usize, false) { 0 } else { -EFAULT });
+        if len < 8 {
+            return Some(-EINVAL);
+        }
+        if !user_range_ok(value, 8, false) {
+            return Some(-EFAULT);
+        }
+        let mut raw = [0u8; 8];
+        copy_from_user(value, &mut raw);
+        let on = raw[..4] != [0; 4];
+        let seconds = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        held.with(|state| {
+            if let Some(tcb) = &mut state.tcp {
+                tcb.linger = on.then_some(seconds);
+            }
+        });
+        return Some(0);
+    }
+    if level == IPPROTO_TCP && kind == Kind::Tcp {
+        return Some(result(tcp::setsockopt(&held, name, value, len as usize)));
     }
     // An int, or for an IP option a single byte will do.
     let need = if level == SOL_IP { 1 } else { 4 };
@@ -952,8 +1089,20 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> Optio
                 SO_REUSEPORT => state.reuse_port = int != 0,
                 SO_NO_CHECK => state.no_check = int != 0,
                 SO_BROADCAST => state.broadcast = int != 0,
-                SO_SNDBUF => state.sndbuf = ((int.max(0) as usize).min(BUFFER_MAX) * 2).max(SNDBUF_MIN),
-                SO_RCVBUF => state.rcvbuf = ((int.max(0) as usize).min(BUFFER_MAX) * 2).max(RCVBUF_MIN),
+                SO_SNDBUF => {
+                    state.sndbuf = ((int.max(0) as usize).min(BUFFER_MAX) * 2).max(SNDBUF_MIN);
+                    let bytes = state.sndbuf;
+                    if let Some(tcb) = &mut state.tcp {
+                        tcb.set_send_capacity(bytes);
+                    }
+                }
+                SO_RCVBUF => {
+                    state.rcvbuf = ((int.max(0) as usize).min(BUFFER_MAX) * 2).max(RCVBUF_MIN);
+                    let bytes = state.rcvbuf;
+                    if let Some(tcb) = &mut state.tcp {
+                        tcb.set_receive_capacity(bytes);
+                    }
+                }
                 other => match KEPT_SOCKET.iter().position(|&o| o == other) {
                     Some(slot) => state.kept_socket[slot] = int,
                     None => return Err(ENOPROTOOPT),
@@ -1013,7 +1162,7 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> Optio
 // ------------------------------------------------------------------
 
 /// Where a send goes: the address given, or the one connected to.
-enum Dest {
+pub(super) enum Dest {
     Given { family: u16, ip: Ip, port: u16 },
     Connected,
 }
@@ -1029,6 +1178,9 @@ fn read_dest(addr: u64, len: u64) -> Result<Dest, i64> {
 
 fn send(fd: u64, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> i64 {
     let Some(held) = held(fd) else { return -ENOTSOCK };
+    if held.kind == Kind::Tcp {
+        return result(tcp::send(&held, fd, buffers, flags, dest));
+    }
     result(send_inner(&held, buffers, flags, dest))
 }
 
@@ -1197,7 +1349,7 @@ fn transmit(sock: &Sock, datagram: Corked) -> Result<(), i64> {
     udp.extend_from_slice(&[0, 0]);
     udp.extend_from_slice(&datagram.data);
     if !no_check {
-        let sum = match super::udp_checksum(&udp, src, route.dst) {
+        let sum = match super::transport_checksum(super::PROTO_UDP, &udp, src, route.dst) {
             0 => 0xFFFF,
             sum => sum,
         };
@@ -1240,17 +1392,20 @@ fn send_with_header(route: &super::Route, src: Ip, mut packet: Vec<u8>) -> Resul
 // Receiving.
 // ------------------------------------------------------------------
 
-struct Received {
-    count: usize,
-    flags: u32,
+pub(super) struct Received {
+    pub(super) count: usize,
+    pub(super) flags: u32,
     /// The sender; none when it's only that the socket was shut down.
-    from: Option<(Ip, u16)>,
+    pub(super) from: Option<(Ip, u16)>,
 }
 
 /// raw_recvmsg, ping_recvmsg and udp_recvmsg: the next packet, as much as
 /// fits; the rest is dropped (MSG_TRUNC in the flags). With MSG_TRUNC
 /// asked for, a raw or UDP socket says how long it really was.
 fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Received, i64> {
+    if held.kind == Kind::Tcp {
+        return tcp::receive(held, fd, buffers, flags);
+    }
     if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -1260,7 +1415,7 @@ fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Receive
     let room = buffers.total()?;
     let timeout = held.with(|state| state.receive_timeout);
     let nonblock = flags & MSG_DONTWAIT != 0 || nonblocking(fd) || timeout == Some(0);
-    let deadline = timeout.map(|ms| crate::time::uptime_nanos().saturating_add(ms.saturating_mul(1_000_000)));
+    let deadline = deadline_of(timeout);
     let channel = held.channel();
     let packet = wait_for(channel, nonblock, deadline, || {
         held.with(|state| {
@@ -1303,6 +1458,11 @@ fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Receive
     let truncated = len > room;
     let count = if truncated && held.kind != Kind::Ping && flags & MSG_TRUNC != 0 { len } else { len.min(room) };
     Ok(Received { count, flags: if truncated { MSG_TRUNC as u32 } else { 0 }, from: Some(from) })
+}
+
+/// When a timeout in milliseconds, starting now, runs out.
+fn deadline_of(timeout: Option<u64>) -> Option<u64> {
+    timeout.map(|ms| crate::time::uptime_nanos().saturating_add(ms.saturating_mul(1_000_000)))
 }
 
 /// Wait on `channel` as socket.rs's `blocking`, but only until `deadline`
@@ -1438,7 +1598,10 @@ pub fn writev(fd: u64, iov: u64, count: u64) -> Option<i64> {
 /// side shut), an error is POLLERR, both sides shut is POLLHUP, and it's
 /// always writable.
 pub fn poll_status(sock: &Sock) -> PollStatus {
-    let state = sock.state.lock();
+    let mut state = sock.state.lock();
+    if sock.kind == Kind::Tcp {
+        return tcp::poll_status(&mut state);
+    }
     let mut status = PollStatus { events: state.events, ..PollStatus::default() };
     status.error = state.error != 0;
     status.readable = !state.queue.is_empty();
@@ -1455,9 +1618,20 @@ pub fn channel_of(sock: &Sock) -> Channel {
     sock.channel()
 }
 
-/// FIONREAD (SIOCINQ): the next packet's length.
-pub fn bytes_ready(sock: &Sock) -> usize {
-    sock.state.lock().queue.front().map_or(0, |packet| packet.data.len())
+/// FIONREAD (SIOCINQ): the next packet's length, or for TCP all there is.
+pub fn bytes_ready(sock: &Sock) -> Result<usize, i64> {
+    let mut state = sock.state.lock();
+    if sock.kind == Kind::Tcp {
+        return tcp::bytes_ready(&mut state);
+    }
+    Ok(state.queue.front().map_or(0, |packet| packet.data.len()))
+}
+
+/// SIOCOUTQ: what's been sent and not acknowledged. Other than TCP's,
+/// packets are gone once sent.
+pub fn bytes_unsent(sock: &Sock) -> Result<usize, i64> {
+    let mut state = sock.state.lock();
+    if sock.kind == Kind::Tcp { tcp::bytes_unsent(&mut state) } else { Ok(0) }
 }
 
 // ------------------------------------------------------------------
@@ -1491,7 +1665,7 @@ fn queue(sock: &Sock, data: &[u8], from: Ip, port: u16) {
 /// bound to another address, nor a raw ICMP socket filtering the type
 /// out. True if any did.
 pub fn deliver_raw(packet: &[u8], protocol: u8, src: Ip, dst: Ip) -> bool {
-    let sockets: Vec<Arc<Sock>> = SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
+    let sockets = all_sockets();
     let mut delivered = false;
     for sock in &sockets {
         if sock.kind != Kind::Raw || sock.protocol != protocol as u16 {
@@ -1518,7 +1692,7 @@ pub fn deliver_raw(packet: &[u8], protocol: u8, src: Ip, dst: Ip) -> bool {
 /// that isn't bound to another address), as `ping_lookup`.
 pub fn deliver_echo_reply(icmp: &[u8], src: Ip, dst: Ip) {
     let ident = u16::from_be_bytes([icmp[4], icmp[5]]);
-    let sockets: Vec<Arc<Sock>> = SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
+    let sockets = all_sockets();
     for sock in &sockets {
         if sock.kind != Kind::Ping {
             continue;
@@ -1542,7 +1716,7 @@ pub fn deliver_echo_reply(icmp: &[u8], src: Ip, dst: Ip) {
 fn udp_lookup(src: (Ip, u16), dst: (Ip, u16)) -> Option<Arc<Sock>> {
     let mut best: Option<((bool, u8, u64), Arc<Sock>)> = None;
     let mut group: Vec<((bool, u8), u64, Arc<Sock>)> = Vec::new();
-    let sockets: Vec<Arc<Sock>> = SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
+    let sockets = all_sockets();
     for sock in sockets {
         if sock.kind != Kind::Udp {
             continue;
@@ -1579,7 +1753,7 @@ fn udp_lookup(src: (Ip, u16), dst: (Ip, u16)) -> Option<Arc<Sock>> {
 }
 
 /// A hash of a datagram's two ends, spread over all 32 bits.
-fn flow_hash(src: (Ip, u16), dst: (Ip, u16)) -> u32 {
+pub(super) fn flow_hash(src: (Ip, u16), dst: (Ip, u16)) -> u32 {
     let mut hash = u32::from_be_bytes(src.0) as u64;
     for part in [src.1 as u64, u32::from_be_bytes(dst.0) as u64, dst.1 as u64] {
         hash = (hash ^ part).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -1597,7 +1771,7 @@ pub fn deliver_udp(data: &[u8], src: (Ip, u16), dst: (Ip, u16), broadcast: bool)
         queue(&sock, data, src.0, src.1);
         return true;
     }
-    let sockets: Vec<Arc<Sock>> = SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
+    let sockets = all_sockets();
     let mut delivered = false;
     for sock in &sockets {
         let wanted = sock.kind == Kind::Udp && {
@@ -1614,12 +1788,10 @@ pub fn deliver_udp(data: &[u8], src: (Ip, u16), dst: (Ip, u16), broadcast: bool)
     delivered
 }
 
-/// An ICMP error came back about a datagram a UDP socket sent from `src`
-/// to `dst`, as `udp_err`: a connected socket is told about the errors
-/// that won't go away by themselves, one with IP_RECVERR about all of
-/// them, by its next call (and poll's POLLERR).
-pub fn udp_error(kind: u8, code: u8, src: (Ip, u16), dst: (Ip, u16)) {
-    let (errno, hard) = match (kind, code) {
+/// What an ICMP error means to a program, and whether it won't go away by
+/// itself (icmp_err_convert); None for messages that aren't errors.
+pub fn icmp_errno(kind: u8, code: u8) -> Option<(i64, bool)> {
+    Some(match (kind, code) {
         (3, 0) => (ENETUNREACH, false),
         (3, 1) => (EHOSTUNREACH, false),
         (3, 2) => (ENOPROTOOPT, true),
@@ -1633,8 +1805,15 @@ pub fn udp_error(kind: u8, code: u8, src: (Ip, u16), dst: (Ip, u16)) {
         (3, 11) => (ENETUNREACH, false),
         (3, 12) | (11, 0) => (EHOSTUNREACH, false),
         (12, _) => (EPROTO, true),
-        _ => return,
-    };
+        _ => return None,
+    })
+}
+
+/// An ICMP error came back about a datagram a UDP socket sent from `src`
+/// to `dst`, as `udp_err`: a connected socket is told about the errors
+/// that won't go away by themselves, one with IP_RECVERR about all of
+/// them, by its next call (and poll's POLLERR).
+pub fn udp_error(errno: i64, hard: bool, src: (Ip, u16), dst: (Ip, u16)) {
     // The socket that would hear from the other end.
     let Some(sock) = udp_lookup(dst, src) else { return };
     {

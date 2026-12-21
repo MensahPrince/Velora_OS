@@ -103,7 +103,7 @@ enum Object {
     /// A Unix-domain socket (src/socket.rs).
     Socket(Arc<crate::socket::Core>),
     /// An IPv4 socket (src/net/inet.rs).
-    Inet(Arc<crate::net::inet::Sock>),
+    Inet(Arc<crate::net::inet::SockFile>),
 }
 
 /// An eventfd's state, as Linux's `eventfd_ctx`.
@@ -376,11 +376,11 @@ pub fn socket(core: Arc<crate::socket::Core>, flags: u64) -> Handle {
 
 /// A description for an IPv4 socket, open for reading and writing.
 pub fn inet_socket(sock: Arc<crate::net::inet::Sock>, flags: u64) -> Handle {
-    new_handle(Object::Inet(sock), O_RDWR | (flags & O_NONBLOCK))
+    new_handle(Object::Inet(Arc::new(crate::net::inet::SockFile::new(sock))), O_RDWR | (flags & O_NONBLOCK))
 }
 
 /// The IPv4 socket `fd` refers to, if it is one.
-pub fn inet_of(fd: u64) -> Option<Arc<crate::net::inet::Sock>> {
+pub fn inet_of(fd: u64) -> Option<Arc<crate::net::inet::SockFile>> {
     let handle = handle(fd).ok()?;
     let object = handle.object.lock();
     match &*object {
@@ -746,6 +746,11 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
             Ok(Written::Count(count))
         }
         Object::Epoll(_) => Err(EINVAL),
+        // Only TCP: what sendfile is used with.
+        Object::Inet(sock) if sock.sock().is_stream() => match crate::net::tcp::write(sock.sock(), data)? {
+            Some(count) => Ok(Written::Count(count)),
+            None => Err(WOULD_BLOCK),
+        },
         // As Linux's `eventfd_write`: exactly 8 bytes, a value added to
         // the count, waiting while it would reach u64::MAX, which can't be
         // added.
@@ -871,7 +876,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         // Every anonymous inode is the same one on Linux.
         Object::Epoll(_) | Object::EventFd(_) => Stat { kind: Kind::Anonymous, size: 0, inode: 3, executable: false },
         Object::Socket(core) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(core) as u64, executable: false },
-        Object::Inet(sock) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(sock) as u64, executable: false },
+        Object::Inet(sock) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(sock.sock()) as u64, executable: false },
     })
 }
 
@@ -946,7 +951,7 @@ pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
         },
         Object::Epoll(epoll) => epoll.status(depth),
         Object::Socket(core) => crate::socket::poll_status(core),
-        Object::Inet(sock) => crate::net::inet::poll_status(sock),
+        Object::Inet(sock) => crate::net::inet::poll_status(sock.sock()),
     }
 }
 
@@ -981,9 +986,15 @@ pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
             Contents::Random { .. } => return Err(EINVAL),
         }),
         Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),
-        Object::Inet(sock) => Ok(crate::net::inet::bytes_ready(sock)),
+        Object::Inet(sock) => crate::net::inet::bytes_ready(sock.sock()),
         Object::Dir(_) | Object::Epoll(_) | Object::EventFd(_) => Err(ENOTTY),
     }
+}
+
+/// SIOCOUTQ: how much a socket has sent that isn't acknowledged. None if
+/// `fd` isn't an IPv4 socket.
+pub fn bytes_unsent(fd: u64) -> Option<Result<usize, i64>> {
+    inet_of(fd).map(|sock| crate::net::inet::bytes_unsent(sock.sock()))
 }
 
 /// Whether `fd` is a pipe (either end), for F_GETPIPE_SZ.
@@ -1011,7 +1022,7 @@ pub fn channels_of(handle: &Description, push: &mut dyn FnMut(scheduler::Channel
         Object::EventFd(event) => push(event.channel()),
         Object::Epoll(epoll) => epoll.channels(push),
         Object::Socket(core) => crate::socket::channels(core, push),
-        Object::Inet(sock) => push(crate::net::inet::channel_of(sock)),
+        Object::Inet(sock) => push(crate::net::inet::channel_of(sock.sock())),
         Object::File(_) | Object::Dir(_) => {}
     }
 }

@@ -57,5 +57,4 @@ These changed for raw and ping sockets too, to match Linux:
 - IP_RECVERR reports the error but keeps no error queue: MSG_ERRQUEUE is always EAGAIN.
 - No control messages (IP_PKTINFO, IP_RECVTTL, timestamps), no joining multicast groups, no UDP_SEGMENT or UDP_GRO.
 - SO_SNDTIMEO is kept and read back, but sends never wait. SO_RCVTIMEO is still ignored on Unix-domain sockets.
-- A program that follows a truncated DNS answer by asking again over TCP can't yet.
 - The resolver's address is fixed, until there's DHCP.

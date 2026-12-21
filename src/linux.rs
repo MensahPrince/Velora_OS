@@ -1030,11 +1030,17 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
                 break;
             }
         };
-        if let Err(errno) = write_bytes(out_fd, &staged[..read]) {
-            result = -errno;
+        // Part of it, or none: the file goes back to where that ends.
+        let written = write_bytes(out_fd, &staged[..read]);
+        let count = written.unwrap_or(0);
+        total += count as u64;
+        if count < read {
+            let _ = with_kernel_page_table(|| file::lseek(in_fd, count as i64 - read as i64, 1));
+            if let Err(errno) = written {
+                result = -errno;
+            }
             break;
         }
-        total += read as u64;
     }
 
     if let Some(saved) = saved_position {
@@ -1469,6 +1475,19 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         _ => {}
     }
 
+    // SIOCOUTQ, which is TIOCOUTQ on a terminal.
+    if request == 0x5411 {
+        if let Some(unsent) = with_kernel_page_table(|| file::bytes_unsent(fd)) {
+            return match unsent {
+                Err(errno) => -errno,
+                Ok(_) if !user_range_ok(arg, 4, true) => -EFAULT,
+                Ok(count) => {
+                    copy_to_user(arg, &(count as i32).to_le_bytes());
+                    0
+                }
+            };
+        }
+    }
     if with_kernel_page_table(|| file::is_random_device(fd)) == Ok(true) {
         return random_ioctl(request, arg);
     }
