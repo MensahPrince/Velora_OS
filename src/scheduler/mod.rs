@@ -38,8 +38,9 @@ use x86_64::{
 /// How many kernel threads can exist at once, including the boot thread
 /// (id 0). Fixed-size rather than a growable map so nothing here needs to
 /// allocate (or worry about a container reshuffling memory) while a switch
-/// is in flight.
-const MAX_THREADS: usize = 32;
+/// is in flight. No more than 256: a pid has 8 bits for the slot
+/// (`pack_pid`).
+pub const MAX_THREADS: usize = 256;
 
 /// Bumped from the original 16 KiB, which was plenty for the simple demo
 /// threads this kernel spawned early on (a loop, a println!, a spin-wait)
@@ -143,9 +144,9 @@ pub fn claim_mmap(length: u64, pick: impl FnOnce(&mut dyn FnMut(u64, u64) -> Opt
         let state = guard.as_mut().expect("scheduler not initialized");
         let current = state.current;
         let table = state.threads[current].as_ref()?.page_table;
-        let threads = &state.threads;
+        let (threads, top) = (&state.threads, state.top);
         let mut busy = |start: u64, end: u64| {
-            threads.iter().enumerate().find_map(|(slot, thread)| {
+            threads[..top].iter().enumerate().find_map(|(slot, thread)| {
                 let thread = thread.as_ref()?;
                 let (from, to) = thread.mmap_claim?;
                 (slot != current && thread.page_table == table && from < end && start < to).then_some(to)
@@ -690,7 +691,15 @@ impl ReadyQueue {
 unsafe impl Send for Thread {}
 
 struct SchedulerState {
-    threads: [Option<Thread>; MAX_THREADS],
+    /// The thread table, `MAX_THREADS` slots. Not in the kernel's image,
+    /// which it would push past where programs load (0x400000), nor on the
+    /// heap, which a process's page table doesn't map: in frames of its own,
+    /// reached through the map of all physical memory (as
+    /// `memory::SHARES`).
+    threads: &'static mut [Option<Thread>],
+    /// One past the last slot in use: nothing at or beyond it needs looking
+    /// at. (`fill_slot` raises it, `trim_top` lowers it.)
+    top: usize,
     ready_queue: ReadyQueue,
     current: ThreadId,
     /// The L4 frame that was active when `init()` ran — i.e. the shared
@@ -714,7 +723,7 @@ struct SchedulerState {
     /// this, `thread_alive` polling "is slot N's thread still there" could
     /// be fooled by an unrelated *later* thread that happens to reuse the
     /// same slot after the one actually being waited for already exited —
-    /// with `MAX_THREADS` this small, and threads already cycling through
+    /// with a table this small, and threads already cycling through
     /// every slot repeatedly within a single boot (see the reclamation
     /// demos in main.rs), a real possibility, not just a theoretical one.
     slot_generations: [u64; MAX_THREADS],
@@ -783,17 +792,20 @@ static SCHEDULER: Mutex<Option<SchedulerState>> = Mutex::new(None);
 /// Register the currently executing context as thread 0 and bring the
 /// scheduler up. Must be called once, before `spawn` or `tick`.
 pub fn init() {
-    let threads: [Option<Thread>; MAX_THREADS] = core::array::from_fn(|i| {
-        if i == 0 {
-            // The boot thread: no stack to allocate, it's already running
-            // on one. `stack_pointer` is never read for it until the first
-            // time it's switched *away* from, at which point `schedule`
-            // fills in a real value.
-            Some(Thread::new(0, core::ptr::null_mut(), 0, None, None, None))
-        } else {
-            None
+    let bytes = core::mem::size_of::<Option<Thread>>() * MAX_THREADS;
+    let frame = memory::allocate_contiguous(bytes.div_ceil(4096) as u64).expect("no memory for the thread table");
+    let table = (memory::physical_memory_offset() + frame.start_address().as_u64()).as_mut_ptr::<Option<Thread>>();
+    let threads = unsafe {
+        for slot in 0..MAX_THREADS {
+            table.add(slot).write(None);
         }
-    });
+        core::slice::from_raw_parts_mut(table, MAX_THREADS)
+    };
+    // The boot thread: no stack to allocate, it's already running on one.
+    // `stack_pointer` is never read for it until the first time it's
+    // switched *away* from, at which point `schedule` fills in a real
+    // value.
+    threads[0] = Some(Thread::new(0, core::ptr::null_mut(), 0, None, None, None));
     // Slot 0's own first (and only) generation — every other slot starts
     // at 0, meaning "never yet populated"; `spawn`/`spawn_isolated_inner`
     // bump a slot to its next generation right before creating the thread
@@ -805,6 +817,7 @@ pub fn init() {
         let (kernel_page_table, _) = Cr3::read();
         *SCHEDULER.lock() = Some(SchedulerState {
             threads,
+            top: 1,
             ready_queue: ReadyQueue::new(),
             current: 0,
             kernel_page_table,
@@ -911,14 +924,14 @@ fn is_sibling(state: &SchedulerState, slot: ThreadId, tgid: Pid, except: ThreadI
 fn sync_group(state: &mut SchedulerState, from: ThreadId, heap: bool) {
     let Some(source) = state.threads[from].as_ref() else { return };
     let tgid = source.tgid;
-    if !(0..MAX_THREADS).any(|slot| is_sibling(state, slot, tgid, from)) {
+    if !(0..state.top).any(|slot| is_sibling(state, slot, tgid, from)) {
         return;
     }
     let (memory, actions, parent, pgid, sid, identity, umask) =
         (source.user_memory, source.signals.actions, source.parent, source.pgid, source.sid, source.identity, source.umask);
     // The descriptor table is shared already: only the directory is copied.
     let (cwd, dumpable) = (heap.then(|| (source.cwd.clone(), source.root.clone())), source.dumpable);
-    for slot in 0..MAX_THREADS {
+    for slot in 0..state.top {
         if !is_sibling(state, slot, tgid, from) {
             continue;
         }
@@ -947,7 +960,7 @@ fn process_slot(state: &SchedulerState, pid: Pid) -> Option<ThreadId> {
     {
         return Some(slot);
     }
-    (0..MAX_THREADS).find(|&slot| is_sibling(state, slot, pid, usize::MAX))
+    (0..state.top).find(|&slot| is_sibling(state, slot, pid, usize::MAX))
 }
 
 /// Which thread of process `pid` gets a signal sent to the process: one
@@ -961,7 +974,7 @@ fn signal_target(state: &SchedulerState, pid: Pid, signal: u8) -> Option<ThreadI
     if unblocked(first) {
         return Some(first);
     }
-    Some((0..MAX_THREADS).find(|&slot| is_sibling(state, slot, tgid, first) && unblocked(slot)).unwrap_or(first))
+    Some((0..state.top).find(|&slot| is_sibling(state, slot, tgid, first) && unblocked(slot)).unwrap_or(first))
 }
 
 /// The running thread's process id (`getpid`).
@@ -980,7 +993,7 @@ pub fn has_sibling_threads() -> bool {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref().expect("scheduler not initialized");
         let tgid = state.threads[state.current].as_ref().map_or(0, |t| t.tgid);
-        (0..MAX_THREADS).any(|slot| is_sibling(state, slot, tgid, state.current))
+        (0..state.top).any(|slot| is_sibling(state, slot, tgid, state.current))
     })
 }
 
@@ -993,7 +1006,7 @@ pub fn sibling_threads_remain() -> bool {
         let state = guard.as_ref().expect("scheduler not initialized");
         let tgid = state.threads[state.current].as_ref().map_or(0, |t| t.tgid);
         tgid != 0
-            && (0..MAX_THREADS)
+            && (0..state.top)
                 .any(|slot| slot != state.current && state.threads[slot].as_ref().is_some_and(|t| t.tgid == tgid))
     })
 }
@@ -1033,7 +1046,7 @@ pub fn zap_siblings(status: Option<u32>, exec: bool) -> bool {
         if exec && tgid != 0 && leader_slot_ours {
             state.held[leader] = tgid;
         }
-        for slot in 0..MAX_THREADS {
+        for slot in 0..state.top {
             if !is_sibling(state, slot, tgid, current) {
                 continue;
             }
@@ -1444,7 +1457,7 @@ pub fn spawn(entry: fn() -> !) {
         let id = free_slot(state).expect("thread table full (MAX_THREADS exceeded)");
         state.slot_generations[id] += 1;
 
-        state.threads[id] = Some(Thread::new(stack_pointer, stack_base, STACK_SIZE, Some(entry), None, None));
+        fill_slot(state, id, Thread::new(stack_pointer, stack_base, STACK_SIZE, Some(entry), None, None));
         state.ready_queue.push_back(id);
     });
 }
@@ -1593,11 +1606,24 @@ fn spawn_isolated_inner(
             thread.parent = INIT_PID;
             thread.execed = true;
         }
-        state.threads[id] = Some(thread);
+        fill_slot(state, id, thread);
         state.ready_queue.push_back(id);
 
         Some(pid)
     })
+}
+
+/// Put a thread in slot `id`.
+fn fill_slot(state: &mut SchedulerState, id: ThreadId, thread: Thread) {
+    state.threads[id] = Some(thread);
+    state.top = state.top.max(id + 1);
+}
+
+/// After emptying a slot: lower `SchedulerState::top` to what's in use.
+fn trim_top(state: &mut SchedulerState) {
+    while state.top > 0 && state.threads[state.top - 1].is_none() {
+        state.top -= 1;
+    }
 }
 
 /// The first slot of the thread table that's empty and not held for an
@@ -1946,7 +1972,7 @@ pub fn wake(channel: Channel) {
 }
 
 fn wake_channel(state: &mut SchedulerState, channel: Channel) {
-    for slot in 0..MAX_THREADS {
+    for slot in 0..state.top {
         let watching = state.threads[slot].as_ref().is_some_and(|thread| {
             thread.armed && thread.wait_channels[..thread.wait_channel_count].contains(&channel)
         });
@@ -1966,7 +1992,7 @@ pub fn wake_futex(channel: Channel, max: usize, bitset: u32) -> usize {
         let mut guard = SCHEDULER.lock();
         let Some(state) = guard.as_mut() else { return 0 };
         let mut count = 0;
-        for slot in 0..MAX_THREADS {
+        for slot in 0..state.top {
             if count >= max {
                 break;
             }
@@ -2041,7 +2067,7 @@ fn wake_expired() {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let Some(state) = guard.as_mut() else { return };
-        for slot in 0..MAX_THREADS {
+        for slot in 0..state.top {
             let due = state.threads[slot]
                 .as_ref()
                 .is_some_and(|thread| thread.armed && thread.wake_at != 0 && now >= thread.wake_at);
@@ -2298,9 +2324,10 @@ fn reap_zombie() {
         let state = guard.as_mut().expect("scheduler not initialized");
         let zombie_id = state.zombie.take()?;
         let dead = state.threads[zombie_id].take()?;
+        trim_top(state);
         // Another thread of its process still runs in its address space.
         let shared = dead.page_table.is_some_and(|table| {
-            state.threads.iter().flatten().any(|t| t.page_table == Some(table))
+            state.threads[..state.top].iter().flatten().any(|t| t.page_table == Some(table))
         });
         // Its kernel stack comes out of that address space now, under the
         // lock, in the same step as its slot empties. Done later, a thread
@@ -2552,7 +2579,7 @@ fn slot_of(state: &SchedulerState, pid: Pid) -> Option<ThreadId> {
 /// (usually SIGCHLD).
 fn record_exit(state: &mut SchedulerState, id: ThreadId) {
     let tgid = state.threads[id].as_ref().map_or(0, |t| t.tgid);
-    if (0..MAX_THREADS).any(|slot| is_sibling(state, slot, tgid, id)) {
+    if (0..state.top).any(|slot| is_sibling(state, slot, tgid, id)) {
         return; // only this thread ends: the process goes on
     }
     let me = if tgid != 0 { tgid } else { pack_pid(id, state.slot_generations[id]) };
@@ -2568,7 +2595,7 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
     // its children's, noting which were orphaned already.
     let mut groups = [(0 as Pid, false); MAX_THREADS + 1];
     let mut group_count = 0;
-    for group in core::iter::once(pgid).chain(state.threads.iter().flatten().filter(|t| t.parent == me).map(|t| t.pgid)) {
+    for group in core::iter::once(pgid).chain(state.threads[..state.top].iter().flatten().filter(|t| t.parent == me).map(|t| t.pgid)) {
         if !groups[..group_count].iter().any(|&(g, _)| g == group) {
             groups[group_count] = (group, group_orphaned(state, group, None));
             group_count += 1;
@@ -2670,6 +2697,9 @@ pub fn exit_thread(status: Option<u32>) -> ! {
     }
     with_kernel_page_table(|| {
         drop(fd_take_own());
+        if !has_sibling_threads() {
+            crate::locks::process_ended(current_tgid());
+        }
         // A thread ended by another needn't: whoever ended it did, and it
         // may be ending from the timer interrupt, where disk I/O can't go.
         if status.is_some() {
@@ -2700,7 +2730,7 @@ pub fn group_session(pgid: Pid) -> Option<Pid> {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref()?;
-        state.threads.iter().flatten().find(|t| t.pgid == pgid && t.page_table.is_some()).map(|t| t.sid)
+        state.threads[..state.top].iter().flatten().find(|t| t.pgid == pgid && t.page_table.is_some()).map(|t| t.sid)
     })
 }
 
@@ -2709,7 +2739,7 @@ pub fn group_session(pgid: Pid) -> Option<Pid> {
 pub fn session_exists(sid: Pid) -> bool {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
-        guard.as_ref().is_some_and(|state| state.threads.iter().flatten().any(|t| t.sid == sid && t.page_table.is_some()))
+        guard.as_ref().is_some_and(|state| state.threads[..state.top].iter().flatten().any(|t| t.sid == sid && t.page_table.is_some()))
     })
 }
 
@@ -2773,7 +2803,7 @@ pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), i64> {
             return Err(EPERM); // a session leader
         }
         if pgid != target {
-            let exists = state.threads.iter().enumerate().any(|(slot, t)| {
+            let exists = state.threads[..state.top].iter().enumerate().any(|(slot, t)| {
                 state.zombie != Some(slot) && t.as_ref().is_some_and(|t| t.page_table.is_some() && t.pgid == pgid && t.sid == my_sid)
             });
             if !exists {
@@ -2799,7 +2829,7 @@ pub fn set_sid() -> Result<Pid, i64> {
         let me = state.threads[current].as_ref().map(|t| t.tgid).filter(|&t| t != 0)
             .unwrap_or_else(|| pack_pid(current, state.slot_generations[current]));
         let leader = state.threads[current].as_ref().is_some_and(|t| t.sid == me);
-        let group_exists = state.threads.iter().enumerate()
+        let group_exists = state.threads[..state.top].iter().enumerate()
             .any(|(slot, t)| state.zombie != Some(slot) && t.as_ref().is_some_and(|t| t.pgid == me));
         if leader || group_exists {
             return Err(EPERM);
@@ -2891,7 +2921,7 @@ pub fn send_to_all(signal: u8, info: SigInfo, except: Pid) -> Sent {
         let mut done = [0 as Pid; MAX_THREADS];
         let mut count = 0;
         let mut sent = Sent::default();
-        for slot in 0..MAX_THREADS {
+        for slot in 0..state.top {
             let Some(thread) = state.threads[slot].as_ref() else { continue };
             if thread.page_table.is_none() || state.zombie == Some(slot) {
                 continue;
@@ -2932,7 +2962,7 @@ fn each_in_group(state: &mut SchedulerState, group: Pid, signal: u8, mut f: impl
     // Once per process, not per thread.
     let mut done = [0 as Pid; MAX_THREADS];
     let mut count = 0;
-    for slot in 0..MAX_THREADS {
+    for slot in 0..state.top {
         let Some(thread) = state.threads[slot].as_ref() else { continue };
         if thread.pgid != group || thread.page_table.is_none() || state.zombie == Some(slot) {
             continue;
@@ -2982,7 +3012,7 @@ pub fn send_to_group(group: Pid, signal: u8, info: SigInfo) -> Sent {
 /// gone already. A group with no members counts as orphaned.
 fn group_orphaned(state: &SchedulerState, group: Pid, exiting: Option<ThreadId>) -> bool {
     let gone = |slot: ThreadId| Some(slot) == exiting || state.zombie == Some(slot);
-    for slot in 0..MAX_THREADS {
+    for slot in 0..state.top {
         let Some(member) = state.threads[slot].as_ref() else { continue };
         if member.pgid != group || member.page_table.is_none() || gone(slot) {
             continue;
@@ -3017,12 +3047,12 @@ fn hang_up_orphaned(state: &mut SchedulerState, group: Pid, exiting: ThreadId) {
     let member = |state: &SchedulerState, slot: ThreadId| {
         slot != exiting && state.threads[slot].as_ref().is_some_and(|t| t.pgid == group && t.page_table.is_some())
     };
-    let any_stopped = (0..MAX_THREADS).any(|slot| member(state, slot) && state.threads[slot].as_ref().is_some_and(|t| t.stopped != 0));
+    let any_stopped = (0..state.top).any(|slot| member(state, slot) && state.threads[slot].as_ref().is_some_and(|t| t.stopped != 0));
     if !any_stopped || !group_orphaned(state, group, Some(exiting)) {
         return;
     }
     for signal in [crate::signal::SIGHUP, crate::signal::SIGCONT] {
-        for slot in 0..MAX_THREADS {
+        for slot in 0..state.top {
             if member(state, slot) {
                 post_signal(state, slot, signal, SigInfo::KERNEL);
             }
@@ -3041,7 +3071,7 @@ fn post_signal(state: &mut SchedulerState, slot: ThreadId, signal: u8, info: Sig
     if signal == SIGCONT || signal == SIGKILL {
         // A stop holds every thread of the process: release the others.
         let tgid = state.threads[slot].as_ref().map_or(0, |t| t.tgid);
-        for other in 0..MAX_THREADS {
+        for other in 0..state.top {
             if is_sibling(state, other, tgid, slot) {
                 if let Some(thread) = state.threads[other].as_mut() {
                     thread.stopped = 0;
@@ -3130,7 +3160,7 @@ pub fn stop_current(signal: u8) {
         // The whole process stops: its other threads stop when they next
         // return towards ring 3 (`process::wait_while_stopped`).
         let tgid = thread.tgid;
-        for slot in 0..MAX_THREADS {
+        for slot in 0..state.top {
             if is_sibling(state, slot, tgid, current) {
                 if let Some(sibling) = state.threads[slot].as_mut() {
                     sibling.stopped = signal;
@@ -3167,7 +3197,7 @@ pub fn drop_ignored_signals() {
         let state = guard.as_mut().expect("scheduler not initialized");
         let current = state.current;
         let tgid = state.threads[current].as_ref().map_or(0, |t| t.tgid);
-        for slot in 0..MAX_THREADS {
+        for slot in 0..state.top {
             if (slot == current || is_sibling(state, slot, tgid, current))
                 && let Some(thread) = state.threads[slot].as_mut()
             {
@@ -3250,7 +3280,7 @@ pub fn wait_child(filter: i64, which: WhichChildren, stops: bool, continues: boo
             }
         }
         let mut living = false;
-        for slot in 0..MAX_THREADS {
+        for slot in 0..state.top {
             let Some(t) = state.threads[slot].as_mut() else { continue };
             let pid = t.tgid; // the child process, whichever of its threads this is
             let clone_child = t.exit_signal != crate::signal::SIGCHLD;
@@ -3346,7 +3376,7 @@ pub fn replace_current_image(page_table: PhysFrame, memory: UserMemory) -> Optio
         let state = guard.as_mut().expect("scheduler not initialized");
         vfork_done(state);
         let old = old?;
-        if state.threads.iter().flatten().any(|thread| thread.page_table == Some(old)) {
+        if state.threads[..state.top].iter().flatten().any(|thread| thread.page_table == Some(old)) {
             // Only this thread's kernel stack comes out of it, as for a
             // thread that ends (see `reap_zombie`).
             memory::unmap_borrowed(old, stack, memory::physical_memory_offset());
@@ -3382,7 +3412,10 @@ fn take_leader_slot() {
     if !free {
         return; // it keeps its own tid
     }
-    state.threads[leader] = state.threads[current].take();
+    if let Some(thread) = state.threads[current].take() {
+        fill_slot(state, leader, thread);
+    }
+    trim_top(state);
     state.current = leader;
 }
 
@@ -3643,7 +3676,7 @@ pub fn processes() -> Vec<ProcessInfo> {
         let state = guard.as_ref().expect("scheduler not initialized");
         let now = unsafe { core::arch::x86_64::_rdtsc() };
         let mut out = Vec::new();
-        for (slot, thread) in state.threads.iter().enumerate() {
+        for (slot, thread) in state.threads[..state.top].iter().enumerate() {
             let Some(thread) = thread else { continue };
             if slot == 0 || state.zombie == Some(slot) {
                 continue;

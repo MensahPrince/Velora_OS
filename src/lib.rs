@@ -40,6 +40,7 @@ pub mod ext2;
 pub mod fs;
 pub mod cache;
 pub mod file;
+pub mod locks;
 pub mod linux;
 pub mod process;
 pub mod pty;

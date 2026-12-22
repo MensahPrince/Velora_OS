@@ -435,6 +435,13 @@ impl BootInfoFrameAllocator {
 
 /// `count` physically contiguous frames (see `allocate_contiguous`), the
 /// first of them returned. They're never freed.
+/// Whether frames can be asked for now: there's an allocator, and it isn't
+/// what's running (its free list is on the heap, so it can be what needs
+/// the heap to grow). Interrupts must be off for the answer to last.
+pub fn frames_available() -> bool {
+    FRAME_ALLOCATOR.try_lock().is_some_and(|allocator| allocator.is_some())
+}
+
 pub fn allocate_contiguous(count: u64) -> Option<PhysFrame> {
     x86_64::instructions::interrupts::without_interrupts(|| {
         FRAME_ALLOCATOR.lock().as_mut().expect("memory::init_frame_allocator was never called").allocate_contiguous(count)
@@ -704,6 +711,10 @@ pub unsafe fn new_address_space(
 pub fn kernel_uses_region(addr: u64, physical_memory_offset: VirtAddr) -> bool {
     use x86_64::structures::paging::PageTableFlags;
 
+    // All the heap may grow into, not only what it has.
+    if (crate::allocator::HEAP_START & !0x1F_FFFF..crate::allocator::HEAP_START + crate::allocator::HEAP_MAX).contains(&addr) {
+        return true;
+    }
     let mut table = unsafe { table_at(kernel_l4_frame(), physical_memory_offset) };
     for shift in [39u32, 30, 21] {
         let entry = &table[((addr >> shift) & 0x1FF) as usize];
@@ -1629,8 +1640,9 @@ const TRACKED_FRAMES: usize = 1 << 20;
 /// memory reached through the map of all physical memory, which every
 /// address space has; not a static, which made the kernel's image a
 /// megabyte bigger, into the 2 MiB region programs load at (0x400000).
-/// One byte per frame is plenty: at most `MAX_THREADS` (32) address
-/// spaces exist. Until it's set up (`init_shares`) nothing is shared.
+/// One byte per frame is enough: at most `MAX_THREADS` (256) address
+/// spaces exist, and a page they all had would just be copied for the
+/// last. Until it's set up (`init_shares`) nothing is shared.
 static SHARES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Set up `SHARES`, all zero. Once, at boot, after the frame allocator,

@@ -691,6 +691,93 @@ static void status_part(void) {
     check(right == 300, "_exit(7) while other threads end: 7, 300 times");
 }
 
+// ---- Many at once.
+
+static void *add_one(void *counter) {
+    __atomic_add_fetch((int *)counter, 1, __ATOMIC_SEQ_CST);
+    usleep(300000);
+    return NULL;
+}
+
+static void many_part(void) {
+    // 150 processes, all there at the same time: each says so, then waits
+    // for the pipe to close.
+    int ready[2], go[2];
+    pipe(ready), pipe(go);
+    int made = 0;
+    for (int i = 0; i < 150; i++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(go[1]);
+            write(ready[1], "x", 1);
+            char c;
+            read(go[0], &c, 1);
+            _exit(i % 100);
+        }
+        if (pid > 0) made++;
+    }
+    check(made == 150, "150 processes at once");
+    int here = 0;
+    char buf[200];
+    while (here < made) here += read(ready[0], buf, sizeof buf);
+    close(go[0]), close(go[1]);
+    int sum = 0, ended = 0, status;
+    while (wait(&status) > 0) ended++, sum += WEXITSTATUS(status);
+    check(ended == 150 && sum == 4950 + 1225, "...and each one's exit status arrives");
+    close(ready[0]), close(ready[1]);
+
+    // 150 threads in one process.
+    static int counter;
+    static pthread_t threads[150];
+    pthread_attr_t small;
+    pthread_attr_init(&small);
+    pthread_attr_setstacksize(&small, 32768);
+    made = 0;
+    for (int i = 0; i < 150; i++) made += pthread_create(&threads[i], &small, add_one, &counter) == 0;
+    check(made == 150, "150 threads at once");
+    for (int i = 0; i < made; i++) pthread_join(threads[i], NULL);
+    check(counter == 150, "...and all of them ran");
+}
+
+// ---- More than there's room for.
+
+// Fork up to 400 processes that wait for a pipe to close; how many there
+// were, all collected again. `*error` is what stopped it, or 0.
+static int fill(int *error) {
+    int go[2], made = 0;
+    pipe(go);
+    *error = 0;
+    while (made < 400) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(go[1]);
+            char c;
+            read(go[0], &c, 1);
+            _exit(0);
+        }
+        if (pid < 0) {
+            *error = errno;
+            break;
+        }
+        made++;
+    }
+    close(go[0]), close(go[1]);
+    int ended = 0;
+    while (wait(NULL) > 0) ended++;
+    return ended == made ? made : -1;
+}
+
+static void full_part(void) {
+    int first_error, error, first = fill(&first_error), same = 1;
+    printf("    %d processes, then %s\n", first, first_error ? strerror(first_error) : "no more wanted");
+    check(first >= 100 && (first_error == 0 || first_error == EAGAIN || first_error == ENOMEM), "fork fails cleanly when there's no room, if ever");
+    for (int i = 0; i < 4; i++) {
+        int again = fill(&error);
+        if (again < first - 2) same = 0, printf("    only %d the next time\n", again);
+    }
+    check(same, "...and there's as much room again afterwards");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--sleep") == 0) {
         sleep_ms(atoi(argv[2]));
@@ -707,7 +794,7 @@ int main(int argc, char **argv) {
         {"exec", exec_part},       {"execrace", execrace_part}, {"setpgid", setpgid_part},
         {"setsid", setsid_part},   {"futex", futex_part},       {"orphan", orphan_part},
         {"clone", clone_part},     {"zombie", zombie_part},     {"vfork", vfork_part},
-        {"status", status_part},
+        {"status", status_part},     {"many", many_part},         {"full", full_part},
     };
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         int chosen = 0;

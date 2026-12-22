@@ -310,7 +310,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // here directly since this is a kernel-mode thread; a ring-3 one
     // would reach the same function via syscall::SYS_EXIT instead):
     // spawns more short-lived threads, one at a time, than the scheduler's
-    // fixed-size thread table (MAX_THREADS = 32) has slots for. Each one
+    // fixed-size thread table (MAX_THREADS) has slots for. Each one
     // exits immediately and is `yield_now()`-ed into and back out of before
     // the next is spawned — so at most one extra thread is ever alive at
     // once, and the *next* iteration's `spawn` can only succeed if the
@@ -321,12 +321,13 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // flag) since it's finite and quiet rather than printing forever in
     // the background.
     #[cfg(not(test))]
-    for i in 0..40u32 {
-        velora_os::scheduler::spawn(exit_demo_thread);
-        velora_os::scheduler::yield_now();
-        if i == 39 {
-            serial_println!("[sched] 40 threads spawned/exited through a 32-slot table OK");
+    {
+        let slots = velora_os::scheduler::MAX_THREADS;
+        for _ in 0..slots + 8 {
+            velora_os::scheduler::spawn(exit_demo_thread);
+            velora_os::scheduler::yield_now();
         }
+        serial_println!("[sched] {} threads spawned/exited through a {}-slot table OK", slots + 8, slots);
     }
 
     // Process-lifecycle reclamation, extended to isolated (per-process)

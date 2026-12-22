@@ -363,7 +363,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     }
 
     // Past the point of no return: the old program is gone from here on.
-    with_kernel_page_table(|| drop(scheduler::fd_take_cloexec()));
+    with_kernel_page_table(|| file::closed(&scheduler::fd_take_cloexec()));
     let memory = UserMemory { brk_start, brk: brk_start, mmap_base: MMAP_BASE };
     let old_table = scheduler::replace_current_image(new_table, memory);
     scheduler::set_current_identity(identity);
@@ -1455,7 +1455,7 @@ pub fn dup2(old: u64, new: u64, flags: u64, is_dup3: bool) -> i64 {
         }
         // EBADF at or past the soft RLIMIT_NOFILE, as Linux's `ksys_dup3`.
         let previous = scheduler::fd_set(new, handle, flags & file::O_CLOEXEC != 0).map_err(|_| EBADF)?;
-        drop(previous); // closes it, if that was its last descriptor
+        file::closed(previous.as_slice()); // and drops it, if that was its last descriptor
         Ok(new as i64)
     })
 }
