@@ -922,6 +922,46 @@ pub fn unmap_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_me
     prune_empty_tables(l4_frame, start, end, physical_memory_offset);
 }
 
+/// madvise(MADV_DONTNEED): take the frames of the program's private,
+/// anonymous pages among the `count` pages from page-aligned `start` in the
+/// address space rooted at `l4_frame`, leaving `ZERO_FILL` markers with the
+/// same protection, so they read as zeros from now on. Programs count on
+/// the zeros: Go's allocator hands such memory out as new.
+///
+/// Shared pages stay, since what's in them is the mapping's, as on Linux.
+/// So do pages that began as a file's (`PRIVATE_FILE`): on Linux one that
+/// was written goes back to what the file holds; here it keeps what was
+/// written, as nothing says which file it came from.
+///
+/// False if part of the range isn't mapped (apart from stack nobody has
+/// touched yet); the rest is done all the same. Same precondition as
+/// `map_user_pages`; the caller's CR3 reload flushes the TLB.
+pub fn discard_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_memory_offset: VirtAddr) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    let Some(end) = count.checked_mul(4096).and_then(|length| start.checked_add(length)) else { return false };
+    let stack = crate::elf::STACK_END - crate::elf::STACK_LIMIT..crate::elf::STACK_END;
+    let (first, last) = (start.max(stack.start), end.min(stack.end));
+    let mut expected = count - last.saturating_sub(first) / 4096;
+    walk_range(l4_frame, start, end, physical_memory_offset, &mut |addr, entry| {
+        let flags = entry.flags();
+        if programs_entry(flags) && !stack.contains(&addr) {
+            expected -= 1;
+        }
+        if !programs_page(flags) || flags.intersects(SHARED_MAPPING | PRIVATE_FILE) {
+            return true;
+        }
+        let mut marker = ZERO_FILL | (flags & (PageTableFlags::NO_EXECUTE | INACCESSIBLE));
+        if flags.intersects(PageTableFlags::WRITABLE | COPY_ON_WRITE) {
+            marker |= PageTableFlags::WRITABLE;
+        }
+        let frame = PhysFrame::containing_address(entry.addr());
+        entry.set_addr(PhysAddr::new(0), marker);
+        unsafe { GlobalFrameAllocator.deallocate_frame(frame) }; // or just this one's share
+        true
+    });
+    expected == 0
+}
+
 /// Every entry in use (mapped, or a `PAST_END` marker) among the leaf
 /// entries for `[start, end)` in the address space rooted at `l4_frame`,
 /// in order, with its address, until `visit` returns false (then this
@@ -1289,7 +1329,9 @@ pub fn populate_stack_page(addr: VirtAddr) -> bool {
                 _ => above += 4096,
             }
         };
-        if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+        // One given back with madvise is a marker, with its protection.
+        let given_back = zero_fill(flags) && !flags.contains(INACCESSIBLE);
+        if !given_back && !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
             return false; // PROT_NONE, a file's end, or the kernel's
         }
         let mut new = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | (flags & PageTableFlags::NO_EXECUTE);
@@ -1677,6 +1719,12 @@ fn programs_entry(flags: x86_64::structures::paging::PageTableFlags) -> bool {
 pub const ZERO_FILL: x86_64::structures::paging::PageTableFlags =
     x86_64::structures::paging::PageTableFlags::BIT_54;
 
+/// The page began as a file's (a private file mapping, or a program's code
+/// and data), so what it held before the program wrote to it isn't zeros:
+/// `discard_user_pages` leaves it alone.
+pub const PRIVATE_FILE: x86_64::structures::paging::PageTableFlags =
+    x86_64::structures::paging::PageTableFlags::BIT_55;
+
 /// Whether a leaf entry with `flags` is a `ZERO_FILL` marker.
 fn zero_fill(flags: x86_64::structures::paging::PageTableFlags) -> bool {
     !flags.contains(x86_64::structures::paging::PageTableFlags::PRESENT) && flags.contains(ZERO_FILL)
@@ -1789,7 +1837,8 @@ pub fn fork_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
         | COPY_ON_WRITE
         | SHARED_MAPPING
         | INACCESSIBLE
-        | MAY_WRITE;
+        | MAY_WRITE
+        | PRIVATE_FILE;
 
     let ok = walk_user_pages(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, entry| {
         if past_end(entry.flags()) {

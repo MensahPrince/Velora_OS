@@ -5,7 +5,7 @@
 // of the file (SIGBUS, and mprotect/munmap over them); mmap's offset
 // check; mprotect's PROT_GROWSDOWN; msync over unmapped memory; and a
 // stack that grows to 8 MiB, from a program or a syscall, and no
-// further. Prints one line per check and "vmtest: OK" if every one
+// further; and madvise giving memory back. Prints one line per check and "vmtest: OK" if every one
 // passed; `vmtest NAME` runs one part.
 #define _GNU_SOURCE
 #include <errno.h>
@@ -269,10 +269,91 @@ static void stack_part(void) {
     check(dies_of(too_deep, NULL) == SIGSEGV, "a 16 MiB array is SIGSEGV");
 }
 
+// How much memory this process has, from /proc/self/statm.
+static long resident_kib(void) {
+    long size = 0, resident = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f) {
+        if (fscanf(f, "%ld %ld", &size, &resident) != 2) resident = 0;
+        fclose(f);
+    }
+    return resident * 4;
+}
+
+static int all_are(const char *p, size_t len, int byte) {
+    for (size_t i = 0; i < len; i++) if (p[i] != byte) return 0;
+    return 1;
+}
+
+static void madvise_part(void) {
+    char *p = mmap(NULL, 8 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(p, 'a', 8 * PAGE);
+    check(madvise(p + PAGE, 2 * PAGE, MADV_DONTNEED) == 0, "MADV_DONTNEED");
+    check(all_are(p + PAGE, 2 * PAGE, 0), "what it gave back reads as zeros");
+    check(all_are(p, PAGE, 'a') && all_are(p + 3 * PAGE, 5 * PAGE, 'a'), "the pages around it are kept");
+    p[PAGE] = 'b';
+    check(p[PAGE] == 'b' && p[PAGE + 1] == 0, "it can be written again");
+    check(madvise(p + 3 * PAGE, 1, MADV_DONTNEED) == 0 && all_are(p + 3 * PAGE, PAGE, 0), "a length is rounded up to a page");
+
+    int fds[2];
+    if (pipe(fds) == 0 && write(fds[1], "hello", 5) == 5) {
+        madvise(p + PAGE, PAGE, MADV_DONTNEED);
+        check(read(fds[0], p + PAGE, 5) == 5 && !memcmp(p + PAGE, "hello", 6), "read() into it");
+    }
+    memset(p, 'a', 8 * PAGE);
+    pid_t pid = fork();
+    if (pid == 0) _exit(madvise(p, 8 * PAGE, MADV_DONTNEED) || !all_are(p, 8 * PAGE, 0));
+    int status = -1;
+    waitpid(pid, &status, 0);
+    check(status == 0 && all_are(p, 8 * PAGE, 'a'), "in a child of fork, the parent keeps its own");
+
+    mprotect(p, PAGE, PROT_READ);
+    madvise(p, PAGE, MADV_DONTNEED);
+    check(p[0] == 0 && dies_of(touch, p) == SIGSEGV, "read-only memory stays read-only");
+    mprotect(p, PAGE, PROT_NONE);
+    check(madvise(p, PAGE, MADV_DONTNEED) == 0 && dies_of(touch, p) == SIGSEGV, "PROT_NONE memory too");
+    mprotect(p, PAGE, PROT_READ | PROT_WRITE);
+    check(p[0] == 0, "and it's zeros once it can be read");
+
+    memset(p, 'a', 8 * PAGE);
+    munmap(p + 2 * PAGE, PAGE);
+    check(err_of(madvise(p, 8 * PAGE, MADV_DONTNEED)) == ENOMEM, "a range with a hole is ENOMEM");
+    check(all_are(p, 2 * PAGE, 0) && all_are(p + 3 * PAGE, 5 * PAGE, 0), "but the rest is given back");
+    check(err_of(madvise(p + 1, PAGE, MADV_DONTNEED)) == EINVAL, "an address inside a page is EINVAL");
+    check(err_of(madvise(p, PAGE, 12345)) == EINVAL, "advice there isn't is EINVAL");
+    check(madvise(p, 0, MADV_DONTNEED) == 0, "a length of 0 is fine");
+    check(err_of(madvise(p, -PAGE, MADV_DONTNEED)) != 0, "a length past the end of memory isn't");
+    munmap(p, 8 * PAGE);
+
+    p = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    p[0] = 's';
+    check(madvise(p, PAGE, MADV_DONTNEED) == 0 && p[0] == 's', "shared memory keeps what's in it");
+    munmap(p, PAGE);
+    int fd = make_file("vmtest.map", PAGE);
+    p = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    check(madvise(p, PAGE, MADV_DONTNEED) == 0 && p[0] == 'x', "a file's page is the file's again");
+    munmap(p, PAGE);
+    close(fd);
+
+    // What isn't touched, or is given back, takes no memory.
+    size_t big = 64UL << 20;
+    long before = resident_kib();
+    p = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(resident_kib() - before < 4 << 10, "64 MiB nobody touched takes next to nothing");
+    memset(p, 1, big);
+    check(resident_kib() - before > 60 << 10, "touched, it takes its 64 MiB");
+    madvise(p, big, MADV_DONTNEED);
+    check(resident_kib() - before < 4 << 10, "given back, it takes nothing again");
+    munmap(p, big);
+    check(raw_mmap(NULL, 1UL << 44, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == -1 && errno == ENOMEM,
+          "16 TiB is ENOMEM");
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         {"brk", brk_part}, {"munmap", munmap_part}, {"flags", flags_part}, {"eof", eof_part},
         {"grows", grows_part}, {"msync", msync_part}, {"stack", stack_part},
+        {"madvise", madvise_part},
     };
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         int chosen = 0;
