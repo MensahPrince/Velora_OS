@@ -2096,10 +2096,23 @@ pub fn kill_current_thread(reason: impl core::fmt::Display) -> ! {
 /// stays in the rotation for the life of the kernel, so there's always at
 /// least one other thread for any *other* thread to exit into).
 pub fn exit_current_thread() -> ! {
-    reap_zombie();
-
-    interrupts::disable();
-    let mut guard = SCHEDULER.lock();
+    // There's room for one dead thread (`zombie`), so the one before has to
+    // be gone. It's freed with interrupts on, if they were, so another
+    // thread may exit just after: look again once nothing can come between.
+    // (Overwritten, that one would keep its slot and memory for good.)
+    let interrupts_were_enabled = interrupts::are_enabled();
+    let mut guard = loop {
+        reap_zombie();
+        interrupts::disable();
+        let guard = SCHEDULER.lock();
+        if guard.as_ref().is_some_and(|state| state.zombie.is_none()) {
+            break guard;
+        }
+        drop(guard);
+        if interrupts_were_enabled {
+            interrupts::enable();
+        }
+    };
     let state = guard.as_mut().expect("scheduler not initialized");
 
     let id = state.current;
@@ -2537,7 +2550,13 @@ pub fn exit_with_status(status: u32) -> ! {
 /// process).
 pub fn exit_thread(status: Option<u32>) -> ! {
     if let Some(status) = status {
-        with_current_thread(|thread| thread.exit_status = status);
+        // Told to end while it was ending by itself: the process's status
+        // is set already, and this thread may be the last one out.
+        with_current_thread(|thread| {
+            if !thread.zapped {
+                thread.exit_status = status;
+            }
+        });
     }
     with_kernel_page_table(|| {
         drop(fd_take_own());

@@ -660,6 +660,37 @@ static void vfork_part(void) {
     check(ok, "200 of them");
 }
 
+// The status a process with several threads ends with: exit_group's,
+// however its other threads were ending at the time.
+
+static volatile int let_go;
+static void *ending_thread(void *arg) {
+    while (!let_go) sched_yield();
+    return arg;
+}
+
+static void status_part(void) {
+    check(sched_yield() == 0, "sched_yield");
+    int right = 0;
+    for (int i = 0; i < 300; i++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            pthread_t threads[6];
+            // It fails if threads that ended are never cleaned up.
+            for (int t = 0; t < 6; t++)
+                if (pthread_create(&threads[t], NULL, ending_thread, NULL) != 0) _exit(99);
+            let_go = 1;
+            // Out at a different moment of their ending each time.
+            for (int t = 0; t < i % 7; t++) pthread_join(threads[t], NULL);
+            _exit(7);
+        }
+        int status = reap(pid, 0);
+        right += WIFEXITED(status) && WEXITSTATUS(status) == 7;
+    }
+    if (right != 300) printf("proctest: %d of 300 right\n", right);
+    check(right == 300, "_exit(7) while other threads end: 7, 300 times");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--sleep") == 0) {
         sleep_ms(atoi(argv[2]));
@@ -676,6 +707,7 @@ int main(int argc, char **argv) {
         {"exec", exec_part},       {"execrace", execrace_part}, {"setpgid", setpgid_part},
         {"setsid", setsid_part},   {"futex", futex_part},       {"orphan", orphan_part},
         {"clone", clone_part},     {"zombie", zombie_part},     {"vfork", vfork_part},
+        {"status", status_part},
     };
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         int chosen = 0;

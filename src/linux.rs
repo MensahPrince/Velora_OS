@@ -126,6 +126,7 @@ const SYS_LINKAT: u64 = 265;
 const SYS_SYMLINKAT: u64 = 266;
 const SYS_FCHMODAT: u64 = 268;
 const SYS_UMASK: u64 = 95;
+const SYS_SCHED_YIELD: u64 = 24;
 const SYS_CREAT: u64 = 85;
 const SYS_MKNOD: u64 = 133;
 const SYS_MKNODAT: u64 = 259;
@@ -605,6 +606,10 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_PRLIMIT64 => linux_prlimit(a1, a2, a3, a4, false),
         SYS_SCHED_GETAFFINITY => linux_sched_getaffinity(a1, a2, a3),
         SYS_SCHED_SETAFFINITY => linux_sched_setaffinity(a1, a2, a3),
+        SYS_SCHED_YIELD => {
+            scheduler::yield_now();
+            0
+        }
         SYS_UMASK => scheduler::set_current_umask(a1 as u16 & 0o777) as i64,
         SYS_ARCH_PRCTL => linux_arch_prctl(a1, a2),
         SYS_UNAME => linux_uname(a1),
