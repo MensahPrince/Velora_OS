@@ -315,6 +315,24 @@ static void flock_part(void) {
     unlink("lock"), unlink("other");
 }
 
+// fallocate's checks. Whether it can is up to the filesystem.
+static void fallocate_part(void) {
+    int fd = open("space", O_RDWR | O_CREAT | O_TRUNC, 0644), p[2];
+    long r = err_of(fallocate(fd, 0, 0, 100));
+    struct stat st;
+    fstat(fd, &st);
+    check((r == 0 && st.st_size == 100) || (r == EOPNOTSUPP && st.st_size == 0), "fallocate: the space, or EOPNOTSUPP");
+    check(err_of(fallocate(fd, 0, 0, 0)) == EINVAL && err_of(fallocate(fd, 0, -1, 10)) == EINVAL, "no length, or before the start: EINVAL");
+    check(err_of(fallocate(fd, 0x40000000, 0, 10)) == EOPNOTSUPP, "a mode there isn't: EOPNOTSUPP");
+    int ro = open("space", O_RDONLY);
+    check(err_of(fallocate(ro, 0, 0, 10)) == EBADF && err_of(fallocate(99, 0, 0, 10)) == EBADF, "not open for writing: EBADF");
+    check(pipe(p) == 0 && err_of(fallocate(p[1], 0, 0, 10)) == ESPIPE, "a pipe: ESPIPE");
+    int null = open("/dev/null", O_WRONLY);
+    check(err_of(fallocate(null, 0, 0, 10)) == ENODEV, "/dev/null: ENODEV");
+    close(fd), close(ro), close(null), close(p[0]), close(p[1]);
+    unlink("space");
+}
+
 // sendfile, from a file and from what isn't one. A pipe with nothing in it yet
 // once gave 1, as if a byte had been copied, and tar lost its place.
 static void sendfile_part(void) {
@@ -346,7 +364,7 @@ static void sendfile_part(void) {
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         {"rename", rename_part}, {"dots", dots_part}, {"dirents", dirents_part},
-        {"errors", errors_part}, {"small", small_part}, {"flock", flock_part}, {"sendfile", sendfile_part},
+        {"errors", errors_part}, {"small", small_part}, {"flock", flock_part}, {"sendfile", sendfile_part}, {"fallocate", fallocate_part},
     };
     mkdir("fstest.d", 0755);
     if (chdir("fstest.d") != 0) {

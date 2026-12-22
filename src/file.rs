@@ -1666,6 +1666,40 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
     }
 }
 
+/// fallocate(fd, mode, offset, length): Linux's checks, then EOPNOTSUPP,
+/// which is what its ext2 says too: programs ask for the space, and do
+/// without if it can't be had (Go's linker, musl's `posix_fallocate`).
+pub fn fallocate(fd: u64, mode: u64, offset: u64, length: u64) -> Result<i64, i64> {
+    const ENODEV: i64 = 19;
+    const EFBIG: i64 = 27;
+    const EOPNOTSUPP: i64 = 95;
+    const KEEP_SIZE: u32 = 0x01;
+    const PUNCH_HOLE: u32 = 0x02;
+    let handle = handle(fd)?;
+    if (offset as i64) < 0 || length as i64 <= 0 {
+        return Err(EINVAL);
+    }
+    // Punching a hole must keep the size; the other modes need nothing
+    // said here, as they aren't supported either way.
+    if mode as u32 & !(KEEP_SIZE | PUNCH_HOLE) != 0 || mode as u32 == PUNCH_HOLE {
+        return Err(EOPNOTSUPP);
+    }
+    if *handle.flags.lock() & O_ACCMODE == O_RDONLY {
+        return Err(EBADF);
+    }
+    let object = handle.object.lock();
+    match &*object {
+        Object::File(f) if f.contents.device().is_none() => {}
+        Object::PipeRead(_) | Object::PipeWrite(_) | Object::PipeBoth(..) => return Err(ESPIPE),
+        Object::Dir(_) => return Err(EISDIR),
+        _ => return Err(ENODEV),
+    }
+    if (offset as i64).checked_add(length as i64).is_none() {
+        return Err(EFBIG);
+    }
+    Err(EOPNOTSUPP)
+}
+
 /// truncate(path, length): `ftruncate` on a file by name.
 pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
     check_length(length)?;

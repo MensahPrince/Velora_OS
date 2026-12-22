@@ -151,6 +151,7 @@ const SYS_GETTIMEOFDAY: u64 = 96;
 const SYS_SYSINFO: u64 = 99;
 const SYS_TRUNCATE: u64 = 76;
 const SYS_FTRUNCATE: u64 = 77;
+const SYS_FALLOCATE: u64 = 285;
 const SYS_STATFS: u64 = 137;
 const SYS_FSTATFS: u64 = 138;
 const SYS_GETUID: u64 = 102;
@@ -244,6 +245,8 @@ const PROT_EXEC: u64 = 0x4;
 const MAP_FIXED: u64 = 0x10;
 /// MAP_FIXED, but EEXIST rather than replacing anything already there.
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+/// Memory asked for with this isn't counted against what there is.
+const MAP_NORESERVE: u64 = 0x4000;
 /// The flags MAP_SHARED_VALIDATE takes for a file (Linux's
 /// `LEGACY_MAP_MASK`): the mapping type, MAP_FIXED, MAP_ANONYMOUS,
 /// MAP_32BIT, MAP_ABOVE4G, MAP_GROWSDOWN, MAP_DENYWRITE, MAP_EXECUTABLE,
@@ -537,6 +540,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_LSTAT => with_path(a1, |path| stat_path(path, false, a2)),
         SYS_FSTAT => linux_fstat(a1, a2),
         SYS_TRUNCATE => with_path(a1, |path| kernel(|| file::truncate_path(path, a2).map(|_| 0))),
+        SYS_FALLOCATE => kernel(|| file::fallocate(a1, a2, a3, a4)),
         SYS_FTRUNCATE => kernel(|| file::truncate(a1, a2).map(|_| 0)),
         SYS_STATFS => with_path(a1, |path| linux_statfs(Some(path), a2)),
         SYS_FSTATFS => linux_statfs(None, a2),
@@ -578,7 +582,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         // asks to make writable, so there's nothing to change: succeed.
         SYS_MPROTECT => linux_mprotect(a1, a2, a3),
 
-        SYS_MADVISE => 0, // advice only
+        SYS_MADVISE => linux_madvise(a1, a2, a3),
         SYS_PRCTL => linux_prctl(a1, a2),
 
         // Processes (src/process.rs).
@@ -2934,7 +2938,8 @@ fn linux_reboot(magic1: u64, magic2: u64, cmd: u64) -> i64 {
 /// flag Linux wouldn't take from it (EOPNOTSUPP); plain MAP_SHARED
 /// ignores unknown flags.
 ///
-/// - Anonymous memory (or /dev/zero) is zeroed pages. Shared, it's marked
+/// - Anonymous memory (or /dev/zero) is zeroed pages. Private, each gets
+///   its memory when it's first touched (`memory::ZERO_FILL`). Shared, it's marked
 ///   `SHARED_MAPPING`, so a `fork` child shares it rather than copying it.
 /// - A file is mapped straight from the page cache (src/cache.rs), each
 ///   page counted as one more sharer of its frame. Private, it's mapped
@@ -3028,12 +3033,24 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
     let executable = if prot & PROT_EXEC != 0 { PageTableFlags::empty() } else { crate::memory::no_execute() };
     let mapped = with_kernel_page_table(|| match &*source {
         file::MmapSource::Zero => {
-            let mut extra = if shared {
-                crate::memory::SHARED_MAPPING | crate::memory::MAY_WRITE
-            } else {
-                PageTableFlags::empty()
-            };
-            extra |= executable;
+            if !shared {
+                // Each page gets its memory when it's first touched. One
+                // mapping asking for more than there is at all is refused,
+                // as Linux's heuristic does, unless it's only space.
+                let counted = prot & PROT_WRITE != 0 && flags & MAP_NORESERVE == 0;
+                if counted && length > crate::memory::memory_stats().0 {
+                    return Err(ENOMEM);
+                }
+                let (writable, executable) = (prot & PROT_WRITE != 0, prot & PROT_EXEC != 0);
+                for i in 0..pages {
+                    if !crate::memory::map_zero_fill(table, start + i * PAGE_SIZE, physical, writable, executable) {
+                        crate::memory::unmap_user_pages(table, start, i, physical);
+                        return Err(ENOMEM);
+                    }
+                }
+                return Ok(());
+            }
+            let extra = crate::memory::SHARED_MAPPING | crate::memory::MAY_WRITE | executable;
             if crate::memory::map_user_pages_with(table, start, pages, physical, extra) { Ok(()) } else { Err(ENOMEM) }
         }
         file::MmapSource::File(inode, writable_fd) => {
@@ -3047,6 +3064,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
             let may_write = shared && *writable_fd;
             let flags = executable
                 | if may_write { crate::memory::MAY_WRITE } else { PageTableFlags::empty() }
+                | if shared { PageTableFlags::empty() } else { crate::memory::PRIVATE_FILE }
                 | match (shared, write) {
                     (true, true) => crate::memory::SHARED_MAPPING | PageTableFlags::WRITABLE,
                     (true, false) => crate::memory::SHARED_MAPPING,
@@ -3214,6 +3232,41 @@ fn linux_munmap(addr: u64, length: u64) -> i64 {
     let table = scheduler::current_page_table();
     with_kernel_page_table(|| sync_mapped_files(table, addr, length / PAGE_SIZE, true));
     0
+}
+
+/// madvise(addr, length, advice). Most advice is only that, and nothing
+/// needs doing. MADV_DONTNEED is a promise: private anonymous memory reads
+/// as zeros afterwards (`memory::discard_user_pages`). MADV_FREE lets the
+/// kernel take the pages whenever it likes, so it takes them at once.
+/// Advice that promises something Velora doesn't do (MADV_WIPEONFORK,
+/// MADV_DONTFORK, MADV_REMOVE, guard pages) is EINVAL, as on a Linux that
+/// doesn't have it, so programs do without.
+fn linux_madvise(addr: u64, length: u64, advice: u64) -> i64 {
+    const MADV_DONTNEED: u32 = 4;
+    const MADV_FREE: u32 = 8;
+    const MADV_DONTNEED_LOCKED: u32 = 24;
+    let discard = match advice as u32 {
+        MADV_DONTNEED | MADV_FREE | MADV_DONTNEED_LOCKED => true,
+        // NORMAL, RANDOM, SEQUENTIAL, WILLNEED; HUGEPAGE, NOHUGEPAGE,
+        // DONTDUMP, DODUMP; COLD, PAGEOUT, POPULATE_READ, POPULATE_WRITE
+        0..=3 | 14..=17 | 20..=23 => false,
+        _ => return -EINVAL,
+    };
+    if addr % PAGE_SIZE != 0 {
+        return -EINVAL;
+    }
+    let Some(length) = page_align_up(length) else { return -EINVAL };
+    let Some(end) = addr.checked_add(length) else { return -EINVAL };
+    if length == 0 || !discard {
+        return 0;
+    }
+    if end > crate::elf::USER_LIMIT {
+        return -ENOMEM;
+    }
+    let table = scheduler::current_page_table();
+    let offset = crate::memory::physical_memory_offset();
+    let all = with_kernel_page_table(|| crate::memory::discard_user_pages(table, addr, length / PAGE_SIZE, offset));
+    if all { 0 } else { -ENOMEM }
 }
 
 /// msync(addr, length, flags): write back the files shared mappings in

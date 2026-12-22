@@ -27,6 +27,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - SATA (AHCI) disks, with DMA, and disk errors that reach programs instead of stopping Velora (see `sata.md`).
 - A framebuffer console: 128 columns by 48 rows, any colour, and many more characters (see `framebuffer.md`).
 - A whole Neovim setup with 38 plugins, a faster kernel allocator, `git submodule` and `/proc/self/exe` (see `bastion.md`).
+- Go and Rust programs, and Go's own compiler; memory given only when it's touched, and given back with `madvise` (see `go.md`).
 
 ## Where we are
 
@@ -54,6 +55,8 @@ None at the moment.
 
 ## The system
 
+- **Giving the disk cache's memory to programs** when there's none left, before failing them.
+- **The rest of what language tools ask for:** `waitid`, `pidfd_open`, `copy_file_range`, `statx`, `mremap`, `getrusage`; then a C compiler and Rust's.
 - **Several CPUs:** the APIC, starting the other cores, and per-CPU scheduling and locks.
 - **Logging in at start** instead of a root shell, if wanted, and keeping accounts when the disk image is made again.
 - **More of the filesystem:** a journal (ext3) or `fsck` on Velora itself, mounting a second disk, indexed directories.

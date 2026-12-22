@@ -839,6 +839,9 @@ fn map_segment(
     }
 
     let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    if !file_bytes.is_empty() {
+        flags |= memory::PRIVATE_FILE; // from the program's file, not zeros
+    }
     if writable {
         flags |= PageTableFlags::WRITABLE;
     }
