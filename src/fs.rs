@@ -21,6 +21,7 @@
 // table of cached files after it.
 // ============================================================
 
+use crate::error::Error;
 use crate::cred::{self, Credentials, CAP_DAC_OVERRIDE};
 use crate::disk::{self, Drive, SECTOR_SIZE};
 use crate::ext2::{self, Device, Time};
@@ -50,11 +51,6 @@ const CACHE_BYTES: usize = 2 * 1024 * 1024;
 /// How often changes are written to the disk.
 const FLUSH_INTERVAL_NANOS: u64 = 2_000_000_000;
 
-const ENOENT: i64 = 2;
-const EIO: i64 = 5;
-const ENOTDIR: i64 = 20;
-const ELOOP: i64 = 40;
-
 pub type Volume = ext2::Volume<Disk>;
 
 /// The mounted volume, or `None` before it's first used. The lock
@@ -82,9 +78,9 @@ pub struct Disk {
 impl Disk {
     /// Where `sector` of it is on the drive, if `bytes` there are all
     /// inside it.
-    fn lba(&self, sector: u64, bytes: usize) -> Result<u64, i64> {
-        let end = sector.checked_add((bytes / SECTOR_SIZE) as u64).ok_or(EIO)?;
-        if end <= self.sectors { Ok(self.start + sector) } else { Err(EIO) }
+    fn lba(&self, sector: u64, bytes: usize) -> Result<u64, Error> {
+        let end = sector.checked_add((bytes / SECTOR_SIZE) as u64).ok_or(Error::DeviceFailed)?;
+        if end <= self.sectors { Ok(self.start + sector) } else { Err(Error::DeviceFailed) }
     }
 
     /// Whether there's an ext2 (or ext4) volume here, and if so, whether
@@ -140,11 +136,11 @@ const LINUX_PARTITION: u8 = 0x83;
 const LABEL: &[u8; 16] = b"velora\0\0\0\0\0\0\0\0\0\0";
 
 impl Device for Disk {
-    fn read(&mut self, sector: u64, buffers: &mut [&mut [u8]]) -> Result<(), i64> {
+    fn read(&mut self, sector: u64, buffers: &mut [&mut [u8]]) -> Result<(), Error> {
         self.drive.read(self.lba(sector, buffers.iter().map(|b| b.len()).sum())?, buffers)
     }
 
-    fn write(&mut self, sector: u64, buffers: &[&[u8]]) -> Result<(), i64> {
+    fn write(&mut self, sector: u64, buffers: &[&[u8]]) -> Result<(), Error> {
         UNFLUSHED.store(true, Ordering::Relaxed);
         self.drive.write(self.lba(sector, buffers.iter().map(|b| b.len()).sum())?, buffers)
     }
@@ -187,13 +183,13 @@ fn lock_volume() -> MutexGuard<'static, Option<Volume>> {
     }
 }
 
-/// The volume, locked, mounting it first if it isn't. ENOENT if no drive
+/// The volume, locked, mounting it first if it isn't. NotFound if no drive
 /// holds one (for example a blank placeholder image, when build.rs
 /// couldn't make a real one): there are no files then.
-pub fn lock() -> Result<Locked, i64> {
+pub fn lock() -> Result<Locked, Error> {
     let mut guard = lock_volume();
     if guard.is_none() {
-        let volume = find().ok_or(ENOENT)?;
+        let volume = find().ok_or(Error::NotFound)?;
         if !volume.was_clean() {
             crate::serial_println!("[fs]    the disk wasn't unmounted cleanly: run `e2fsck -f` on it on the host");
         }
@@ -204,7 +200,7 @@ pub fn lock() -> Result<Locked, i64> {
 
 /// Have the drive store what's been written for good. The lock must be
 /// held: the drive does one thing at a time.
-fn flush_drive(volume: &mut MutexGuard<'static, Option<Volume>>) -> Result<(), i64> {
+fn flush_drive(volume: &mut MutexGuard<'static, Option<Volume>>) -> Result<(), Error> {
     if let Some(volume) = volume.as_mut()
         && UNFLUSHED.swap(false, Ordering::Relaxed)
         && let Err(errno) = volume.device().drive.flush()
@@ -218,7 +214,7 @@ fn flush_drive(volume: &mut MutexGuard<'static, Option<Volume>>) -> Result<(), i
 /// Write everything but files' contents to the disk, and have the drive
 /// store it: for fsync, and, with `mark_clean` once those are written too,
 /// for sync and shutting down (see `ext2::Volume::flush`).
-pub fn flush(mark_clean: bool) -> Result<(), i64> {
+pub fn flush(mark_clean: bool) -> Result<(), Error> {
     let mut guard = lock_volume();
     let result = guard.as_mut().map_or(Ok(()), |volume| volume.flush(mark_clean));
     result.and(flush_drive(&mut guard))
@@ -291,11 +287,11 @@ pub fn as_seen(path: &str) -> Option<String> {
 }
 
 /// Find what `path` names, from the running process's current directory if
-/// it isn't absolute. ENOENT or ENOTDIR if a directory on the way isn't
-/// there or isn't one, ELOOP for too many symbolic links, EACCES if `who`
+/// it isn't absolute. NotFound or NotADirectory if a directory on the way isn't
+/// there or isn't one, TooManyLinksFollowed for too many symbolic links, AccessDenied if `who`
 /// may not search one. The way to the current directory isn't checked:
 /// being there is enough, as on Linux.
-pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> Result<Walk, i64> {
+pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> Result<Walk, Error> {
     let mut slash = path.ends_with('/');
     // The parts still to go, last first.
     let mut parts: Vec<String> = Vec::new();
@@ -351,11 +347,11 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
             {
                 links += 1;
                 if links > MAX_LINKS {
-                    return Err(ELOOP);
+                    return Err(Error::TooManyLinksFollowed);
                 }
                 // One to something with no path, like a pipe, leads nowhere.
                 if !target.starts_with('/') {
-                    return Err(ENOENT);
+                    return Err(Error::NotFound);
                 }
                 way.clear();
                 proc.clear();
@@ -365,7 +361,7 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
         }
         let Some(number) = volume.lookup(dir, part.as_bytes())? else {
             if !parts.is_empty() {
-                return Err(ENOENT);
+                return Err(Error::NotFound);
             }
             let path = joined(&mut way.iter().map(|(name, _)| name).chain([&part]));
             return Ok(Walk { path, inode: None, parent: dir, name: part, proc: false, slash });
@@ -375,11 +371,11 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
         if inode.is_link() && (more || last == Last::Follow || (last == Last::Keep && slash)) {
             links += 1;
             if links > MAX_LINKS {
-                return Err(ELOOP);
+                return Err(Error::TooManyLinksFollowed);
             }
-            let target = String::from_utf8(volume.read_link(number)?).map_err(|_| ENOENT)?;
+            let target = String::from_utf8(volume.read_link(number)?).map_err(|_| Error::NotFound)?;
             if target.is_empty() {
-                return Err(ENOENT);
+                return Err(Error::NotFound);
             }
             if target.starts_with('/') {
                 way.clear();
@@ -393,7 +389,7 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
             continue;
         }
         if more && !inode.is_dir() {
-            return Err(ENOTDIR);
+            return Err(Error::NotADirectory);
         }
         way.push((part, number));
     }
@@ -432,7 +428,7 @@ pub struct DirEntry {
 }
 
 /// Everything in directory `inode`, `.` and `..` too.
-pub fn list(volume: &mut Volume, inode: u32) -> Result<Vec<DirEntry>, i64> {
+pub fn list(volume: &mut Volume, inode: u32) -> Result<Vec<DirEntry>, Error> {
     let entries = volume.list(inode)?;
     Ok(entries
         .into_iter()

@@ -22,6 +22,8 @@
 // page table, user memory only outside it, through stack buffers.
 // ============================================================
 
+use crate::error::Error;
+use crate::personality::linux::errno::{EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, ECONNREFUSED, EDESTADDRREQ, EDOM, EFAULT, EHOSTDOWN, EHOSTUNREACH, EINTR, EINVAL, EMFILE, EMSGSIZE, ENETUNREACH, ENODEV, ENONET, ENOPROTOOPT, ENOTCONN, ENOTSOCK, EOPNOTSUPP, EPIPE, EPROTO, EPROTONOSUPPORT, ESOCKTNOSUPPORT};
 use crate::cred;
 use super::tcp::{self, Tcb};
 use super::{iface, netlink, packet, Ip};
@@ -39,33 +41,6 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
-
-const EAGAIN: i64 = 11;
-const EACCES: i64 = 13;
-const EFAULT: i64 = 14;
-const EINTR: i64 = 4;
-const ENODEV: i64 = 19;
-const EINVAL: i64 = 22;
-const EMFILE: i64 = 24;
-const EPIPE: i64 = 32;
-const EDOM: i64 = 33;
-const EPROTO: i64 = 71;
-const ENOTSOCK: i64 = 88;
-const EDESTADDRREQ: i64 = 89;
-const EMSGSIZE: i64 = 90;
-const ENOPROTOOPT: i64 = 92;
-const EPROTONOSUPPORT: i64 = 93;
-const ESOCKTNOSUPPORT: i64 = 94;
-const EOPNOTSUPP: i64 = 95;
-const EAFNOSUPPORT: i64 = 97;
-const EADDRINUSE: i64 = 98;
-const EADDRNOTAVAIL: i64 = 99;
-const ENETUNREACH: i64 = 101;
-const ENONET: i64 = 64;
-const ENOTCONN: i64 = 107;
-const ECONNREFUSED: i64 = 111;
-const EHOSTDOWN: i64 = 112;
-const EHOSTUNREACH: i64 = 113;
 
 pub const AF_INET: u16 = 2;
 const AF_UNSPEC: u16 = 0;
@@ -236,7 +211,7 @@ pub struct State {
     pub(super) reuse_port: bool,
     pub(super) no_check: bool,
     pub(super) shutdown: u8,
-    pub(super) error: i64,
+    pub(super) error: Option<Error>,
     pub(super) rcvbuf: usize,
     pub(super) sndbuf: usize,
     /// SO_RCVTIMEO and SO_SNDTIMEO in milliseconds (Linux's jiffies, at
@@ -299,7 +274,7 @@ impl Sock {
                 reuse_port: false,
                 no_check: false,
                 shutdown: 0,
-                error: 0,
+                error: None,
                 rcvbuf: if kind == Kind::Tcp { tcp::RCVBUF_DEFAULT } else { BUFFER_DEFAULT },
                 sndbuf: if kind == Kind::Tcp { tcp::SNDBUF_DEFAULT } else { BUFFER_DEFAULT },
                 receive_timeout: None,
@@ -400,9 +375,9 @@ impl State {
 
     /// What a send meets first: an error reported since the last call
     /// (told once), or the sending side shut (`sock_alloc_send_pskb`).
-    fn send_error(&mut self) -> Result<(), i64> {
-        if self.error != 0 {
-            return Err(core::mem::take(&mut self.error));
+    fn send_error(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.error.take() {
+            return Err(error);
         }
         if self.shutdown & SEND_SHUTDOWN != 0 {
             return Err(EPIPE);
@@ -472,7 +447,7 @@ impl Held {
 
     /// Wait on the socket until `attempt` gives something: not at all if
     /// `nonblock`, and only so long with a timeout (EAGAIN either way).
-    pub(super) fn wait<T>(&self, nonblock: bool, timeout: Option<u64>, attempt: impl FnMut() -> Option<Result<T, i64>>) -> Result<T, i64> {
+    pub(super) fn wait<T>(&self, nonblock: bool, timeout: Option<u64>, attempt: impl FnMut() -> Option<Result<T, Error>>) -> Result<T, Error> {
         wait_for(self.channel(), nonblock || timeout == Some(0), deadline_of(timeout), attempt)
     }
 
@@ -505,7 +480,7 @@ fn held(fd: u64) -> Option<Held> {
     }))
 }
 
-fn result(r: Result<i64, i64>) -> i64 {
+fn result(r: Result<i64, Error>) -> i64 {
     match r {
         Ok(value) => value,
         Err(errno) => -errno,
@@ -518,7 +493,7 @@ fn result(r: Result<i64, i64>) -> i64 {
 
 /// A struct sockaddr_in read from the program: (family, port, address).
 /// EINVAL if shorter than one (16 bytes), as the IPv4 calls want.
-fn read_sockaddr(ptr: u64, len: u64) -> Result<(u16, u16, Ip), i64> {
+fn read_sockaddr(ptr: u64, len: u64) -> Result<(u16, u16, Ip), Error> {
     let len = len as i32;
     if !(0..=128).contains(&len) {
         return Err(EINVAL);
@@ -550,7 +525,7 @@ fn sockaddr(port: u16, addr: Ip) -> [u8; 16] {
 /// `__sock_create` and `inet_create` check: EINVAL for unknown flags, a
 /// type past SOCK_MAX or a protocol outside 0..IPPROTO_MAX; then the
 /// type and protocol must name one of Linux's IPv4 protocols.
-fn kind_of(kind: u64, protocol: u64) -> Result<(Kind, u16, u64), i64> {
+fn kind_of(kind: u64, protocol: u64) -> Result<(Kind, u16, u64), Error> {
     let flags = kind & !SOCK_TYPE_MASK;
     if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
         return Err(EINVAL);
@@ -661,7 +636,7 @@ pub fn socketpair(kind: u64, protocol: u64) -> i64 {
 /// the last handed out, as `ping_get_port`. EADDRINUSE if taken, unless
 /// both sockets have SO_REUSEADDR (which they start with); the next free
 /// one is one no socket has, whatever its SO_REUSEADDR.
-fn ping_ident(me: &Sock, wanted: u16, reuse: bool) -> Result<u16, i64> {
+fn ping_ident(me: &Sock, wanted: u16, reuse: bool) -> Result<u16, Error> {
     static ROVER: Mutex<u16> = Mutex::new(0);
     let taken = |ident: u16, reuse: bool| {
         SOCKETS.lock().iter().filter_map(Weak::upgrade).any(|other| {
@@ -698,7 +673,7 @@ static CHOOSING: Mutex<()> = Mutex::new(());
 /// SO_REUSEADDR, or both SO_REUSEPORT; a port chosen here is one nobody
 /// has, whatever their options. `saddr` is the address to send from. For
 /// TCP, SO_REUSEADDR doesn't let anyone in beside a listener.
-pub(super) fn take_port(me: &Sock, ip: Ip, saddr: Ip, wanted: u16) -> Result<(), i64> {
+pub(super) fn take_port(me: &Sock, ip: Ip, saddr: Ip, wanted: u16) -> Result<(), Error> {
     let _choosing = CHOOSING.lock();
     let (reuse_addr, reuse_port, device) = {
         let state = me.state.lock();
@@ -745,7 +720,7 @@ pub(super) fn take_port(me: &Sock, ip: Ip, saddr: Ip, wanted: u16) -> Result<(),
 }
 
 /// Give a UDP or ping socket a port if it has none (inet_autobind).
-fn autobind(held: &Held) -> Result<(), i64> {
+fn autobind(held: &Held) -> Result<(), Error> {
     if matches!(held.kind, Kind::Raw | Kind::Tcp) {
         return Ok(());
     }
@@ -1022,7 +997,7 @@ fn timeval(timeout: Option<u64>) -> [u8; 16] {
 /// SO_RCVTIMEO or SO_SNDTIMEO from the program, as `sock_set_timeout`:
 /// EINVAL if too short, EDOM for microseconds out of range; zero is no
 /// timeout, a negative one is not waiting.
-fn read_timeout(value: u64, len: usize) -> Result<Option<u64>, i64> {
+fn read_timeout(value: u64, len: usize) -> Result<Option<u64>, Error> {
     if len < 16 {
         return Err(EINVAL);
     }
@@ -1048,7 +1023,7 @@ fn read_timeout(value: u64, len: usize) -> Result<Option<u64>, i64> {
 
 /// setsockopt(SO_BINDTODEVICE): the interface's name, or an empty one for
 /// none.
-fn bind_to_device(held: &Held, value: u64, len: usize) -> Result<i64, i64> {
+fn bind_to_device(held: &Held, value: u64, len: usize) -> Result<i64, Error> {
     let count = len.min(iface::NAME - 1);
     let mut name = [0u8; iface::NAME];
     if count > 0 {
@@ -1066,7 +1041,7 @@ fn bind_to_device(held: &Held, value: u64, len: usize) -> Result<i64, i64> {
     Ok(0)
 }
 
-fn bound_device(held: &Held, value: u64, len_ptr: u64, room: usize) -> Result<i64, i64> {
+fn bound_device(held: &Held, value: u64, len_ptr: u64, room: usize) -> Result<i64, Error> {
     let index = held.with(|state| state.device);
     let mut len = 0;
     if let Some(device) = with_kernel_page_table(|| iface::device(index)) {
@@ -1109,7 +1084,7 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> O
         return Some(result(bound_device(&held, value, len_ptr, room as usize)));
     }
     // (value, size, a small int an IP option may give as one byte)
-    let answer: Result<([u8; 16], usize, bool), i64> = held.with(|state| {
+    let answer: Result<([u8; 16], usize, bool), Error> = held.with(|state| {
         let int = |v: i64| {
             let mut out = [0u8; 16];
             out[0..4].copy_from_slice(&(v as i32).to_le_bytes());
@@ -1130,7 +1105,7 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> O
                         Kind::Netlink => netlink::AF_NETLINK,
                         _ => AF_INET,
                     } as i64),
-                    SO_ERROR => int(core::mem::take(&mut state.error)),
+                    SO_ERROR => int(state.error.take().map_or(0, Error::errno)),
                     SO_BROADCAST => int(state.broadcast as i64),
                     SO_SNDBUF => int(state.sndbuf as i64),
                     SO_RCVBUF => int(state.rcvbuf as i64),
@@ -1356,7 +1331,7 @@ pub(super) enum Dest {
 }
 
 /// Read a send's destination: no address means the connected one.
-fn read_dest(addr: u64, len: u64) -> Result<Dest, i64> {
+fn read_dest(addr: u64, len: u64) -> Result<Dest, Error> {
     if addr == 0 {
         return Ok(Dest::Connected);
     }
@@ -1364,7 +1339,7 @@ fn read_dest(addr: u64, len: u64) -> Result<Dest, i64> {
     Ok(Dest::Given { family, ip, port })
 }
 
-fn send(fd: u64, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> i64 {
+fn send(fd: u64, buffers: Buffers, flags: u64, dest: Result<Dest, Error>) -> i64 {
     let Some(held) = held(fd) else { return -ENOTSOCK };
     if held.kind == Kind::Packet {
         return result(packet::send(&held, buffers, flags, None)); // write
@@ -1379,7 +1354,7 @@ fn send(fd: u64, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> i64 {
 }
 
 /// raw_sendmsg and ping_v4_sendmsg.
-fn send_inner(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> Result<i64, i64> {
+fn send_inner(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, Error>) -> Result<i64, Error> {
     if held.kind == Kind::Udp {
         return send_udp(held, buffers, flags, dest);
     }
@@ -1453,7 +1428,7 @@ fn send_inner(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, i64>
 /// destination is checked (port 0 is EINVAL, a broadcast one needs
 /// SO_BROADCAST). With MSG_MORE or UDP_CORK the data is only held, and
 /// later sends add to it, whatever address they give, until one without.
-fn send_udp(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> Result<i64, i64> {
+fn send_udp(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, Error>) -> Result<i64, Error> {
     autobind(held)?;
     let len = buffers.total()?;
     if len > 0xFFFF {
@@ -1528,7 +1503,7 @@ fn send_udp(held: &Held, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) 
 /// Send one whole UDP datagram, header and checksum added, as
 /// `udp_send_skb`. A checksum that comes out as 0 is sent as 0xFFFF,
 /// since 0 means there's none (SO_NO_CHECK).
-fn transmit(sock: &Sock, datagram: Corked) -> Result<(), i64> {
+fn transmit(sock: &Sock, datagram: Corked) -> Result<(), Error> {
     let (source, device, from_port, ttl, tos, df, no_check) = {
         let state = sock.state.lock();
         (state.saddr, state.device, state.port, state.ttl_for(datagram.dst), state.tos, state.pmtu_discover != IP_PMTUDISC_DONT, state.no_check)
@@ -1556,7 +1531,7 @@ fn transmit(sock: &Sock, datagram: Corked) -> Result<(), i64> {
 /// `raw_send_hdrinc`: the header's length must fit, and the kernel fills
 /// in the total length and checksum, and the identification and source
 /// address if they're 0.
-fn send_with_header(route: &super::Route, src: Ip, mut packet: Vec<u8>) -> Result<(), i64> {
+fn send_with_header(route: &super::Route, src: Ip, mut packet: Vec<u8>) -> Result<(), Error> {
     if packet.len() < 20 {
         return Err(EINVAL);
     }
@@ -1596,7 +1571,7 @@ pub(super) struct Received {
 /// raw_recvmsg, ping_recvmsg and udp_recvmsg: the next packet, as much as
 /// fits; the rest is dropped (MSG_TRUNC in the flags). With MSG_TRUNC
 /// asked for, a raw or UDP socket says how long it really was.
-fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Received, i64> {
+fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Received, Error> {
     if held.kind == Kind::Tcp {
         return tcp::receive(held, fd, buffers, flags);
     }
@@ -1613,8 +1588,8 @@ fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Receive
     let channel = held.channel();
     let packet = wait_for(channel, nonblock, deadline, || {
         held.with(|state| {
-            if state.error != 0 {
-                return Some(Err(core::mem::take(&mut state.error)));
+            if let Some(error) = state.error.take() {
+                return Some(Err(error));
             }
             if flags & MSG_PEEK != 0 {
                 if let Some(front) = state.queue.front() {
@@ -1663,7 +1638,7 @@ fn deadline_of(timeout: Option<u64>) -> Option<u64> {
 /// if there is one (EAGAIN then). With one, a signal is EINTR whatever
 /// SA_RESTART says, as `sock_intr_errno`: the call made again would wait
 /// the whole time over.
-fn wait_for<T>(channel: Channel, nonblock: bool, deadline: Option<u64>, mut attempt: impl FnMut() -> Option<Result<T, i64>>) -> Result<T, i64> {
+fn wait_for<T>(channel: Channel, nonblock: bool, deadline: Option<u64>, mut attempt: impl FnMut() -> Option<Result<T, Error>>) -> Result<T, Error> {
     if nonblock || deadline.is_none() {
         return blocking(&[channel], nonblock, attempt);
     }
@@ -1682,7 +1657,7 @@ fn wait_for<T>(channel: Channel, nonblock: bool, deadline: Option<u64>, mut atte
     }
 }
 
-fn finish(received: Result<Received, i64>, addr: u64, len_ptr: u64) -> i64 {
+fn finish(received: Result<Received, Error>, addr: u64, len_ptr: u64) -> i64 {
     match received {
         Ok(received) => {
             if addr != 0 {
@@ -1812,7 +1787,7 @@ pub fn poll_status(sock: &Sock) -> PollStatus {
         return tcp::poll_status(&mut state);
     }
     let mut status = PollStatus { events: state.events, ..PollStatus::default() };
-    status.error = state.error != 0;
+    status.error = state.error.is_some();
     status.readable = !state.queue.is_empty();
     if state.shutdown & RCV_SHUTDOWN != 0 {
         status.read_hung_up = true;
@@ -1828,7 +1803,7 @@ pub fn channel_of(sock: &Sock) -> Channel {
 }
 
 /// FIONREAD (SIOCINQ): the next packet's length, or for TCP all there is.
-pub fn bytes_ready(sock: &Sock) -> Result<usize, i64> {
+pub fn bytes_ready(sock: &Sock) -> Result<usize, Error> {
     let mut state = sock.state.lock();
     if sock.kind == Kind::Tcp {
         return tcp::bytes_ready(&mut state);
@@ -1838,7 +1813,7 @@ pub fn bytes_ready(sock: &Sock) -> Result<usize, i64> {
 
 /// SIOCOUTQ: what's been sent and not acknowledged. Other than TCP's,
 /// packets are gone once sent.
-pub fn bytes_unsent(sock: &Sock) -> Result<usize, i64> {
+pub fn bytes_unsent(sock: &Sock) -> Result<usize, Error> {
     let mut state = sock.state.lock();
     if sock.kind == Kind::Tcp { tcp::bytes_unsent(&mut state) } else { Ok(0) }
 }
@@ -2062,7 +2037,7 @@ pub fn deliver_udp(data: &[u8], src: (Ip, u16), dst: (Ip, u16), broadcast: bool,
 
 /// What an ICMP error means to a program, and whether it won't go away by
 /// itself (icmp_err_convert); None for messages that aren't errors.
-pub fn icmp_errno(kind: u8, code: u8) -> Option<(i64, bool)> {
+pub fn icmp_errno(kind: u8, code: u8) -> Option<(Error, bool)> {
     Some(match (kind, code) {
         (3, 0) => (ENETUNREACH, false),
         (3, 1) => (EHOSTUNREACH, false),
@@ -2085,7 +2060,7 @@ pub fn icmp_errno(kind: u8, code: u8) -> Option<(i64, bool)> {
 /// to `dst`, as `udp_err`: a connected socket is told about the errors
 /// that won't go away by themselves, one with IP_RECVERR about all of
 /// them, by its next call (and poll's POLLERR).
-pub fn udp_error(errno: i64, hard: bool, src: (Ip, u16), dst: (Ip, u16), device: u32) {
+pub fn udp_error(errno: Error, hard: bool, src: (Ip, u16), dst: (Ip, u16), device: u32) {
     // The socket that would hear from the other end.
     let Some(sock) = udp_lookup(dst, src, device) else { return };
     {
@@ -2096,7 +2071,7 @@ pub fn udp_error(errno: i64, hard: bool, src: (Ip, u16), dst: (Ip, u16), device:
         if !state.receive_errors && !(hard && state.peer.is_some()) {
             return;
         }
-        state.error = errno;
+        state.error = Some(errno);
         state.events.input += 1;
     }
     scheduler::wake(sock.channel());

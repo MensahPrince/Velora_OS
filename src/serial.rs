@@ -15,7 +15,6 @@ use spin::Mutex;
 // UART 16550 is a very old but universal serial chip — QEMU emulates it.
 use uart_16550::SerialPort;
 
-
 // ------------------------------------------------------------------
 // GLOBAL SERIAL PORT
 // ------------------------------------------------------------------
@@ -54,8 +53,6 @@ pub fn _print(args: ::core::fmt::Arguments) {
             .expect("Printing to serial failed");
     });
 }
-
-
 
 // ------------------------------------------------------------------
 // MACROS

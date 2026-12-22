@@ -16,12 +16,9 @@
 // them, and running a program as root gives them back.
 // ============================================================
 
+use crate::error::Error;
 use crate::ext2::{Inode, S_ISGID};
 use crate::scheduler;
-
-pub const EPERM: i64 = 1;
-pub const EACCES: i64 = 13;
-const EINVAL: i64 = 22;
 
 // The capabilities Velora checks (capability.h's numbers).
 pub const CAP_CHOWN: u32 = 0;
@@ -82,14 +79,14 @@ impl Ids {
 
     /// setuid: with `privileged`, all of them; without, only the effective
     /// id, to the real or saved one.
-    fn set(&mut self, id: u32, privileged: bool) -> Result<(), i64> {
+    fn set(&mut self, id: u32, privileged: bool) -> Result<(), Error> {
         if id == KEEP {
-            return Err(EINVAL);
+            return Err(Error::InvalidArgument);
         }
         if privileged {
             (self.real, self.saved) = (id, id);
         } else if id != self.real && id != self.saved {
-            return Err(EPERM);
+            return Err(Error::NotPermitted);
         }
         (self.effective, self.file) = (id, id);
         Ok(())
@@ -97,18 +94,18 @@ impl Ids {
 
     /// setreuid. The saved id follows the effective one if the real one is
     /// set, or the effective one is set to something new.
-    fn set_two(&mut self, real: u32, effective: u32, privileged: bool) -> Result<(), i64> {
+    fn set_two(&mut self, real: u32, effective: u32, privileged: bool) -> Result<(), Error> {
         let old = *self;
         if real != KEEP {
             if !privileged && real != old.real && real != old.effective {
-                return Err(EPERM);
+                return Err(Error::NotPermitted);
             }
             self.real = real;
         }
         if effective != KEEP {
             if !privileged && !old.has(effective) {
                 *self = old;
-                return Err(EPERM);
+                return Err(Error::NotPermitted);
             }
             self.effective = effective;
         }
@@ -120,9 +117,9 @@ impl Ids {
     }
 
     /// setresuid.
-    fn set_three(&mut self, ids: [u32; 3], privileged: bool) -> Result<(), i64> {
+    fn set_three(&mut self, ids: [u32; 3], privileged: bool) -> Result<(), Error> {
         if !privileged && ids.iter().any(|&id| id != KEEP && !self.has(id)) {
-            return Err(EPERM);
+            return Err(Error::NotPermitted);
         }
         for (to, id) in [&mut self.real, &mut self.effective, &mut self.saved].into_iter().zip(ids) {
             if id != KEEP {
@@ -198,7 +195,7 @@ impl Credentials {
     /// what the owner, the group or others may do, whichever it is, and
     /// only that one. Capabilities make up for it, but nobody can run a
     /// file that has no execute bit at all.
-    pub fn may(&self, inode: &Inode, want: u16) -> Result<(), i64> {
+    pub fn may(&self, inode: &Inode, want: u16) -> Result<(), Error> {
         let bits = if self.user.file == inode.uid {
             inode.mode >> 6
         } else if self.in_group(inode.gid) {
@@ -212,7 +209,7 @@ impl Credentials {
         let runnable = want & EXECUTE == 0 || inode.is_dir() || inode.mode & 0o111 != 0;
         let only_looking = want == READ || (inode.is_dir() && want & WRITE == 0);
         let allowed = (runnable && self.capable(CAP_DAC_OVERRIDE)) || (only_looking && self.capable(CAP_DAC_READ_SEARCH));
-        if allowed { Ok(()) } else { Err(EACCES) }
+        if allowed { Ok(()) } else { Err(Error::AccessDenied) }
     }
 
     /// Whether it's the owner of `inode`, or may act as if it were.
@@ -223,11 +220,11 @@ impl Credentials {
     /// Whether it may take the entry for `inode` out of `directory`, to
     /// remove or rename it: it has to be able to write to the directory,
     /// and if that's sticky (/tmp), own it or what's removed.
-    pub fn may_remove(&self, directory: &Inode, inode: &Inode) -> Result<(), i64> {
+    pub fn may_remove(&self, directory: &Inode, inode: &Inode) -> Result<(), Error> {
         const STICKY: u16 = 0o1000;
         self.may(directory, WRITE | EXECUTE)?;
         if directory.mode & STICKY != 0 && self.user.file != directory.uid && !self.owns(inode) {
-            return Err(EPERM);
+            return Err(Error::NotPermitted);
         }
         Ok(())
     }
@@ -275,27 +272,27 @@ impl Credentials {
     // Changing them.
     // --------------------------------------------------------------
 
-    pub fn setuid(&mut self, uid: u32) -> Result<(), i64> {
+    pub fn setuid(&mut self, uid: u32) -> Result<(), Error> {
         self.change_user(|ids, privileged| ids.set(uid, privileged))
     }
 
-    pub fn setreuid(&mut self, real: u32, effective: u32) -> Result<(), i64> {
+    pub fn setreuid(&mut self, real: u32, effective: u32) -> Result<(), Error> {
         self.change_user(|ids, privileged| ids.set_two(real, effective, privileged))
     }
 
-    pub fn setresuid(&mut self, ids: [u32; 3]) -> Result<(), i64> {
+    pub fn setresuid(&mut self, ids: [u32; 3]) -> Result<(), Error> {
         self.change_user(|user, privileged| user.set_three(ids, privileged))
     }
 
-    pub fn setgid(&mut self, gid: u32) -> Result<(), i64> {
+    pub fn setgid(&mut self, gid: u32) -> Result<(), Error> {
         self.group.set(gid, self.capable(CAP_SETGID))
     }
 
-    pub fn setregid(&mut self, real: u32, effective: u32) -> Result<(), i64> {
+    pub fn setregid(&mut self, real: u32, effective: u32) -> Result<(), Error> {
         self.group.set_two(real, effective, self.capable(CAP_SETGID))
     }
 
-    pub fn setresgid(&mut self, ids: [u32; 3]) -> Result<(), i64> {
+    pub fn setresgid(&mut self, ids: [u32; 3]) -> Result<(), Error> {
         self.group.set_three(ids, self.capable(CAP_SETGID))
     }
 
@@ -317,7 +314,7 @@ impl Credentials {
     /// Change the user ids, and the capabilities with them
     /// (capabilities(7)): they all go when none of the ids is 0 any more,
     /// and the effective ones when the effective id isn't.
-    fn change_user(&mut self, change: impl FnOnce(&mut Ids, bool) -> Result<(), i64>) -> Result<(), i64> {
+    fn change_user(&mut self, change: impl FnOnce(&mut Ids, bool) -> Result<(), Error>) -> Result<(), Error> {
         let old = self.user;
         change(&mut self.user, self.effective & 1 << CAP_SETUID != 0)?;
         if old.has(0) && !self.user.has(0) && !self.keep_capabilities {
@@ -332,12 +329,12 @@ impl Credentials {
         Ok(())
     }
 
-    pub fn setgroups(&mut self, groups: &[u32]) -> Result<(), i64> {
+    pub fn setgroups(&mut self, groups: &[u32]) -> Result<(), Error> {
         if !self.capable(CAP_SETGID) {
-            return Err(EPERM);
+            return Err(Error::NotPermitted);
         }
         if groups.len() > MAX_GROUPS || groups.contains(&KEEP) {
-            return Err(EINVAL);
+            return Err(Error::InvalidArgument);
         }
         self.groups = [0; MAX_GROUPS];
         self.groups[..groups.len()].copy_from_slice(groups);
@@ -348,14 +345,14 @@ impl Credentials {
 
     /// capset: it can only give up what it has, but for the inheritable
     /// ones, which CAP_SETPCAP can add from the bounding set.
-    pub fn capset(&mut self, effective: u64, permitted: u64, inheritable: u64) -> Result<(), i64> {
+    pub fn capset(&mut self, effective: u64, permitted: u64, inheritable: u64) -> Result<(), Error> {
         let (effective, permitted, inheritable) = (effective & ALL, permitted & ALL, inheritable & ALL);
         if inheritable & !(self.inheritable | self.permitted) != 0 && !self.capable(CAP_SETPCAP)
             || inheritable & !(self.inheritable | self.bounding) != 0
             || permitted & !self.permitted != 0
             || effective & !permitted != 0
         {
-            return Err(EPERM);
+            return Err(Error::NotPermitted);
         }
         (self.effective, self.permitted, self.inheritable) = (effective, permitted, inheritable);
         Ok(())
@@ -419,14 +416,14 @@ pub fn current() -> Credentials {
     scheduler::current_credentials()
 }
 
-/// EPERM unless the running thread has `capability`.
-pub fn require(capability: u32) -> Result<(), i64> {
-    if current().capable(capability) { Ok(()) } else { Err(EPERM) }
+/// NotPermitted unless the running thread has `capability`.
+pub fn require(capability: u32) -> Result<(), Error> {
+    if current().capable(capability) { Ok(()) } else { Err(Error::NotPermitted) }
 }
 
 /// Change the running thread's credentials with `change`; an error leaves
 /// them as they were.
-pub fn update<R>(change: impl FnOnce(&mut Credentials) -> Result<R, i64>) -> Result<R, i64> {
+pub fn update<R>(change: impl FnOnce(&mut Credentials) -> Result<R, Error>) -> Result<R, Error> {
     let old = current();
     let mut new = old;
     let result = change(&mut new)?;
@@ -454,9 +451,9 @@ mod tests {
     fn leaving_root_drops_capabilities_for_good() {
         let mut cred = user(1000, 100);
         assert_eq!((cred.effective, cred.permitted), (0, 0));
-        assert_eq!(cred.setuid(0), Err(EPERM));
-        assert_eq!(cred.setgroups(&[0]), Err(EPERM));
-        assert_eq!(cred.setresuid([KEEP, 0, KEEP]), Err(EPERM));
+        assert_eq!(cred.setuid(0), Err(Error::NotPermitted));
+        assert_eq!(cred.setgroups(&[0]), Err(Error::NotPermitted));
+        assert_eq!(cred.setresuid([KEEP, 0, KEEP]), Err(Error::NotPermitted));
     }
 
     #[test_case]
@@ -472,7 +469,7 @@ mod tests {
     fn failed_change_leaves_ids_alone() {
         let mut cred = user(1000, 100);
         let before = cred;
-        assert_eq!(cred.setreuid(1000, 5), Err(EPERM));
+        assert_eq!(cred.setreuid(1000, 5), Err(Error::NotPermitted));
         assert_eq!(cred, before);
     }
 }

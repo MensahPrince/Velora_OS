@@ -3,7 +3,7 @@
 // Wall-clock and uptime. The date and time are read once, at boot, from
 // the PC's battery-backed real-time clock (the CMOS RTC); after that, time
 // is measured with the CPU's timestamp counter (TSC), which counts cycles
-// at a fixed rate. That's enough for `clock_gettime` (src/personality/linux.rs), so
+// at a fixed rate. That's enough for `clock_gettime` (src/personality/linux/mod.rs), so
 // programs like `date` and `ls -l` show real values.
 //
 // Counting timer interrupts instead would lose time: any stretch the

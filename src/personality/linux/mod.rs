@@ -1,5 +1,5 @@
 // ============================================================
-// personality/linux.rs
+// personality/linux/mod.rs
 // The Linux x86-64 system-call interface: the `syscall` instruction, Linux's
 // syscall numbers, and Linux's register convention (RAX = number, then
 // RDI, RSI, RDX, R10, R8, R9; result in RAX, negative errno on failure;
@@ -19,10 +19,14 @@
 // and the individual man pages).
 // ============================================================
 
+pub mod errno;
+
+use crate::error::Error;
+use errno::{EACCES, EAGAIN, EBADF, EEXIST, EFAULT, EINTR, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTTY, ENXIO, EOPNOTSUPP, EPERM, EPIPE, ERESTARTSYS, ESPIPE, ESRCH, ERANGE};
 use crate::locks;
 use crate::cred;
 use crate::ext2::Time;
-use crate::file::{self, EBADF, EINVAL, ENOENT, Target};
+use crate::file::{self, Target};
 use crate::entry::SyscallFrame;
 use crate::memory::{MMAP_BASE, MMAP_LIMIT};
 use crate::scheduler::{self, with_kernel_page_table};
@@ -209,20 +213,6 @@ const SYS_SETSOCKOPT: u64 = 54;
 const SYS_GETSOCKOPT: u64 = 55;
 const SYS_ACCEPT4: u64 = 288;
 
-// errno values, returned negated. (File-related ones come from src/file.rs.)
-pub(crate) const EINTR: i64 = 4;
-pub(crate) const EFAULT: i64 = 14;
-/// Not an errno a program ever sees: a blocking syscall a signal
-/// interrupted returns it, and on the way out it becomes EINTR, or, if the
-/// handler was installed with SA_RESTART, the syscall starts over
-/// (`process::deliver_signals`). Linux's own internal value.
-pub(crate) const ERESTARTSYS: i64 = 512;
-const ENOTTY: i64 = 25;
-const ENAMETOOLONG: i64 = 36;
-const ENOSYS: i64 = 38;
-pub(crate) const ENOMEM: i64 = 12;
-pub(crate) const EPERM: i64 = 1;
-
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 const TIOCGWINSZ: u64 = 0x5413;
@@ -257,7 +247,6 @@ const MAP_NORESERVE: u64 = 0x4000;
 /// MAP_HUGETLB, MAP_UNINITIALIZED and the huge-page sizes. Anything else
 /// (MAP_SYNC, MAP_FIXED_NOREPLACE, an unknown bit) is EOPNOTSUPP.
 const MAP_LEGACY_FLAGS: u64 = 0x7C07_F9F3;
-const EOPNOTSUPP: i64 = 95;
 const MAP_ANONYMOUS: u64 = 0x20;
 
 const PAGE_SIZE: u64 = 4096;
@@ -507,7 +496,7 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
 
 /// Run a file operation under the kernel's page table and turn its result
 /// into a syscall return value (the value, or a negated errno).
-pub(crate) fn kernel(f: impl FnOnce() -> Result<i64, i64>) -> i64 {
+pub(crate) fn kernel(f: impl FnOnce() -> Result<i64, Error>) -> i64 {
     match with_kernel_page_table(f) {
         Ok(value) => value,
         Err(errno) => -errno,
@@ -657,7 +646,7 @@ pub(crate) fn with_path(ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
     let mut buf = [0u8; 256];
     let len = match copy_c_string(ptr, &mut buf) {
         Ok(len) => len,
-        Err(errno) => return errno,
+        Err(errno) => return -errno,
     };
     match core::str::from_utf8(&buf[..len]) {
         Ok("") | Err(_) => -ENOENT,
@@ -805,9 +794,9 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
                 }
                 return read as i64 + read_rest_of_file(fd, buf + read as u64, total - read as u64);
             }
-            Err(file::WOULD_BLOCK) => {
+            Err(Error::MustWait) => {
                 if with_kernel_page_table(|| file::nonblocking(fd)) {
-                    return -file::EAGAIN;
+                    return -EAGAIN;
                 }
                 if process::interrupted() {
                     return -ERESTARTSYS; // EINTR, or read again under SA_RESTART
@@ -830,7 +819,7 @@ fn read_terminal(fd: u64, buf: u64, staged: &mut [u8]) -> i64 {
         Err(errno) => return -errno,
     };
     if flags & file::O_ACCMODE == file::O_WRONLY {
-        return -file::EBADF;
+        return -EBADF;
     }
     let nonblocking = flags & file::O_NONBLOCK != 0;
     let started = crate::time::uptime_nanos();
@@ -845,7 +834,7 @@ fn read_terminal(fd: u64, buf: u64, staged: &mut [u8]) -> i64 {
             Ok(crate::tty::Read::Done(0))
                 if wait.is_some() && with_kernel_page_table(|| file::terminal_of(fd).is_ok_and(|t| t.hung_up())) =>
             {
-                return -file::EIO;
+                return -EIO;
             }
             Ok(crate::tty::Read::Done(read)) => {
                 copy_to_user(buf, &staged[..read]);
@@ -853,7 +842,7 @@ fn read_terminal(fd: u64, buf: u64, staged: &mut [u8]) -> i64 {
             }
             Ok(crate::tty::Read::Wait(deadline)) => {
                 if nonblocking {
-                    return -file::EAGAIN;
+                    return -EAGAIN;
                 }
                 if process::interrupted() {
                     return -ERESTARTSYS; // EINTR, or read again under SA_RESTART
@@ -1006,7 +995,7 @@ fn sleep_on_fd(fd: u64, wait: &mut Option<scheduler::Wait>) {
 /// error stops it partway (then the count so far, or the error if none).
 /// Waits while a pipe is full; writing to a pipe nobody reads raises
 /// SIGPIPE, as on Linux.
-fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
+fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, Error> {
     let mut done = 0;
     let mut wait = None;
     while done < bytes.len() {
@@ -1023,12 +1012,12 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
                 print_bytes(&bytes[done..]);
                 done = bytes.len();
             }
-            Err(file::WOULD_BLOCK) => {
+            Err(Error::MustWait) => {
                 if done > 0 {
                     return Ok(done);
                 }
                 if with_kernel_page_table(|| file::nonblocking(fd)) {
-                    return Err(file::EAGAIN);
+                    return Err(EAGAIN);
                 }
                 if process::interrupted() {
                     return Err(ERESTARTSYS); // EINTR, or written again under SA_RESTART
@@ -1036,7 +1025,7 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
                 sleep_on_fd(fd, &mut wait);
             }
             Err(errno) => {
-                if errno == file::EPIPE {
+                if errno == EPIPE {
                     let info = crate::signal::SigInfo::from_process(crate::signal::SI_USER, scheduler::current_tgid(), cred::current().user.real);
                     scheduler::send_to_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE, info);
                 }
@@ -1056,7 +1045,7 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
     // terminal, as on Linux: callers fall back to read(), which waits.
     match with_kernel_page_table(|| file::can_sendfile(in_fd)) {
         Ok(true) => {}
-        Ok(false) => return if offset_ptr != 0 { -file::ESPIPE } else { -EINVAL },
+        Ok(false) => return if offset_ptr != 0 { -ESPIPE } else { -EINVAL },
         Err(errno) => return -errno,
     }
     let saved_position = if offset_ptr != 0 {
@@ -1185,14 +1174,14 @@ fn linux_writev(fd: u64, iov: u64, iovcnt: u64) -> i64 {
 /// Copy a NUL-terminated string in from user memory, a page at a time so a
 /// short string near the end of a mapped page doesn't trip over the
 /// (unmapped) page after it. At most 255 bytes, plus the NUL.
-pub(crate) fn copy_c_string(ptr: u64, out: &mut [u8; 256]) -> Result<usize, i64> {
+pub(crate) fn copy_c_string(ptr: u64, out: &mut [u8; 256]) -> Result<usize, Error> {
     let mut len = 0usize;
     while len < out.len() {
-        let addr = ptr.checked_add(len as u64).ok_or(-EFAULT)?;
+        let addr = ptr.checked_add(len as u64).ok_or(EFAULT)?;
         let to_page_end = (4096 - addr % 4096) as usize;
         let chunk = to_page_end.min(out.len() - len);
         if !user_range_ok(addr, chunk, false) {
-            return Err(-EFAULT);
+            return Err(EFAULT);
         }
         copy_from_user(addr, &mut out[len..len + chunk]);
         if let Some(nul) = out[len..len + chunk].iter().position(|&b| b == 0) {
@@ -1200,7 +1189,7 @@ pub(crate) fn copy_c_string(ptr: u64, out: &mut [u8; 256]) -> Result<usize, i64>
         }
         len += chunk;
     }
-    Err(-ENAMETOOLONG)
+    Err(ENAMETOOLONG)
 }
 
 fn c_string_is_empty(ptr: u64) -> bool {
@@ -1274,7 +1263,7 @@ fn linux_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
             record[19..19 + entry.name.len()].copy_from_slice(entry.name.as_bytes());
             offset += len;
         }
-        Ok::<usize, i64>(offset)
+        Ok::<usize, Error>(offset)
     });
 
     match filled {
@@ -1302,7 +1291,7 @@ fn random_ioctl(request: u64, arg: u64) -> i64 {
     const RNDZAPENTCNT: u64 = 0x5204;
     const RNDCLEARPOOL: u64 = 0x5206;
     const RNDRESEEDCRNG: u64 = 0x5207;
-    let read_int = |at: u64| -> Result<i32, i64> {
+    let read_int = |at: u64| -> Result<i32, Error> {
         if !user_range_ok(at, 4, false) {
             return Err(EFAULT);
         }
@@ -1404,7 +1393,7 @@ fn linux_statfs(path: Option<&str>, buf: u64) -> i64 {
     if !user_range_ok(buf, 120, true) {
         return -EFAULT;
     }
-    let found = with_kernel_page_table(|| -> Result<_, i64> {
+    let found = with_kernel_page_table(|| -> Result<_, Error> {
         if let Some(path) = path
             && let Some(path) = file::made_up_path(path)?
         {
@@ -1488,7 +1477,7 @@ fn linux_getcwd(buf: u64, size: u64) -> i64 {
         len
     });
     if size < len as u64 + 1 {
-        return -34; // ERANGE
+        return -ERANGE;
     }
     copy_to_user(buf, &out[..len + 1]);
     len as i64 + 1
@@ -1511,9 +1500,9 @@ fn linux_flock(fd: u64, operation: u64) -> i64 {
     loop {
         match with_kernel_page_table(|| file::flock(fd, exclusive)) {
             Ok(()) => return 0,
-            Err(locks::EAGAIN) if operation & LOCK_NB != 0 => return -locks::EAGAIN,
-            Err(locks::EAGAIN) if process::interrupted() => return -ERESTARTSYS,
-            Err(locks::EAGAIN) => match &wait {
+            Err(EAGAIN) if operation & LOCK_NB != 0 => return -EAGAIN,
+            Err(EAGAIN) if process::interrupted() => return -ERESTARTSYS,
+            Err(EAGAIN) => match &wait {
                 Some(wait) => wait.sleep(),
                 None => wait = Some(scheduler::Wait::new(&[locks::channel()], None)),
             },
@@ -1559,7 +1548,7 @@ fn linux_record_lock(fd: u64, what: u64, arg: u64, open: bool) -> i64 {
     let result = loop {
         match with_kernel_page_table(|| file::set_record_lock(fd, &lock, open, what == 2)) {
             Ok(()) => break 0,
-            Err(locks::EAGAIN) if what == 2 => {
+            Err(EAGAIN) if what == 2 => {
                 if process::interrupted() {
                     break -ERESTARTSYS;
                 }
@@ -1601,7 +1590,7 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         // else, as Linux's pipe_fcntl.
         F_GETPIPE_SZ => kernel(|| match file::is_pipe(fd)? {
             true => Ok(file::PIPE_CAPACITY as i64),
-            false => Err(file::EBADF),
+            false => Err(EBADF),
         }),
         // F_GETLK, F_SETLK and F_SETLKW, then the same for F_OFD_ locks.
         5..=7 => linux_record_lock(fd, cmd - 5, arg, false),
@@ -1711,7 +1700,7 @@ fn terminal_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     const TIOCGPTPEER: u64 = 0x5441;
 
     // The terminal is on the kernel's heap: `on` runs something on it.
-    fn on<R>(fd: u64, f: impl FnOnce(&Terminal, bool) -> Result<R, i64>) -> Result<R, i64> {
+    fn on<R>(fd: u64, f: impl FnOnce(&Terminal, bool) -> Result<R, Error>) -> Result<R, Error> {
         with_kernel_page_table(|| {
             let (terminal, master) = file::terminal_behind(fd)?;
             f(&terminal, master)
@@ -1720,7 +1709,7 @@ fn terminal_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     let master = match on(fd, |terminal, master| Ok((master, terminal.hung_up()))) {
         Err(errno) => return -errno,
         // As Linux's `hung_up_tty_ioctl`.
-        Ok((false, true)) => return if request == TIOCSPGRP { -ENOTTY } else { -file::EIO },
+        Ok((false, true)) => return if request == TIOCSPGRP { -ENOTTY } else { -EIO },
         Ok((master, _)) => master,
     };
     let (size, writes) = match request {
@@ -1751,7 +1740,7 @@ fn terminal_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if matches!(request, TCSETS | TCSETSW | TCSETSF | TCSBRK | TCXONC | TCFLSH | TIOCSPGRP) {
         if let Err(errno) = process::terminal_access(fd, process::TerminalUse::Configure) {
             // Linux's tiocspgrp turns the orphaned group's EIO into ENOTTY.
-            return if request == TIOCSPGRP && errno == file::EIO { -ENOTTY } else { -errno };
+            return if request == TIOCSPGRP && errno == EIO { -ENOTTY } else { -errno };
         }
     }
     let result = match request {
@@ -1846,7 +1835,6 @@ fn terminal_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         // As Linux's tiocspgrp: a group that exists, in the caller's
         // session, which must be the terminal's.
         TIOCSPGRP => on(fd, |terminal, _| {
-            const ESRCH: i64 = 3;
             let session = scheduler::current_sid();
             if terminal.session() != session {
                 return Err(ENOTTY);
@@ -1906,7 +1894,7 @@ fn linux_prctl(option: u64, arg: u64) -> i64 {
                     scheduler::set_current_name(&name[..len]);
                     0
                 }
-                Err(errno) => errno,
+                Err(errno) => -errno,
             }
         }
         PR_GET_NAME => {
@@ -1973,7 +1961,7 @@ impl Timeout {
 /// either is negative; a timespec's nanoseconds must also be under a
 /// second, while a timeval's microseconds may run over, as Linux's select
 /// allows.
-fn read_timeout(ptr: u64, unit: u64) -> Result<Option<Timeout>, i64> {
+fn read_timeout(ptr: u64, unit: u64) -> Result<Option<Timeout>, Error> {
     if ptr == 0 {
         return Ok(None);
     }
@@ -2117,7 +2105,7 @@ fn linux_close_range(first: u64, last: u64, flags: u64) -> i64 {
 }
 
 /// setuid and its relatives.
-fn change_ids(change: impl FnOnce(&mut cred::Credentials) -> Result<(), i64>) -> i64 {
+fn change_ids(change: impl FnOnce(&mut cred::Credentials) -> Result<(), Error>) -> i64 {
     match cred::update(change) {
         Ok(()) => 0,
         Err(errno) => -errno,
@@ -2170,7 +2158,7 @@ fn linux_setgroups(size: u64, list: u64) -> i64 {
 /// The header capget and capset start with: how many 32-bit words each set
 /// takes, and the process. An unknown version is EINVAL, with the current
 /// one written back.
-fn capability_header(header: u64) -> Result<(usize, i32), i64> {
+fn capability_header(header: u64) -> Result<(usize, i32), Error> {
     const VERSION_1: u32 = 0x1998_0330;
     const VERSION_2: u32 = 0x2007_1026;
     const VERSION_3: u32 = 0x2008_0522;
@@ -2193,7 +2181,6 @@ fn capability_header(header: u64) -> Result<(usize, i32), i64> {
 /// capget(header, data): a process's capabilities, as effective, permitted
 /// and inheritable for each 32 of them.
 fn linux_capget(header: u64, data: u64) -> i64 {
-    const ESRCH: i64 = 3;
     let (words, pid) = match capability_header(header) {
         Ok(found) => found,
         // Without data, it's only asking for the version.
@@ -2255,8 +2242,6 @@ fn linux_prlimit(pid: u64, resource: u64, new: u64, old: u64, old_required: bool
     const RLIMIT_STACK: u64 = 3;
     const RLIMIT_NOFILE: u64 = 7;
     const RLIM_NLIMITS: u64 = 16;
-    const ESRCH: i64 = 3;
-    const EPERM: i64 = 1;
     let resource = resource as u32 as u64;
     let pid = pid as i32;
     let wanted = if new != 0 {
@@ -2328,7 +2313,6 @@ const CPUMASK_SIZE: u64 = NR_CPUS.div_ceil(64) * 8;
 /// for every CPU or not a whole number of `long`s, ESRCH for no such
 /// thread; writes and returns min(len, the mask's size) bytes.
 fn linux_sched_getaffinity(pid: u64, len: u64, mask: u64) -> i64 {
-    const ESRCH: i64 = 3;
     let (pid, len) = (pid as i32, len as u32 as u64);
     if len * 8 < NR_CPUS || len & 7 != 0 {
         return -EINVAL;
@@ -2351,7 +2335,6 @@ fn linux_sched_getaffinity(pid: u64, len: u64, mask: u64) -> i64 {
 /// mask's size; EFAULT), then the thread found (ESRCH); EINVAL unless it
 /// names a CPU there is. With one CPU, nothing changes.
 fn linux_sched_setaffinity(pid: u64, len: u64, mask: u64) -> i64 {
-    const ESRCH: i64 = 3;
     let (pid, len) = (pid as i32, len as u32 as u64);
     let size = len.min(CPUMASK_SIZE) as usize;
     let mut bits = [0u8; CPUMASK_SIZE as usize];
@@ -2422,7 +2405,7 @@ enum Clock {
     SinceBoot,
 }
 
-fn clock_of(id: u64) -> Result<Clock, i64> {
+fn clock_of(id: u64) -> Result<Clock, Error> {
     match id as i32 {
         0 | 5 | 8 | 11 => Ok(Clock::Wall),
         1..=4 | 6 | 7 | 9 => Ok(Clock::SinceBoot),
@@ -2475,14 +2458,14 @@ fn linux_clock_getres(clock: u64, res: u64) -> i64 {
 /// An itimerval from the program: its (value, interval) in nanoseconds.
 /// EINVAL for a negative second count or microseconds past 999999, as
 /// `get_itimerval` checks.
-fn read_itimerval(ptr: u64) -> Result<(u64, u64), i64> {
+fn read_itimerval(ptr: u64) -> Result<(u64, u64), Error> {
     if !user_range_ok(ptr, 32, false) {
         return Err(EFAULT);
     }
     let mut raw = [0u8; 32];
     copy_from_user(ptr, &mut raw);
     let word = |at: usize| i64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
-    let nanos = |sec: i64, usec: i64| -> Result<u64, i64> {
+    let nanos = |sec: i64, usec: i64| -> Result<u64, Error> {
         if sec < 0 || !(0..1_000_000).contains(&usec) {
             return Err(EINVAL);
         }
@@ -2493,7 +2476,7 @@ fn read_itimerval(ptr: u64) -> Result<(u64, u64), i64> {
     Ok((value, interval))
 }
 
-fn write_itimerval(ptr: u64, (value, interval): (u64, u64)) -> Result<(), i64> {
+fn write_itimerval(ptr: u64, (value, interval): (u64, u64)) -> Result<(), Error> {
     if !user_range_ok(ptr, 32, true) {
         return Err(EFAULT);
     }
@@ -2826,7 +2809,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
     // leaves the old one in place.
     if let file::MmapSource::File(_, writable_fd) = &*source {
         if shared && prot & PROT_WRITE != 0 && !*writable_fd {
-            return -file::EACCES;
+            return -EACCES;
         }
     }
     let Some(length) = page_align_up(length) else { return -ENOMEM };
@@ -2858,7 +2841,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
         })
     };
     let Some(start) = claimed else {
-        return if exact { -file::EEXIST } else { -ENOMEM };
+        return if exact { -EEXIST } else { -ENOMEM };
     };
     let _claim = MmapClaim;
     if replace {
@@ -2900,7 +2883,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
         file::MmapSource::File(inode, writable_fd) => {
             let write = prot & PROT_WRITE != 0;
             if shared && write && !*writable_fd {
-                return Err(file::EACCES);
+                return Err(EACCES);
             }
             // A shared mapping of a file open for writing may be made
             // writable later (`mprotect`), so its pages are tracked for
@@ -2918,7 +2901,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
             for i in 0..pages {
                 let frame = match inode.map_page(offset / PAGE_SIZE + i, may_write) {
                     Ok(frame) => frame,
-                    Err(file::ENXIO) => {
+                    Err(ENXIO) => {
                         // Past the end of the file: the rest are markers.
                         for j in i..pages {
                             if !crate::memory::map_past_end(table, start + j * PAGE_SIZE, physical) {

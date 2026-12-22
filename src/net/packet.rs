@@ -14,6 +14,8 @@
 // (rings, PACKET_AUXDATA, memberships), and filters.
 // ============================================================
 
+use crate::error::Error;
+use crate::personality::linux::errno::{EFAULT, EINVAL, EMSGSIZE, ENETDOWN, ENODEV, ENXIO, EOPNOTSUPP};
 use super::iface::{self, LO};
 use super::inet::{self, Held, Kind, Name, Sock};
 use crate::scheduler::{self, with_kernel_page_table};
@@ -21,14 +23,6 @@ use crate::socket::Buffers;
 use crate::user_copy::{copy_from_user, user_range_ok};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-
-const ENXIO: i64 = 6;
-const EFAULT: i64 = 14;
-const ENODEV: i64 = 19;
-const EINVAL: i64 = 22;
-const EMSGSIZE: i64 = 90;
-const EOPNOTSUPP: i64 = 95;
-const ENETDOWN: i64 = 100;
 
 pub const AF_PACKET: u16 = 17;
 const ETH_P_ALL: u16 = 3;
@@ -125,7 +119,7 @@ pub fn went_down(device: u32) {
             if state.link.index != device {
                 continue;
             }
-            state.error = ENETDOWN;
+            state.error = Some(ENETDOWN);
             state.events.input += 1;
         }
         scheduler::wake(sock.channel());
@@ -133,7 +127,7 @@ pub fn went_down(device: u32) {
 }
 
 /// A struct sockaddr_ll from the program.
-fn read_address(ptr: u64, len: u64) -> Result<[u8; ADDRESS], i64> {
+fn read_address(ptr: u64, len: u64) -> Result<[u8; ADDRESS], Error> {
     if (len as i32) < ADDRESS as i32 || len as i32 > 128 {
         return Err(EINVAL);
     }
@@ -147,7 +141,7 @@ fn read_address(ptr: u64, len: u64) -> Result<[u8; ADDRESS], i64> {
 
 /// packet_bind: the interface (0 for all) and, unless it's 0, the
 /// protocol.
-pub(super) fn bind(held: &Held, addr: u64, len: u64) -> Result<i64, i64> {
+pub(super) fn bind(held: &Held, addr: u64, len: u64) -> Result<i64, Error> {
     let raw = read_address(addr, len)?;
     if u16::from_le_bytes([raw[0], raw[1]]) != AF_PACKET {
         return Err(EINVAL);
@@ -161,7 +155,7 @@ pub(super) fn bind(held: &Held, addr: u64, len: u64) -> Result<i64, i64> {
             state.link.protocol = protocol;
         }
         if !up {
-            state.error = ENETDOWN;
+            state.error = Some(ENETDOWN);
         }
     });
     Ok(0)
@@ -175,7 +169,7 @@ pub(super) fn name(held: &Held) -> Name {
 }
 
 /// packet_snd: one frame, on the interface given or bound to.
-pub(super) fn send(held: &Held, buffers: Buffers, flags: u64, dest: Option<(u64, u64)>) -> Result<i64, i64> {
+pub(super) fn send(held: &Held, buffers: Buffers, flags: u64, dest: Option<(u64, u64)>) -> Result<i64, Error> {
     let link = held.with(|state| state.link);
     let (index, protocol, to) = match dest {
         None => (link.index, link.protocol, [0; 6]),
@@ -193,8 +187,7 @@ pub(super) fn send(held: &Held, buffers: Buffers, flags: u64, dest: Option<(u64,
     if !device.up {
         return Err(ENETDOWN);
     }
-    let error = held.with(|state| core::mem::take(&mut state.error));
-    if error != 0 {
+    if let Some(error) = held.with(|state| state.error.take()) {
         return Err(error);
     }
     let len = buffers.total()?;

@@ -37,25 +37,12 @@
 // machine, doing random things and having `e2fsck` check the results.
 // ============================================================
 
+use crate::error::Error;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Errors are errno values.
-pub type Result<T> = core::result::Result<T, i64>;
-
-const EPERM: i64 = 1;
-const ENOENT: i64 = 2;
-const EIO: i64 = 5;
-const EEXIST: i64 = 17;
-const ENOTDIR: i64 = 20;
-const EISDIR: i64 = 21;
-const EINVAL: i64 = 22;
-const EFBIG: i64 = 27;
-const ENOSPC: i64 = 28;
-const EMLINK: i64 = 31;
-const ENAMETOOLONG: i64 = 36;
-const ENOTEMPTY: i64 = 39;
+pub type Result<T> = core::result::Result<T, Error>;
 
 /// The file type in a mode, and its values.
 pub const S_IFMT: u16 = 0o170000;
@@ -426,7 +413,7 @@ impl<D: Device> Volume<D> {
     /// just given a slot if `read` is false (it's about to be replaced).
     fn slot(&mut self, block: u32, read: bool) -> Result<usize> {
         if block == 0 && self.first_data_block > 0 || block >= self.blocks {
-            return Err(EIO); // no block of this volume: something's corrupt
+            return Err(Error::DeviceFailed); // no block of this volume: something's corrupt
         }
         self.clock += 1;
         if let Some(&slot) = self.index.get(&block) {
@@ -437,7 +424,7 @@ impl<D: Device> Volume<D> {
             self.slots.push(Slot { block: NO_BLOCK, dirty: false, used: 0 });
             self.slots.len() - 1
         } else {
-            let oldest = (0..self.slots.len()).min_by_key(|&slot| self.slots[slot].used).ok_or(EIO)?;
+            let oldest = (0..self.slots.len()).min_by_key(|&slot| self.slots[slot].used).ok_or(Error::DeviceFailed)?;
             if self.slots[oldest].dirty {
                 self.write_dirty()?; // all of them, while it's at it
             }
@@ -614,19 +601,19 @@ impl<D: Device> Volume<D> {
                 return Ok(first + bit);
             }
         }
-        Err(ENOSPC)
+        Err(Error::DiskFull)
     }
 
     fn free_block(&mut self, inode: &mut Inode, block: u32) -> Result<()> {
         if !(self.first_data_block..self.blocks).contains(&block) {
-            return Err(EIO);
+            return Err(Error::DeviceFailed);
         }
         let group = (block - self.first_data_block) / self.blocks_per_group;
         let bit = (block - self.first_data_block) % self.blocks_per_group;
         let bitmap = self.group(group)?.0;
         let byte = &mut self.block_mut(bitmap)?[bit as usize / 8];
         if *byte & 1 << (bit % 8) == 0 {
-            return Err(EIO); // free already
+            return Err(Error::DeviceFailed); // free already
         }
         *byte &= !(1 << (bit % 8));
         self.adjust_group(group, Self::FREE_BLOCKS.1, 1)?;
@@ -671,7 +658,7 @@ impl<D: Device> Volume<D> {
                 return Ok(number);
             }
         }
-        Err(ENOSPC)
+        Err(Error::DiskFull)
     }
 
     // ------------------------------------------------------------------
@@ -681,7 +668,7 @@ impl<D: Device> Volume<D> {
     /// Where inode `number` is: its block, and offset in that.
     fn inode_place(&mut self, number: u32) -> Result<(u32, usize)> {
         if number == 0 || number > self.inodes {
-            return Err(EIO);
+            return Err(Error::DeviceFailed);
         }
         let table = self.group((number - 1) / self.inodes_per_group)?.2;
         let at = (number - 1) as usize % self.inodes_per_group as usize * self.inode_size;
@@ -799,7 +786,7 @@ impl<D: Device> Volume<D> {
                 } else {
                     rest -= per_block.pow(2);
                     if rest >= per_block.pow(3) {
-                        return Err(EFBIG);
+                        return Err(Error::FileTooLarge);
                     }
                     ([14, rest / per_block.pow(2), rest / per_block % per_block, rest % per_block], 4)
                 }
@@ -976,7 +963,7 @@ impl<D: Device> Volume<D> {
             }
             if block != 0 {
                 if block >= self.blocks {
-                    return Err(EIO);
+                    return Err(Error::DeviceFailed);
                 }
                 if run.1.is_empty() {
                     run.0 = block;
@@ -1006,7 +993,7 @@ impl<D: Device> Volume<D> {
                     continue;
                 }
                 if block >= self.blocks {
-                    return Err(EIO);
+                    return Err(Error::DeviceFailed);
                 }
                 if !run.1.is_empty() && block != run.0 + run.1.len() as u32 {
                     let sector = self.sector(run.0);
@@ -1027,7 +1014,7 @@ impl<D: Device> Volume<D> {
     }
 
     /// Make sure bytes `start` to `end` of a file have blocks on the disk.
-    /// ENOSPC if there's no room for all of them, and it gets none.
+    /// DiskFull if there's no room for all of them, and it gets none.
     pub fn allocate(&mut self, number: u32, start: u64, end: u64) -> Result<()> {
         let mut inode = self.inode(number)?;
         let before = inode.sectors;
@@ -1041,7 +1028,7 @@ impl<D: Device> Volume<D> {
 
     /// Bytes `start` to `end` of a file are about to be written: make sure
     /// they have blocks, and that the file is long enough and changed now.
-    /// If there's no room, ENOSPC, and the file stays as it was.
+    /// If there's no room, DiskFull, and the file stays as it was.
     pub fn prepare_write(&mut self, number: u32, start: u64, end: u64) -> Result<()> {
         let now = self.now();
         let mut inode = self.inode(number)?;
@@ -1096,16 +1083,16 @@ impl<D: Device> Volume<D> {
     // ------------------------------------------------------------------
 
     /// The entry at `offset` in a directory's block: (inode, size, length
-    /// of its name). EIO if it doesn't make sense.
+    /// of its name). DeviceFailed if it doesn't make sense.
     fn entry(&self, block: &[u8], offset: usize) -> Result<(u32, usize, usize)> {
         if offset + 8 > block.len() {
-            return Err(EIO);
+            return Err(Error::DeviceFailed);
         }
         let size = get16(block, offset + 4) as usize;
         let length = if self.typed_entries { block[offset + 6] as usize } else { get16(block, offset + 6) as usize };
         let inode = get32(block, offset);
         if size < 8 || size % 4 != 0 || offset + size > block.len() || (inode != 0 && 8 + length > size) {
-            return Err(EIO);
+            return Err(Error::DeviceFailed);
         }
         Ok((inode, size, length))
     }
@@ -1114,7 +1101,7 @@ impl<D: Device> Volume<D> {
     fn dir_blocks(&mut self, number: u32) -> Result<Vec<u32>> {
         let mut inode = self.inode(number)?;
         if !inode.is_dir() {
-            return Err(ENOTDIR);
+            return Err(Error::NotADirectory);
         }
         let mut blocks = Vec::new();
         for index in 0..inode.size / self.block_size as u64 {
@@ -1146,7 +1133,7 @@ impl<D: Device> Volume<D> {
     /// The inode `name` names in directory `dir`, if any.
     pub fn lookup(&mut self, dir: u32, name: &[u8]) -> Result<Option<u32>> {
         if name.len() > NAME_MAX {
-            return Err(ENAMETOOLONG);
+            return Err(Error::NameTooLong);
         }
         Ok(self.find(dir, name)?.map(|found| found.inode))
     }
@@ -1263,13 +1250,13 @@ impl<D: Device> Volume<D> {
     fn check_new(&mut self, dir: u32, name: &[u8]) -> Result<Inode> {
         let parent = self.inode(dir)?;
         if !parent.is_dir() {
-            return Err(ENOTDIR);
+            return Err(Error::NotADirectory);
         }
         if parent.links == 0 || name.is_empty() {
-            return Err(ENOENT);
+            return Err(Error::NotFound);
         }
         if self.lookup(dir, name)?.is_some() {
-            return Err(EEXIST);
+            return Err(Error::AlreadyExists);
         }
         Ok(parent)
     }
@@ -1286,10 +1273,10 @@ impl<D: Device> Volume<D> {
     /// itself, where the block numbers would be.
     pub fn symlink(&mut self, dir: u32, name: &[u8], target: &[u8], owner: (u32, u32)) -> Result<u32> {
         if target.is_empty() {
-            return Err(ENOENT);
+            return Err(Error::NotFound);
         }
         if target.len() >= self.block_size {
-            return Err(ENAMETOOLONG);
+            return Err(Error::NameTooLong);
         }
         self.make(dir, name, S_IFLNK | 0o777, owner, |_| (), target)
     }
@@ -1306,7 +1293,7 @@ impl<D: Device> Volume<D> {
         let parent = self.check_new(dir, name)?;
         let is_dir = mode & S_IFMT == S_IFDIR;
         if is_dir && parent.links >= LINK_MAX {
-            return Err(EMLINK);
+            return Err(Error::TooManyLinks);
         }
         if parent.mode & S_ISGID != 0 {
             gid = parent.gid;
@@ -1390,15 +1377,15 @@ impl<D: Device> Volume<D> {
     pub fn read_link(&mut self, number: u32) -> Result<Vec<u8>> {
         let mut inode = self.inode(number)?;
         if !inode.is_link() {
-            return Err(EINVAL);
+            return Err(Error::InvalidArgument);
         }
         let length = inode.size as usize;
         if self.short_link(&inode) {
             let bytes: Vec<u8> = inode.block.iter().flat_map(|word| word.to_le_bytes()).collect();
-            return Ok(bytes.get(..length).ok_or(EIO)?.to_vec());
+            return Ok(bytes.get(..length).ok_or(Error::DeviceFailed)?.to_vec());
         }
         let block = self.map(number, &mut inode, 0, false)?;
-        Ok(self.block(block)?.get(..length).ok_or(EIO)?.to_vec())
+        Ok(self.block(block)?.get(..length).ok_or(Error::DeviceFailed)?.to_vec())
     }
 
     /// Whether a symbolic link's target is in the inode: it takes no blocks
@@ -1413,9 +1400,9 @@ impl<D: Device> Volume<D> {
         self.check_new(dir, name)?;
         let inode = self.inode(number)?;
         match inode.links {
-            _ if inode.is_dir() => return Err(EPERM),
-            0 => return Err(ENOENT),
-            LINK_MAX.. => return Err(EMLINK),
+            _ if inode.is_dir() => return Err(Error::NotPermitted),
+            0 => return Err(Error::NotFound),
+            LINK_MAX.. => return Err(Error::TooManyLinks),
             _ => {}
         }
         self.add_entry(dir, name, number, inode.mode)?;
@@ -1440,9 +1427,9 @@ impl<D: Device> Volume<D> {
     /// Remove `name` from directory `dir`: the inode, if that was its last
     /// name (see `drop_link`).
     pub fn unlink(&mut self, dir: u32, name: &[u8]) -> Result<Option<u32>> {
-        let found = self.find(dir, name)?.ok_or(ENOENT)?;
+        let found = self.find(dir, name)?.ok_or(Error::NotFound)?;
         if self.inode(found.inode)?.is_dir() {
-            return Err(EISDIR);
+            return Err(Error::IsADirectory);
         }
         self.remove_entry(dir, found)?;
         self.drop_link(found.inode)
@@ -1450,9 +1437,9 @@ impl<D: Device> Volume<D> {
 
     /// Remove the empty directory `name` from directory `dir`.
     pub fn rmdir(&mut self, dir: u32, name: &[u8]) -> Result<()> {
-        let found = self.find(dir, name)?.ok_or(ENOENT)?;
+        let found = self.find(dir, name)?.ok_or(Error::NotFound)?;
         if !self.is_empty(found.inode)? {
-            return Err(ENOTEMPTY); // or ENOTDIR, from `list`
+            return Err(Error::NotEmpty); // or NotADirectory, from `list`
         }
         self.remove_entry(dir, found)?;
         self.remove_dir(found.inode, dir)
@@ -1519,9 +1506,9 @@ impl<D: Device> Volume<D> {
             if dir == ROOT {
                 return Ok(false);
             }
-            dir = self.find(dir, b"..")?.ok_or(EIO)?.inode;
+            dir = self.find(dir, b"..")?.ok_or(Error::DeviceFailed)?.inode;
         }
-        Err(EIO)
+        Err(Error::DeviceFailed)
     }
 
     /// Directory `number` moved from directory `from` to `to`: its `..`,
@@ -1530,37 +1517,37 @@ impl<D: Device> Volume<D> {
         if from == to {
             return Ok(());
         }
-        let dotdot = self.find(number, b"..")?.ok_or(EIO)?;
+        let dotdot = self.find(number, b"..")?.ok_or(Error::DeviceFailed)?;
         put32(self.block_mut(dotdot.block)?, dotdot.offset, to);
         self.update(from, |inode| inode.links = inode.links.saturating_sub(1))?;
         self.update(to, |inode| inode.links += 1)
     }
 
     /// Rename `from` in directory `from_dir` to `to` in `to_dir`, replacing
-    /// what's there (EEXIST instead, with `keep`): a file by a file, an
+    /// what's there (AlreadyExists instead, with `keep`): a file by a file, an
     /// empty directory by a directory. There is no moment without a `to`.
     /// Returns the replaced file's inode if that was its last name (see
     /// `drop_link`). If both name the same inode, nothing happens.
     pub fn rename(&mut self, from_dir: u32, from: &[u8], to_dir: u32, to: &[u8], keep: bool) -> Result<Option<u32>> {
-        let source = self.find(from_dir, from)?.ok_or(ENOENT)?;
+        let source = self.find(from_dir, from)?.ok_or(Error::NotFound)?;
         let target = self.find(to_dir, to)?;
         if keep && target.is_some() {
-            return Err(EEXIST);
+            return Err(Error::AlreadyExists);
         }
         if target.is_some_and(|target| target.inode == source.inode) {
             return Ok(None);
         }
         let moved = self.inode(source.inode)?;
         if moved.is_dir() && self.is_inside(to_dir, source.inode)? {
-            return Err(EINVAL);
+            return Err(Error::InvalidArgument);
         }
         let mut replaced = None;
         if let Some(target) = target {
             let old = self.inode(target.inode)?;
             match (moved.is_dir(), old.is_dir()) {
-                (true, false) => return Err(ENOTDIR),
-                (false, true) => return Err(EISDIR),
-                (true, true) if !self.is_empty(target.inode)? => return Err(ENOTEMPTY),
+                (true, false) => return Err(Error::NotADirectory),
+                (false, true) => return Err(Error::IsADirectory),
+                (true, true) if !self.is_empty(target.inode)? => return Err(Error::NotEmpty),
                 _ => {}
             }
             self.repoint_entry(to_dir, target, source.inode, moved.mode)?;
@@ -1572,12 +1559,12 @@ impl<D: Device> Volume<D> {
         } else {
             let parent = self.check_new(to_dir, to)?;
             if moved.is_dir() && from_dir != to_dir && parent.links >= LINK_MAX {
-                return Err(EMLINK);
+                return Err(Error::TooManyLinks);
             }
             self.add_entry(to_dir, to, source.inode, moved.mode)?;
         }
         // Found again: the new entry may have gone in just before it.
-        let source = self.find(from_dir, from)?.ok_or(EIO)?;
+        let source = self.find(from_dir, from)?.ok_or(Error::DeviceFailed)?;
         self.remove_entry(from_dir, source)?;
         if moved.is_dir() {
             self.reparent(source.inode, from_dir, to_dir)?;
@@ -1588,14 +1575,14 @@ impl<D: Device> Volume<D> {
 
     /// Swap what two names name. Neither can be inside the other.
     pub fn exchange(&mut self, a_dir: u32, a: &[u8], b_dir: u32, b: &[u8]) -> Result<()> {
-        let first = self.find(a_dir, a)?.ok_or(ENOENT)?;
-        let second = self.find(b_dir, b)?.ok_or(ENOENT)?;
+        let first = self.find(a_dir, a)?.ok_or(Error::NotFound)?;
+        let second = self.find(b_dir, b)?.ok_or(Error::NotFound)?;
         if first.inode == second.inode {
             return Ok(());
         }
         let (x, y) = (self.inode(first.inode)?, self.inode(second.inode)?);
         if x.is_dir() && self.is_inside(b_dir, first.inode)? || y.is_dir() && self.is_inside(a_dir, second.inode)? {
-            return Err(EINVAL);
+            return Err(Error::InvalidArgument);
         }
         self.repoint_entry(a_dir, first, second.inode, y.mode)?;
         self.repoint_entry(b_dir, second, first.inode, x.mode)?;

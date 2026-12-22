@@ -58,13 +58,13 @@ pub mod signal;
 pub mod power;
 pub mod entry;
 pub mod epoll;
+pub mod error;
 pub mod inotify;
 pub mod socket;
 pub mod random;
 pub mod pci;
 pub mod net;
 use core::panic::PanicInfo;
-
 
 // ------------------------------------------------------------------
 // TEST INFRASTRUCTURE

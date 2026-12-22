@@ -5,7 +5,7 @@
 //
 // Two ways in, as on Linux:
 //
-// - The `reboot` syscall (`linux_reboot` in src/personality/linux.rs) acts at once,
+// - The `reboot` syscall (`linux_reboot` in src/personality/linux/mod.rs) acts at once,
 //   once the disk is up to date: that's `reboot -f`.
 // - Signals to init, pid 1 (`signal_init`), which is how BusyBox's
 //   `reboot`, `poweroff` and `halt` ask, and what Ctrl+Alt+Del sends.

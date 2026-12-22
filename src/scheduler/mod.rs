@@ -18,6 +18,8 @@
 
 mod context;
 
+use core::sync::atomic::{AtomicPtr, Ordering};
+use crate::error::Error;
 use alloc::string::String;
 use x86_64::registers::model_specific::FsBase;
 use crate::gdt;
@@ -259,7 +261,7 @@ struct Thread {
     kernel_stack_top: u64,
     /// The FS segment base (IA32_FS_BASE), which a Linux program's C
     /// library points at its thread-local storage via `arch_prctl`
-    /// (src/personality/linux.rs). Each thread has its own, so `schedule()` saves the
+    /// (src/personality/linux/mod.rs). Each thread has its own, so `schedule()` saves the
     /// outgoing thread's and loads the incoming one's on every switch. The
     /// kernel itself never uses FS.
     fs_base: u64,
@@ -274,7 +276,7 @@ struct Thread {
     /// Which system its program is for (src/personality/mod.rs).
     personality: &'static Personality,
     /// A Linux program's heap and anonymous-memory bookkeeping (see
-    /// `UserMemory` and src/personality/linux.rs). All zero for anything else.
+    /// `UserMemory` and src/personality/linux/mod.rs). All zero for anything else.
     user_memory: UserMemory,
     /// The addresses an `mmap` this thread is in the middle of has
     /// claimed (`claim_mmap`), as `[start, end)`.
@@ -510,7 +512,7 @@ fn with_files<R>(f: impl FnOnce(&mut Files) -> R) -> R {
     with_current_thread(|thread| f(&mut files_of(thread).lock()))
 }
 
-/// How many registers a fork child's saved frame holds (src/personality/linux.rs's
+/// How many registers a fork child's saved frame holds (src/personality/linux/mod.rs's
 /// `SyscallFrame`).
 pub const FORK_FRAME_WORDS: usize = 16;
 
@@ -1146,7 +1148,7 @@ pub fn descriptor_name(pid: Pid, fd: u64) -> Option<alloc::string::String> {
 
 /// Give `handle` the lowest free descriptor at or above `min`, as `open`,
 /// `dup` and `F_DUPFD` do: below the soft RLIMIT_NOFILE. `None` if every
-/// slot from there up to the limit is taken (EMFILE); the handle is
+/// slot from there up to the limit is taken (TooManyOpen); the handle is
 /// dropped, so call this where that's safe, as for any close.
 pub fn fd_install(handle: Handle, cloexec: bool, min: u64) -> Option<u64> {
     let mut handle = Some(handle);
@@ -1174,19 +1176,17 @@ pub fn fd_install(handle: Handle, cloexec: bool, min: u64) -> Option<u64> {
 }
 
 /// Put `handle` at exactly descriptor `fd` (`dup2`), returning whatever was
-/// there before so the caller can close it. `Err(EBADF)` if `fd` is at or
-/// past the soft RLIMIT_NOFILE, `Err(EMFILE)` if the table can't grow to
+/// there before so the caller can close it. `Err(NotOpen)` if `fd` is at or
+/// past the soft RLIMIT_NOFILE, `Err(TooManyOpen)` if the table can't grow to
 /// it (the handle is then closed, outside the lock).
-pub fn fd_set(fd: u64, handle: Handle, cloexec: bool) -> Result<Option<Handle>, i64> {
-    const EBADF: i64 = 9;
-    const EMFILE: i64 = 24;
+pub fn fd_set(fd: u64, handle: Handle, cloexec: bool) -> Result<Option<Handle>, Error> {
     let result = with_files(|files| {
-        let Ok(slot) = usize::try_from(fd) else { return Err((EBADF, handle)) };
+        let Ok(slot) = usize::try_from(fd) else { return Err((Error::NotOpen, handle)) };
         if fd >= files.soft {
-            return Err((EBADF, handle));
+            return Err((Error::NotOpen, handle));
         }
         if !files.grow_to(slot) {
-            return Err((EMFILE, handle));
+            return Err((Error::TooManyOpen, handle));
         }
         Ok(files.slots[slot].replace(FdEntry { handle, cloexec }).map(|old| old.handle))
     });
@@ -1266,9 +1266,8 @@ pub fn nofile_limit() -> u64 {
 
 /// RLIMIT_NOFILE of process (or thread) `pid`, 0 for the caller: its
 /// (soft, hard) limits, then set to `new` if given (already checked).
-/// ESRCH if there's no such process.
-pub fn nofile(pid: Pid, new: Option<(u64, u64)>) -> Result<(u64, u64), i64> {
-    const ESRCH: i64 = 3;
+/// NoSuchProcess if there's no such process.
+pub fn nofile(pid: Pid, new: Option<(u64, u64)>) -> Result<(u64, u64), Error> {
     if pid == 0 {
         return Ok(with_files(|files| {
             let old = (files.soft, files.hard);
@@ -1294,9 +1293,9 @@ pub fn nofile(pid: Pid, new: Option<(u64, u64)>) -> Result<(u64, u64), i64> {
             {
                 slot
             } else {
-                process_slot(state, pid).ok_or(ESRCH)?
+                process_slot(state, pid).ok_or(Error::NoSuchProcess)?
             };
-            let thread = state.threads[slot].as_mut().ok_or(ESRCH)?;
+            let thread = state.threads[slot].as_mut().ok_or(Error::NoSuchProcess)?;
             let mut files = files_of(thread).lock();
             let old = (files.soft, files.hard);
             if let Some((soft, hard)) = new {
@@ -1338,9 +1337,19 @@ pub fn set_current_root(path: String) {
     with_process(|thread| thread.root = if path == "/" { String::new() } else { path });
 }
 
+/// The running thread's personality, kept here at each switch: every system
+/// call asks, and taking the scheduler's lock for it made them 12% slower.
+static RUNNING_PERSONALITY: AtomicPtr<Personality> =
+    AtomicPtr::new(&raw const personality::velora::PERSONALITY as *mut Personality);
+
+fn set_running_personality(personality: &'static Personality) {
+    RUNNING_PERSONALITY.store(personality as *const Personality as *mut Personality, Ordering::Relaxed);
+}
+
 /// Which system the running program is for.
 pub fn current_personality() -> &'static Personality {
-    with_current_thread(|thread| thread.personality)
+    // SAFETY: only ever set from a `&'static`, and never written through.
+    unsafe { &*RUNNING_PERSONALITY.load(Ordering::Relaxed) }
 }
 
 /// PR_GET_DUMPABLE.
@@ -1884,7 +1893,7 @@ pub fn child_change_channel(parent: Pid) -> Channel {
 /// let wait = Wait::new(&[channel], deadline);
 /// loop {
 ///     if let Some(done) = try_it() { return done; } // dropping `wait` ends it
-///     if process::interrupted() { return -EINTR; }
+///     if process::interrupted() { return -Interrupted; }
 ///     wait.sleep();
 /// }
 /// ```
@@ -2313,6 +2322,7 @@ pub fn exit_current_thread() -> ! {
     // Only canonical values are ever stored (see `set_current_fs_base`).
     FsBase::write(VirtAddr::new_truncate(next_thread.fs_base));
     next_thread.fpu_state.restore();
+    set_running_personality(next_thread.personality);
 
     // Same reasoning as schedule()'s own drop(guard): switch_to leaves via
     // a raw `ret` that never returns here, so a held guard would never
@@ -2556,6 +2566,7 @@ fn schedule(how: Switch) {
     // Only canonical values are ever stored (see `set_current_fs_base`).
     FsBase::write(VirtAddr::new_truncate(next_thread.fs_base));
     next_thread.fpu_state.restore();
+    set_running_personality(next_thread.personality);
 
     // Unlock before the switch: holding a spin::Mutex guard across
     // switch_to would deadlock the first time anything tried to lock
@@ -2584,7 +2595,6 @@ fn schedule(how: Switch) {
         interrupts::enable();
     }
 }
-
 
 // ------------------------------------------------------------------
 // Processes: parents, exit status, wait, signals, fork and exec.
@@ -2651,7 +2661,7 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
         let action = state.threads[parent_slot].as_ref().map(|t| t.signals.actions[SIGCHLD as usize - 1]).unwrap_or_default();
         // A parent ignoring SIGCHLD, or asking with SA_NOCLDWAIT, has its
         // children reaped at once: no exit status is kept for `wait`, which
-        // then waits for the others and finds ECHILD once all are gone, as
+        // then waits for the others and finds NoChildren once all are gone, as
         // on Linux. (Otherwise they'd fill the table of exit records.)
         // Only for children that end with SIGCHLD, as on Linux.
         let reap_at_once =
@@ -2775,77 +2785,72 @@ pub fn current_sid() -> Pid {
 /// `setpgid(pid, pgid)`: move the caller or one of its children into
 /// process group `pgid` (0 meaning a new group named after the process),
 /// with Linux's checks (`kernel/sys.c`):
-/// - a negative `pgid` is EINVAL;
-/// - `pid` must be the caller or a child of its (ESRCH), and a process,
-///   not another thread of one (EINVAL);
-/// - a child must be in the caller's session (EPERM) and not have run
-///   `execve` since its fork (EACCES);
-/// - a session leader can't move (EPERM);
+/// - a negative `pgid` is InvalidArgument;
+/// - `pid` must be the caller or a child of its (NoSuchProcess), and a process,
+///   not another thread of one (InvalidArgument);
+/// - a child must be in the caller's session (NotPermitted) and not have run
+///   `execve` since its fork (AccessDenied);
+/// - a session leader can't move (NotPermitted);
 /// - a group other than the process's own must already exist in the
-///   caller's session (EPERM).
-pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), i64> {
-    const ESRCH: i64 = 3;
-    const EACCES: i64 = 13;
-    const EINVAL: i64 = 22;
-    const EPERM: i64 = 1;
+///   caller's session (NotPermitted).
+pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), Error> {
     // Both are pid_t: an int.
     let (pid, pgid) = (pid as u32 as i32 as i64, pgid as u32 as i32 as i64);
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
-        let state = guard.as_mut().ok_or(ESRCH)?;
+        let state = guard.as_mut().ok_or(Error::NoSuchProcess)?;
         let current = state.current;
         let me = state.threads[current].as_ref().map(|t| t.tgid).filter(|&t| t != 0)
             .unwrap_or_else(|| pack_pid(current, state.slot_generations[current]));
         let target = if pid == 0 { me } else { pid as Pid };
         let pgid = if pgid == 0 { target as i64 } else { pgid };
         if pgid < 0 {
-            return Err(EINVAL);
+            return Err(Error::InvalidArgument);
         }
         let pgid = pgid as Pid;
-        // A thread's own id that isn't its process's: EINVAL.
+        // A thread's own id that isn't its process's: InvalidArgument.
         if pid > 0
             && let Some(slot) = slot_of(state, target)
             && state.zombie != Some(slot)
             && state.threads[slot].as_ref().is_some_and(|t| t.tgid != 0 && t.tgid != target)
         {
-            return Err(EINVAL);
+            return Err(Error::InvalidArgument);
         }
-        let slot = process_slot(state, target).ok_or(ESRCH)?;
+        let slot = process_slot(state, target).ok_or(Error::NoSuchProcess)?;
         let my_sid = state.threads[current].as_ref().map_or(0, |t| t.sid);
-        let thread = state.threads[slot].as_ref().ok_or(ESRCH)?;
+        let thread = state.threads[slot].as_ref().ok_or(Error::NoSuchProcess)?;
         if thread.parent == me && target != me {
             if thread.sid != my_sid {
-                return Err(EPERM);
+                return Err(Error::NotPermitted);
             }
             if thread.execed {
-                return Err(EACCES);
+                return Err(Error::AccessDenied);
             }
         } else if target != me {
-            return Err(ESRCH);
+            return Err(Error::NoSuchProcess);
         }
         if thread.sid == target {
-            return Err(EPERM); // a session leader
+            return Err(Error::NotPermitted); // a session leader
         }
         if pgid != target {
             let exists = state.threads[..state.top].iter().enumerate().any(|(slot, t)| {
                 state.zombie != Some(slot) && t.as_ref().is_some_and(|t| t.page_table.is_some() && t.pgid == pgid && t.sid == my_sid)
             });
             if !exists {
-                return Err(EPERM);
+                return Err(Error::NotPermitted);
             }
         }
-        state.threads[slot].as_mut().ok_or(ESRCH)?.pgid = pgid;
+        state.threads[slot].as_mut().ok_or(Error::NoSuchProcess)?.pgid = pgid;
         sync_group(state, slot, false);
         Ok(())
     })
 }
 
 /// `setsid()`: the caller starts a new session and process group, both
-/// named after itself, and returns its pid. EPERM if it leads a session
+/// named after itself, and returns its pid. NotPermitted if it leads a session
 /// already, or a process group named after it exists (it leads a group,
 /// or did and some of the group is left), as on Linux.
-pub fn set_sid() -> Result<Pid, i64> {
-    const EPERM: i64 = 1;
+pub fn set_sid() -> Result<Pid, Error> {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
@@ -2856,7 +2861,7 @@ pub fn set_sid() -> Result<Pid, i64> {
         let group_exists = state.threads[..state.top].iter().enumerate()
             .any(|(slot, t)| state.zombie != Some(slot) && t.as_ref().is_some_and(|t| t.pgid == me));
         if leader || group_exists {
-            return Err(EPERM);
+            return Err(Error::NotPermitted);
         }
         let thread = state.threads[current].as_mut().expect("current thread missing");
         thread.sid = me;
@@ -3264,7 +3269,7 @@ pub enum WaitResult {
     Continued(Pid),
     /// Matching children exist but none has exited yet.
     NotYet,
-    /// No child matches at all (ECHILD).
+    /// No child matches at all (NoChildren).
     NoChildren,
 }
 
@@ -3388,6 +3393,7 @@ pub fn replace_current_image(page_table: PhysFrame, personality: &'static Person
             thread.fs_base = 0;
             thread.fpu_state = FpuState::new();
             thread.personality = personality;
+            set_running_personality(personality);
             thread.user_memory = memory;
             thread.signals = thread.signals.for_exec();
             thread.clear_child_tid = 0;
@@ -3644,7 +3650,6 @@ pub fn set_fs_base_of(pid: Pid, base: u64) {
         }
     })
 }
-
 
 /// Give the running process a new identity (`execve`, Velora's spawn).
 pub fn set_current_identity(identity: Identity) {

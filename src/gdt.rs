@@ -4,8 +4,6 @@ use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable};
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::structures::gdt::SegmentSelector;
 
-
-
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 
 // RSP0 — the kernel stack the CPU switches to automatically on any
@@ -25,7 +23,7 @@ static mut TSS: TaskStateSegment = TaskStateSegment::new();
 
 lazy_static! {
     // The order matters: the `syscall`/`sysret` instructions (the Linux
-    // syscall path, src/personality/linux.rs) don't read descriptors, they derive
+    // syscall path, src/personality/linux/mod.rs) don't read descriptors, they derive
     // segment selectors from the STAR MSR by fixed offsets. `syscall`
     // loads CS = kernel code and SS = kernel code + 8, so kernel data must
     // come right after kernel code; `sysret` loads SS = base + 8 and

@@ -3,6 +3,7 @@
 // Handles physical/virtual memory mapping for Velora_OS.
 // ============================================================
 
+use crate::error::Error;
 use x86_64::{
     structures::paging::PageTable,
     VirtAddr,
@@ -120,7 +121,6 @@ pub unsafe fn translate_addr(addr: VirtAddr, physical_memory_offset: VirtAddr)
     translate_addr_inner(addr, physical_memory_offset)
 }
 
-
 /// Private function that is called by `translate_addr`.
 ///
 /// This function is safe to limit the scope of `unsafe` because Rust treats
@@ -163,7 +163,7 @@ fn translate_addr_inner(addr: VirtAddr, physical_memory_offset: VirtAddr)
 // ------------------------------------------------------------------
 // Validated access to a syscall caller's own memory
 // ------------------------------------------------------------------
-// `syscall.rs`'s `copy_from_user`/`copy_to_user` are the only intended
+// `user_copy.rs`'s `copy_from_user`/`copy_to_user` are the only intended
 // callers of `user_range_mapped` below: every syscall handler used to trust
 // a ring-3-supplied pointer outright and let a bad one page-fault (and,
 // since that fault has no course-correction beyond `panic!`, take the
@@ -282,7 +282,6 @@ unsafe impl FrameAllocator<Size4KiB> for EmptyFrameAllocator {
         None
     }
 }
-
 
 /// Creates an example mapping for the given page to frame `0xb8000`.
 pub fn create_example_mapping(
@@ -800,7 +799,7 @@ pub fn kernel_uses_region(addr: u64, physical_memory_offset: VirtAddr) -> bool {
 /// Map `count` fresh, zeroed, user-writable pages starting at page-aligned
 /// `start` into the address space rooted at `l4_frame` — for growing a
 /// process's heap (`brk`) or handing it anonymous memory (`mmap`), see
-/// src/personality/linux.rs. All or nothing: if any page can't be mapped (already
+/// src/personality/linux/mod.rs. All or nothing: if any page can't be mapped (already
 /// mapped, in a region the kernel uses, out of memory), the ones already
 /// mapped are undone and this returns false.
 ///
@@ -1159,7 +1158,7 @@ pub fn find_free_range(
 
 /// Whether every one of the `count` pages from `start` in the address
 /// space rooted at `l4_frame` is part of one of the program's mappings
-/// (`programs_entry`): what `msync` requires, or it's ENOMEM.
+/// (`programs_entry`): what `msync` requires, or it's OutOfMemory.
 pub fn all_programs_pages(l4_frame: PhysFrame, start: u64, count: u64, offset: VirtAddr) -> bool {
     let Some(end) = count.checked_mul(4096).and_then(|length| start.checked_add(length)) else { return false };
     let mut found = 0u64;
@@ -1977,7 +1976,7 @@ pub struct Protection {
 
 /// mprotect(): set the protection of the `count` pages from page-aligned
 /// `start` in the address space rooted at `l4_frame`. All or nothing:
-/// ENOMEM, with nothing changed, if any page isn't mapped for the program
+/// OutOfMemory, with nothing changed, if any page isn't mapped for the program
 /// (so the kernel's own mappings in that range, like a thread's kernel
 /// stack, are never touched), unless `skip_unmapped` (for the stack,
 /// whose untouched pages aren't mapped yet). `PAST_END` markers count as
@@ -1989,7 +1988,7 @@ pub struct Protection {
 /// - Giving it back to a private page makes it writable, or copy-on-write
 ///   if another address space or the page cache shares the frame, so the
 ///   sharing still ends with a copy. A shared page can become writable
-///   only if its mapping may be written (`MAY_WRITE`); otherwise EACCES.
+///   only if its mapping may be written (`MAY_WRITE`); otherwise AccessDenied.
 ///
 /// Same precondition as `map_user_pages`; the caller's CR3 reload flushes
 /// the TLB.
@@ -2000,21 +1999,19 @@ pub fn protect_user_pages(
     protection: Protection,
     skip_unmapped: bool,
     physical_memory_offset: VirtAddr,
-) -> Result<(), i64> {
+) -> Result<(), Error> {
     use x86_64::structures::paging::mapper::TranslateResult;
     use x86_64::structures::paging::{Mapper, Page, PageTableFlags, Translate};
-    const ENOMEM: i64 = 12;
-    const EACCES: i64 = 13;
 
     let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, physical_memory_offset), physical_memory_offset) };
     let Protection { access, write, execute } = protection;
     // The new flags for the page at `addr`, or None to leave it alone (an
     // unmapped page, with `skip_unmapped`).
-    let new_flags = |mapper: &OffsetPageTable, addr: u64| -> Result<Option<(Page<Size4KiB>, PageTableFlags)>, i64> {
-        let virt = VirtAddr::try_new(addr).map_err(|_| ENOMEM)?;
-        let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| ENOMEM)?;
+    let new_flags = |mapper: &OffsetPageTable, addr: u64| -> Result<Option<(Page<Size4KiB>, PageTableFlags)>, Error> {
+        let virt = VirtAddr::try_new(addr).map_err(|_| Error::OutOfMemory)?;
+        let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| Error::OutOfMemory)?;
         let TranslateResult::Mapped { frame, flags, .. } = mapper.translate(virt) else {
-            return if skip_unmapped { Ok(None) } else { Err(ENOMEM) };
+            return if skip_unmapped { Ok(None) } else { Err(Error::OutOfMemory) };
         };
         if past_end(flags) {
             return Ok(None); // part of the mapping, with nothing to protect
@@ -2035,7 +2032,7 @@ pub fn protect_user_pages(
             return Ok(Some((page, new)));
         }
         if !programs_page(flags) {
-            return Err(ENOMEM);
+            return Err(Error::OutOfMemory);
         }
         let frame = PhysFrame::<Size4KiB>::containing_address(frame.start_address());
         let mut new = flags;
@@ -2048,7 +2045,7 @@ pub fn protect_user_pages(
             if !flags.intersects(PageTableFlags::WRITABLE | COPY_ON_WRITE) {
                 new |= if flags.contains(SHARED_MAPPING) {
                     if !flags.contains(MAY_WRITE) {
-                        return Err(EACCES);
+                        return Err(Error::AccessDenied);
                     }
                     PageTableFlags::WRITABLE // the same frame, written in place
                 } else if frame_is_shared(frame) {
@@ -2074,7 +2071,7 @@ pub fn protect_user_pages(
     for i in 0..count {
         if let Some((page, flags)) = new_flags(&mapper, start + i * 4096)? {
             // `ignore`: this table is the caller's; the CR3 reload flushes.
-            unsafe { mapper.update_flags(page, flags).map_err(|_| ENOMEM)?.ignore() };
+            unsafe { mapper.update_flags(page, flags).map_err(|_| Error::OutOfMemory)?.ignore() };
         }
     }
     Ok(())

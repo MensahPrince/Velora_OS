@@ -22,9 +22,10 @@
 // arrive, it notices, and looks for itself from then on.
 //
 // A failed command is tried again, after setting the port going again;
-// when that doesn't help, the caller gets EIO.
+// when that doesn't help, the caller gets DeviceFailed.
 // ============================================================
 
+use crate::error::Error;
 use crate::disk::SECTOR_SIZE;
 use crate::memory;
 use crate::pci;
@@ -33,8 +34,6 @@ use crate::time::uptime_nanos;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::{Mutex, MutexGuard};
-
-const EIO: i64 = 5;
 
 // The controller's registers, offsets into BAR 5.
 const CAP: u64 = 0x00;
@@ -274,7 +273,7 @@ impl Disk {
 
     /// Do one command, on `count` sectors from `lba` on, with `bytes` of
     /// the buffer.
-    fn command(&mut self, command: u8, lba: u64, count: usize, bytes: usize, way: Way) -> Result<(), i64> {
+    fn command(&mut self, command: u8, lba: u64, count: usize, bytes: usize, way: Way) -> Result<(), Error> {
         for attempt in 1..=TRIES {
             let trouble = match self.attempt(command, lba, count, bytes, way) {
                 Ok(()) => return Ok(()),
@@ -291,10 +290,10 @@ impl Disk {
                 self.reset();
             }
             if !self.connected() || !self.start() {
-                return Err(EIO);
+                return Err(Error::DeviceFailed);
             }
         }
-        Err(EIO)
+        Err(Error::DeviceFailed)
     }
 
     fn attempt(&mut self, command: u8, lba: u64, count: usize, bytes: usize, way: Way) -> Result<(), Trouble> {
@@ -533,9 +532,9 @@ pub fn sectors(index: usize) -> Option<u64> {
 
 /// Read from sector `lba` of disk `index` on into `buffers`, one after
 /// another, each a whole number of sectors long.
-pub fn read(index: usize, lba: u64, buffers: &mut [&mut [u8]]) -> Result<(), i64> {
+pub fn read(index: usize, lba: u64, buffers: &mut [&mut [u8]]) -> Result<(), Error> {
     let mut disks = lock();
-    let disk = disks.get_mut(index).ok_or(EIO)?;
+    let disk = disks.get_mut(index).ok_or(Error::DeviceFailed)?;
     let total: usize = buffers.iter().map(|buffer| buffer.len()).sum();
     disk.check(lba, total)?;
     // Where the buffer is up to, and how much of it is data.
@@ -562,9 +561,9 @@ pub fn read(index: usize, lba: u64, buffers: &mut [&mut [u8]]) -> Result<(), i64
 
 /// Write `buffers`, one after another, from sector `lba` of disk `index` on.
 /// The disk may keep it in its write cache until `flush`.
-pub fn write(index: usize, lba: u64, buffers: &[&[u8]]) -> Result<(), i64> {
+pub fn write(index: usize, lba: u64, buffers: &[&[u8]]) -> Result<(), Error> {
     let mut disks = lock();
-    let disk = disks.get_mut(index).ok_or(EIO)?;
+    let disk = disks.get_mut(index).ok_or(Error::DeviceFailed)?;
     let total: usize = buffers.iter().map(|buffer| buffer.len()).sum();
     disk.check(lba, total)?;
     let (mut at, mut sent) = (0, 0);
@@ -587,15 +586,15 @@ pub fn write(index: usize, lba: u64, buffers: &[&[u8]]) -> Result<(), i64> {
 }
 
 /// Have disk `index` put its write cache on the disk, and wait until it has.
-pub fn flush(index: usize) -> Result<(), i64> {
-    lock().get_mut(index).ok_or(EIO)?.command(FLUSH_CACHE_EXT, 0, 0, 0, Way::In)
+pub fn flush(index: usize) -> Result<(), Error> {
+    lock().get_mut(index).ok_or(Error::DeviceFailed)?.command(FLUSH_CACHE_EXT, 0, 0, 0, Way::In)
 }
 
 impl Disk {
-    /// EIO unless `bytes` are whole sectors, all of them on the disk.
-    fn check(&self, lba: u64, bytes: usize) -> Result<(), i64> {
-        let end = lba.checked_add((bytes / SECTOR_SIZE) as u64).ok_or(EIO)?;
-        if bytes % SECTOR_SIZE == 0 && end <= self.sectors { Ok(()) } else { Err(EIO) }
+    /// DeviceFailed unless `bytes` are whole sectors, all of them on the disk.
+    fn check(&self, lba: u64, bytes: usize) -> Result<(), Error> {
+        let end = lba.checked_add((bytes / SECTOR_SIZE) as u64).ok_or(Error::DeviceFailed)?;
+        if bytes % SECTOR_SIZE == 0 && end <= self.sectors { Ok(()) } else { Err(Error::DeviceFailed) }
     }
 }
 

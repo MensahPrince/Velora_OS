@@ -10,7 +10,7 @@
 #
 # Everything in the line after the first space, if any, is passed through
 # to the new program as its argument bytes (SYS_SPAWN's args_ptr/args_len —
-# see src/syscall.rs) rather than being treated as part of the path. This
+# see src/personality/velora.rs) rather than being treated as part of the path. This
 # shell doesn't tokenize those bytes into individual arguments itself —
 # the new program gets them raw and decides what they mean, the same way
 # `disk/greet.s` just prints them back verbatim to prove the plumbing
@@ -56,7 +56,7 @@
 #     returns and the prompt doesn't come back — there's no Ctrl+C/SIGINT
 #     here to reach for.
 #
-# Calling convention (see src/syscall.rs): RAX = syscall number in, RDI/
+# Calling convention (see src/personality/velora.rs): RAX = syscall number in, RDI/
 # RSI/RDX/RCX = up to four arguments, `int 0x80`, RAX = return value.
 # Every register besides RAX is preserved across a syscall, so `%rbx`
 # (line buffer address), `%r12` (line length), `%r13` (history browse
