@@ -80,4 +80,4 @@ else
     mv "$work/converted" "$file"
 fi
 echo "Made $file ($(du -h "$file" | cut -f1))."
-echo "In the virtual machine: 64-bit, 256 MB of memory, EFI off, this disk on the IDE controller, and an Intel PRO/1000 network card."
+echo "In the virtual machine: 64-bit, 256 MB of memory, EFI off, this disk on a SATA (AHCI) controller, and an Intel PRO/1000 network card."

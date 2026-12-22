@@ -117,24 +117,24 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     run_bringup_demo(&mut mapper, &mut frame_allocator);
 
-    // Real disk I/O (src/ata.rs): read sector 0 back from the same disk
-    // this kernel itself just booted from, and check for the boot
-    // signature BIOS required to be there in order to boot it at all —
-    // proof against an independently-known-correct disk, not just "the
-    // driver agrees with itself".
-    if velora_os::ata::sectors(velora_os::ata::Drive::Primary).is_none() {
-        println!("No disk on the IDE controller, so there are no files.");
-        println!("In a virtual machine, attach Velora's disk to IDE, not SATA or SCSI.");
-        serial_println!("[ata]   no disk on the IDE controller");
+    // The disks (src/disk.rs): find them, and read the first sector of each
+    // back. One of them is the disk this kernel itself just booted from,
+    // and has the boot signature the BIOS required there: proof against an
+    // independently-known-correct disk, not just "the driver agrees with
+    // itself".
+    velora_os::disk::init();
+    let disks = velora_os::disk::all();
+    let bootable = disks.iter().find(|disk| {
+        let mut sector = [0u8; velora_os::disk::SECTOR_SIZE];
+        disk.drive.read(0, &mut [&mut sector]).is_ok() && sector[510..] == [0x55, 0xAA]
+    });
+    if disks.is_empty() {
+        println!("No disk on an IDE or SATA (AHCI) controller, so there are no files.");
+        serial_println!("[disk]  no disk on an IDE or SATA controller");
+    } else if let Some(disk) = bootable {
+        serial_println!("[disk]  boot sector read back OK from {} (0x55AA signature present)", disk.drive.name(0));
     } else {
-        let mut sector = [0u8; velora_os::ata::SECTOR_SIZE];
-        velora_os::ata::read_sector(velora_os::ata::Drive::Primary, 0, &mut sector);
-        let has_boot_signature = sector[510] == 0x55 && sector[511] == 0xAA;
-        if has_boot_signature {
-            serial_println!("[ata]   boot sector read back OK (0x55AA signature present)");
-        } else {
-            serial_println!("[ata]   FAILED — boot signature missing, something is wrong with the ATA driver");
-        }
+        serial_println!("[disk]  FAILED: no disk has a boot sector, so something is wrong with its driver");
     }
 
     // The filesystem (src/fs.rs): read a file from a

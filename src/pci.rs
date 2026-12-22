@@ -48,6 +48,8 @@ pub struct Device {
     pub device: u16,
     pub class: u8,
     pub subclass: u8,
+    /// Which standard interface it has, for some subclasses.
+    pub interface: u8,
     pub subsystem: u16,
     /// The legacy interrupt line (IRQ 0-15) the firmware routed its INTx
     /// pin to; 0xFF if none.
@@ -101,6 +103,7 @@ fn probe(bus: u8, slot: u8, function: u8) -> Option<Device> {
         device: read16(bus, slot, function, DEVICE_ID),
         class: (class_word >> 24) as u8,
         subclass: (class_word >> 16) as u8,
+        interface: (class_word >> 8) as u8,
         subsystem: read16(bus, slot, function, SUBSYSTEM_ID),
         irq_line: read8(bus, slot, function, INTERRUPT_LINE),
     })

@@ -30,7 +30,7 @@ With each of the four Intel cards QEMU imitates (82540EM, 82544GC, 82545EM and 8
 The PC this is developed on has an Intel Wireless 8265, an Intel I219-V wired port, a SATA disk and UEFI firmware. QEMU can't imitate the Wi-Fi card, so that driver can only be tried on the real one, and Velora has to run there first:
 
 1. **Starting from a USB stick.** The boot loader only knows the old BIOS way, so the PC needs that turned on in its firmware settings ("Legacy" or "CSM"), or Velora needs a loader for UEFI.
-2. **A disk.** Velora's files are on an old-style IDE disk, which the PC doesn't have. A small filesystem held in memory, loaded with the kernel, is enough to start, and never touches the PC's own disk. A SATA (AHCI) driver comes after.
+2. **A disk.** The PC's is SATA, which Velora has a driver for now (`sata.md`), but that's the PC's own disk. A small filesystem held in memory, loaded with the kernel, is enough to start and never touches it; the SATA driver should stay off for the first starts.
 3. **The wired port** (I219-V), a relative of the cards above, to have a network and to see what goes wrong.
 4. **The Wi-Fi card:** loading Intel's firmware into it, then commands to it, then scanning.
 5. **Joining a network:** 802.11, and WPA2 or WPA3, probably by building `wpa_supplicant` for Velora.

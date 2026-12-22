@@ -27,7 +27,7 @@ The files are fresh ones, not those in `fs.img`, the disk `cargo run` uses. `--m
 | Memory | 256 MB |
 | Processors | 1 |
 | EFI | off |
-| Disk | on the **IDE** controller, as the first (primary master) |
+| Disk | on a **SATA** (AHCI) controller; IDE works too, but is much slower |
 | Network | NAT, with an Intel PRO/1000 card |
 
 VirtualBox and VMware need the processor's virtualization (Intel VT-x, AMD-V) turned on in the PC's firmware settings.
@@ -36,16 +36,18 @@ VirtualBox and VMware need the processor's virtualization (Intel VT-x, AMD-V) tu
 
 The disk starts as a boot disk always has. The boot loader's first sector had room for a partition table, which now has one partition, 16 MiB in, holding the ext2 volume. At start-up (`find` in `src/fs.rs`) Velora looks for its files in the Linux partitions of the disk it started from, and then on a second disk, so `cargo run` works as before.
 
-It asks each drive whether it's there first, so a missing one is no trouble.
+It asks each drive whether it's there first, so a missing one is no trouble. Since the SATA driver (`sata.md`) it looks on every IDE and SATA disk, and only uses a volume labelled `velora`, as these are.
 
 ## Tests
 
 In QEMU, with this as the only disk and an Intel network card: the file, memory, process and user test programs from the VDI, files kept after powering off, a VMDK with 2 GB and a CD drive beside it, and `e2fsck` after every run. The two-disk way passes its tests too, as does `cargo test`.
 
-**Not tried:** VirtualBox and VMware themselves.
+In VirtualBox 7.2, with the disk on SATA and on IDE: the file test programs, and `e2fsck` after.
+
+**Not tried:** VMware itself.
 
 ## Where it falls short
 
-- **IDE only.** On a SATA or SCSI controller, Velora starts, says it needs its disk on IDE, and has no files.
+- **No SCSI, NVMe or virtio disks.** Velora starts, says it has no disk, and has no files.
 - **No EFI.**
-- **Writing a lot is slow:** about 1.4 MB/s in QEMU once memory is full, with one disk or two.
+- **IDE is slow** once memory is full: a few MB/s in QEMU. SATA is many times faster (see `sata.md`).

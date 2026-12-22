@@ -67,9 +67,15 @@ pub const PAGE_SIZE: usize = 4096;
 /// with one each.
 const READ_AHEAD: u64 = 32;
 
-/// How many pages one eviction frees, so it doesn't run again for the
-/// very next page.
-const EVICT_BATCH: usize = 32;
+/// The fewest pages one eviction frees.
+const EVICT_MIN: usize = 32;
+
+/// How many pages one eviction frees: a sixteenth of the cache. Choosing
+/// them means looking at every page there is, which took longer than the
+/// disk did when it was done again for every 32 pages read.
+fn evict_batch() -> usize {
+    (limit() / 16).max(EVICT_MIN)
+}
 
 /// One file's cached contents.
 pub struct Inode {
@@ -163,7 +169,7 @@ fn free_frame(frame: PhysFrame) {
 /// The most pages the cache keeps: a quarter of physical memory.
 fn limit() -> usize {
     let (total, _) = memory::memory_stats();
-    (total as usize / PAGE_SIZE / 4).max(EVICT_BATCH * 2)
+    (total as usize / PAGE_SIZE / 4).max(EVICT_MIN * 2)
 }
 
 /// How much memory the cache is using, in bytes, for /proc/meminfo.
@@ -194,10 +200,10 @@ impl State {
     /// the cache is full; `None` if memory has run out even after that.
     fn new_frame(&mut self) -> Option<PhysFrame> {
         if CACHED_PAGES.load(Ordering::Relaxed) >= limit() {
-            evict(self, EVICT_BATCH);
+            evict(self, evict_batch());
         }
         let frame = GlobalFrameAllocator.allocate_frame().or_else(|| {
-            evict(self, EVICT_BATCH);
+            evict(self, evict_batch());
             GlobalFrameAllocator.allocate_frame()
         })?;
         CACHED_PAGES.fetch_add(1, Ordering::Relaxed);
