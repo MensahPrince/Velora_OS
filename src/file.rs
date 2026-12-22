@@ -1110,7 +1110,8 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
 /// What's in the directory at `path` now, if it's still inode `inode`.
 fn list_again(path: &str, inode: u32) -> Result<Vec<fs::DirEntry>, i64> {
     let mut volume = fs::lock()?;
-    match fs::walk(&mut volume, &cred::current(), path, Last::Name)?.inode {
+    let path = fs::as_seen(path).ok_or(ENOENT)?;
+    match fs::walk(&mut volume, &cred::current(), &path, Last::Name)?.inode {
         Some(number) if number == inode => fs::list(&mut volume, number),
         _ => Err(ENOENT),
     }
@@ -1150,7 +1151,8 @@ pub fn directory_path(fd: u64) -> Result<String, i64> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     match &*object {
-        Object::Dir(d) => Ok(d.path.clone()),
+        // Outside its root (opened before `chroot`), there's no path to it.
+        Object::Dir(d) => fs::as_seen(&d.path).ok_or(ENOENT),
         _ => Err(ENOTDIR),
     }
 }
@@ -1939,4 +1941,28 @@ pub fn chdir(path: &str) -> Result<(), i64> {
     }
     scheduler::set_current_cwd(walk.path);
     Ok(())
+}
+
+/// chroot(path): from now on the process's paths start there. The current
+/// directory stays where it is, as on Linux.
+pub fn chroot(path: &str) -> Result<(), i64> {
+    let who = cred::current();
+    let mut volume = fs::lock()?;
+    let (walk, found) = find(&mut volume, &who, path, Last::Follow)?;
+    let inode = found.ok_or(EPERM)?.1; // nothing to run in /proc
+    if !inode.is_dir() {
+        return Err(ENOTDIR);
+    }
+    who.may(&inode, cred::EXECUTE)?;
+    if !who.capable(cred::CAP_SYS_CHROOT) {
+        return Err(EPERM);
+    }
+    drop(volume);
+    scheduler::set_current_root(walk.path);
+    Ok(())
+}
+
+/// close_range(first, last, flags), `cloexec` for CLOSE_RANGE_CLOEXEC.
+pub fn close_range(first: u64, last: u64, cloexec: bool) {
+    drop(scheduler::fd_take_range(first, last, cloexec));
 }

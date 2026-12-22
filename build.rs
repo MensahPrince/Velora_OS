@@ -114,6 +114,37 @@ const GIT_REMOTE: &str = "disk/git-remote-https";
 const GIT_CORE: &str = "usr/local/libexec/git-core";
 const GIT_LINKS: &[&str] = &["git", "git-upload-pack", "git-receive-pack", "git-upload-archive"];
 
+/// Prebuilt static OpenSSH programs, each at (name in `disk/ssh`, directory
+/// on `fs.img`) if they're there; `scripts/build-ssh.sh` puts them here.
+const SSH: &str = "disk/ssh";
+const SSH_PROGRAMS: &[(&str, &str)] = &[
+    ("ssh", "bin"),
+    ("ssh-keygen", "bin"),
+    ("ssh-add", "bin"),
+    ("ssh-agent", "bin"),
+    ("ssh-keyscan", "bin"),
+    ("scp", "bin"),
+    ("sftp", "bin"),
+    ("sshd", "usr/sbin"),
+    ("sshd-session", "usr/libexec"),
+    ("sshd-auth", "usr/libexec"),
+    ("sftp-server", "usr/libexec"),
+];
+/// `/bin/sshd` starts the server, making this machine's keys the first
+/// time. It isn't started at boot.
+const SSHD_SCRIPT: &str = "\
+#!/bin/sh
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key || exit 1
+exec /usr/sbin/sshd \"$@\"
+";
+/// Root may log in with a key, not a password (sshd's default), and nobody
+/// can with an empty or missing password.
+const SSHD_CONFIG: &str = "\
+HostKey /etc/ssh/ssh_host_ed25519_key
+ListenAddress 0.0.0.0
+Subsystem sftp /usr/libexec/sftp-server
+";
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -154,6 +185,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", manifest_dir.join(CERTIFICATES).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(GIT).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(GIT_REMOTE).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(SSH).display());
     for script in SCRIPTS {
         println!("cargo:rerun-if-changed={}", manifest_dir.join("disk").join(script).display());
     }
@@ -394,8 +426,23 @@ fn build_fs_image(
         for name in GIT_LINKS {
             tree.link("/bin/git", &format!("{GIT_CORE}/{name}"))?;
         }
+        // What a git elsewhere runs here, over ssh.
+        for name in &GIT_LINKS[1..] {
+            tree.link("git", &format!("bin/{name}"))?;
+        }
         // It warns if there are no templates; an empty directory will do.
         tree.dir("usr/local/share/git-core/templates")?;
+    }
+
+    let ssh = manifest_dir.join(SSH);
+    if SSH_PROGRAMS.iter().all(|(name, _)| ssh.join(name).exists()) {
+        for (name, directory) in SSH_PROGRAMS {
+            tree.program(&ssh.join(name), &format!("{directory}/{name}"))?;
+        }
+        tree.write("bin/sshd", SSHD_SCRIPT.as_bytes(), 0o755)?;
+        tree.write("etc/ssh/sshd_config", SSHD_CONFIG.as_bytes(), 0o600)?;
+        tree.dir("var/empty")?; // the root of the server's unprivileged part
+        tree.dir("var/run")?;
     }
 
     let neovim = manifest_dir.join(NEOVIM);
@@ -558,11 +605,12 @@ const HOME: (&str, u32, u32) = ("home/velora", 1000, 1000);
 const ETC_FILES: &[(&str, &str, u32)] = &[
     ("hosts", "127.0.0.1\tlocalhost velora\n", 0o644),
     ("network", NETWORK_SCRIPT, 0o755),
-    ("passwd", "root:x:0:0:root:/:/bin/sh\nvelora:x:1000:1000:Velora:/home/velora:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n", 0o644),
-    ("group", "root:x:0:\ntty:x:5:\nvelora:x:1000:\nnogroup:x:65534:\n", 0o644),
-    // No passwords yet: until `passwd` sets one, only root can become
-    // another user, and nobody can become root.
-    ("shadow", "root:!:20000:0:99999:7:::\nvelora:!:20000:0:99999:7:::\nnobody:!:20000:0:99999:7:::\n", 0o600),
+    ("passwd", "root:x:0:0:root:/:/bin/sh\nvelora:x:1000:1000:Velora:/home/velora:/bin/sh\nsshd:x:22:22:sshd:/var/empty:/bin/false\nnobody:x:65534:65534:nobody:/:/bin/false\n", 0o644),
+    ("group", "root:x:0:\ntty:x:5:\nsshd:x:22:\nvelora:x:1000:\nnogroup:x:65534:\n", 0o644),
+    // No passwords yet ("*": none fits): until `passwd` sets one, only root
+    // can become another user, and nobody can become root. With "!", the
+    // account is locked, and sshd wouldn't take a key for it either.
+    ("shadow", "root:*:20000:0:99999:7:::\nvelora:*:20000:0:99999:7:::\nsshd:!:20000:0:99999:7:::\nnobody:!:20000:0:99999:7:::\n", 0o600),
     ("shells", "/bin/sh\n", 0o644),
 ];
 

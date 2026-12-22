@@ -36,6 +36,7 @@ pub const CAP_SETPCAP: u32 = 8;
 pub const CAP_NET_BIND_SERVICE: u32 = 10;
 pub const CAP_NET_ADMIN: u32 = 12;
 pub const CAP_NET_RAW: u32 = 13;
+pub const CAP_SYS_CHROOT: u32 = 18;
 pub const CAP_SYS_PTRACE: u32 = 19;
 pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_SYS_BOOT: u32 = 22;
@@ -426,9 +427,15 @@ pub fn require(capability: u32) -> Result<(), i64> {
 /// Change the running thread's credentials with `change`; an error leaves
 /// them as they were.
 pub fn update<R>(change: impl FnOnce(&mut Credentials) -> Result<R, i64>) -> Result<R, i64> {
-    let mut new = current();
+    let old = current();
+    let mut new = old;
     let result = change(&mut new)?;
     scheduler::set_current_credentials(new);
+    // What it had in memory as somebody else isn't its new user's to see
+    // (as Linux's `commit_creds`).
+    if [old.user, old.group].map(|ids| (ids.effective, ids.file)) != [new.user, new.group].map(|ids| (ids.effective, ids.file)) {
+        scheduler::set_dumpable(false);
+    }
     Ok(result)
 }
 

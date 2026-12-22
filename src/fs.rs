@@ -211,6 +211,17 @@ pub struct Walk {
 /// How many symbolic links one path may go through, as on Linux.
 const MAX_LINKS: usize = 40;
 
+/// `path`, from the real root, as the running process would write it: from
+/// its own root (`chroot`). `None` if it's outside that.
+pub fn as_seen(path: &str) -> Option<String> {
+    let root = crate::scheduler::current_root();
+    match path.strip_prefix(root.as_str())? {
+        "" => Some(String::from("/")),
+        rest if rest.starts_with('/') => Some(String::from(rest)),
+        _ => None,
+    }
+}
+
 /// Find what `path` names, from the running process's current directory if
 /// it isn't absolute. ENOENT or ENOTDIR if a directory on the way isn't
 /// there or isn't one, ELOOP for too many symbolic links, EACCES if `who`
@@ -224,12 +235,12 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
         parts.extend(path.rsplit('/').filter(|part| !part.is_empty()).map(String::from));
     };
     push(&mut parts, path);
-    let mut unchecked = 0;
-    if !path.starts_with('/') {
-        let named = parts.len();
-        push(&mut parts, &crate::scheduler::current_cwd());
-        unchecked = parts.len() - named;
-    }
+    // Where absolute paths start, which `..` doesn't leave either.
+    let root = crate::scheduler::current_root();
+    let depth = root.split('/').filter(|part| !part.is_empty()).count();
+    let named = parts.len();
+    push(&mut parts, &if path.starts_with('/') { root.clone() } else { crate::scheduler::current_cwd() });
+    let mut unchecked = parts.len() - named;
     let searches_all = who.capable(CAP_DAC_OVERRIDE);
     // The way there from the root, so `..` can go back.
     let mut way: Vec<(String, u32)> = Vec::new();
@@ -254,6 +265,12 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
             continue;
         }
         if part == ".." {
+            if depth > 0
+                && way.len() + proc.len() == depth
+                && joined(&mut way.iter().map(|(name, _)| name).chain(proc.iter())) == root
+            {
+                continue;
+            }
             if proc.is_empty() { way.pop().map(drop) } else { proc.pop().map(drop) };
             continue;
         }
@@ -301,6 +318,10 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
             }
             slash |= !more && target.ends_with('/');
             push(&mut parts, &target);
+            if target.starts_with('/') {
+                push(&mut parts, &root);
+                unchecked = depth;
+            }
             continue;
         }
         if more && !inode.is_dir() {

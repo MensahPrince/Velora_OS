@@ -20,3 +20,6 @@
 # Built by scripts/build-git.sh, copied onto fs.img by build.rs.
 /disk/git
 /disk/git-remote-https
+
+# Built by scripts/build-ssh.sh, copied onto fs.img by build.rs.
+/disk/ssh/

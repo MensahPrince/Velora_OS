@@ -87,7 +87,7 @@ fn may_look_into(pid: Pid) -> bool {
     let who = crate::cred::current();
     pid == scheduler::current_tgid()
         || who.capable(crate::cred::CAP_SYS_PTRACE)
-        || scheduler::credentials_of(pid).is_some_and(|other| {
+        || scheduler::dumpable_of(pid) && scheduler::credentials_of(pid).is_some_and(|other| {
             [other.user.real, other.user.effective, other.user.saved].iter().all(|&id| id == who.user.file)
         })
 }
