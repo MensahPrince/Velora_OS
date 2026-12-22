@@ -39,6 +39,7 @@ pub mod ata;
 pub mod cred;
 pub mod disk;
 pub mod ext2;
+pub mod framebuffer;
 pub mod fs;
 pub mod cache;
 pub mod file;
@@ -133,7 +134,7 @@ fn test_kernel_main(boot_info: &'static BootInfo) -> ! {
     let physical_memory_offset = x86_64::VirtAddr::new(boot_info.physical_memory_offset);
     unsafe { memory::init_frame_allocator(&boot_info.memory_map) };
     memory::set_physical_memory_offset(physical_memory_offset);
-    vga_buffer::enable_scrollback(physical_memory_offset, &mut memory::GlobalFrameAllocator);
+    vga_buffer::enable_scrollback();
     test_main(); // run all the tests
     hlt_loop();
 }

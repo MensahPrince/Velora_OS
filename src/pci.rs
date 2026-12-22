@@ -149,6 +149,23 @@ impl Device {
         (address != 0).then_some(address)
     }
 
+    /// How much memory base address register `index` describes: the address
+    /// bits that can't be set, when all are tried. The device doesn't answer
+    /// to its addresses meanwhile.
+    pub fn bar_size(&self, index: u8) -> u64 {
+        without_interrupts(|| {
+            let at = BAR0 + index * 4;
+            let command = read16(self.bus, self.slot, self.function, COMMAND);
+            write32(self.bus, self.slot, self.function, COMMAND, (command & !(COMMAND_IO | COMMAND_MEMORY)) as u32);
+            let address = self.bar(index);
+            write32(self.bus, self.slot, self.function, at, !0);
+            let mask = self.bar(index) & !0xF;
+            write32(self.bus, self.slot, self.function, at, address);
+            write32(self.bus, self.slot, self.function, COMMAND, command as u32);
+            if mask == 0 { 0 } else { !mask as u64 + 1 }
+        })
+    }
+
     /// Turn on the command register's `bits` (I/O decoding, memory
     /// decoding, bus mastering for DMA).
     pub fn enable(&self, bits: u16) {

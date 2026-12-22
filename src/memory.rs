@@ -581,6 +581,49 @@ pub fn device_memory(phys: u64, size: u64) -> Option<u64> {
         .then_some(start)
 }
 
+/// Have the processor gather writes to a device's memory, `size` bytes at
+/// physical address `phys`, and send many at once ("write-combining"): right
+/// for a screen's pixels, and wrong for registers. In the map of physical
+/// memory, whose tables every address space shares.
+pub fn set_write_combining(phys: u64, size: u64) {
+    use x86_64::registers::model_specific::Msr;
+    use x86_64::structures::paging::PageTableFlags;
+    // What a page-table entry's caching bits mean: entry 1 of this table is
+    // for write-through (PWT) alone, which nothing here uses, so it can mean
+    // write-combining (1) instead. Linux sets it the same way.
+    const IA32_PAT: u32 = 0x277;
+    const ENTRY_1: u64 = 0xFF << 8;
+    unsafe {
+        let mut pat = Msr::new(IA32_PAT);
+        let value = pat.read();
+        pat.write(value & !ENTRY_1 | 1 << 8);
+    }
+    let offset = physical_memory_offset();
+    let mut at = phys;
+    while at < phys + size {
+        let address = offset + at;
+        let mut table = kernel_l4_frame().start_address().as_u64();
+        let indexes = [address.p4_index(), address.p3_index(), address.p2_index(), address.p1_index()];
+        // How much an entry maps at each level.
+        for (index, reach) in indexes.into_iter().zip([1u64 << 39, 1 << 30, 1 << 21, 1 << 12]) {
+            let entry = unsafe { &mut (&mut *(offset + table).as_mut_ptr::<PageTable>())[index] };
+            let flags = entry.flags();
+            if !flags.contains(PageTableFlags::PRESENT) {
+                return; // not mapped: nothing to do
+            }
+            if reach == 1 << 12 || flags.contains(PageTableFlags::HUGE_PAGE) {
+                entry.set_flags(flags | PageTableFlags::WRITE_THROUGH);
+                x86_64::instructions::tlb::flush(address);
+                at = (at / reach + 1) * reach;
+                break;
+            }
+            table = entry.addr().as_u64();
+        }
+    }
+    // Nothing of it may stay in the caches the old way.
+    unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
+}
+
 pub fn physical_memory_offset() -> VirtAddr {
     // Interrupts off while locked, as for the frame allocator: this is
     // also read during process cleanup from the timer interrupt.

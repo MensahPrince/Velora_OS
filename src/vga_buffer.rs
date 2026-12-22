@@ -1,12 +1,21 @@
 // ============================================================
 // vga_buffer.rs
-// This module handles all screen output for Velora_OS.
-// It talks directly to VGA hardware at memory address 0xb8000.
+// The screen, as a terminal: what's on it, and the escape sequences that
+// programs change it with.
+//
+// Everything on it is kept in memory as cells (`Cell`), a character and its
+// colours each, and drawn from there: on a framebuffer (src/framebuffer.rs)
+// or, until there is one or where there's none, in VGA's text mode, whose
+// memory at 0xb8000 holds 25 rows of 80 characters.
+//
+// Drawing is the slow part, so it's put off and kept small, along the lines
+// of what Linux's framebuffer console does. What's been drawn is remembered,
+// and only the cells that differ from that are drawn again: scrolling moves
+// cells in memory, and redraws the ones that changed. And a framebuffer is
+// drawn on at most about 60 times a second (`DRAW_NANOS`): output that comes
+// faster is caught up with by a thread of its own (`refresher`), so a
+// program that prints a lot isn't held up by it.
 // ============================================================
-
-// Volatile ensures the compiler never skips our writes to VGA memory.
-// Without this, the compiler might see "nothing reads this" and delete our writes.
-use volatile::Volatile;
 
 // fmt gives us Rust's formatting system (the thing that powers println!)
 use core::fmt;
@@ -17,9 +26,11 @@ use core::fmt;
 use spin::Mutex;
 
 // lazy_static lets us create a global variable that initializes at runtime
-// instead of compile time. We need this because our Writer contains a
-// raw pointer (0xb8000) which Rust can't set up at compile time.
+// instead of compile time.
 use lazy_static::lazy_static;
+
+use crate::framebuffer::Framebuffer;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ------------------------------------------------------------------
 // COLOR SYSTEM
@@ -70,6 +81,7 @@ pub enum Color {
 #[repr(transparent)]
 struct ColorCode(u8);
 
+#[cfg(test)]
 impl ColorCode {
     fn new(foreground: Color, background: Color) -> ColorCode {
         // We need to pack both colors into one byte.
@@ -112,21 +124,104 @@ struct ScreenChar {
 }
 
 // ------------------------------------------------------------------
-// THE BUFFER — the full screen (25 rows × 80 columns)
+// CELLS — what the screen shows, whatever draws it
 // ------------------------------------------------------------------
 
-// These constants define screen dimensions.
-// VGA text mode is always 25 rows tall and 80 columns wide.
+/// VGA's text mode is always 25 rows of 80 columns.
 const BUFFER_HEIGHT: usize = 25;
 const BUFFER_WIDTH: usize = 80;
 
-// Buffer represents the actual VGA memory at 0xb8000.
-// It's a 2D array of ScreenChars — one per screen cell.
-// Volatile<ScreenChar> wraps each cell so the compiler never optimizes away our writes.
-#[repr(transparent)] // same memory layout as its single field (the 2D array)
-struct Buffer {
-    chars: [[Volatile<ScreenChar>; BUFFER_WIDTH]; BUFFER_HEIGHT],
+/// A colour: one of VGA's 16 (`Color`), or any other as 0xRRGGBB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Colour(u32);
+
+/// Marks one of the 16.
+const BASIC: u32 = 1 << 31;
+
+/// The 16 on a framebuffer, as VGA has them.
+const PALETTE: [u32; 16] = [
+    0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+    0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
+];
+
+impl Colour {
+    const FOREGROUND: Colour = Colour::basic(Color::Yellow as u8);
+    const BACKGROUND: Colour = Colour::basic(Color::Black as u8);
+
+    const fn basic(index: u8) -> Colour {
+        Colour(BASIC | index as u32)
+    }
+    pub const fn rgb(red: u8, green: u8, blue: u8) -> Colour {
+        Colour((red as u32) << 16 | (green as u32) << 8 | blue as u32)
+    }
+    /// Which of the 16 it is, if it's one.
+    fn index(self) -> Option<u8> {
+        (self.0 & BASIC != 0).then_some(self.0 as u8)
+    }
+    /// If it's one of the 16, that one's bright version, or its dark one.
+    fn brighter(self, bright: bool) -> Colour {
+        self.index().map_or(self, |index| Colour::basic(if bright { index | 8 } else { index & 7 }))
+    }
+
+    /// As 0xRRGGBB.
+    pub fn pixel(self) -> u32 {
+        self.index().map_or(self.0, |index| PALETTE[index as usize & 15])
+    }
+    fn channels(self) -> (u8, u8, u8) {
+        let [blue, green, red, _] = self.pixel().to_le_bytes();
+        (red, green, blue)
+    }
+    /// The nearest that VGA's text mode has for characters, and behind them.
+    fn vga_foreground(self) -> u8 {
+        self.index().unwrap_or_else(|| {
+            let (hue, bright) = foreground_of_rgb(self.channels());
+            hue | if bright { 0x08 } else { 0 }
+        })
+    }
+    fn vga_background(self) -> u8 {
+        self.index().map_or_else(|| background_of_rgb(self.channels()), |index| index & 7)
+    }
 }
+
+/// One place on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct Cell {
+    pub character: char,
+    pub foreground: Colour,
+    pub background: Colour,
+    pub style: u32,
+}
+
+pub const STYLE_UNDERLINE: u32 = 1 << 0;
+/// The cursor is here: only in cells about to be drawn.
+pub const STYLE_CURSOR: u32 = 1 << 1;
+
+impl Cell {
+    /// What no cell on the screen is: "not drawn yet".
+    const NEVER: Cell = Cell { character: '\0', foreground: Colour(0), background: Colour(0), style: 0 };
+
+    /// As VGA's text mode has it: a byte of its font, and the nearest
+    /// colours.
+    fn text(&self) -> ScreenChar {
+        ScreenChar {
+            ascii_character: cp437_glyph(self.character),
+            color_code: ColorCode(self.background.vga_background() << 4 | self.foreground.vga_foreground()),
+        }
+    }
+}
+
+/// What draws the cells.
+#[derive(Clone, Copy)]
+enum Display {
+    Text,
+    Pixels(Framebuffer),
+}
+
+/// Cells for the text screen, before there's memory for others: what's on
+/// it, and what's been drawn.
+static mut FIRST_CELLS: [[Cell; BUFFER_WIDTH * BUFFER_HEIGHT]; 2] = [[Cell::NEVER; BUFFER_WIDTH * BUFFER_HEIGHT]; 2];
 
 // ------------------------------------------------------------------
 // THE WRITER — our "marker" that writes to the screen
@@ -135,11 +230,19 @@ struct Buffer {
 // Writer keeps track of where we are on screen and handles all writing.
 // Think of it as a person holding a marker at a specific position on the whiteboard.
 pub struct Writer {
-    column_position: usize, // the cursor's column (0-79; 80 means "wrap before the next character")
-    row: usize,             // the cursor's row (0-24)
-    color_code: ColorCode,  // colours set by ESC [ ... m, before reverse video
+    column_position: usize, // the cursor's column (`width` means "wrap before the next character")
+    row: usize,             // the cursor's row, from 0
+    width: usize,           // how many columns and rows there are
+    height: usize,
+    foreground: Colour,     // colours set by ESC [ ... m, before reverse video
+    background: Colour,
     reverse: bool,          // ESC [ 7 m: foreground and background swapped
-    buffer: &'static mut Buffer, // the whiteboard we're writing on (lives at 0xb8000)
+    underline: bool,        // ESC [ 4 m
+    cells: *mut Cell,       // the whiteboard: `height` rows of `width`
+    drawn: *mut Cell,       // the same, as the display shows it now
+    dirty: (usize, usize),  // the rows that may differ between them: from, up to
+    display: Display,
+    drawn_at: u64,          // when it was last drawn on, by the uptime clock
     escape: EscapeState,    // how far into an escape sequence we are (see below)
     csi: CsiParams,         // the parameters of that sequence so far
     bold: bool,             // ESC [ 1 m is on: colours 30-37 show as their bright versions
@@ -154,6 +257,9 @@ pub struct Writer {
     charsets: Charsets,     // letters, or the pieces lines are drawn with
     newline_returns: bool,  // whether a newline goes back to column 0 as well as down
 }
+
+// The pointers are to memory that's only the screen's, and it has a lock.
+unsafe impl Send for Writer {}
 
 /// The two character sets a program can have at hand, G0 and G1, and which
 /// is in use. Each is ASCII or DEC's line drawing, whose letters show as
@@ -192,8 +298,10 @@ impl Utf8 {
 struct SavedCursor {
     row: usize,
     column: usize,
-    color_code: ColorCode,
+    foreground: Colour,
+    background: Colour,
     bold: bool,
+    underline: bool,
     reverse: bool,
     charsets: Charsets,
 }
@@ -202,8 +310,8 @@ struct SavedCursor {
 // (vi, less, top, Neovim) and line editors use, as the Linux console does
 // (console_codes(4)), which is why programs are told TERM=linux: cursor
 // movement and positioning, erasing, inserting and deleting characters
-// and lines, scrolling regions, colours (8 and 16, and 256-colour and
-// 24-bit ones brought down to those) and reverse video, saving the
+// and lines, scrolling regions, colours (8, 16, 256 and 24-bit, brought
+// down to 16 in text mode), underlining and reverse video, saving the
 // cursor, and reporting its position. As on Linux, anything else is
 // swallowed whole rather than printed: a CSI sequence with a byte it
 // can't have, and the string sequences (OSC, DCS, APC, PM: ESC ], P, _,
@@ -287,8 +395,6 @@ impl CsiParams {
 }
 
 const ANSI_TO_VGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
-const DEFAULT_FOREGROUND: u8 = Color::Yellow as u8;
-const DEFAULT_BACKGROUND: u8 = Color::Black as u8;
 
 impl Writer {
     /// One byte of a program's output, which is UTF-8: a character is
@@ -321,15 +427,14 @@ impl Writer {
     }
 
     /// One character: ASCII as itself (controls and sequences included);
-    /// anything else as its glyph in the VGA font, code page 437, or the
-    /// square if it has none, as Linux's console font map does
-    /// (`cp437_glyph`). Inside a string sequence it's swallowed; inside
-    /// any other, it ends the sequence.
+    /// anything else as its glyph in the font, or a square if it has none.
+    /// Inside a string sequence it's swallowed; inside any other, it ends
+    /// the sequence.
     pub fn write_char(&mut self, c: char) {
         if c.is_ascii() {
             self.write_byte(c as u8);
         } else if self.escape == EscapeState::Ground {
-            self.put_glyph(cp437_glyph(c));
+            self.put(c);
         } else if self.escape != EscapeState::String {
             self.escape = EscapeState::Ground;
         }
@@ -345,10 +450,10 @@ impl Writer {
         match self.escape {
             EscapeState::Ground => {
                 let drawing = self.charsets.drawing[self.charsets.current];
-                self.put_glyph(match byte {
-                    b'_' if drawing => b' ',
-                    0x60..=0x7E if drawing => cp437_glyph(DEC_DRAWING[byte as usize - 0x60]),
-                    _ => byte,
+                self.put(match byte {
+                    b'_' if drawing => ' ',
+                    0x60..=0x7E if drawing => DEC_DRAWING[byte as usize - 0x60],
+                    _ => byte as char,
                 });
             }
             EscapeState::Escape => {
@@ -474,13 +579,13 @@ impl Writer {
 
             b'\t' => {
                 let next_stop = (self.column_position / 8 + 1) * 8;
-                self.column_position = next_stop.min(BUFFER_WIDTH - 1);
+                self.column_position = next_stop.min(self.width - 1);
             }
 
             // Backspace moves left without erasing, as on a VT100; erasing
             // is "\b \b".
             0x08 => {
-                self.column_position = self.column_position.min(BUFFER_WIDTH - 1).saturating_sub(1);
+                self.column_position = self.column_position.min(self.width - 1).saturating_sub(1);
             }
 
             0x0E => self.charsets.current = 1, // SO
@@ -491,34 +596,39 @@ impl Writer {
         }
     }
 
-    /// Show `glyph` (a byte of the VGA font) at the cursor and move on,
-    /// wrapping to the next line first if the last one filled up.
-    fn put_glyph(&mut self, glyph: u8) {
-        if self.column_position >= BUFFER_WIDTH {
+    /// Show `c` at the cursor and move on, wrapping to the next line first
+    /// if the last one filled up.
+    fn put(&mut self, c: char) {
+        if self.column_position >= self.width {
             self.new_line();
         }
-        let attribute = self.attribute();
-        self.buffer.chars[self.row][self.column_position].write(ScreenChar {
-            ascii_character: glyph,
-            color_code: attribute,
-        });
+        let cell = Cell { character: c, ..self.blank() };
+        let (row, column) = (self.row, self.column_position);
+        self.line(row)[column] = cell;
         self.column_position += 1;
     }
 
-    /// The colours characters are written in: `color_code`, swapped if
-    /// reverse video is on. (VGA's background has only 8 colours; the top
-    /// bit means blinking.)
-    fn attribute(&self) -> ColorCode {
-        let code = self.color_code.0;
-        if self.reverse {
-            ColorCode(((code & 0x07) << 4) | ((code >> 4) & 0x07))
-        } else {
-            code_without_blink(code)
-        }
+    /// Row `row` of the screen, to be changed.
+    fn line(&mut self, row: usize) -> &mut [Cell] {
+        assert!(row < self.height);
+        self.touch(row, row + 1);
+        // Safety: `cells` has `height` rows of `width`, and is only used
+        // through the writer.
+        unsafe { core::slice::from_raw_parts_mut(self.cells.add(row * self.width), self.width) }
     }
 
-    fn blank(&self) -> ScreenChar {
-        ScreenChar { ascii_character: b' ', color_code: self.attribute() }
+    /// Rows `from..to` have to be looked at when drawing.
+    fn touch(&mut self, from: usize, to: usize) {
+        self.dirty = (self.dirty.0.min(from), self.dirty.1.max(to));
+    }
+
+    /// An empty cell, in the colours characters are written in: swapped if
+    /// reverse video is on.
+    fn blank(&self) -> Cell {
+        let (foreground, background) =
+            if self.reverse { (self.background, self.foreground) } else { (self.foreground, self.background) };
+        let style = if self.underline { STYLE_UNDERLINE } else { 0 };
+        Cell { character: ' ', foreground, background, style }
     }
 
     /// A DEC private sequence (ESC [ ? ...).
@@ -537,44 +647,44 @@ impl Writer {
 
     fn apply_csi(&mut self, final_byte: u8, csi: &CsiParams) {
         let n = csi.get(0, 1); // a missing count means 1
-        let column = self.column_position.min(BUFFER_WIDTH - 1);
+        let column = self.column_position.min(self.width - 1);
         match final_byte {
             b'A' => self.row = self.row.saturating_sub(n),
-            b'B' => self.row = (self.row + n).min(BUFFER_HEIGHT - 1),
-            b'C' => self.column_position = (column + n).min(BUFFER_WIDTH - 1),
+            b'B' => self.row = (self.row + n).min(self.height - 1),
+            b'C' => self.column_position = (column + n).min(self.width - 1),
             b'D' => self.column_position = column.saturating_sub(n),
             b'E' => {
-                self.row = (self.row + n).min(BUFFER_HEIGHT - 1);
+                self.row = (self.row + n).min(self.height - 1);
                 self.column_position = 0;
             }
             b'F' => {
                 self.row = self.row.saturating_sub(n);
                 self.column_position = 0;
             }
-            b'G' | b'`' => self.column_position = (n - 1).min(BUFFER_WIDTH - 1),
-            b'd' => self.row = (n - 1).min(BUFFER_HEIGHT - 1),
+            b'G' | b'`' => self.column_position = (n - 1).min(self.width - 1),
+            b'd' => self.row = (n - 1).min(self.height - 1),
             b'H' | b'f' => {
-                self.row = (csi.get(0, 1) - 1).min(BUFFER_HEIGHT - 1);
-                self.column_position = (csi.get(1, 1) - 1).min(BUFFER_WIDTH - 1);
+                self.row = (csi.get(0, 1) - 1).min(self.height - 1);
+                self.column_position = (csi.get(1, 1) - 1).min(self.width - 1);
             }
             b'J' => match csi.first() {
                 0 => {
-                    self.erase_cells(self.row, column, BUFFER_WIDTH);
-                    for row in self.row + 1..BUFFER_HEIGHT {
-                        self.erase_cells(row, 0, BUFFER_WIDTH);
+                    self.erase_cells(self.row, column, self.width);
+                    for row in self.row + 1..self.height {
+                        self.erase_cells(row, 0, self.width);
                     }
                 }
                 1 => {
                     for row in 0..self.row {
-                        self.erase_cells(row, 0, BUFFER_WIDTH);
+                        self.erase_cells(row, 0, self.width);
                     }
                     self.erase_cells(self.row, 0, column + 1);
                 }
                 // ESC [ 3 J also forgets the scrollback, as on Linux
                 // (`clear` sends it).
                 n => {
-                    for row in 0..BUFFER_HEIGHT {
-                        self.erase_cells(row, 0, BUFFER_WIDTH);
+                    for row in 0..self.height {
+                        self.erase_cells(row, 0, self.width);
                     }
                     if n == 3 {
                         SCROLLBACK.lock().clear();
@@ -582,28 +692,23 @@ impl Writer {
                 }
             },
             b'K' => match csi.first() {
-                0 => self.erase_cells(self.row, self.column_position.min(BUFFER_WIDTH), BUFFER_WIDTH),
+                0 => self.erase_cells(self.row, self.column_position.min(self.width), self.width),
                 1 => self.erase_cells(self.row, 0, column + 1),
-                _ => self.erase_cells(self.row, 0, BUFFER_WIDTH),
+                _ => self.erase_cells(self.row, 0, self.width),
             },
-            b'X' => self.erase_cells(self.row, column, (column + n).min(BUFFER_WIDTH)),
+            b'X' => self.erase_cells(self.row, column, (column + n).min(self.width)),
             b'P' => {
                 // Delete n characters: the rest of the line moves left.
-                let n = n.min(BUFFER_WIDTH - column);
-                for col in column..BUFFER_WIDTH - n {
-                    let moved = self.buffer.chars[self.row][col + n].read();
-                    self.buffer.chars[self.row][col].write(moved);
-                }
-                self.erase_cells(self.row, BUFFER_WIDTH - n, BUFFER_WIDTH);
+                let n = n.min(self.width - column);
+                self.line(self.row).copy_within(column + n.., column);
+                self.erase_cells(self.row, self.width - n, self.width);
                 self.column_position = column;
             }
             b'@' => {
                 // Insert n blanks: the rest of the line moves right.
-                let n = n.min(BUFFER_WIDTH - column);
-                for col in (column + n..BUFFER_WIDTH).rev() {
-                    let moved = self.buffer.chars[self.row][col - n].read();
-                    self.buffer.chars[self.row][col].write(moved);
-                }
+                let n = n.min(self.width - column);
+                let kept = self.width - n;
+                self.line(self.row).copy_within(column..kept, column + n);
                 self.erase_cells(self.row, column, column + n);
                 self.column_position = column;
             }
@@ -623,7 +728,7 @@ impl Writer {
             b'T' => self.scroll_down(self.scroll_top, self.scroll_bottom, n),
             b'r' => {
                 let top = csi.get(0, 1) - 1;
-                let bottom = (csi.get(1, BUFFER_HEIGHT) - 1).min(BUFFER_HEIGHT - 1);
+                let bottom = (csi.get(1, self.height) - 1).min(self.height - 1);
                 if top < bottom {
                     self.scroll_top = top;
                     self.scroll_bottom = bottom;
@@ -645,8 +750,6 @@ impl Writer {
     }
 
     fn apply_sgr(&mut self, params: &[u16]) {
-        let mut foreground = self.color_code.0 & 0x0F;
-        let mut background = (self.color_code.0 >> 4) & 0x07;
         let params = if params.is_empty() { &[0][..] } else { params };
         let mut i = 0;
         while i < params.len() {
@@ -654,61 +757,61 @@ impl Writer {
             i += 1;
             match param {
                 // 38;5;n and 48;5;n pick one of 256 colours, 38;2;r;g;b and
-                // 48;2;r;g;b any colour. VGA has 16 (and 8 backgrounds), so
-                // it's the nearest of those, as Linux works it out. A
-                // colour with too few parts is skipped.
-                38 | 48 => {
-                    let rgb = match params.get(i) {
+                // 48;2;r;g;b any colour. 58 is the same for underlines,
+                // which are always the text's colour here. A colour with
+                // too few parts is skipped.
+                38 | 48 | 58 => {
+                    let colour = match params.get(i) {
                         Some(5) if i + 1 < params.len() => {
                             i += 2;
-                            rgb_of_256(params[i - 1])
+                            colour_of_256(params[i - 1])
                         }
                         Some(2) if i + 3 < params.len() => {
                             i += 4;
                             let channel = |v: u16| v.min(255) as u8;
-                            (channel(params[i - 3]), channel(params[i - 2]), channel(params[i - 1]))
+                            Colour::rgb(channel(params[i - 3]), channel(params[i - 2]), channel(params[i - 1]))
                         }
                         _ => {
                             i += 1;
                             continue;
                         }
                     };
-                    if param == 38 {
-                        let (hue, bright) = foreground_of_rgb(rgb);
-                        self.bold = bright;
-                        foreground = hue | if bright { 0x08 } else { 0 };
-                    } else {
-                        background = background_of_rgb(rgb);
+                    match param {
+                        38 => self.foreground = colour,
+                        48 => self.background = colour,
+                        _ => {}
                     }
                 }
                 0 => {
                     self.bold = false;
                     self.reverse = false;
-                    foreground = DEFAULT_FOREGROUND;
-                    background = DEFAULT_BACKGROUND;
+                    self.underline = false;
+                    self.foreground = Colour::FOREGROUND;
+                    self.background = Colour::BACKGROUND;
                 }
                 1 => {
                     self.bold = true;
-                    foreground |= 0x08;
+                    self.foreground = self.foreground.brighter(true);
                 }
                 22 => {
                     self.bold = false;
-                    foreground &= 0x07;
+                    self.foreground = self.foreground.brighter(false);
                 }
+                4 | 21 => self.underline = true,
+                24 => self.underline = false,
                 7 => self.reverse = true,
                 27 => self.reverse = false,
                 30..=37 => {
-                    foreground = ANSI_TO_VGA[(param - 30) as usize] | if self.bold { 0x08 } else { 0 };
+                    self.foreground = Colour::basic(ANSI_TO_VGA[(param - 30) as usize]).brighter(self.bold);
                 }
-                39 => foreground = DEFAULT_FOREGROUND,
-                40..=47 => background = ANSI_TO_VGA[(param - 40) as usize],
-                49 => background = DEFAULT_BACKGROUND,
-                90..=97 => foreground = ANSI_TO_VGA[(param - 90) as usize] | 0x08,
-                100..=107 => background = ANSI_TO_VGA[(param - 100) as usize],
-                _ => {} // underline, blink, ...: VGA text mode can't show them
+                39 => self.foreground = Colour::FOREGROUND,
+                40..=47 => self.background = Colour::basic(ANSI_TO_VGA[(param - 40) as usize]),
+                49 => self.background = Colour::BACKGROUND,
+                90..=97 => self.foreground = Colour::basic(ANSI_TO_VGA[(param - 90) as usize] | 8),
+                100..=107 => self.background = Colour::basic(ANSI_TO_VGA[(param - 100) as usize] | 8),
+                _ => {} // blink, italics, ...: not shown
             }
         }
-        self.color_code = ColorCode((background << 4) | foreground);
     }
 
     /// Queue a reply for the program, after any still waiting (see
@@ -741,8 +844,10 @@ impl Writer {
         self.saved = SavedCursor {
             row: self.row,
             column: self.column_position,
-            color_code: self.color_code,
+            foreground: self.foreground,
+            background: self.background,
             bold: self.bold,
+            underline: self.underline,
             reverse: self.reverse,
             charsets: self.charsets,
         };
@@ -752,28 +857,33 @@ impl Writer {
         let saved = self.saved;
         self.row = saved.row;
         self.column_position = saved.column;
-        self.color_code = saved.color_code;
+        self.foreground = saved.foreground;
+        self.background = saved.background;
         self.bold = saved.bold;
+        self.underline = saved.underline;
         self.reverse = saved.reverse;
         self.charsets = saved.charsets;
     }
 
     /// ESC c: back to how the screen started, and cleared.
     fn reset(&mut self) {
-        self.color_code = ColorCode::new(Color::Yellow, Color::Black);
+        self.foreground = Colour::FOREGROUND;
+        self.background = Colour::BACKGROUND;
         self.bold = false;
+        self.underline = false;
         self.reverse = false;
         self.cursor_visible = true;
         self.charsets = Charsets::START;
         self.scroll_top = 0;
-        self.scroll_bottom = BUFFER_HEIGHT - 1;
-        for row in 0..BUFFER_HEIGHT {
-            self.erase_cells(row, 0, BUFFER_WIDTH);
+        self.scroll_bottom = self.height - 1;
+        for row in 0..self.height {
+            self.erase_cells(row, 0, self.width);
         }
         self.row = 0;
         self.column_position = 0;
     }
 
+    /// Put VGA's own cursor where ours is. (On a framebuffer it's drawn.)
     fn update_hardware_cursor(&mut self) {
         use x86_64::instructions::port::Port;
         let mut index: Port<u8> = Port::new(0x3D4);
@@ -792,8 +902,8 @@ impl Writer {
         }
         self.cursor_enabled = visible;
 
-        let col = self.column_position.min(BUFFER_WIDTH - 1);
-        let position = (self.row * BUFFER_WIDTH + col) as u16;
+        let col = self.column_position.min(self.width - 1);
+        let position = (self.row * self.width + col) as u16;
         unsafe {
             index.write(0x0F);
             data.write((position & 0xFF) as u8);
@@ -818,7 +928,7 @@ impl Writer {
     fn line_feed(&mut self) {
         if self.row == self.scroll_bottom {
             self.scroll_up(self.scroll_top, self.scroll_bottom, 1);
-        } else if self.row < BUFFER_HEIGHT - 1 {
+        } else if self.row < self.height - 1 {
             self.row += 1;
         }
     }
@@ -838,21 +948,15 @@ impl Writer {
     /// full-screen program's) aren't, as on Linux.
     fn scroll_up(&mut self, top: usize, bottom: usize, n: usize) {
         let n = n.min(bottom + 1 - top);
-        if top == 0 && bottom == BUFFER_HEIGHT - 1 && SCROLLBACK.lock().enabled() {
+        if top == 0 && bottom == self.height - 1 && SCROLLBACK.lock().enabled() {
             let mut scrollback = SCROLLBACK.lock();
             for row in 0..n {
-                let mut line = [ScreenChar::NONE; BUFFER_WIDTH];
-                for (col, cell) in line.iter_mut().enumerate() {
-                    *cell = self.buffer.chars[row][col].read();
-                }
-                scrollback.push(&line);
+                scrollback.push(self.line(row));
             }
         }
-        for row in top..bottom + 1 - n {
-            self.copy_row(row + n, row);
-        }
+        self.move_rows(top + n, bottom + 1, top);
         for row in bottom + 1 - n..=bottom {
-            self.erase_cells(row, 0, BUFFER_WIDTH);
+            self.erase_cells(row, 0, self.width);
         }
     }
 
@@ -860,64 +964,214 @@ impl Writer {
     /// up at the top.
     fn scroll_down(&mut self, top: usize, bottom: usize, n: usize) {
         let n = n.min(bottom + 1 - top);
-        for row in (top + n..=bottom).rev() {
-            self.copy_row(row - n, row);
-        }
+        self.move_rows(top, bottom + 1 - n, top + n);
         for row in top..top + n {
-            self.erase_cells(row, 0, BUFFER_WIDTH);
+            self.erase_cells(row, 0, self.width);
         }
     }
 
-    fn copy_row(&mut self, from: usize, to: usize) {
-        for col in 0..BUFFER_WIDTH {
-            let character = self.buffer.chars[from][col].read();
-            self.buffer.chars[to][col].write(character);
+    /// Copy rows `from..to` to where row `at` is on.
+    fn move_rows(&mut self, from: usize, to: usize, at: usize) {
+        assert!(from <= to && to <= self.height && at + (to - from) <= self.height);
+        self.touch(at, at + (to - from));
+        // Safety: as in `line`; both are inside the screen, and may overlap.
+        unsafe {
+            core::ptr::copy(self.cells.add(from * self.width), self.cells.add(at * self.width), (to - from) * self.width);
         }
     }
 
     /// Blank columns `from..to` of `row`.
     fn erase_cells(&mut self, row: usize, from: usize, to: usize) {
-        let blank = self.blank();
-        for col in from..to {
-            self.buffer.chars[row][col].write(blank);
+        // Underlining is for text: it doesn't fill what's erased.
+        let blank = Cell { style: 0, ..self.blank() };
+        self.line(row)[from..to].fill(blank);
+    }
+
+    // --------------------------------------------------------------
+    // Drawing.
+    // --------------------------------------------------------------
+
+    /// What `row` should show: the screen's row, or while looking back, one
+    /// that scrolled off.
+    fn wanted(&self, row: usize) -> &[Cell] {
+        let scrollback = SCROLLBACK.lock();
+        // Row 0 is `offset` lines back from the live screen's first.
+        let line = if row < scrollback.offset {
+            scrollback.line(scrollback.len - scrollback.offset + row)
+        } else {
+            unsafe { self.cells.add((row - scrollback.offset) * self.width) }
+        };
+        // Safety: as in `line`; the scrollback's lines are as wide, and only
+        // change through the writer too.
+        unsafe { core::slice::from_raw_parts(line, self.width) }
+    }
+
+    /// The rows that may need drawing, for the caller to draw now. What
+    /// changes from here on is for the next time.
+    fn take_dirty(&mut self) -> (usize, usize) {
+        self.touch(self.row, self.row + 1); // the cursor may just have come here
+        let (from, to) = core::mem::replace(&mut self.dirty, CLEAN);
+        self.drawn_at = crate::time::uptime_nanos();
+        BEHIND.store(false, Ordering::Relaxed);
+        (from, to.min(self.height))
+    }
+
+    /// Draw everything that's changed.
+    fn draw(&mut self) {
+        let (from, to) = self.take_dirty();
+        self.draw_rows(from, to);
+        if let Display::Text = self.display {
+            self.update_hardware_cursor();
         }
     }
+
+    /// Draw the cells in rows `from..to` that differ from what's shown.
+    fn draw_rows(&mut self, from: usize, to: usize) {
+        let live = !self.viewing_scrollback();
+        let cursor = (self.cursor_visible && live).then_some((self.row, self.column_position.min(self.width - 1)));
+        for row in from..to {
+            if cursor.is_some_and(|(at, _)| at == row) {
+                self.touch(row, row + 1); // it may have left by the next time
+            }
+            let wanted = self.wanted(row).as_ptr();
+            for column in 0..self.width {
+                // Safety: both are inside a row, as in `line`.
+                let (mut cell, drawn) = unsafe { (*wanted.add(column), &mut *self.drawn.add(row * self.width + column)) };
+                if cursor == Some((row, column)) {
+                    cell.style |= STYLE_CURSOR;
+                }
+                if cell == *drawn {
+                    continue;
+                }
+                *drawn = cell;
+                match &self.display {
+                    Display::Pixels(screen) => screen.draw(row, column, &cell),
+                    // Safety: VGA's text memory, which every address space
+                    // has at this address.
+                    Display::Text => unsafe {
+                        (0xb8000 as *mut ScreenChar).add(row * BUFFER_WIDTH + column).write_volatile(cell.text())
+                    },
+                }
+            }
+        }
+    }
+
+    /// After output: draw it, unless that was done a moment ago. Then the
+    /// `refresher` does, and this returns true if it has to be told.
+    fn draw_soon(&mut self) -> bool {
+        let soon = matches!(self.display, Display::Pixels(_))
+            && REFRESHING.load(Ordering::Relaxed)
+            && crate::time::uptime_nanos() < self.drawn_at + DRAW_NANOS;
+        if !soon {
+            self.draw();
+        }
+        soon && !BEHIND.swap(true, Ordering::Relaxed)
+    }
+}
+
+/// `Writer::dirty` with no rows in it.
+const CLEAN: (usize, usize) = (usize::MAX, 0);
+/// How long after drawing on a framebuffer the next time may be.
+const DRAW_NANOS: u64 = 16_000_000;
+/// How many rows the `refresher` draws at a time, with interrupts off.
+const DRAW_ROWS: usize = 8;
+/// There's output that hasn't been drawn, which the `refresher` is to do.
+static BEHIND: AtomicBool = AtomicBool::new(false);
+/// The `refresher` is running.
+static REFRESHING: AtomicBool = AtomicBool::new(false);
+const CHANNEL: crate::scheduler::Channel = 0x5C4E << 48;
+
+/// The thread that draws what came too soon after the last time.
+pub fn refresher() -> ! {
+    use x86_64::instructions::interrupts::without_interrupts;
+    crate::scheduler::set_current_name(b"screen");
+    REFRESHING.store(true, Ordering::Relaxed);
+    loop {
+        // Armed before looking, so a wake in between isn't lost.
+        let due = without_interrupts(|| WRITER.lock().drawn_at) + DRAW_NANOS;
+        let behind = BEHIND.load(Ordering::Relaxed);
+        let wait = crate::scheduler::Wait::new(&[CHANNEL], behind.then_some(due));
+        if !BEHIND.load(Ordering::Relaxed) || crate::time::uptime_nanos() < due {
+            wait.sleep();
+            continue;
+        }
+        drop(wait);
+        let (from, to) = without_interrupts(|| WRITER.lock().take_dirty());
+        for row in (from..to).step_by(DRAW_ROWS) {
+            without_interrupts(|| WRITER.lock().draw_rows(row, to.min(row + DRAW_ROWS)));
+        }
+    }
+}
+
+/// From now on, the screen is `screen` rather than VGA's text mode, with as
+/// many rows and columns as fit, and what was on it at the top. Stays in
+/// text mode if there's no memory for its cells.
+pub fn use_framebuffer(screen: Framebuffer) {
+    let (width, height) = (screen.columns(), screen.rows());
+    let bytes = (width * height * size_of::<Cell>()) as u64;
+    let allocate = || Some(memory_at(crate::memory::allocate_contiguous(bytes.div_ceil(4096))?) as *mut Cell);
+    let Some((cells, drawn)) = allocate().zip(allocate()) else { return };
+    screen.clear();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        for i in 0..width * height {
+            unsafe {
+                cells.add(i).write(Cell { style: 0, ..writer.blank() });
+                drawn.add(i).write(Cell::NEVER);
+            }
+        }
+        // The first row with something on it goes to the top.
+        let written = |row: usize| writer.wanted(row).iter().any(|cell| cell.character != ' ');
+        let first = (0..writer.row).find(|&row| written(row)).unwrap_or(writer.row);
+        for row in first..=writer.row {
+            let line = writer.wanted(row);
+            let count = line.len().min(width);
+            unsafe { core::ptr::copy_nonoverlapping(line.as_ptr(), cells.add((row - first) * width), count) };
+        }
+        writer.row -= first;
+        writer.saved.row = 0;
+        writer.saved.column = 0;
+        (writer.width, writer.height) = (width, height);
+        (writer.scroll_top, writer.scroll_bottom) = (0, height - 1);
+        (writer.cells, writer.drawn, writer.display) = (cells, drawn, Display::Pixels(screen));
+        writer.dirty = (0, height);
+        writer.draw();
+    });
+    let (x, y) = screen.size();
+    crate::tty::CONSOLE.set_window([height as u16, width as u16, x as u16, y as u16]);
+}
+
+/// Whether the screen shows any colour, not just VGA's 16.
+pub fn true_colour() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| matches!(WRITER.lock().display, Display::Pixels(_)))
+}
+
+/// Where a frame is in the map of physical memory.
+fn memory_at(frame: x86_64::structures::paging::PhysFrame) -> u64 {
+    crate::memory::physical_memory_offset().as_u64() + frame.start_address().as_u64()
 }
 
 // ------------------------------------------------------------------
 // SCROLLBACK — the lines that scrolled off the top, for Shift+PageUp
 // ------------------------------------------------------------------
 
-impl ScreenChar {
-    const NONE: ScreenChar = ScreenChar { ascii_character: 0, color_code: ColorCode(0) };
-}
-
 /// How many lines that scrolled off the top are kept.
 const SCROLLBACK_LINES: usize = 1000;
-/// Lines that fit in a 4 KiB frame (160 bytes each).
-const LINES_PER_FRAME: usize = 4096 / (BUFFER_WIDTH * 2);
-/// Frames for the lines, plus one for a copy of the live screen.
-const SCROLLBACK_FRAMES: usize = SCROLLBACK_LINES.div_ceil(LINES_PER_FRAME) + 1;
 
-type Line = [ScreenChar; BUFFER_WIDTH];
-
-/// The lines that scrolled off the top of the screen, as a ring, and what
-/// is shown while looking back through them, as the Linux console's
-/// Shift+PageUp and Shift+PageDown do. While looking back, the screen
-/// shows old lines and the live screen is kept aside; any output or
-/// other keypress puts it back first. Only touched with `WRITER` locked
-/// (and always locked after it).
+/// The lines that scrolled off the top of the screen, as a ring, and how far
+/// back the view is, as the Linux console's Shift+PageUp and Shift+PageDown
+/// had it. Any output or other keypress goes back to the live screen. Only
+/// touched with `WRITER` locked (and always locked after it).
 ///
-/// The lines are kept in frames from the frame allocator
-/// (`enable_scrollback`), reached through the mapping of all physical
-/// memory: output is written under whatever page table is active, a
-/// program's included, which maps that but not the kernel's heap. (In the
-/// kernel image they would push it past 0x400000, where programs are
-/// linked.) Until then, nothing is kept.
+/// The lines are in frames from the frame allocator (`enable_scrollback`),
+/// reached through the mapping of all physical memory: output is written
+/// under whatever page table is active, a program's included, which maps
+/// that but not the kernel's heap. Until then, nothing is kept.
 struct Scrollback {
-    /// Each frame's address in the physical-memory mapping; 0 before
-    /// `enable_scrollback`. The last one holds the live screen.
-    frames: [u64; SCROLLBACK_FRAMES],
+    /// Room for `SCROLLBACK_LINES` lines of `width` cells; null before
+    /// `enable_scrollback`.
+    cells: *mut Cell,
+    width: usize,
     /// The oldest line's index, and how many are kept.
     start: usize,
     len: usize,
@@ -925,47 +1179,32 @@ struct Scrollback {
     offset: usize,
 }
 
+// As for `Writer`.
+unsafe impl Send for Scrollback {}
+
 impl Scrollback {
-    const fn new() -> Scrollback {
-        Scrollback { frames: [0; SCROLLBACK_FRAMES], start: 0, len: 0, offset: 0 }
-    }
-
     fn enabled(&self) -> bool {
-        self.frames[0] != 0
+        !self.cells.is_null()
     }
 
-    /// Where line slot `slot` (0..SCROLLBACK_LINES) is stored.
-    fn slot(&mut self, slot: usize) -> &mut Line {
-        let address = self.frames[slot / LINES_PER_FRAME] + ((slot % LINES_PER_FRAME) * BUFFER_WIDTH * 2) as u64;
-        // A frame of ours, mapped for as long as the kernel runs.
-        unsafe { &mut *(address as *mut Line) }
-    }
-
-    /// Row `row` of the copy of the live screen.
-    fn live(&mut self, row: usize) -> &mut Line {
-        let address = self.frames[SCROLLBACK_FRAMES - 1] + (row * BUFFER_WIDTH * 2) as u64;
-        unsafe { &mut *(address as *mut Line) }
-    }
-
-    fn push(&mut self, line: &Line) {
-        if !self.enabled() {
+    fn push(&mut self, line: &[Cell]) {
+        if !self.enabled() || line.len() != self.width {
             return;
         }
         if self.len < SCROLLBACK_LINES {
-            let slot = (self.start + self.len) % SCROLLBACK_LINES;
-            *self.slot(slot) = *line;
             self.len += 1;
         } else {
-            let slot = self.start;
-            *self.slot(slot) = *line;
             self.start = (self.start + 1) % SCROLLBACK_LINES;
         }
+        let to = self.line(self.len - 1);
+        // Safety: a line of ours, and `line` is one of the screen's.
+        unsafe { core::ptr::copy_nonoverlapping(line.as_ptr(), to, self.width) };
     }
 
     /// The `i`th line kept, oldest first.
-    fn line(&mut self, i: usize) -> Line {
-        let slot = (self.start + i) % SCROLLBACK_LINES;
-        *self.slot(slot)
+    fn line(&self, i: usize) -> *mut Cell {
+        assert!(i < self.len);
+        unsafe { self.cells.add((self.start + i) % SCROLLBACK_LINES * self.width) }
     }
 
     /// Forget every line kept. Only from output, which has put the live
@@ -976,69 +1215,43 @@ impl Scrollback {
     }
 }
 
-/// Start keeping what scrolls off the top, in frames from `frames` (the
-/// boot code's frame allocator), reached at `physical_memory_offset`.
-/// Without enough frames, nothing is kept.
-pub fn enable_scrollback(
-    physical_memory_offset: x86_64::VirtAddr,
-    frames: &mut impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB>,
-) {
-    let mut addresses = [0u64; SCROLLBACK_FRAMES];
-    for address in addresses.iter_mut() {
-        let Some(frame) = frames.allocate_frame() else { return };
-        *address = physical_memory_offset.as_u64() + frame.start_address().as_u64();
-    }
+/// Start keeping what scrolls off the top, once the screen has the size
+/// it'll stay. Without enough memory, nothing is kept.
+pub fn enable_scrollback() {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let _writer = WRITER.lock(); // the order every user takes the locks in
-        SCROLLBACK.lock().frames = addresses;
+        let width = WRITER.lock().width; // the order every user takes the locks in
+        let bytes = (SCROLLBACK_LINES * width * size_of::<Cell>()) as u64;
+        if let Some(frame) = crate::memory::allocate_contiguous(bytes.div_ceil(4096)) {
+            let cells = memory_at(frame) as *mut Cell;
+            *SCROLLBACK.lock() = Scrollback { cells, width, start: 0, len: 0, offset: 0 };
+        }
     });
 }
 
-static SCROLLBACK: Mutex<Scrollback> = Mutex::new(Scrollback::new());
+static SCROLLBACK: Mutex<Scrollback> =
+    Mutex::new(Scrollback { cells: core::ptr::null_mut(), width: 0, start: 0, len: 0, offset: 0 });
 
 impl Writer {
     /// Move the view `delta` lines back into the scrollback (negative:
     /// forward, towards the live screen), within what's kept.
     fn scroll_view(&mut self, delta: isize) {
         let mut scrollback = SCROLLBACK.lock();
-        if !scrollback.enabled() {
-            return;
+        let offset = (scrollback.offset as isize + delta).clamp(0, scrollback.len as isize) as usize;
+        if core::mem::replace(&mut scrollback.offset, offset) != offset {
+            self.touch(0, self.height);
         }
-        let was = scrollback.offset;
-        let offset = (was as isize + delta).clamp(0, scrollback.len as isize) as usize;
-        if offset == was {
-            return;
-        }
-        if was == 0 {
-            // Leaving the live screen: keep it, and hide the cursor.
-            for row in 0..BUFFER_HEIGHT {
-                for col in 0..BUFFER_WIDTH {
-                    scrollback.live(row)[col] = self.buffer.chars[row][col].read();
-                }
-            }
-        }
-        scrollback.offset = offset;
-        // Line `i` of everything (the scrollback, then the live screen)
-        // is shown at row `i - first`.
-        let first = scrollback.len - offset;
-        for row in 0..BUFFER_HEIGHT {
-            let i = first + row;
-            let kept = scrollback.len;
-            let line = if i < kept { scrollback.line(i) } else { *scrollback.live(i - kept) };
-            for (col, &cell) in line.iter().enumerate() {
-                self.buffer.chars[row][col].write(cell);
-            }
-        }
-        drop(scrollback);
-        self.update_hardware_cursor();
+    }
+
+    /// Half a screen back (or forward), and show it.
+    fn turn_page(&mut self, back: bool) {
+        let half = self.height as isize / 2;
+        self.scroll_view(if back { half } else { -half });
+        self.draw();
     }
 
     /// Back to the live screen, if the view is in the scrollback.
     fn scroll_to_live(&mut self) {
-        let offset = SCROLLBACK.lock().offset;
-        if offset > 0 {
-            self.scroll_view(-(offset as isize));
-        }
+        self.scroll_view(isize::MIN / 2);
     }
 
     fn viewing_scrollback(&self) -> bool {
@@ -1048,43 +1261,39 @@ impl Writer {
 
 /// Shift+PageUp: half a screen back into the lines that scrolled off.
 pub fn scroll_back() {
-    x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().scroll_view(BUFFER_HEIGHT as isize / 2));
+    x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().turn_page(true));
 }
 
 /// Shift+PageDown: half a screen forward, towards the live screen.
 pub fn scroll_forward() {
-    x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().scroll_view(-(BUFFER_HEIGHT as isize / 2)));
+    x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().turn_page(false));
 }
 
 /// Back to the live screen (any other key does this).
 pub fn scroll_to_live() {
-    x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().scroll_to_live());
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        if writer.viewing_scrollback() {
+            writer.scroll_to_live();
+            writer.draw();
+        }
+    });
 }
 
-/// A colour code with VGA's blink bit cleared (it would blink, not show a
-/// bright background).
-/// One of the 256 colours of 38;5;n as red, green and blue: the 16 basic
-/// ones, then a 6x6x6 cube, then 24 greys, with the values Linux's
-/// console gives them.
-fn rgb_of_256(index: u16) -> (u8, u8, u8) {
-    let i = index.min(255) as u32;
-    let level = |v: u32| (v * 255 / 6) as u8;
+/// One of the 256 colours of 38;5;n: the 16 basic ones, then a 6x6x6 cube,
+/// then 24 greys, with the values xterm gives them.
+fn colour_of_256(index: u16) -> Colour {
+    let i = index.min(255) as u8;
+    let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
     match i {
-        0..=7 => {
-            let on = |bit: u32| if i & bit != 0 { 0xAA } else { 0 };
-            (on(1), on(2), on(4))
-        }
-        8..=15 => {
-            let on = |bit: u32| if i & bit != 0 { 0xFF } else { 0x55 };
-            (on(1), on(2), on(4))
-        }
+        0..=15 => Colour::basic(ANSI_TO_VGA[i as usize & 7] | i & 8),
         16..=231 => {
             let cube = i - 16;
-            (level(cube / 36), level(cube / 6 % 6), level(cube % 6))
+            Colour::rgb(level(cube / 36), level(cube / 6 % 6), level(cube % 6))
         }
         _ => {
-            let grey = (i * 10 - 2312) as u8;
-            (grey, grey, grey)
+            let grey = 8 + 10 * (i - 232);
+            Colour::rgb(grey, grey, grey)
         }
     }
 }
@@ -1143,16 +1352,20 @@ const CP437_ALIASES: [(char, u8); 46] = [
     ('Ø', 0xE8), ('\u{2126}', 0xEA), ('ð', 0xEB), ('ø', 0xED), ('∈', 0xEE), ('\u{FFFD}', 0xFE),
 ];
 
+/// The ASCII character that's shown for `c` by a font without it, if one is.
+pub fn lookalike(c: char) -> Option<char> {
+    CP437_ALIASES.iter().find(|&&(u, _)| u == c).map(|&(_, glyph)| glyph as char).filter(|c| (' '..='~').contains(c))
+}
+
 /// The VGA font's glyph for `c`, or the square (0xFE) if it has none.
 fn cp437_glyph(c: char) -> u8 {
+    if (' '..='~').contains(&c) {
+        return c as u8;
+    }
     if let Some(i) = CP437_HIGH.iter().position(|&h| h == c) {
         return 0x80 + i as u8;
     }
     CP437_LOW.iter().chain(&CP437_ALIASES).find(|&&(u, _)| u == c).map_or(0xFE, |&(_, glyph)| glyph)
-}
-
-fn code_without_blink(code: u8) -> ColorCode {
-    ColorCode(code & 0x7F)
 }
 
 // By implementing fmt::Write for Writer, we're telling Rust:
@@ -1175,44 +1388,51 @@ impl fmt::Write for Writer {
 // GLOBAL WRITER — one shared Writer for the whole kernel
 // ------------------------------------------------------------------
 
-// lazy_static! creates a global variable that initializes the first time it's accessed,
-// not at compile time. We need this because:
-//   1. Rust can't convert raw pointers (0xb8000) to references at compile time
-//   2. We need the Writer to exist for the entire program lifetime
 lazy_static! {
     // Mutex wraps Writer so only one piece of code can write to the screen at a time.
     // Without Mutex, two things could write simultaneously and corrupt the output.
-    pub static ref WRITER: Mutex<Writer> = Mutex::new(Writer {
-        column_position: 0, // start at the leftmost column
-        row: BUFFER_HEIGHT - 1, // of the bottom row; output scrolls up from there
-        reverse: false,
-        color_code: ColorCode::new(Color::Yellow, Color::Black), // yellow text on black background
-        // This is where the magic happens:
-        // Cast the integer 0xb8000 to a raw mutable pointer to Buffer,
-        // then dereference and borrow it as a mutable reference.
-        // unsafe is required because we're telling Rust "trust me, this address is valid."
-        buffer: unsafe { &mut *(0xb8000 as *mut Buffer) },
-        escape: EscapeState::Ground,
-        csi: CsiParams::EMPTY,
-        bold: false,
-        cursor_enabled: false,
-        cursor_visible: true,
-        saved: SavedCursor {
-            row: 0,
-            column: 0,
-            color_code: ColorCode::new(Color::Yellow, Color::Black),
-            bold: false,
+    pub static ref WRITER: Mutex<Writer> = {
+        // Safety: this runs once, and nothing else uses them.
+        let [cells, drawn] = unsafe { &mut *(&raw mut FIRST_CELLS) };
+        cells.fill(Cell { character: ' ', foreground: Colour::FOREGROUND, background: Colour::BACKGROUND, style: 0 });
+        Mutex::new(Writer {
+            column_position: 0, // start at the leftmost column
+            row: BUFFER_HEIGHT - 1, // of the bottom row; output scrolls up from there
+            width: BUFFER_WIDTH,
+            height: BUFFER_HEIGHT,
             reverse: false,
+            underline: false,
+            foreground: Colour::FOREGROUND, // yellow text on black background
+            background: Colour::BACKGROUND,
+            cells: cells.as_mut_ptr(),
+            drawn: drawn.as_mut_ptr(),
+            dirty: (0, BUFFER_HEIGHT),
+            display: Display::Text,
+            drawn_at: 0,
+            escape: EscapeState::Ground,
+            csi: CsiParams::EMPTY,
+            bold: false,
+            cursor_enabled: false,
+            cursor_visible: true,
+            saved: SavedCursor {
+                row: 0,
+                column: 0,
+                foreground: Colour::FOREGROUND,
+                background: Colour::BACKGROUND,
+                bold: false,
+                underline: false,
+                reverse: false,
+                charsets: Charsets::START,
+            },
+            scroll_top: 0,
+            scroll_bottom: BUFFER_HEIGHT - 1,
+            report: [0; REPORT_SIZE],
+            report_len: 0,
+            utf8: Utf8::EMPTY,
             charsets: Charsets::START,
-        },
-        scroll_top: 0,
-        scroll_bottom: BUFFER_HEIGHT - 1,
-        report: [0; REPORT_SIZE],
-        report_len: 0,
-        utf8: Utf8::EMPTY,
-        charsets: Charsets::START,
-        newline_returns: true,
-    });
+            newline_returns: true,
+        })
+    };
 }
 
 // ------------------------------------------------------------------
@@ -1237,11 +1457,14 @@ macro_rules! println {
 }
 
 #[doc(hidden)]
-/// The column the next character will be written at (0-79). The terminal
+/// The column the next character will be written at, from 0. The terminal
 /// (src/tty.rs) notes it when a line of input starts, to know how far back
 /// to move when erasing a tab.
 pub fn cursor_column() -> usize {
-    x86_64::instructions::interrupts::without_interrupts(|| WRITER.lock().column_position.min(BUFFER_WIDTH - 1))
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let writer = WRITER.lock();
+        writer.column_position.min(writer.width - 1)
+    })
 }
 
 /// A reply the screen owes the program that wrote to it (the answer to
@@ -1258,7 +1481,7 @@ pub fn take_report() -> Option<([u8; REPORT_SIZE], usize)> {
 /// A program's output, as bytes: UTF-8, decoded across calls
 /// (`Writer::write_utf8_byte`). `newline_returns` is the terminal's ONLCR.
 pub fn write_bytes(bytes: &[u8], newline_returns: bool) {
-    x86_64::instructions::interrupts::without_interrupts(|| {
+    let later = x86_64::instructions::interrupts::without_interrupts(|| {
         let mut writer = WRITER.lock();
         writer.scroll_to_live();
         writer.newline_returns = newline_returns;
@@ -1266,8 +1489,21 @@ pub fn write_bytes(bytes: &[u8], newline_returns: bool) {
             writer.write_utf8_byte(byte);
         }
         writer.newline_returns = true; // for the kernel's own messages
-        writer.update_hardware_cursor();
+        writer.draw_soon()
     });
+    if later {
+        crate::scheduler::wake(CHANNEL);
+    }
+}
+
+/// For the panic handler: take the locks from whoever has them, as that may
+/// be what panicked. Only with interrupts off, and nothing else to run.
+pub fn unlock_for_panic() {
+    // Safety: their holder never runs again.
+    unsafe {
+        SCROLLBACK.force_unlock();
+        WRITER.force_unlock();
+    }
 }
 
 pub fn _print(args: fmt::Arguments) {
@@ -1282,7 +1518,8 @@ pub fn _print(args: fmt::Arguments) {
         // Output shows on the live screen: back to it first.
         writer.scroll_to_live();
         writer.write_fmt(args).unwrap();
-        writer.update_hardware_cursor();
+        // At once: it may be the last thing the kernel does.
+        writer.draw();
     });
 }
 
@@ -1321,9 +1558,9 @@ fn test_backspace_erases_last_char() {
 
         assert_eq!(writer.column_position, start_column);
         let row = writer.row;
-        assert_eq!(writer.buffer.chars[row][start_column].read().ascii_character, b'x');
+        assert_eq!(writer.wanted(row)[start_column].text().ascii_character, b'x');
         writer.write_string("\x08 \x08");
-        assert_eq!(writer.buffer.chars[row][start_column].read().ascii_character, b' ');
+        assert_eq!(writer.wanted(row)[start_column].text().ascii_character, b' ');
 
         // Backspacing again, now at column 0, must not panic or underflow.
         writer.write_byte(0x08);
@@ -1342,7 +1579,7 @@ fn test_cursor_escape_sequences() {
         let mut writer = WRITER.lock();
         writer.new_line();
         let row = BUFFER_HEIGHT - 1;
-        let cell = |writer: &Writer, col: usize| writer.buffer.chars[row][col].read().ascii_character;
+        let cell = |writer: &Writer, col: usize| writer.wanted(row)[col].text().ascii_character;
 
         writer.write_string("abcd");
         writer.write_string("\x1b[3D"); // back to just after 'a'
@@ -1380,7 +1617,7 @@ fn test_println_output() {
         let mut writer = WRITER.lock();
         writeln!(writer, "\n{}", s).expect("writeln failed");
         for (i, c) in s.chars().enumerate() {
-            let screen_char = writer.buffer.chars[BUFFER_HEIGHT - 2][i].read();
+            let screen_char = writer.wanted(BUFFER_HEIGHT - 2)[i].text();
             assert_eq!(char::from(screen_char.ascii_character), c);
         }
     });
@@ -1394,7 +1631,7 @@ fn test_color_escape_sequences() {
         let mut writer = WRITER.lock();
         writer.new_line();
         let row = BUFFER_HEIGHT - 1;
-        let cell = |writer: &Writer, col: usize| writer.buffer.chars[row][col].read();
+        let cell = |writer: &Writer, col: usize| writer.wanted(row)[col].text();
 
         // A carriage return goes back to column 0 without erasing.
         writer.write_string("xy\rZ");
@@ -1425,7 +1662,7 @@ fn test_line_drawing() {
         let mut writer = WRITER.lock();
         writer.new_line();
         let row = BUFFER_HEIGHT - 1;
-        let glyph = |writer: &Writer, col: usize| writer.buffer.chars[row][col].read().ascii_character;
+        let glyph = |writer: &Writer, col: usize| writer.wanted(row)[col].text().ascii_character;
         // G1 by SO, back by SI; then G0 itself, saved and restored.
         writer.write_string("q\x0eqxA\x0fq\x1b(0lk\x1b7\x1b(Bl\x1b8j\x1b(Bj");
         let shown: [u8; 9] = core::array::from_fn(|col| glyph(&writer, col));
@@ -1449,9 +1686,9 @@ fn test_tab_stops() {
         writer.new_line();
         writer.write_string("1\tab\tc");
         let row = BUFFER_HEIGHT - 1;
-        assert_eq!(writer.buffer.chars[row][8].read().ascii_character, b'a');
-        assert_eq!(writer.buffer.chars[row][16].read().ascii_character, b'c');
-        assert_eq!(writer.buffer.chars[row][1].read().ascii_character, b' ');
+        assert_eq!(writer.wanted(row)[8].text().ascii_character, b'a');
+        assert_eq!(writer.wanted(row)[16].text().ascii_character, b'c');
+        assert_eq!(writer.wanted(row)[1].text().ascii_character, b' ');
     });
 }
 
@@ -1464,7 +1701,7 @@ fn test_full_screen_sequences() {
 
     interrupts::without_interrupts(|| {
         let mut writer = WRITER.lock();
-        let cell = |writer: &Writer, row: usize, col: usize| writer.buffer.chars[row][col].read().ascii_character;
+        let cell = |writer: &Writer, row: usize, col: usize| writer.wanted(row)[col].text().ascii_character;
 
         writer.write_string("\x1b[H\x1b[2J"); // home, clear
         assert_eq!((writer.row, writer.column_position), (0, 0));
@@ -1494,8 +1731,8 @@ fn test_full_screen_sequences() {
 
         writer.write_string("\x1b[5;1H\x1b[7mR\x1b[27mN");
         let normal = ColorCode::new(Color::Yellow, Color::Black);
-        assert_eq!(writer.buffer.chars[4][0].read().color_code, ColorCode::new(Color::Black, Color::Brown));
-        assert_eq!(writer.buffer.chars[4][1].read().color_code, normal);
+        assert_eq!(writer.wanted(4)[0].text().color_code, ColorCode::new(Color::Black, Color::Brown));
+        assert_eq!(writer.wanted(4)[1].text().color_code, normal);
 
         writer.write_string("\x1b[7;12H\x1b[6n");
         assert_eq!(&writer.report[..writer.report_len], b"\x1b[7;12R");
@@ -1523,7 +1760,7 @@ fn test_sequences_swallowed() {
 
     interrupts::without_interrupts(|| {
         let mut writer = WRITER.lock();
-        let cell = |writer: &Writer, col: usize| writer.buffer.chars[0][col].read();
+        let cell = |writer: &Writer, col: usize| writer.wanted(0)[col].text();
         let normal = ColorCode::new(Color::Yellow, Color::Black);
         writer.write_string("\x1b[H\x1b[2J");
         writer.write_string("a\x1bP+q4D73\x1b\\b\x1b]11;?\x07c\x1b]0;title \u{263A}\x1b\\d\x1b_apc\x1b\\e\x1b^pm\x07f");
@@ -1557,15 +1794,15 @@ fn test_sequences_swallowed() {
 }
 
 // Colours past VGA's 16: 256-colour and 24-bit ones, with ';' or ':'
-// between their parts, come out as the nearest VGA colour, as on Linux;
-// one with too few parts is skipped.
+// between their parts, are kept as they are, and come out as the nearest
+// VGA colour in text mode, as on Linux; one with too few parts is skipped.
 #[test_case]
 fn test_extended_colours() {
     use x86_64::instructions::interrupts;
 
     interrupts::without_interrupts(|| {
         let mut writer = WRITER.lock();
-        let colour = |writer: &Writer, col: usize| writer.buffer.chars[0][col].read().color_code;
+        let colour = |writer: &Writer, col: usize| writer.wanted(0)[col].text().color_code;
         writer.write_string("\x1b[H\x1b[2J");
         writer.write_string("\x1b[38;2;224;226;234;48;2;20;22;27ma"); // Neovim's default: bright white on black
         assert_eq!(colour(&writer, 0), ColorCode::new(Color::White, Color::Black));
@@ -1581,7 +1818,42 @@ fn test_extended_colours() {
         assert_eq!(colour(&writer, 5), ColorCode::new(Color::Red, Color::Red));
         writer.write_string("\x1b[0;38;2;9;9m\x1b[32mg"); // too few parts: skipped
         assert_eq!(colour(&writer, 6), ColorCode::new(Color::Green, Color::Black));
+        assert_eq!(writer.wanted(0)[1].foreground, Colour::rgb(255, 0, 0));
+        assert_eq!(writer.wanted(0)[3].foreground.pixel(), 0x808080);
+        assert_eq!(colour_of_256(208).pixel(), 0xFF8700);
+        // Underlining, whose own colour is taken and dropped.
+        writer.write_string("\x1b[0;4;58;2;1;31;7mh\x1b[24mi");
+        let (h, i) = (writer.wanted(0)[7], writer.wanted(0)[8]);
+        assert_eq!((h.style, i.style), (STYLE_UNDERLINE, 0));
+        assert_eq!((h.foreground, h.background), (Colour::FOREGROUND, Colour::BACKGROUND));
         writer.write_string("\x1b[0m\x1b[25;1H");
+    });
+}
+
+// Only what changed is drawn, and what's drawn is what's wanted.
+#[test_case]
+fn test_drawing_what_changed() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        let vga = |row: usize, column: usize| unsafe { (0xb8000 as *const ScreenChar).add(row * 80 + column).read_volatile() };
+        writer.write_string("\x1b[?25h\x1b[H\x1b[2Jone\r\ntwo");
+        writer.draw();
+        assert_eq!((vga(0, 0).ascii_character, vga(1, 0).ascii_character), (b'o', b't'));
+        assert_eq!(writer.dirty, (1, 2)); // just the cursor's
+        // In parts, with the cursor in the first, and more output between.
+        writer.write_string("\x1b[20;1Hlast\x1b[H");
+        let (from, to) = writer.take_dirty();
+        assert_eq!((from, to), (0, 20));
+        writer.draw_rows(0, 8);
+        writer.write_string("\x1b[2;1HTwo");
+        writer.draw_rows(8, 20);
+        assert_eq!((vga(1, 0).ascii_character, vga(19, 0).ascii_character), (b't', b'l'));
+        assert_eq!(writer.dirty, (0, 2));
+        writer.draw();
+        assert_eq!(vga(1, 0).ascii_character, b'T');
+        writer.write_string("\x1b[25;1H");
+        writer.draw();
+        assert_eq!(writer.dirty, (24, 25));
     });
 }
 
@@ -1594,7 +1866,7 @@ fn test_utf8_glyphs() {
 
     interrupts::without_interrupts(|| {
         let mut writer = WRITER.lock();
-        let glyph = |writer: &Writer, col: usize| writer.buffer.chars[0][col].read().ascii_character;
+        let glyph = |writer: &Writer, col: usize| writer.wanted(0)[col].text().ascii_character;
         writer.write_string("\x1b[H\x1b[2J");
         for &byte in "─│é■".as_bytes() {
             writer.write_utf8_byte(byte);
@@ -1631,7 +1903,7 @@ fn test_scrollback() {
     use x86_64::instructions::interrupts;
 
     let row_text = |writer: &Writer, row: usize| -> [u8; 8] {
-        core::array::from_fn(|col| writer.buffer.chars[row][col].read().ascii_character)
+        core::array::from_fn(|col| writer.wanted(row)[col].text().ascii_character)
     };
     interrupts::without_interrupts(|| {
         let mut writer = WRITER.lock();
