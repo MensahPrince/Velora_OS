@@ -14,10 +14,11 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Networking, third round: TCP, our own. BusyBox's `wget`, `nc` and `httpd` work (see `tcp.md`).
 - Networking, fourth round: DHCP with BusyBox's `udhcpc`, `ifconfig` and `route`, packet sockets (see `dhcp.md`).
 - Networking, fifth round: netlink, so `ip` works, several addresses on an interface, and `/proc/net/tcp` and the like for `netstat` (see `netlink.md`).
+- HTTPS: `curl` with mbedTLS and Mozilla's certificates, and a real `vfork` (see `https.md`).
 
 ## Where we are
 
-Netlink was done on 2026-12-21 (branch `feat/netlink`). Next is HTTPS, networking step 4 below: a TLS library and `curl`.
+HTTPS was done on 2026-12-22 (branch `feat/https`, on top of `feat/netlink`). `curl` fetches and checks HTTPS pages. Next in networking is `git`, step 4 below, or one of the other parts.
 
 ## Known bugs
 
@@ -28,7 +29,7 @@ Netlink was done on 2026-12-21 (branch `feat/netlink`). Next is HTTPS, networkin
 1. **More TCP**, when something needs it: SACK and timestamps (faster recovery from losses), urgent data, buffers that grow, SYN cookies. See the end of `tcp.md`.
 2. **More netlink**, when something needs it: address lifetimes, other routing tables and rules, route metrics. See the end of `netlink.md`. Also, on the loopback, `connect` returning only once the listener has the connection, as on Linux.
 3. **IP details:** fragmentation and reassembly, the error queue (IP_RECVERR, MSG_ERRQUEUE), control messages (IP_RECVTTL, IP_PKTINFO, SO_TIMESTAMP), rate limiting of ICMP errors, and multicast.
-4. **TLS programs:** `curl` and `git` over HTTPS, built statically with a TLS library (BearSSL or mbedTLS). They need TCP (done), DNS (done), the time (done), `getrandom` (done) and certificates in `/etc/ssl`.
+4. **More TLS programs:** `git` over HTTPS, built on the libcurl of `scripts/build-curl.sh`, with zlib (which would give `curl` compression too). HTTP/2 needs nghttp2.
 5. **IPv6**, perhaps: neighbour discovery, ICMPv6 and SLAAC.
 6. **Other cards and real hardware:** virtio's modern interface (MSI-X), then e1000 (QEMU's default, and common real hardware), then perhaps an RTL8139 or Intel's newer cards. Wi-Fi is a separate project of months (firmware, 802.11, WPA), and is a long way off.
 

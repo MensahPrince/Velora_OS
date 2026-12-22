@@ -27,7 +27,7 @@ It was written against Linux's own code, read as reference only (`rtnetlink.c`, 
 
 - **On Linux:** all 127 pass, in the kind of namespace `iftest` uses, with `promote_secondaries` off (the kernel's default, which some distributions change).
 - **On Velora:** all 127 pass, 36 runs out of 36.
-- **BusyBox's `ip`:** 34 commands gave the same output and exit code on Velora and Linux, but for the hardware address, the flags of the kind of card, and `ip rule add`, which Velora refuses.
+- **BusyBox's `ip`:** 36 commands gave the same output and exit code on Velora and Linux, but for the hardware address, the flags of the kind of card, and `ip rule add`, which Velora refuses.
 - **With a real Linux peer** on a tap device: three addresses on eth0, in two networks, each answered pings and ARP, one a TCP connection. A deleted one stopped answering.
 - **Without a card:** `ip` shows `lo`, and nothing crashes.
 - **Everything else:** `cargo test` and all the other test programs pass.

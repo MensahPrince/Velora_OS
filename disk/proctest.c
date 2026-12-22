@@ -4,7 +4,8 @@
 // execve at once leave exactly one winner, setpgid's and setsid's
 // checks, futex's argument checks, bitsets and wakes that race a signal,
 // orphans getting a new parent, clone's flags, exit signal and wait4's
-// __WCLONE, and kill finding a zombie. Prints one line per check and
+// __WCLONE, and kill finding a zombie; and vfork, whose child shares its
+// parent's memory while the parent waits (https.md). Prints one line per check and
 // "proctest: OK" if every one passed; `proctest NAME` runs one part.
 //
 // Run it by its full path (/proctest): it re-executes itself.
@@ -12,6 +13,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <spawn.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -465,7 +467,204 @@ static void zombie_part(void) {
     check(kill(-child, 0) == -1 && errno == ESRCH, "and its group: ESRCH");
 }
 
+// ---- vfork ----
+
+extern char **environ;
+static long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static volatile int shared, rang, rang_during, child_done;
+static volatile char *volatile given;
+static void on_alarm(int sig) {
+    (void)sig;
+    rang = 1;
+    rang_during = !child_done;
+}
+static int sharing_child(void *arg) {
+    (void)arg;
+    sleep_ms(50);
+    shared = 77;
+    return 5;
+}
+static void *spin_thread(void *stop) {
+    long n = 0;
+    while (!*(volatile int *)stop) n++;
+    return (void *)n;
+}
+
+static void vfork_part(void) {
+    shared = 0;
+    pid_t pid = vfork();
+    if (pid == 0) {
+        sleep_ms(60);
+        shared = getpid();
+        _exit(9);
+    }
+    check(pid > 0 && shared == pid, "vfork: the child's write is seen, and waited for");
+    int status = reap(pid, 0);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 9, "...and its exit status is there");
+
+    // Until execve, not until the program ends.
+    long start = now_ms();
+    char *later[] = {(char *)self, "--sleep", "800", NULL};
+    pid = vfork();
+    if (pid == 0) {
+        execv(self, later);
+        _exit(1);
+    }
+    long took = now_ms() - start;
+    check(pid > 0 && took < 600 && waitpid(pid, &status, WNOHANG) == 0, "it returns once the child has called execve");
+    status = reap(pid, 0);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 6, "...and the program runs on");
+
+    // How BusyBox and others learn that there's no such program.
+    volatile int failed = 0;
+    pid = vfork();
+    if (pid == 0) {
+        execl("/no/such/program", "x", NULL);
+        failed = errno;
+        _exit(127);
+    }
+    reap(pid, 0);
+    check(failed == ENOENT, "an execve that failed: the parent sees the child's note");
+
+    // Descriptors, directory and handlers are the child's own.
+    int fds[2];
+    pipe(fds);
+    signal(SIGUSR2, SIG_IGN);
+    pid = vfork();
+    if (pid == 0) {
+        close(fds[0]);
+        chdir("/");
+        signal(SIGUSR2, SIG_DFL);
+        _exit(0);
+    }
+    reap(pid, 0);
+    char c = 'x';
+    check(write(fds[1], &c, 1) == 1 && read(fds[0], &c, 1) == 1 && signal(SIGUSR2, SIG_DFL) == SIG_IGN, "its descriptors and handlers are its own");
+    close(fds[0]);
+    close(fds[1]);
+
+    // Memory it maps, and what it adds to the heap, are the parent's too.
+    given = NULL;
+    void *before = sbrk(0);
+    pid = vfork();
+    if (pid == 0) {
+        char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        p[5000] = 42;
+        given = p;
+        syscall(SYS_brk, (char *)before + 8192);
+        ((char *)before)[8000] = 24;
+        _exit(0);
+    }
+    reap(pid, 0);
+    check(given && given[5000] == 42, "memory the child mapped stays");
+    check((void *)syscall(SYS_brk, 0) == (char *)before + 8192 && ((char *)before)[8000] == 24, "...and what it added to the heap");
+    char *more = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(more != MAP_FAILED && more != given && given[5000] == 42 && more[5000] == 0, "...which a new mapping doesn't land on");
+    syscall(SYS_brk, before);
+    munmap((void *)given, 8192);
+    munmap(more, 8192);
+
+    // A signal for the parent waits until the child is done.
+    signal(SIGALRM, on_alarm);
+    rang = rang_during = child_done = 0;
+    alarm(1);
+    pid = vfork();
+    if (pid == 0) {
+        sleep_ms(1300);
+        child_done = 1;
+        _exit(0);
+    }
+    check(rang && !rang_during, "a signal's handler runs after the child is done");
+    reap(pid, 0);
+    signal(SIGALRM, SIG_DFL);
+
+    // The child killed instead.
+    pid = vfork();
+    if (pid == 0) {
+        kill(getpid(), SIGKILL);
+        _exit(0);
+    }
+    status = reap(pid, 0);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "a child that's killed lets the parent go on");
+
+    // The parent killed: the child, in what was its memory, goes on.
+    pipe(fds);
+    pid = fork();
+    if (pid == 0) {
+        pid_t parent = getpid();
+        if (vfork() == 0) {
+            kill(parent, SIGKILL);
+            sleep_ms(100);
+            shared = 5;
+            write(fds[1], "k", 1);
+            _exit(0);
+        }
+        _exit(1);
+    }
+    status = reap(pid, 0);
+    c = 0;
+    read(fds[0], &c, 1);
+    check(WIFSIGNALED(status) && c == 'k', "a parent that's killed: the child goes on");
+    close(fds[0]);
+    close(fds[1]);
+
+    // clone with CLONE_VM alone: shared, and no waiting.
+    static char stack[16384] __attribute__((aligned(16)));
+    shared = 0;
+    start = now_ms();
+    pid = clone(sharing_child, stack + sizeof stack, CLONE_VM | SIGCHLD, NULL);
+    int at_once = shared;
+    status = reap(pid, 0);
+    check(at_once == 0 && shared == 77 && WIFEXITED(status) && WEXITSTATUS(status) == 5, "clone with CLONE_VM: memory shared, no waiting");
+
+    // Another thread of the parent's isn't held up.
+    volatile int stop = 0;
+    pthread_t t;
+    void *turns = NULL;
+    pthread_create(&t, NULL, spin_thread, (void *)&stop);
+    pid = vfork();
+    if (pid == 0) {
+        sleep_ms(100);
+        execv(self, later);
+        _exit(1);
+    }
+    kill(pid, SIGKILL);
+    reap(pid, 0);
+    stop = 1;
+    pthread_join(t, &turns);
+    check((long)turns > 1000, "the parent's other threads run on");
+
+    // posix_spawn is built on it.
+    char *args[] = {(char *)self, "--exit", "12", NULL};
+    int made = posix_spawn(&pid, self, NULL, NULL, args, environ);
+    status = made == 0 ? reap(pid, 0) : -1;
+    check(made == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 12, "posix_spawn");
+    check(posix_spawn(&pid, "/no/such/program", NULL, NULL, args, environ) == ENOENT, "...of what isn't there: ENOENT");
+
+    int ok = 1;
+    for (int i = 0; i < 200; i++) {
+        volatile int note = 0;
+        pid = vfork();
+        if (pid == 0) {
+            if (i % 4 == 0) execv(self, args);
+            note = i + 1;
+            _exit(3);
+        }
+        status = reap(pid, 0);
+        ok &= i % 4 == 0 ? WEXITSTATUS(status) == 12 : note == i + 1 && WEXITSTATUS(status) == 3;
+    }
+    check(ok, "200 of them");
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--sleep") == 0) {
+        sleep_ms(atoi(argv[2]));
+        return 6;
+    }
     self = argv[0];
     if (argc == 3 && strcmp(argv[1], "--exit") == 0) return atoi(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--signal-ready") == 0) {
@@ -476,7 +675,7 @@ int main(int argc, char **argv) {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         {"exec", exec_part},       {"execrace", execrace_part}, {"setpgid", setpgid_part},
         {"setsid", setsid_part},   {"futex", futex_part},       {"orphan", orphan_part},
-        {"clone", clone_part},     {"zombie", zombie_part},
+        {"clone", clone_part},     {"zombie", zombie_part},     {"vfork", vfork_part},
     };
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         int chosen = 0;

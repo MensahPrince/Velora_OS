@@ -537,7 +537,8 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         // Processes (src/process.rs). Everything runs as root (uid/gid 0).
         // What glibc and musl pass clone for them: a child that ends with
         // SIGCHLD.
-        SYS_FORK | SYS_VFORK => process::fork(frame, crate::signal::SIGCHLD as u64, 0, 0, 0, 0),
+        SYS_FORK => process::fork(frame, crate::signal::SIGCHLD as u64, 0, 0, 0, 0),
+        SYS_VFORK => process::fork(frame, process::VFORK, 0, 0, 0, 0),
         // clone(flags, stack, parent_tid, child_tid, tls)
         SYS_CLONE => process::fork(frame, a1, a2, a3, frame.r10, frame.r8),
         SYS_EXECVE => process::execve(frame, a1, a2, a3),

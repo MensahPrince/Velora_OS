@@ -100,7 +100,32 @@ pub fn set_current_user_memory(memory: UserMemory) {
             thread.user_memory = memory;
         }
         sync_group(state, current, false);
+        // And a process that shares its memory without being a thread of
+        // it (`vfork`).
+        let Some(table) = state.threads[current].as_ref().and_then(|t| t.page_table) else { return };
+        for thread in state.threads.iter_mut().flatten().filter(|t| t.page_table == Some(table)) {
+            thread.user_memory = memory;
+        }
     })
+}
+
+/// Whether the child `pid` made by `vfork` is still in its parent's memory:
+/// it hasn't ended or called `execve`. Either wakes `exit_channel(pid)`.
+pub fn vfork_child_busy(pid: Pid) -> bool {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref().expect("scheduler not initialized");
+        slot_of(state, pid).and_then(|slot| state.threads[slot].as_ref()).is_some_and(|thread| thread.vfork)
+    })
+}
+
+/// The running thread is done with its parent's memory, if it was in it.
+fn vfork_done(state: &mut SchedulerState) {
+    let current = state.current;
+    let pid = pack_pid(current, state.slot_generations[current]);
+    if state.threads[current].as_mut().is_some_and(|thread| core::mem::take(&mut thread.vfork)) {
+        wake_channel(state, exit_channel(pid));
+    }
 }
 
 /// Claim the addresses for a mapping the running thread is about to make,
@@ -365,6 +390,9 @@ struct Thread {
     /// Where a new process writes its pid when it first runs, in its own
     /// memory (`clone`'s CLONE_CHILD_SETTID without CLONE_VM). 0 for none.
     set_child_tid: u64,
+    /// Made by `vfork` (`clone`'s CLONE_VFORK), and still in its parent's
+    /// memory: the parent waits until this is cleared.
+    vfork: bool,
 }
 
 /// What an open descriptor refers to: see src/file.rs.
@@ -570,6 +598,7 @@ impl Thread {
             futex_bitset: u32::MAX,
             futex_woken: false,
             set_child_tid: 0,
+            vfork: false,
         }
     }
 }
@@ -2061,6 +2090,7 @@ pub fn exit_current_thread() -> ! {
 
     let id = state.current;
     assert_ne!(id, 0, "the boot thread can't exit");
+    vfork_done(state);
     record_exit(state, id);
 
     let next = state
@@ -3070,7 +3100,8 @@ pub fn map_current_kernel_stack(
 
 /// `execve`'s switch: the running process now runs in `page_table`, with
 /// a fresh FS base, FPU state, heap/mmap bookkeeping and signal handlers.
-/// Returns the old page table for the caller to free. CR3 is switched
+/// Returns the old page table for the caller to free, unless another
+/// process is still in it (its `vfork` parent, usually). CR3 is switched
 /// here, with interrupts off so the thread's record and the live registers
 /// change together.
 ///
@@ -3082,6 +3113,7 @@ pub fn map_current_kernel_stack(
 pub fn replace_current_image(page_table: PhysFrame, memory: UserMemory) -> Option<PhysFrame> {
     interrupts::without_interrupts(|| {
         take_leader_slot();
+        let stack = current_kernel_stack();
         let old = with_current_thread(|thread| {
             let old = thread.page_table.replace(page_table);
             thread.fs_base = 0;
@@ -3095,7 +3127,17 @@ pub fn replace_current_image(page_table: PhysFrame, memory: UserMemory) -> Optio
         FsBase::write(VirtAddr::new(0));
         FpuState::new().restore();
         unsafe { Cr3::write(page_table, Cr3::read().1) };
-        old
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        vfork_done(state);
+        let old = old?;
+        if state.threads.iter().flatten().any(|thread| thread.page_table == Some(old)) {
+            // Only this thread's kernel stack comes out of it, as for a
+            // thread that ends (see `reap_zombie`).
+            memory::unmap_borrowed(old, stack, memory::physical_memory_offset());
+            return None;
+        }
+        Some(old)
     })
 }
 
@@ -3141,7 +3183,9 @@ pub fn reap_exited() {
 /// descriptors, directory, signal handlers and FS base, which returns to
 /// ring 3 with `frame`'s registers, and with FS base `tls` if given
 /// (`clone`'s CLONE_SETTLS) or else the caller's. Returns the child's pid,
-/// or `None` if the thread table is full.
+/// or `None` if the thread table is full. `vfork`: its parent is going to
+/// wait for it (see `Thread::vfork`), and `page_table` may be the caller's
+/// own.
 ///
 /// Interrupts stay off from creating the child until it's fully set up:
 /// it's runnable from the moment it exists, and running it any earlier
@@ -3151,6 +3195,7 @@ pub fn fork_current(
     page_table: PhysFrame,
     tls: Option<u64>,
     child: ForkChild,
+    vfork: bool,
     kernel_mapper: &mut OffsetPageTable,
     child_mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
@@ -3185,6 +3230,7 @@ pub fn fork_current(
         thread.execed = false;
         thread.clear_child_tid = options.clear_child_tid;
         thread.set_child_tid = options.set_child_tid;
+        thread.vfork = vfork;
         thread.pgid = pgid;
         thread.sid = sid;
         thread.signals = signals;
