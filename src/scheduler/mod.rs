@@ -295,6 +295,8 @@ struct Thread {
     cwd: String,
     /// The permissions new files don't get (`umask`).
     umask: u16,
+    /// Who it acts as (src/cred.rs). Each thread has its own, as on Linux.
+    credentials: Credentials,
     /// The process that started this one (by `fork`, or Velora's
     /// `spawn`), which `wait4` reports its exit to; 0 for none.
     parent: Pid,
@@ -398,6 +400,7 @@ struct Thread {
 }
 
 /// What an open descriptor refers to: see src/file.rs.
+use crate::cred::Credentials;
 use crate::file::Handle;
 use crate::signal::{SigInfo, SignalState};
 
@@ -573,6 +576,7 @@ impl Thread {
             open_files: None,
             cwd: String::new(),
             umask: 0o022,
+            credentials: Credentials::ROOT,
             parent: 0,
             pgid: 0,
             sid: 0,
@@ -1271,6 +1275,29 @@ pub fn current_umask() -> u16 {
     with_current_thread(|thread| thread.umask)
 }
 
+/// Who the running thread acts as.
+pub fn current_credentials() -> Credentials {
+    with_running(|thread| thread.credentials)
+}
+
+pub fn set_current_credentials(credentials: Credentials) {
+    with_running(|thread| thread.credentials = credentials);
+}
+
+/// Process `pid`'s credentials (its first thread's), 0 for the caller's
+/// own. `None` if there's no such process.
+pub fn credentials_of(pid: Pid) -> Option<Credentials> {
+    if pid == 0 {
+        return Some(current_credentials());
+    }
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref()?;
+        let slot = slot_of(state, pid).or_else(|| process_slot(state, pid))?;
+        state.threads[slot].as_ref().map(|thread| thread.credentials)
+    })
+}
+
 /// Change the running process's umask. Returns the old one.
 pub fn set_current_umask(umask: u16) -> u16 {
     with_process(|thread| core::mem::replace(&mut thread.umask, umask))
@@ -1960,7 +1987,7 @@ fn fire_itimers(state: &mut SchedulerState, now: u64) {
             state.itimers[i] = NO_ITIMERS;
             continue;
         };
-        let info = SigInfo::from_process(crate::signal::SI_KERNEL, 0);
+        let info = SigInfo::from_process(crate::signal::SI_KERNEL, 0, 0);
         post_signal(state, target, crate::signal::SIGALRM, info);
         let entry = &mut state.itimers[i];
         entry.real_at = if timer.real_interval == 0 {
@@ -2453,9 +2480,9 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
     for held in state.held.iter_mut().filter(|h| **h == me) {
         *held = 0;
     }
-    let (parent, pgid, status, exit_signal) = {
+    let (parent, pgid, status, exit_signal, uid) = {
         let thread = state.threads[id].as_ref().expect("exiting thread missing");
-        (thread.parent, thread.pgid, thread.exit_status, thread.exit_signal)
+        (thread.parent, thread.pgid, thread.exit_status, thread.exit_signal, thread.credentials.user.real)
     };
     // Groups this exit might orphan (see `hang_up_orphaned`): its own and
     // its children's, noting which were orphaned already.
@@ -2505,9 +2532,9 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
         }
         // `status` is an exit code << 8, or the signal that ended it.
         let info = if status & 0x7f == 0 {
-            SigInfo { code: crate::signal::CLD_EXITED, pid: me as u32, status: (status >> 8 & 0xff) as i32, addr: 0 }
+            SigInfo { code: crate::signal::CLD_EXITED, pid: me as u32, uid, status: (status >> 8 & 0xff) as i32, addr: 0 }
         } else {
-            SigInfo { code: crate::signal::CLD_KILLED, pid: me as u32, status: (status & 0x7f) as i32, addr: 0 }
+            SigInfo { code: crate::signal::CLD_KILLED, pid: me as u32, uid, status: (status & 0x7f) as i32, addr: 0 }
         };
         // The exit signal goes to a thread that doesn't block it, which
         // isn't always the one SIGCHLD would pick.
@@ -2702,8 +2729,54 @@ pub fn set_sid() -> Result<Pid, i64> {
     })
 }
 
+/// Whether the running thread may send thread `slot` `signal` (Linux's
+/// `check_kill_permission`): its own process always; SIGCONT anywhere in
+/// its session, for a shell to continue its jobs; else by who they are.
+fn may_signal(state: &SchedulerState, slot: ThreadId, signal: u8) -> bool {
+    let (Some(me), Some(target)) = (state.threads[state.current].as_ref(), state.threads[slot].as_ref()) else { return false };
+    (me.tgid != 0 && me.tgid == target.tgid)
+        || slot == state.current
+        || me.credentials.may_signal(&target.credentials)
+        || (signal == crate::signal::SIGCONT && me.sid == target.sid)
+}
+
+/// What sending a signal came to, for the processes it was meant for.
+#[derive(Clone, Copy, Default)]
+pub struct Sent {
+    /// How many there were.
+    pub found: usize,
+    /// How many of them the sender may signal, which got it.
+    pub allowed: usize,
+}
+
+/// Send `signal` (0: none, only see if it could be) to thread `slot`, if
+/// the running thread may, and note in `sent` what came of it.
+fn send(state: &mut SchedulerState, slot: ThreadId, signal: u8, info: SigInfo, sent: &mut Sent) {
+    sent.found += 1;
+    if may_signal(state, slot, signal) {
+        sent.allowed += 1;
+        if signal != 0 {
+            post_signal(state, slot, signal, info);
+        }
+    }
+}
+
+/// `kill`: send `signal` to process `pid`, as the running thread.
+pub fn send_to_pid(pid: Pid, signal: u8, info: SigInfo) -> Sent {
+    interrupts::without_interrupts(|| {
+        let mut sent = Sent::default();
+        let mut guard = SCHEDULER.lock();
+        if let Some(state) = guard.as_mut()
+            && let Some(slot) = signal_target(state, pid, signal.max(1))
+        {
+            send(state, slot, signal, info, &mut sent);
+        }
+        sent
+    })
+}
+
 /// Mark `signal` pending for process `pid`, with `info` for a handler.
-/// False if there's no such process.
+/// False if there's no such process. From the kernel: it may.
 pub fn signal_pid(pid: Pid, signal: u8, info: SigInfo) -> bool {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
@@ -2727,13 +2800,14 @@ pub fn zombie_exists(pid: Pid, group: bool) -> bool {
 
 /// `kill(-1, signal)`: mark `signal` pending for every process but the
 /// kernel's own threads, process 1 and `except` (the sender), as Linux
-/// does. Returns how many there were.
-pub fn signal_all(signal: u8, info: SigInfo, except: Pid) -> usize {
+/// does.
+pub fn send_to_all(signal: u8, info: SigInfo, except: Pid) -> Sent {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
-        let Some(state) = guard.as_mut() else { return 0 };
+        let Some(state) = guard.as_mut() else { return Sent::default() };
         let mut done = [0 as Pid; MAX_THREADS];
         let mut count = 0;
+        let mut sent = Sent::default();
         for slot in 0..MAX_THREADS {
             let Some(thread) = state.threads[slot].as_ref() else { continue };
             if thread.page_table.is_none() || state.zombie == Some(slot) {
@@ -2745,56 +2819,77 @@ pub fn signal_all(signal: u8, info: SigInfo, except: Pid) -> usize {
             }
             done[count] = tgid;
             count += 1;
-            if let Some(target) = signal_target(state, tgid, signal) {
-                post_signal(state, target, signal, info);
+            if let Some(target) = signal_target(state, tgid, signal.max(1)) {
+                send(state, target, signal, info, &mut sent);
             }
         }
-        count
+        sent
     })
 }
 
-/// Mark `signal` pending for thread `tid` alone (`tkill`, `tgkill`), which
-/// must belong to process `tgid` unless that's 0. False if there's no such
-/// thread.
-pub fn signal_thread(tgid: Pid, tid: Pid, signal: u8, info: SigInfo) -> bool {
+/// Send `signal` to thread `tid` alone (`tkill`, `tgkill`), which must
+/// belong to process `tgid` unless that's 0.
+pub fn send_to_thread(tgid: Pid, tid: Pid, signal: u8, info: SigInfo) -> Sent {
     interrupts::without_interrupts(|| {
+        let mut sent = Sent::default();
         let mut guard = SCHEDULER.lock();
-        let Some(state) = guard.as_mut() else { return false };
-        let Some(slot) = slot_of(state, tid).filter(|&slot| state.zombie != Some(slot)) else { return false };
+        let Some(state) = guard.as_mut() else { return sent };
+        let Some(slot) = slot_of(state, tid).filter(|&slot| state.zombie != Some(slot)) else { return sent };
         let owner = state.threads[slot].as_ref().map_or(0, |t| t.tgid);
-        if tgid != 0 && owner != tgid && tid != tgid {
-            return false;
+        if tgid == 0 || owner == tgid || tid == tgid {
+            send(state, slot, signal, info, &mut sent);
         }
-        post_signal(state, slot, signal, info);
-        true
+        sent
     })
 }
 
-/// Mark `signal` pending for every process in group `group`. Returns how
-/// many there were.
+/// Call `f` with a thread of each process in group `group` that takes
+/// `signal`.
+fn each_in_group(state: &mut SchedulerState, group: Pid, signal: u8, mut f: impl FnMut(&mut SchedulerState, ThreadId)) {
+    // Once per process, not per thread.
+    let mut done = [0 as Pid; MAX_THREADS];
+    let mut count = 0;
+    for slot in 0..MAX_THREADS {
+        let Some(thread) = state.threads[slot].as_ref() else { continue };
+        if thread.pgid != group || thread.page_table.is_none() || state.zombie == Some(slot) {
+            continue;
+        }
+        let tgid = thread.tgid;
+        if done[..count].contains(&tgid) {
+            continue;
+        }
+        done[count] = tgid;
+        count += 1;
+        if let Some(target) = signal_target(state, tgid, signal.max(1)) {
+            f(state, target);
+        }
+    }
+}
+
+/// Mark `signal` pending for every process in group `group`: from the
+/// kernel (Ctrl+C, a hangup). Returns how many there were.
 pub fn signal_group(group: Pid, signal: u8, info: SigInfo) -> usize {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let Some(state) = guard.as_mut() else { return 0 };
-        // Once per process, not per thread.
-        let mut done = [0 as Pid; MAX_THREADS];
         let mut count = 0;
-        for slot in 0..MAX_THREADS {
-            let Some(thread) = state.threads[slot].as_ref() else { continue };
-            if thread.pgid != group || thread.page_table.is_none() || state.zombie == Some(slot) {
-                continue;
-            }
-            let tgid = thread.tgid;
-            if done[..count].contains(&tgid) {
-                continue;
-            }
-            done[count] = tgid;
+        each_in_group(state, group, signal, |state, slot| {
+            post_signal(state, slot, signal, info);
             count += 1;
-            if let Some(target) = signal_target(state, tgid, signal) {
-                post_signal(state, target, signal, info);
-            }
-        }
+        });
         count
+    })
+}
+
+/// `kill` with a group: send `signal` to every process in it that the
+/// running thread may signal.
+pub fn send_to_group(group: Pid, signal: u8, info: SigInfo) -> Sent {
+    interrupts::without_interrupts(|| {
+        let mut sent = Sent::default();
+        let mut guard = SCHEDULER.lock();
+        let Some(state) = guard.as_mut() else { return sent };
+        each_in_group(state, group, signal, |state, slot| send(state, slot, signal, info, &mut sent));
+        sent
     })
 }
 
@@ -2915,14 +3010,18 @@ fn notify_parent(state: &mut SchedulerState, slot: ThreadId) {
     let Some(parent) = state.threads[slot].as_ref().map(|t| t.parent) else { return };
     let Some(parent_slot) = signal_target(state, parent, SIGCHLD) else { return };
     wake_channel(state, child_change_channel(parent));
-    let (pid, stopped) = match state.threads[slot].as_ref() {
-        Some(t) => (if t.tgid != 0 { t.tgid } else { pack_pid(slot, state.slot_generations[slot]) }, t.stopped),
+    let (pid, stopped, uid) = match state.threads[slot].as_ref() {
+        Some(t) => (
+            if t.tgid != 0 { t.tgid } else { pack_pid(slot, state.slot_generations[slot]) },
+            t.stopped,
+            t.credentials.user.real,
+        ),
         None => return,
     };
     let info = if stopped != 0 {
-        SigInfo { code: crate::signal::CLD_STOPPED, pid: pid as u32, status: stopped as i32, addr: 0 }
+        SigInfo { code: crate::signal::CLD_STOPPED, pid: pid as u32, uid, status: stopped as i32, addr: 0 }
     } else {
-        SigInfo { code: crate::signal::CLD_CONTINUED, pid: pid as u32, status: crate::signal::SIGCONT as i32, addr: 0 }
+        SigInfo { code: crate::signal::CLD_CONTINUED, pid: pid as u32, uid, status: crate::signal::SIGCONT as i32, addr: 0 }
     };
     let Some(parent_thread) = state.threads[parent_slot].as_mut() else { return };
     if parent_thread.signals.actions[SIGCHLD as usize - 1].flags & SA_NOCLDSTOP == 0 {
@@ -3247,6 +3346,7 @@ pub fn fork_current(
         unsafe { Cr3::write(state.kernel_page_table, flags) };
         let current = state.current;
         let (child_slot, _) = unpack_pid(child);
+        let credentials = state.threads[current].as_ref().expect("current thread missing").credentials;
         let (files, cwd, umask, user_memory, pgid, sid, signals, identity, grandparent, own_exit_signal) = {
             let me = state.threads[current].as_mut().expect("current thread missing");
             let files = files_of(me).lock().copy();
@@ -3256,6 +3356,7 @@ pub fn fork_current(
         thread.open_files = files; // the console defaults it was given are dropped here
         thread.cwd = cwd;
         thread.umask = umask;
+        thread.credentials = credentials;
         thread.user_memory = user_memory;
         // CLONE_PARENT: a sibling of the caller, which ends with the
         // caller's own exit signal, as on Linux.
@@ -3341,6 +3442,7 @@ pub fn spawn_thread(
         let (child_slot, _) = unpack_pid(child);
         let me = state.threads[current].as_mut().expect("current thread missing");
         let files = Some(files_of(me).clone()); // the same table
+        let credentials = me.credentials;
         let (files, cwd, umask, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
             (files, me.cwd.clone(), me.umask, me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
         let signals = me.signals.for_thread();
@@ -3348,6 +3450,7 @@ pub fn spawn_thread(
         thread.open_files = files;
         thread.cwd = cwd;
         thread.umask = umask;
+        thread.credentials = credentials;
         thread.user_memory = user_memory;
         thread.parent = parent;
         thread.pgid = pgid;
@@ -3431,6 +3534,7 @@ pub struct ProcessInfo {
     pub pgid: Pid,
     pub sid: Pid,
     pub identity: Identity,
+    pub credentials: Credentials,
     /// 'R' (running or ready) or 'S' (waiting).
     pub state: u8,
     pub cpu_nanos: u64,
@@ -3478,6 +3582,7 @@ pub fn processes() -> Vec<ProcessInfo> {
                 pgid: thread.pgid,
                 sid: thread.sid,
                 identity: thread.identity,
+                credentials: thread.credentials,
                 state: if thread.stopped != 0 {
                     b'T'
                 } else if thread.waiting && slot != state.current {

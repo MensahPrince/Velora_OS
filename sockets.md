@@ -33,7 +33,7 @@ A socket is a new kind of open file (`file::Object::Socket`) holding a `socket::
 - There's no garbage collector for sockets that only reach themselves in flight (a socket sent over itself and then closed stays allocated).
 - Buffer accounting counts payload bytes, without Linux's per-buffer overhead.
 - SO_RCVTIMEO, SO_SNDTIMEO and SO_LINGER are accepted and read back as zero. Several other options are only stored.
-- Credentials are always uid and gid 0, since Velora has no users.
+- ~~Credentials are always uid and gid 0, since Velora has no users.~~ They're the real ones since `users.md`.
 
 ## Still missing for Neovim
 

@@ -30,6 +30,7 @@
 // the kernel's page table, and tries again.
 // ============================================================
 
+use crate::cred::{self, Credentials};
 use crate::cache;
 use crate::ext2::{self, Inode, Time};
 use crate::fs::{self, Last, Locked, Walk};
@@ -354,7 +355,8 @@ impl Stat {
         let mode = if is_dir { ext2::S_IFDIR | 0o555 } else { ext2::S_IFREG | 0o444 };
         let now = now();
         let links = if is_dir { 2 } else { 1 };
-        Stat { device: PROC_DEVICE, links, block_size: 1024, accessed: now, modified: now, changed: now, ..Stat::other(mode, inode_of(path)) }
+        let (uid, gid) = procfs::owner(path);
+        Stat { uid, gid, device: PROC_DEVICE, links, block_size: 1024, accessed: now, modified: now, changed: now, ..Stat::other(mode, inode_of(path)) }
     }
 
     fn of(number: u32, inode: &Inode, block_size: usize) -> Stat {
@@ -387,12 +389,6 @@ const PROC_DEVICE: u64 = makedev(0, 5);
 fn now() -> Time {
     let (seconds, nanos) = crate::time::now();
     Time { seconds: seconds as i64, nanos: nanos as u32 }
-}
-
-/// Whether a file with this mode can be run: root needs any one of its
-/// three execute bits, as on Linux.
-fn executable(mode: u16) -> bool {
-    mode & 0o111 != 0
 }
 
 fn new_handle(object: Object, flags: u64) -> Handle {
@@ -606,9 +602,10 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
     let creating = flags & O_CREAT != 0;
     let exclusive = creating && flags & O_EXCL != 0;
 
+    let who = cred::current();
     let mut volume = fs::lock()?;
     let last = if exclusive || flags & O_NOFOLLOW != 0 { Last::Keep } else { Last::Follow };
-    let walk = fs::walk(&mut volume, path, last)?;
+    let walk = fs::walk(&mut volume, &who, path, last)?;
     if walk.proc {
         drop(volume); // /proc is made up from the rest of the kernel
         return open_proc(walk.path, flags, kept_flags);
@@ -620,7 +617,7 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
         if walk.slash {
             return Err(EISDIR);
         }
-        let number = volume.create(walk.parent, walk.name.as_bytes(), new_mode(ext2::S_IFREG, mode), 0)?;
+        let number = create(&mut volume, &who, walk.parent, &walk.name, new_mode(ext2::S_IFREG, mode), 0)?;
         let contents = Contents::Cached(cache::open(number, 0));
         let file = RegularFile { path: String::new(), contents, offset: 0, readable, writable };
         return Ok(inode_handle(Object::File(file), kept_flags, number));
@@ -633,22 +630,30 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
         if writable || creating {
             return Err(EISDIR);
         }
+        who.may(&inode, cred::READ)?;
         let entries = fs::list(&mut volume, number)?;
         return Ok(inode_handle(Object::Dir(Directory { path: walk.path, entries, next: 0 }), kept_flags, number));
     }
     if flags & O_DIRECTORY != 0 || walk.slash {
         return Err(ENOTDIR);
     }
+    if inode.is_link() {
+        return Err(ELOOP); // O_NOFOLLOW
+    }
+    let cut = flags & O_TRUNC != 0;
+    who.may(&inode, if readable { cred::READ } else { 0 } | if writable || cut { cred::WRITE } else { 0 })?;
     let object = match inode.kind() {
         ext2::S_IFREG => {
             let cached = cache::open(number, inode.size);
+            if writable && cut {
+                drop_set_ids(&mut volume, &who, number)?;
+            }
             drop(volume); // the file's own lock comes first
-            if writable && flags & O_TRUNC != 0 {
+            if writable && cut {
                 cached.set_size(0)?;
             }
             Object::File(RegularFile { path: String::new(), contents: Contents::Cached(cached), offset: 0, readable, writable })
         }
-        ext2::S_IFLNK => return Err(ELOOP), // O_NOFOLLOW
         ext2::S_IFIFO => open_fifo(number, flags)?,
         ext2::S_IFCHR if TERMINALS.contains(&inode.device()) => Object::Console,
         ext2::S_IFCHR => {
@@ -683,33 +688,58 @@ fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, i64> {
     })
 }
 
-/// The regular file at `path`, for the kernel's own use: EACCES if it's
-/// something else.
-pub fn open_inode(path: &str) -> Result<Arc<cache::Inode>, i64> {
-    open_if(path, |_| true)
-}
-
-/// The program at `path`, for `execve`: EACCES if it's no regular file, or
-/// has no execute permission.
-pub fn open_program(path: &str) -> Result<Arc<cache::Inode>, i64> {
-    open_if(path, executable)
-}
-
-fn open_if(path: &str, allowed: impl Fn(u16) -> bool) -> Result<Arc<cache::Inode>, i64> {
-    let mut volume = fs::lock()?;
-    let walk = fs::walk(&mut volume, path, Last::Follow)?;
-    if walk.proc {
-        return Err(EACCES);
+/// Make `name` in directory `parent`, belonging to `who`: EACCES if `who`
+/// may not write there.
+fn create(volume: &mut Locked, who: &Credentials, parent: u32, name: &str, mut mode: u16, device: u64) -> Result<u32, i64> {
+    let directory = volume.inode(parent)?;
+    who.may(&directory, cred::WRITE | cred::EXECUTE)?;
+    // A program that would run as the directory's group isn't for others
+    // to make.
+    let set_group = ext2::S_ISGID | 0o010;
+    if directory.mode & ext2::S_ISGID != 0
+        && mode & ext2::S_IFMT != ext2::S_IFDIR
+        && mode & set_group == set_group
+        && !who.in_group(directory.gid)
+        && !who.capable(cred::CAP_FSETID)
+    {
+        mode &= !ext2::S_ISGID;
     }
-    let number = walk.inode.ok_or(ENOENT)?;
+    volume.create(parent, name.as_bytes(), mode, device, (who.user.file, who.group.file))
+}
+
+/// `who` is about to change what's in file `number`: it's not the program
+/// it was, so it loses its set-user-ID and set-group-ID bits.
+fn drop_set_ids(volume: &mut Locked, who: &Credentials, number: u32) -> Result<(), i64> {
+    if who.capable(cred::CAP_FSETID) {
+        return Ok(());
+    }
     let inode = volume.inode(number)?;
-    if !inode.is_dir() && walk.slash {
-        return Err(ENOTDIR);
-    }
-    if !inode.is_file() || !allowed(inode.mode) {
+    let mode = who.without_set_ids(&inode);
+    if mode != inode.mode { volume.update(number, |inode| inode.mode = mode) } else { Ok(()) }
+}
+
+/// The regular file at `path`, for the kernel's own use: EACCES if it's
+/// something else, or can't be read.
+pub fn open_inode(path: &str) -> Result<Arc<cache::Inode>, i64> {
+    open_for(path, cred::READ).map(|(cached, _)| cached)
+}
+
+/// The program at `path`, for `execve`, and its inode, which may say to run
+/// it as its owner: EACCES if it's no regular file, or not to be run.
+pub fn open_program(path: &str) -> Result<(Arc<cache::Inode>, Inode), i64> {
+    open_for(path, cred::EXECUTE)
+}
+
+fn open_for(path: &str, want: u16) -> Result<(Arc<cache::Inode>, Inode), i64> {
+    let mut volume = fs::lock()?;
+    let who = cred::current();
+    let (_, found) = find(&mut volume, &who, path, Last::Follow)?;
+    let (number, inode) = found.ok_or(EACCES)?; // nothing in /proc can be run
+    if !inode.is_file() {
         return Err(EACCES);
     }
-    Ok(cache::open(number, inode.size))
+    who.may(&inode, want)?;
+    Ok((cache::open(number, inode.size), inode))
 }
 
 fn handle(fd: u64) -> Result<Handle, i64> {
@@ -846,6 +876,10 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
                 return Err(EFBIG);
             }
             let data = &data[..data.len().min((limit - offset.min(limit)) as usize)];
+            let who = cred::current();
+            if !data.is_empty() && !who.capable(cred::CAP_FSETID) {
+                drop_set_ids(&mut fs::lock()?, &who, inode.number())?;
+            }
             let count = inode.write(offset, data)?;
             f.offset += count;
             Ok(Written::Count(count))
@@ -932,7 +966,7 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
 /// What's in the directory at `path` now, if it's still inode `inode`.
 fn list_again(path: &str, inode: u32) -> Result<Vec<fs::DirEntry>, i64> {
     let mut volume = fs::lock()?;
-    match fs::walk(&mut volume, path, Last::Name)?.inode {
+    match fs::walk(&mut volume, &cred::current(), path, Last::Name)?.inode {
         Some(number) if number == inode => fs::list(&mut volume, number),
         _ => Err(ENOENT),
     }
@@ -1186,8 +1220,8 @@ pub fn is_console(fd: u64) -> Result<bool, i64> {
 /// What's at `path` on the disk: ENOENT if nothing is, ENOTDIR if it's no
 /// directory but the path ends in a slash. `None` if it's in /proc, with
 /// its path there.
-fn find(volume: &mut Locked, path: &str, last: Last) -> Result<(Walk, Option<(u32, Inode)>), i64> {
-    let walk = fs::walk(volume, path, last)?;
+fn find(volume: &mut Locked, who: &Credentials, path: &str, last: Last) -> Result<(Walk, Option<(u32, Inode)>), i64> {
+    let walk = fs::walk(volume, who, path, last)?;
     if walk.proc {
         return Ok((walk, None));
     }
@@ -1200,8 +1234,8 @@ fn find(volume: &mut Locked, path: &str, last: Last) -> Result<(Walk, Option<(u3
 }
 
 /// The inode at `path`, for a call that changes it: EPERM in /proc.
-fn find_inode(volume: &mut Locked, path: &str, last: Last) -> Result<(u32, Inode), i64> {
-    match find(volume, path, last)? {
+fn find_inode(volume: &mut Locked, who: &Credentials, path: &str, last: Last) -> Result<(u32, Inode), i64> {
+    match find(volume, who, path, last)? {
         (_, Some(found)) => Ok(found),
         (walk, None) => {
             procfs::lookup(&walk.path).ok_or(ENOENT)?;
@@ -1219,7 +1253,7 @@ fn last(follow: bool) -> Last {
 /// `follow` (lstat).
 pub fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
     let mut volume = fs::lock()?;
-    match find(&mut volume, path, last(follow))? {
+    match find(&mut volume, &cred::current(), path, last(follow))? {
         (_, Some((number, inode))) => Ok(Stat::of(number, &inode, volume.block_size())),
         (walk, None) => {
             drop(volume);
@@ -1233,29 +1267,48 @@ pub fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
 }
 
 /// access(path, mode): whether the file can be read (4), written (2) and
-/// run (1), as `mode` asks. Root can read and write anything, but only run
-/// what somebody can.
-pub fn access(path: &str, mode: u64, follow: bool) -> Result<(), i64> {
+/// run (1), as `mode` asks: by the real user, unless `effective`
+/// (AT_EACCESS).
+pub fn access(path: &str, mode: u64, follow: bool, effective: bool) -> Result<(), i64> {
     if mode & !7 != 0 {
         return Err(EINVAL);
     }
-    let stat = stat(path, follow)?;
-    if mode & 1 != 0 && stat.kind() != ext2::S_IFDIR && !executable(stat.mode) {
-        return Err(EACCES);
+    let who = if effective { cred::current() } else { cred::current().as_real() };
+    let mut volume = fs::lock()?;
+    match find(&mut volume, &who, path, last(follow))? {
+        (_, Some((_, inode))) => who.may(&inode, mode as u16),
+        (walk, None) => {
+            drop(volume);
+            let is_dir = matches!(procfs::lookup(&walk.path).ok_or(ENOENT)?, procfs::Node::Dir(_));
+            let mode = mode as u16;
+            let refused = (mode & cred::WRITE != 0 && !who.capable(cred::CAP_DAC_OVERRIDE)) || (mode & cred::EXECUTE != 0 && !is_dir);
+            if refused { Err(EACCES) } else { Ok(()) }
+        }
     }
-    Ok(())
+}
+
+/// The inode number of the socket file at `path`, for `connect`, which has
+/// to be able to write to it. ECONNREFUSED if it isn't a socket.
+pub fn socket_file(path: &str) -> Result<u32, i64> {
+    const ECONNREFUSED: i64 = 111;
+    let mut volume = fs::lock()?;
+    let who = cred::current();
+    let (_, found) = find(&mut volume, &who, path, Last::Follow)?;
+    let (number, inode) = found.ok_or(ECONNREFUSED)?;
+    who.may(&inode, cred::WRITE)?;
+    if inode.kind() == ext2::S_IFSOCK { Ok(number) } else { Err(ECONNREFUSED) }
 }
 
 /// Whether `path` is in /proc, for `statfs`.
 pub fn is_proc(path: &str) -> Result<bool, i64> {
     let mut volume = fs::lock()?;
-    Ok(find(&mut volume, path, Last::Follow)?.0.proc)
+    Ok(find(&mut volume, &cred::current(), path, Last::Follow)?.0.proc)
 }
 
 /// Where the symbolic link at `path` points: EINVAL if it isn't one.
 pub fn read_link(path: &str) -> Result<Vec<u8>, i64> {
     let mut volume = fs::lock()?;
-    match find(&mut volume, path, Last::Keep)? {
+    match find(&mut volume, &cred::current(), path, Last::Keep)? {
         (_, Some((number, _))) => volume.read_link(number),
         (walk, None) => {
             procfs::lookup(&walk.path).ok_or(ENOENT)?;
@@ -1284,7 +1337,10 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
     let mut object = handle.object.lock();
     match &mut *object {
         Object::File(f) if f.writable => match &f.contents {
-            Contents::Cached(inode) => inode.set_size(length),
+            Contents::Cached(inode) => {
+                drop_set_ids(&mut fs::lock()?, &cred::current(), inode.number())?;
+                inode.set_size(length)
+            }
             // Not a regular file: EINVAL, as Linux's `do_ftruncate`.
             Contents::Memory(_) => Ok(()),
             _ => Err(EINVAL),
@@ -1299,12 +1355,16 @@ pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
     check_length(length)?;
     let cached = {
         let mut volume = fs::lock()?;
-        let (number, inode) = find_inode(&mut volume, path, Last::Follow)?;
+        let who = cred::current();
+        let (number, inode) = find_inode(&mut volume, &who, path, Last::Follow)?;
         match inode.kind() {
-            ext2::S_IFREG => cache::open(number, inode.size),
+            ext2::S_IFREG => {}
             ext2::S_IFDIR => return Err(EISDIR),
             _ => return Err(EINVAL),
         }
+        who.may(&inode, cred::WRITE)?;
+        drop_set_ids(&mut volume, &who, number)?;
+        cache::open(number, inode.size)
     };
     cached.set_size(length)
 }
@@ -1321,13 +1381,19 @@ pub enum Target<'a> {
     Descriptor(u64),
 }
 
-/// Change `target`'s inode with `f`, and say it changed now. Things that
-/// aren't on the disk only have to be there: nothing is kept about them.
-fn change(target: Target, f: impl FnOnce(&mut Inode)) -> Result<(), i64> {
+/// Change `target`'s inode with `f`, if `allowed`, and say it changed now.
+/// Things that aren't on the disk only have to be there: nothing is kept
+/// about them.
+fn change(
+    target: Target,
+    allowed: impl FnOnce(&Credentials, &Inode) -> Result<(), i64>,
+    f: impl FnOnce(&Credentials, &mut Inode),
+) -> Result<(), i64> {
+    let who = cred::current();
     let (mut volume, number) = match target {
         Target::Path(path, follow) => {
             let mut volume = fs::lock()?;
-            let number = find_inode(&mut volume, path, last(follow))?.0;
+            let number = find_inode(&mut volume, &who, path, last(follow))?.0;
             (volume, number)
         }
         Target::Descriptor(fd) => match handle(fd)?.inode {
@@ -1335,11 +1401,12 @@ fn change(target: Target, f: impl FnOnce(&mut Inode)) -> Result<(), i64> {
             number => (fs::lock()?, number),
         },
     };
-    volume.update(number, f)
+    allowed(&who, &volume.inode(number)?)?;
+    volume.update(number, |inode| f(&who, inode))
 }
 
-/// chmod: the twelve permission bits. (Linux doesn't do it to symbolic
-/// links: EOPNOTSUPP.)
+/// chmod: the twelve permission bits, for the owner to change. (Linux
+/// doesn't do it to symbolic links: EOPNOTSUPP.)
 pub fn set_mode(target: Target, mode: u64) -> Result<(), i64> {
     const EOPNOTSUPP: i64 = 95;
     if let Target::Path(path, false) = target
@@ -1347,40 +1414,50 @@ pub fn set_mode(target: Target, mode: u64) -> Result<(), i64> {
     {
         return Err(EOPNOTSUPP);
     }
-    change(target, |inode| inode.mode = inode.kind() | (mode as u16 & 0o7777))
+    change(
+        target,
+        |who, inode| if who.owns(inode) { Ok(()) } else { Err(EPERM) },
+        |who, inode| inode.mode = who.changed_mode(inode, mode as u16),
+    )
 }
 
 /// chown: the owner and group, each left alone if it's -1. Like Linux, it
 /// takes the set-user-ID bit off anything but a directory, and the
 /// set-group-ID bit if the group can run it.
 pub fn set_owner(target: Target, uid: u64, gid: u64) -> Result<(), i64> {
-    const LEAVE: u32 = u32::MAX;
-    let (uid, gid) = (uid as u32, gid as u32);
-    change(target, |inode| {
-        if uid != LEAVE {
-            inode.uid = uid;
-        }
-        if gid != LEAVE {
-            inode.gid = gid;
-        }
-        if !inode.is_dir() {
-            let group_id = if inode.mode & 0o010 != 0 { ext2::S_ISGID } else { 0 };
-            inode.mode &= !(0o4000 | group_id);
-        }
-    })
+    let given = |id: u64| (id as u32 != u32::MAX).then_some(id as u32);
+    let (uid, gid) = (given(uid), given(gid));
+    change(
+        target,
+        |who, inode| if who.may_chown(inode, uid, gid) { Ok(()) } else { Err(EPERM) },
+        |who, inode| {
+            inode.mode = who.without_set_ids(inode);
+            inode.uid = uid.unwrap_or(inode.uid);
+            inode.gid = gid.unwrap_or(inode.gid);
+        },
+    )
 }
 
 /// utimensat: when it was last used and last changed, each left alone if
-/// it's `None`.
-pub fn set_times(target: Target, accessed: Option<Time>, modified: Option<Time>) -> Result<(), i64> {
+/// it's `None`. That's for the owner; but anybody who can write to it can
+/// say it was `touched`, both of them now.
+pub fn set_times(target: Target, accessed: Option<Time>, modified: Option<Time>, touched: bool) -> Result<(), i64> {
     let (accessed, modified) = {
         let volume = fs::lock()?;
         (accessed.map(|time| volume.clamp_time(time)), modified.map(|time| volume.clamp_time(time)))
     };
-    change(target, |inode| {
-        inode.accessed = accessed.unwrap_or(inode.accessed);
-        inode.modified = modified.unwrap_or(inode.modified);
-    })
+    change(
+        target,
+        |who, inode| match who.owns(inode) {
+            true => Ok(()),
+            false if touched => who.may(inode, cred::WRITE),
+            false => Err(EPERM),
+        },
+        |_, inode| {
+            inode.accessed = accessed.unwrap_or(inode.accessed);
+            inode.modified = modified.unwrap_or(inode.modified);
+        },
+    )
 }
 
 /// fsync(fd): write the file back now, and everything it takes to find it.
@@ -1459,29 +1536,32 @@ pub fn mmap_source(fd: u64) -> Result<MmapSource, i64> {
 
 /// The directory and name for something new at `path`. EEXIST if there's
 /// something already, a symbolic link to nowhere included. A name that ends
-/// in a slash is only for a directory (`dir`): ENOENT for others.
-fn new_name(volume: &mut Locked, path: &str, dir: bool) -> Result<(u32, String), i64> {
-    let walk = fs::walk(volume, path, Last::Name)?;
+/// in a slash is only for a directory (`dir`): ENOENT for others. EACCES
+/// if `who` may not write to the directory.
+fn new_name(volume: &mut Locked, who: &Credentials, path: &str, dir: bool) -> Result<(u32, String), i64> {
+    let walk = fs::walk(volume, who, path, Last::Name)?;
     if walk.inode.is_some() || (walk.proc && procfs::lookup(&walk.path).is_some()) {
         return Err(EEXIST);
     }
     if walk.proc || (walk.slash && !dir) {
         return Err(ENOENT);
     }
+    who.may(&volume.inode(walk.parent)?, cred::WRITE | cred::EXECUTE)?;
     Ok((walk.parent, walk.name))
 }
 
 /// mkdir(path, mode).
 pub fn mkdir(path: &str, mode: u64) -> Result<(), i64> {
+    let who = cred::current();
     let mut volume = fs::lock()?;
-    let (parent, name) = new_name(&mut volume, path, true)?;
+    let (parent, name) = new_name(&mut volume, &who, path, true)?;
     let mode = new_mode(ext2::S_IFDIR, mode & 0o1777); // not set-user-ID or set-group-ID, as on Linux
-    volume.create(parent, name.as_bytes(), mode, 0).map(drop)
+    create(&mut volume, &who, parent, &name, mode, 0).map(drop)
 }
 
 /// mknod(path, mode, device): a file, FIFO, socket or device file, as the
-/// type in `mode` says; none means a file. EPERM for a directory. Returns
-/// its inode number.
+/// type in `mode` says; none means a file. EPERM for a directory, and for a
+/// device without CAP_MKNOD. Returns its inode number.
 pub fn mknod(path: &str, mode: u64, device: u64) -> Result<u32, i64> {
     let kind = match mode as u16 & ext2::S_IFMT {
         0 => ext2::S_IFREG,
@@ -1489,36 +1569,42 @@ pub fn mknod(path: &str, mode: u64, device: u64) -> Result<u32, i64> {
         kind @ (ext2::S_IFREG | ext2::S_IFIFO | ext2::S_IFSOCK | ext2::S_IFCHR | ext2::S_IFBLK) => kind,
         _ => return Err(EINVAL),
     };
+    let who = cred::current();
     let mut volume = fs::lock()?;
-    let (parent, name) = new_name(&mut volume, path, false)?;
+    let (parent, name) = new_name(&mut volume, &who, path, false)?;
+    if matches!(kind, ext2::S_IFCHR | ext2::S_IFBLK) && !who.capable(cred::CAP_MKNOD) {
+        return Err(EPERM);
+    }
     // The number is 32 bits.
-    volume.create(parent, name.as_bytes(), new_mode(kind, mode), device as u32 as u64)
+    create(&mut volume, &who, parent, &name, new_mode(kind, mode), device as u32 as u64)
 }
 
 /// symlink(target, path): `path` becomes a link to `target`, whatever that
 /// is.
 pub fn symlink(target: &str, path: &str) -> Result<(), i64> {
+    let who = cred::current();
     let mut volume = fs::lock()?;
-    let (parent, name) = new_name(&mut volume, path, false)?;
-    volume.symlink(parent, name.as_bytes(), target.as_bytes()).map(drop)
+    let (parent, name) = new_name(&mut volume, &who, path, false)?;
+    volume.symlink(parent, name.as_bytes(), target.as_bytes(), (who.user.file, who.group.file)).map(drop)
 }
 
 /// link(from, to): another name for the file at `from`. EPERM for a
 /// directory; EXDEV out of /proc.
 pub fn link(from: Target, to: &str) -> Result<(), i64> {
+    let who = cred::current();
     let mut volume = match from {
         // Looked at before the volume is locked: it needs the descriptor.
         Target::Descriptor(fd) => {
             let number = handle(fd)?.inode;
             let mut volume = fs::lock()?;
-            let (parent, name) = new_name(&mut volume, to, false)?;
+            let (parent, name) = new_name(&mut volume, &who, to, false)?;
             return if number == 0 { Err(EXDEV) } else { volume.link(number, parent, name.as_bytes()) };
         }
         Target::Path(..) => fs::lock()?,
     };
     let Target::Path(from, follow) = from else { unreachable!() };
-    let (_, found) = find(&mut volume, from, last(follow))?;
-    let (parent, name) = new_name(&mut volume, to, false)?;
+    let (_, found) = find(&mut volume, &who, from, last(follow))?;
+    let (parent, name) = new_name(&mut volume, &who, to, false)?;
     volume.link(found.ok_or(EXDEV)?.0, parent, name.as_bytes())
 }
 
@@ -1541,19 +1627,21 @@ fn removed(mut volume: Locked, number: u32) -> Result<(), i64> {
 /// unlink(path) (`dir == false`) or rmdir(path) (`dir == true`).
 pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
     check_entry_name(path, Some(dir))?;
+    let who = cred::current();
     let mut volume = fs::lock()?;
-    let walk = fs::walk(&mut volume, path, Last::Name)?;
+    let walk = fs::walk(&mut volume, &who, path, Last::Name)?;
     if walk.proc {
         procfs::lookup(&walk.path).ok_or(ENOENT)?;
         return Err(if walk.path == "/proc" { EBUSY } else { EPERM });
     }
     let inode = volume.inode(walk.inode.ok_or(ENOENT)?)?;
     let name = walk.name.as_bytes();
+    if walk.slash && !dir && !inode.is_dir() {
+        return Err(ENOTDIR);
+    }
+    who.may_remove(&volume.inode(walk.parent)?, &inode)?;
     if dir {
         return volume.rmdir(walk.parent, name); // ENOTDIR if it isn't one
-    }
-    if walk.slash && !inode.is_dir() {
-        return Err(ENOTDIR);
     }
     match volume.unlink(walk.parent, name)? {
         Some(number) => removed(volume, number),
@@ -1578,9 +1666,10 @@ pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), i64> {
     }
     check_entry_name(from, None)?;
     check_entry_name(to, None)?;
+    let who = cred::current();
     let mut volume = fs::lock()?;
-    let source = fs::walk(&mut volume, from, Last::Name)?;
-    let target = fs::walk(&mut volume, to, Last::Name)?;
+    let source = fs::walk(&mut volume, &who, from, Last::Name)?;
+    let target = fs::walk(&mut volume, &who, to, Last::Name)?;
     if source.proc || target.proc {
         return Err(if source.proc && target.proc { EPERM } else { EXDEV });
     }
@@ -1603,6 +1692,23 @@ pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), i64> {
     {
         return Err(ENOTDIR);
     }
+    // Two names for one file: nothing to do, so nothing to be allowed.
+    if target.inode != Some(number) {
+        let (from_dir, to_dir) = (volume.inode(source.parent)?, volume.inode(target.parent)?);
+        let moved = volume.inode(number)?;
+        let there = target.inode.map(|there| volume.inode(there)).transpose()?;
+        who.may_remove(&from_dir, &moved)?;
+        match &there {
+            Some(there) => who.may_remove(&to_dir, there)?,
+            None => who.may(&to_dir, cred::WRITE | cred::EXECUTE)?,
+        }
+        // A directory's `..` changes when it moves, which is writing to it.
+        if source.parent != target.parent {
+            for directory in [Some(&moved), there.as_ref().filter(|_| exchange)].into_iter().flatten().filter(|i| i.is_dir()) {
+                who.may(directory, cred::WRITE)?;
+            }
+        }
+    }
     let (from, to) = (source.name.as_bytes(), target.name.as_bytes());
     if exchange {
         return volume.exchange(source.parent, from, target.parent, to);
@@ -1615,11 +1721,17 @@ pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), i64> {
 
 /// chdir(path).
 pub fn chdir(path: &str) -> Result<(), i64> {
+    let who = cred::current();
     let mut volume = fs::lock()?;
-    let (walk, found) = find(&mut volume, path, Last::Follow)?;
+    let (walk, found) = find(&mut volume, &who, path, Last::Follow)?;
     drop(volume);
     let is_dir = match found {
-        Some((_, inode)) => inode.is_dir(),
+        Some((_, inode)) => {
+            if inode.is_dir() {
+                who.may(&inode, cred::EXECUTE)?;
+            }
+            inode.is_dir()
+        }
         None => matches!(procfs::lookup(&walk.path).ok_or(ENOENT)?, procfs::Node::Dir(_)),
     };
     if !is_dir {

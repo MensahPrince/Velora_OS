@@ -21,6 +21,7 @@
 // and the individual man pages).
 // ============================================================
 
+use crate::cred;
 use crate::ext2::Time;
 use crate::file::{self, EBADF, EINVAL, ENOENT, Target};
 use crate::scheduler::{self, with_kernel_page_table, FORK_FRAME_WORDS};
@@ -58,7 +59,6 @@ const SYS_SETGID: u64 = 106;
 const SYS_SETPGID: u64 = 109;
 const SYS_GETPGRP: u64 = 111;
 const SYS_SETSID: u64 = 112;
-const SYS_GETGROUPS: u64 = 115;
 const SYS_GETRESUID: u64 = 118;
 const SYS_GETRESGID: u64 = 120;
 const SYS_GETPGID: u64 = 121;
@@ -127,6 +127,16 @@ const SYS_SYMLINKAT: u64 = 266;
 const SYS_FCHMODAT: u64 = 268;
 const SYS_UMASK: u64 = 95;
 const SYS_SCHED_YIELD: u64 = 24;
+const SYS_SETREUID: u64 = 113;
+const SYS_SETREGID: u64 = 114;
+const SYS_GETGROUPS: u64 = 115;
+const SYS_SETGROUPS: u64 = 116;
+const SYS_SETRESUID: u64 = 117;
+const SYS_SETRESGID: u64 = 119;
+const SYS_SETFSUID: u64 = 122;
+const SYS_SETFSGID: u64 = 123;
+const SYS_CAPGET: u64 = 125;
+const SYS_CAPSET: u64 = 126;
 const SYS_CREAT: u64 = 85;
 const SYS_MKNOD: u64 = 133;
 const SYS_MKNODAT: u64 = 259;
@@ -214,7 +224,7 @@ const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_SYMLINK_FOLLOW: u64 = 0x400;
-/// For faccessat2: check with the effective ids. They're always the same.
+/// For faccessat2: check with the effective ids, not the real ones.
 const AT_EACCESS: u64 = 0x200;
 /// The current directory, as the calls without a directory argument take it.
 const HERE: u64 = AT_FDCWD as u64;
@@ -565,7 +575,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_MADVISE => 0, // advice only
         SYS_PRCTL => linux_prctl(a1, a2),
 
-        // Processes (src/process.rs). Everything runs as root (uid/gid 0).
+        // Processes (src/process.rs).
         // What glibc and musl pass clone for them: a child that ends with
         // SIGCHLD.
         SYS_FORK => process::fork(frame, crate::signal::SIGCHLD as u64, 0, 0, 0, 0),
@@ -598,9 +608,25 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
             scheduler::current_pid() as i64
         }
         SYS_GETPPID => scheduler::current_parent() as i64,
-        SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID | SYS_SETUID | SYS_SETGID => 0,
-        SYS_GETRESUID | SYS_GETRESGID => linux_getresid(a1, a2, a3),
-        SYS_GETGROUPS => 0,
+        // Who it acts as (src/cred.rs). Ids are 32 bits.
+        SYS_GETUID => cred::current().user.real as i64,
+        SYS_GETEUID => cred::current().user.effective as i64,
+        SYS_GETGID => cred::current().group.real as i64,
+        SYS_GETEGID => cred::current().group.effective as i64,
+        SYS_GETRESUID => linux_getresid(cred::current().user, [a1, a2, a3]),
+        SYS_GETRESGID => linux_getresid(cred::current().group, [a1, a2, a3]),
+        SYS_SETUID => change_ids(|who| who.setuid(a1 as u32)),
+        SYS_SETGID => change_ids(|who| who.setgid(a1 as u32)),
+        SYS_SETREUID => change_ids(|who| who.setreuid(a1 as u32, a2 as u32)),
+        SYS_SETREGID => change_ids(|who| who.setregid(a1 as u32, a2 as u32)),
+        SYS_SETRESUID => change_ids(|who| who.setresuid([a1, a2, a3].map(|id| id as u32))),
+        SYS_SETRESGID => change_ids(|who| who.setresgid([a1, a2, a3].map(|id| id as u32))),
+        SYS_SETFSUID => cred::update(|who| Ok(who.setfsuid(a1 as u32))).map_or(0, |old| old as i64),
+        SYS_SETFSGID => cred::update(|who| Ok(who.setfsgid(a1 as u32))).map_or(0, |old| old as i64),
+        SYS_GETGROUPS => linux_getgroups(a1, a2),
+        SYS_SETGROUPS => linux_setgroups(a1, a2),
+        SYS_CAPGET => linux_capget(a1, a2),
+        SYS_CAPSET => linux_capset(a1, a2),
         SYS_GETRLIMIT => linux_prlimit(0, a1, 0, a2, true),
         SYS_SETRLIMIT => linux_prlimit(0, a1, a2, 0, false),
         SYS_PRLIMIT64 => linux_prlimit(a1, a2, a3, a4, false),
@@ -695,9 +721,10 @@ fn with_target(dirfd: u64, path: u64, flags: u64, f: impl FnOnce(Target) -> i64)
 
 /// access, faccessat and faccessat2.
 fn linux_access(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
+    let effective = flags & AT_EACCESS != 0;
     with_target(dirfd, path, flags & !AT_EACCESS, |target| {
         kernel(|| match target {
-            Target::Path(path, follow) => file::access(path, mode, follow).map(|_| 0),
+            Target::Path(path, follow) => file::access(path, mode, follow, effective).map(|_| 0),
             Target::Descriptor(fd) => file::fstat(fd).map(|_| 0),
         })
     })
@@ -775,6 +802,8 @@ fn linux_utimes(dirfd: u64, path: u64, times: u64, flags: u64, nanos: bool) -> i
     let (seconds, part) = crate::time::now();
     let now = Time { seconds: seconds as i64, nanos: part as u32 };
     let mut set = [Some(now); 2];
+    // Just "now" for both takes less than being the owner.
+    let mut touched = true;
     if times != 0 {
         if !user_range_ok(times, 32, false) {
             return -EFAULT;
@@ -791,6 +820,7 @@ fn linux_utimes(dirfd: u64, path: u64, times: u64, flags: u64, nanos: bool) -> i
                 part => Some(Time { seconds: word(at) as i64, nanos: (part * scale) as u32 }),
             };
         }
+        touched = nanos && [1, 3].iter().all(|&at| word(at) == UTIME_NOW);
         if set == [None, None] {
             return 0; // nothing to do, whatever the path
         }
@@ -800,9 +830,9 @@ fn linux_utimes(dirfd: u64, path: u64, times: u64, flags: u64, nanos: bool) -> i
         if flags != 0 {
             return -EINVAL;
         }
-        return kernel(|| file::set_times(Target::Descriptor(dirfd), accessed, modified).map(|_| 0));
+        return kernel(|| file::set_times(Target::Descriptor(dirfd), accessed, modified, touched).map(|_| 0));
     }
-    with_target(dirfd, path, flags, |target| kernel(|| file::set_times(target, accessed, modified).map(|_| 0)))
+    with_target(dirfd, path, flags, |target| kernel(|| file::set_times(target, accessed, modified, touched).map(|_| 0)))
 }
 
 /// Copy the NUL-terminated path at `ptr` in from the program, then call `f`
@@ -1139,8 +1169,8 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
             }
             Err(errno) => {
                 if errno == file::EPIPE {
-                    let info = crate::signal::SigInfo::from_process(crate::signal::SI_USER, scheduler::current_tgid());
-                    scheduler::signal_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE, info);
+                    let info = crate::signal::SigInfo::from_process(crate::signal::SI_USER, scheduler::current_tgid(), cred::current().user.real);
+                    scheduler::send_to_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE, info);
                 }
                 return if done > 0 { Ok(done) } else { Err(errno) };
             }
@@ -1362,7 +1392,7 @@ fn linux_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
 }
 
 /// The ioctls of /dev/random and /dev/urandom, as Linux's `random_ioctl`
-/// (every caller is root, so the privileged ones are allowed):
+/// (all but the first take root, else EPERM):
 /// RNDGETENTCNT says how many bits the pool is credited with; RNDADDENTROPY
 /// mixes in a buffer (`int count, int size, bytes[size]`), and it and
 /// RNDADDTOENTCNT check their count isn't negative; RNDZAPENTCNT and
@@ -1383,6 +1413,11 @@ fn random_ioctl(request: u64, arg: u64) -> i64 {
         copy_from_user(at, &mut raw);
         Ok(i32::from_le_bytes(raw))
     };
+    if matches!(request, RNDADDENTROPY | RNDADDTOENTCNT | RNDZAPENTCNT | RNDCLEARPOOL | RNDRESEEDCRNG)
+        && let Err(errno) = cred::require(cred::CAP_SYS_ADMIN)
+    {
+        return -errno;
+    }
     match request {
         RNDGETENTCNT => {
             if !user_range_ok(arg, 4, true) {
@@ -1726,7 +1761,7 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         TIOCSCTTY => {
             // Make this the caller's controlling terminal, as Linux's
             // tiocsctty: only a session leader may, and not while it's
-            // another session's, unless `arg` is 1 (root may take it).
+            // another session's, unless `arg` is 1 and it's root.
             let me = scheduler::current_tgid();
             let session = crate::tty::session();
             if scheduler::current_sid() != me {
@@ -1735,7 +1770,7 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             if session == me {
                 return 0;
             }
-            if session != 0 && scheduler::session_exists(session) && arg != 1 {
+            if session != 0 && scheduler::session_exists(session) && !(arg == 1 && cred::current().capable(cred::CAP_SYS_ADMIN)) {
                 return -EPERM;
             }
             crate::tty::give_to_session(me);
@@ -1777,11 +1812,18 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     }
 }
 
-/// prctl(option, arg): only the process name (PR_SET_NAME / PR_GET_NAME),
-/// which `/proc/<pid>/comm` and `ps` show.
+/// prctl(option, arg): the process name (PR_SET_NAME / PR_GET_NAME), which
+/// `/proc/<pid>/comm` and `ps` show; and which privileges it can keep or
+/// get.
 fn linux_prctl(option: u64, arg: u64) -> i64 {
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
+    const PR_GET_KEEPCAPS: u64 = 7;
+    const PR_SET_KEEPCAPS: u64 = 8;
+    const PR_CAPBSET_READ: u64 = 23;
+    const PR_CAPBSET_DROP: u64 = 24;
+    const PR_SET_NO_NEW_PRIVS: u64 = 38;
+    const PR_GET_NO_NEW_PRIVS: u64 = 39;
     match option {
         PR_SET_NAME => {
             let mut name = [0u8; 256];
@@ -1800,6 +1842,27 @@ fn linux_prctl(option: u64, arg: u64) -> i64 {
             copy_to_user(arg, &scheduler::current_name());
             0
         }
+        PR_GET_KEEPCAPS => cred::current().keep_capabilities as i64,
+        PR_SET_KEEPCAPS if arg > 1 => -EINVAL,
+        PR_SET_KEEPCAPS => change_ids(|who| {
+            who.keep_capabilities = arg == 1;
+            Ok(())
+        }),
+        PR_GET_NO_NEW_PRIVS => cred::current().no_new_privileges as i64,
+        PR_SET_NO_NEW_PRIVS if arg != 1 => -EINVAL,
+        PR_SET_NO_NEW_PRIVS => change_ids(|who| {
+            who.no_new_privileges = true; // for good
+            Ok(())
+        }),
+        PR_CAPBSET_READ | PR_CAPBSET_DROP if arg > cred::CAP_LAST as u64 => -EINVAL,
+        PR_CAPBSET_READ => (cred::current().bounding >> arg & 1) as i64,
+        PR_CAPBSET_DROP => change_ids(|who| {
+            if !who.capable(cred::CAP_SETPCAP) {
+                return Err(EPERM);
+            }
+            who.bounding &= !(1 << arg);
+            Ok(())
+        }),
         _ => -EINVAL,
     }
 }
@@ -1946,14 +2009,138 @@ fn linux_epoll_pwait2(epfd: u64, events: u64, max: u64, timeout_ptr: u64, mask: 
     with_wait_mask(mask, mask_size, || crate::epoll::wait(epfd, events, max, timeout.map(|t| t.deadline)))
 }
 
-/// getresuid / getresgid: real, effective and saved ids, all 0 (root).
-fn linux_getresid(a: u64, b: u64, c: u64) -> i64 {
-    for ptr in [a, b, c] {
-        if ptr != 0 && user_range_ok(ptr, 4, true) {
-            copy_to_user(ptr, &0u32.to_le_bytes());
+/// getresuid and getresgid: the real, effective and saved ids.
+fn linux_getresid(ids: cred::Ids, to: [u64; 3]) -> i64 {
+    for (ptr, id) in to.into_iter().zip([ids.real, ids.effective, ids.saved]) {
+        if !user_range_ok(ptr, 4, true) {
+            return -EFAULT;
+        }
+        copy_to_user(ptr, &id.to_le_bytes());
+    }
+    0
+}
+
+/// setuid and its relatives.
+fn change_ids(change: impl FnOnce(&mut cred::Credentials) -> Result<(), i64>) -> i64 {
+    match cred::update(change) {
+        Ok(()) => 0,
+        Err(errno) => -errno,
+    }
+}
+
+/// getgroups(size, list): the groups besides its own, or with size 0 only
+/// how many.
+fn linux_getgroups(size: u64, list: u64) -> i64 {
+    let who = cred::current();
+    let groups = who.groups();
+    let size = size as i32;
+    if size < 0 || (size != 0 && (size as usize) < groups.len()) {
+        return -EINVAL;
+    }
+    if size != 0 && !groups.is_empty() {
+        if !user_range_ok(list, groups.len() * 4, true) {
+            return -EFAULT;
+        }
+        for (i, group) in groups.iter().enumerate() {
+            copy_to_user(list + i as u64 * 4, &group.to_le_bytes());
+        }
+    }
+    groups.len() as i64
+}
+
+/// setgroups(size, list).
+fn linux_setgroups(size: u64, list: u64) -> i64 {
+    if let Err(errno) = cred::require(cred::CAP_SETGID) {
+        return -errno;
+    }
+    let size = size as u32 as usize;
+    if size > cred::MAX_GROUPS {
+        return -EINVAL;
+    }
+    let mut raw = [0u8; cred::MAX_GROUPS * 4];
+    if size > 0 {
+        if !user_range_ok(list, size * 4, false) {
+            return -EFAULT;
+        }
+        copy_from_user(list, &mut raw[..size * 4]);
+    }
+    let mut groups = [0u32; cred::MAX_GROUPS];
+    for (group, bytes) in groups.iter_mut().zip(raw.chunks_exact(4)) {
+        *group = u32::from_le_bytes(bytes.try_into().unwrap());
+    }
+    change_ids(|who| who.setgroups(&groups[..size]))
+}
+
+/// The header capget and capset start with: how many 32-bit words each set
+/// takes, and the process. An unknown version is EINVAL, with the current
+/// one written back.
+fn capability_header(header: u64) -> Result<(usize, i32), i64> {
+    const VERSION_1: u32 = 0x1998_0330;
+    const VERSION_2: u32 = 0x2007_1026;
+    const VERSION_3: u32 = 0x2008_0522;
+    if !user_range_ok(header, 8, true) {
+        return Err(EFAULT);
+    }
+    let mut raw = [0u8; 8];
+    copy_from_user(header, &mut raw);
+    let words = match u32::from_le_bytes(raw[..4].try_into().unwrap()) {
+        VERSION_1 => 1,
+        VERSION_2 | VERSION_3 => 2,
+        _ => {
+            copy_to_user(header, &VERSION_3.to_le_bytes());
+            return Err(EINVAL);
+        }
+    };
+    Ok((words, i32::from_le_bytes(raw[4..].try_into().unwrap())))
+}
+
+/// capget(header, data): a process's capabilities, as effective, permitted
+/// and inheritable for each 32 of them.
+fn linux_capget(header: u64, data: u64) -> i64 {
+    const ESRCH: i64 = 3;
+    let (words, pid) = match capability_header(header) {
+        Ok(found) => found,
+        // Without data, it's only asking for the version.
+        Err(EINVAL) if data == 0 => return 0,
+        Err(errno) => return -errno,
+    };
+    if pid < 0 {
+        return -EINVAL;
+    }
+    let Some(who) = scheduler::credentials_of(pid as u64) else { return -ESRCH };
+    if data == 0 {
+        return 0;
+    }
+    if !user_range_ok(data, words * 12, true) {
+        return -EFAULT;
+    }
+    for word in 0..words {
+        for (i, set) in [who.effective, who.permitted, who.inheritable].into_iter().enumerate() {
+            copy_to_user(data + (word * 12 + i * 4) as u64, &((set >> (32 * word)) as u32).to_le_bytes());
         }
     }
     0
+}
+
+/// capset(header, data): change its own.
+fn linux_capset(header: u64, data: u64) -> i64 {
+    let (words, pid) = match capability_header(header) {
+        Ok(found) => found,
+        Err(errno) => return -errno,
+    };
+    if pid != 0 && pid as u64 != scheduler::current_tgid() {
+        return -EPERM;
+    }
+    if !user_range_ok(data, words * 12, false) {
+        return -EFAULT;
+    }
+    let mut raw = [0u8; 24];
+    copy_from_user(data, &mut raw[..words * 12]);
+    let set = |i: usize| {
+        let word = |w: usize| u32::from_le_bytes(raw[w * 12 + i * 4..][..4].try_into().unwrap()) as u64;
+        word(0) | word(1) << 32
+    };
+    change_ids(|who| who.capset(set(0), set(1), set(2)))
 }
 
 /// getrlimit, setrlimit and prlimit64(pid, resource, new, old), as Linux's
@@ -1961,9 +2148,9 @@ fn linux_getresid(a: u64, b: u64, c: u64) -> i64 {
 /// with, inherited by `fork`, kept by `execve`, and what every call that
 /// makes a descriptor is held to. Of the rest, the stack's soft limit is
 /// `elf::STACK_LIMIT` (8 MiB) and everything else is unlimited; setting
-/// them is checked and accepted, and changes nothing. Velora runs
-/// everything as root, so a hard limit may be raised, up to
-/// `scheduler::NR_OPEN` for RLIMIT_NOFILE (EPERM past it).
+/// them is checked and accepted, and changes nothing. Only root
+/// (CAP_SYS_RESOURCE) may raise a hard limit, up to `scheduler::NR_OPEN`
+/// for RLIMIT_NOFILE (EPERM past it), or touch another user's process.
 ///
 /// `new` is read first (EFAULT), then the process found (ESRCH), then the
 /// resource and values checked (EINVAL), then `old` written (EFAULT).
@@ -1989,6 +2176,13 @@ fn linux_prlimit(pid: u64, resource: u64, new: u64, old: u64, old_required: bool
     if pid < 0 || (pid != 0 && !scheduler::pid_exists(pid as u64)) {
         return -ESRCH;
     }
+    let who = cred::current();
+    if pid != 0
+        && pid as u64 != scheduler::current_tgid()
+        && scheduler::credentials_of(pid as u64).is_some_and(|target| !who.may_limit(&target))
+    {
+        return -EPERM;
+    }
     if resource >= RLIM_NLIMITS {
         return -EINVAL;
     }
@@ -1997,6 +2191,13 @@ fn linux_prlimit(pid: u64, resource: u64, new: u64, old: u64, old_required: bool
             return -EINVAL;
         }
         if resource == RLIMIT_NOFILE && hard > scheduler::NR_OPEN {
+            return -EPERM;
+        }
+        // Of the others, the hard limit is infinity already.
+        if resource == RLIMIT_NOFILE
+            && !who.capable(cred::CAP_SYS_RESOURCE)
+            && scheduler::nofile(pid as u64, None).is_ok_and(|(_, most)| hard > most)
+        {
             return -EPERM;
         }
     }
@@ -2066,6 +2267,9 @@ fn linux_sched_setaffinity(pid: u64, len: u64, mask: u64) -> i64 {
     }
     if pid < 0 || (pid != 0 && !scheduler::pid_exists(pid as u64)) {
         return -ESRCH;
+    }
+    if scheduler::credentials_of(pid as u64).is_some_and(|target| !cred::current().may_schedule(&target)) {
+        return -EPERM;
     }
     if bits[0] & 1 == 0 {
         return -EINVAL; // no CPU it may run on
@@ -2434,9 +2638,12 @@ fn linux_brk(addr: u64) -> i64 {
 /// written is on the disk. (Linux leaves that to the caller; BusyBox calls
 /// `sync` first anyway.) Or turn Ctrl+Alt+Del's
 /// immediate restart on or off. EINVAL for the wrong magic numbers or an
-/// unknown command, as on Linux; everything runs as root, so never EPERM.
+/// unknown command, as on Linux; EPERM for anyone but root.
 fn linux_reboot(magic1: u64, magic2: u64, cmd: u64) -> i64 {
     const MAGIC1: u32 = 0xFEE1_DEAD;
+    if let Err(errno) = cred::require(cred::CAP_SYS_BOOT) {
+        return -errno;
+    }
     // Linus Torvalds' and his daughters' birthdays, as Linux checks.
     const MAGIC2: [u32; 4] = [672_274_793, 85_072_278, 369_367_448, 537_993_216];
     if magic1 as u32 != MAGIC1 || !MAGIC2.contains(&(magic2 as u32)) {

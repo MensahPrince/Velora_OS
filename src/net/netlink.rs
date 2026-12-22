@@ -19,6 +19,7 @@
 // like), and rules other than the three there always are.
 // ============================================================
 
+use crate::cred;
 use super::iface::{self, Address, Device, Entry, Mode, Wanted, ETH0, LO};
 use super::inet::{self, Held, Kind, Name, Sock, State};
 use super::{Ip, ANY};
@@ -613,6 +614,10 @@ fn listing(state: &State) -> bool {
 fn answer(sock: &Arc<Sock>, request: &Request) -> Result<Answer, i64> {
     if request.body.is_empty() {
         return Ok(Answer::Nothing);
+    }
+    // Anybody may ask; changing something takes an administrator.
+    if request.kind & 3 != 2 {
+        cred::require(cred::CAP_NET_ADMIN)?;
     }
     let family = request.body[0];
     if request.kind & 3 == 2 && request.flags & DUMP == DUMP {

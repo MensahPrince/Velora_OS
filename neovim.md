@@ -29,7 +29,7 @@ LuaJIT seeds itself from `getrandom`, or from `/dev/urandom` if that's missing. 
   - Reads give random bytes, and writes mix into the pool.
   - `lseek` returns 0, as for the other memory devices.
   - `poll` shows `/dev/random` readable and `/dev/urandom` readable and writable.
-  - `RNDGETENTCNT` gives 256. The root-only ioctls are accepted, since everything runs as root on Velora. Other ioctls give EINVAL.
+  - `RNDGETENTCNT` gives 256. The root-only ioctls are accepted from root (EPERM for others, since `users.md`). Other ioctls give EINVAL.
 - **Device numbers.** `/dev/null`, `/dev/zero`, `/dev/random` and `/dev/urandom` are now character devices 1:3, 1:5, 1:8 and 1:9 in `stat` and `fstat`. They used to report the console's numbers. Reads and writes don't move their offset, and `ftruncate` on them is EINVAL.
 - **ioctl numbers** are unsigned ints, but musl passes them as ints, so one with the top bit set (like `RNDGETENTCNT`, 0x80045200) arrived sign-extended. Only the low 32 bits count now, as on Linux.
 

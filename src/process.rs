@@ -16,6 +16,7 @@
 // (scheduler::ExitRecord).
 // ============================================================
 
+use crate::cred::{self, EPERM};
 use crate::file::{self, EAGAIN, EBADF, EINVAL};
 use crate::interrupts::TrapFrame;
 use crate::linux::{kernel, SyscallFrame, MMAP_BASE};
@@ -331,7 +332,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     });
     // The lists are on the kernel heap: free them under its page table.
     with_kernel_page_table(move || drop((path, argv, envp)));
-    let ((new_table, entry, stack_top, brk_start), identity) = match loaded {
+    let (((new_table, entry, stack_top, brk_start), credentials), identity) = match loaded {
         Ok(loaded) => loaded,
         Err(errno) => return -errno,
     };
@@ -366,6 +367,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     let memory = UserMemory { brk_start, brk: brk_start, mmap_base: MMAP_BASE };
     let old_table = scheduler::replace_current_image(new_table, memory);
     scheduler::set_current_identity(identity);
+    scheduler::set_current_credentials(credentials);
     if let Some(old_table) = old_table {
         let stack = scheduler::current_kernel_stack();
         with_kernel_page_table(|| {
@@ -393,9 +395,10 @@ const SCRIPT_LINE: usize = 256;
 /// Open the file `path` names for `execve`, through the page cache (it's
 /// read a page at a time as it's loaded, never whole: see
 /// `elf::ElfFile`): ENOENT if it isn't there, EACCES if it isn't a file or
-/// has no execute permission, as Linux's `do_open_execat`.
-fn open_executable(path: &str) -> Result<crate::elf::ElfFile<'static>, i64> {
-    Ok(crate::elf::ElfFile::new(crate::elf::Source::File(file::open_program(path)?)))
+/// can't be run by this user, as Linux's `do_open_execat`.
+fn open_executable(path: &str) -> Result<(crate::elf::ElfFile<'static>, crate::ext2::Inode), i64> {
+    let (file, inode) = file::open_program(path)?;
+    Ok((crate::elf::ElfFile::new(crate::elf::Source::File(file)), inode))
 }
 
 /// A script's `#!` line, as Linux's `load_script` reads it from the
@@ -445,10 +448,15 @@ fn parse_shebang(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), i64> {
 /// with the script's path added to the arguments, and so on if the
 /// interpreter is a script too, MAX_SCRIPT_DEPTH times at most (then
 /// ELOOP). Returns the new page table, entry point, initial stack pointer
-/// and heap start.
-fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result<(x86_64::structures::paging::PhysFrame, u64, u64, u64), i64> {
+/// and heap start, and who the program runs as.
+#[allow(clippy::type_complexity)]
+fn load_program(
+    path: &str,
+    argv: &mut Vec<Vec<u8>>,
+    envp: &[Vec<u8>],
+) -> Result<((x86_64::structures::paging::PhysFrame, u64, u64, u64), cred::Credentials), i64> {
     const ELOOP: i64 = 40;
-    let mut elf = open_executable(path)?;
+    let (mut elf, mut inode) = open_executable(path)?;
     let mut depth = 0;
     while elf.starts_with(b"#!") {
         if depth == MAX_SCRIPT_DEPTH {
@@ -468,20 +476,22 @@ fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result
         new_argv.push(script);
         new_argv.extend(argv.drain(..).skip(1));
         *argv = new_argv;
-        let next = open_executable(interpreter)?;
-        elf = next;
+        // A script's own set-user-ID bit means nothing: the interpreter's
+        // is what counts.
+        (elf, inode) = open_executable(interpreter)?;
     }
 
     // A dynamically linked program names its interpreter (musl's dynamic
     // linker), which is loaded alongside it and runs first.
     let interpreter = match crate::elf::interpreter_path(&elf)? {
-        Some(name) => Some(open_executable(&name)?),
+        Some(name) => Some(open_executable(&name)?.0),
         None => None,
     };
 
     let argv_refs: Vec<&[u8]> = argv.iter().map(|a| a.as_slice()).collect();
     let envp_refs: Vec<&[u8]> = envp.iter().map(|e| e.as_slice()).collect();
-    let start = crate::elf::StartInfo { argv: &argv_refs, envp: &envp_refs, execfn: path.as_bytes() };
+    let credentials = cred::current().for_exec(&inode);
+    let start = crate::elf::StartInfo { argv: &argv_refs, envp: &envp_refs, execfn: path.as_bytes(), credentials };
     let (mut mapper, loaded) = crate::elf::load(
         &elf,
         interpreter.as_ref(),
@@ -497,7 +507,7 @@ fn load_program(path: &str, argv: &mut Vec<Vec<u8>>, envp: &[Vec<u8>]) -> Result
         };
         return Err(ENOMEM);
     }
-    Ok((loaded.page_table, loaded.entry.as_u64(), loaded.stack_top.as_u64(), loaded.brk_start))
+    Ok(((loaded.page_table, loaded.entry.as_u64(), loaded.stack_top.as_u64(), loaded.brk_start), credentials))
 }
 
 /// exit(code) / exit_group(code).
@@ -528,13 +538,12 @@ pub fn tkill(tgid: u64, tid: u64, signal: u64) -> i64 {
     if signal > signal::NSIG as u64 {
         return -EINVAL;
     }
-    let found = if signal == 0 {
-        scheduler::thread_alive(tid)
-    } else {
-        let info = signal::SigInfo::from_process(signal::SI_TKILL, scheduler::current_tgid());
-        scheduler::signal_thread(tgid, tid, signal as u8, info)
-    };
-    if found { 0 } else { -ESRCH }
+    let info = signal::SigInfo::from_process(signal::SI_TKILL, scheduler::current_tgid(), cred::current().user.real);
+    match scheduler::send_to_thread(tgid, tid, signal as u8, info) {
+        scheduler::Sent { found: 0, .. } => -ESRCH,
+        scheduler::Sent { allowed: 0, .. } => -EPERM,
+        _ => 0,
+    }
 }
 
 /// wait4(pid, status, options, rusage): wait for a child to exit (see
@@ -618,41 +627,41 @@ pub fn kill(pid: u64, signal: u64) -> i64 {
     let pid = pid as u32 as i32 as i64;
     let signal = signal as u8;
     let me = scheduler::current_tgid();
-    let info = signal::SigInfo::from_process(signal::SI_USER, me);
-    let found = match pid {
+    let info = signal::SigInfo::from_process(signal::SI_USER, me, cred::current().user.real);
+    let mut zombie = false;
+    let sent = match pid {
         // Init (src/power.rs): it acts on the signals BusyBox's init does
         // and ignores the rest, as Linux's init ignores any it has no
-        // handler for.
+        // handler for. It's root's.
         1 if crate::power::is_init(1) => {
+            if !cred::current().may_signal(&cred::Credentials::ROOT) {
+                return -EPERM;
+            }
             crate::power::signal_init(signal);
-            true
+            return 0;
         }
         // A zombie, exited but not waited for, still counts as there
         // (the signal does nothing to it), as on Linux.
         p if p > 0 => {
-            let found = if signal == 0 {
-                scheduler::pgid_of(p as u64).is_some()
-            } else {
-                scheduler::signal_pid(p as u64, signal, info)
-            };
-            found || scheduler::zombie_exists(p as u64, false)
+            zombie = scheduler::zombie_exists(p as u64, false);
+            scheduler::send_to_pid(p as u64, signal, info)
         }
-        0 => {
-            let group = scheduler::pgid_of(0).unwrap_or(0);
-            signal == 0 || scheduler::signal_group(group, signal, info) > 0
-        }
-        // Signal 0 to "everyone" can't fail: the caller exists.
-        -1 => signal == 0 || scheduler::signal_all(signal, info, me) > 0,
+        0 => scheduler::send_to_group(scheduler::pgid_of(0).unwrap_or(0), signal, info),
+        // Unlike with a group, not being allowed to signal any is no error.
+        -1 => return if scheduler::send_to_all(signal, info, me).found > 0 { 0 } else { -ESRCH },
         // i32::MIN has no group to name (and no negation).
-        p if p == i32::MIN as i64 => false,
+        p if p == i32::MIN as i64 => return -ESRCH,
         p => {
             let group = (-p) as u64;
-            (signal == 0 && scheduler::group_session(group).is_some())
-                || (signal != 0 && scheduler::signal_group(group, signal, info) > 0)
-                || scheduler::zombie_exists(group, true)
+            zombie = scheduler::zombie_exists(group, true);
+            scheduler::send_to_group(group, signal, info)
         }
     };
-    if found { 0 } else { -ESRCH }
+    match sent {
+        scheduler::Sent { found: 0, .. } if !zombie => -ESRCH,
+        scheduler::Sent { found: 1.., allowed: 0 } => -EPERM,
+        _ => 0,
+    }
 }
 
 /// rt_sigpending(set, sigsetsize): the signals waiting because they're

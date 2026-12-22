@@ -105,6 +105,14 @@ fn parse_pid(name: &str) -> Option<Pid> {
     name.parse().ok()
 }
 
+/// Who `path` in /proc belongs to: a process's files, to who it runs as;
+/// the rest, to root.
+pub fn owner(path: &str) -> (u32, u32) {
+    let name = path.split('/').nth(2).unwrap_or("");
+    let who = parse_pid(name).and_then(scheduler::credentials_of);
+    who.map_or((0, 0), |who| (who.user.effective, who.group.effective))
+}
+
 /// `inode` is filled in by src/file.rs, which knows the whole path.
 fn file_entry(name: &str) -> DirEntry {
     DirEntry { name: name.to_string(), inode: 0, kind: crate::ext2::S_IFREG }
@@ -189,17 +197,30 @@ fn process_status(p: &ProcessInfo) -> String {
     let mut text = String::new();
     let _ = write!(
         text,
-        "Name:\t{}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+        "Name:\t{}\nState:\t{}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\n",
         name_of(p),
         state,
         p.parent,
         pid = p.pid,
     );
+    let who = &p.credentials;
+    for (name, ids) in [("Uid", who.user), ("Gid", who.group)] {
+        let _ = writeln!(text, "{name}:\t{}\t{}\t{}\t{}", ids.real, ids.effective, ids.saved, ids.file);
+    }
+    text.push_str("Groups:\t");
+    for group in who.groups() {
+        let _ = write!(text, "{group} ");
+    }
+    text.push('\n');
     if p.page_table.is_some() {
         let _ = write!(text, "VmSize:\t{kb:8} kB\nVmRSS:\t{kb:8} kB\n");
     }
     let cwd = if p.cwd.is_empty() { "/" } else { &p.cwd };
     let _ = write!(text, "Threads:\t{}\nCwd:\t{cwd}\n", p.threads);
+    for (name, set) in [("Inh", who.inheritable), ("Prm", who.permitted), ("Eff", who.effective), ("Bnd", who.bounding), ("Amb", 0)] {
+        let _ = writeln!(text, "Cap{name}:\t{set:016x}");
+    }
+    let _ = writeln!(text, "NoNewPrivs:\t{}", who.no_new_privileges as u8);
     text
 }
 

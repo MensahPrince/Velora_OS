@@ -469,13 +469,16 @@ pub fn spawn_program(path: &str, name: &str, args: &[u8]) -> Option<scheduler::P
 pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/", b"HOME=/", b"TERM=linux", b"PWD=/"];
 
 pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler::Pid> {
+    // It has to be a program the caller may run, not only read. Unlike
+    // `execve`, set-user-ID means nothing here: it runs as the caller.
+    crate::file::access(path, crate::cred::EXECUTE as u64, true, true).ok()?;
     let data = crate::fs::read_file(path)?;
     let physical_memory_offset = memory::physical_memory_offset();
     // argv: `argv0`, then each space-separated word of `args`.
     let argv: Vec<&[u8]> = core::iter::once(argv0.as_bytes())
         .chain(args.split(|&b| b == b' ').filter(|w| !w.is_empty()))
         .collect();
-    let start = elf::StartInfo { argv: &argv, envp: DEFAULT_ENVIRONMENT, execfn: path.as_bytes() };
+    let start = elf::StartInfo { argv: &argv, envp: DEFAULT_ENVIRONMENT, execfn: path.as_bytes(), credentials: crate::cred::current() };
     let (mut isolated_mapper, loaded) =
         elf::load(&elf::ElfFile::new(elf::Source::Bytes(&data)), None, physical_memory_offset, &mut memory::GlobalFrameAllocator, args, &start).ok()?;
 

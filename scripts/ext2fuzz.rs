@@ -219,10 +219,11 @@ fn main() {
                 let name = new_name(&mut r);
                 let (mode, device) = match r.next(8) { 0 | 1 => (S_IFDIR | 0o755, 0), 2 => (S_IFCHR | 0o600, [0x103, 0x88001, 0x12_3456][r.next(3)]), 3 => (S_IFIFO | 0o644, 0), _ => (S_IFREG | 0o4755, 0) };
                 let exists = m.dir(dir).contains_key(&name);
-                match v.create(dir, &name, mode, device) {
+                match v.create(dir, &name, mode, device, (step as u32 * 40_503, 70_000)) {
                     Ok(n) => {
                         assert!(!exists && !m.things.contains_key(&n), "step {step}");
-                        assert_eq!(v.inode(n).unwrap().mode, mode);
+                        let made = v.inode(n).unwrap();
+                        assert_eq!((made.mode, made.uid, made.gid), (mode, step as u32 * 40_503, 70_000));
                         m.dir(dir).insert(name, n);
                         m.things.insert(n, match mode & S_IFMT { S_IFREG => Thing::File(BTreeMap::new(), 0), S_IFDIR => Thing::Dir(BTreeMap::new()), _ => Thing::Device(mode, device) });
                         count(0);
@@ -234,7 +235,7 @@ fn main() {
             }
             18..=22 => {
                 let (name, target) = (new_name(&mut r), vec![b'x'; [1, 59, 60, 61, 700][r.next(5)]]);
-                match v.symlink(dir, &name, &target) {
+                match v.symlink(dir, &name, &target, (0, 0)) {
                     Ok(n) => { assert!(m.dir(dir).insert(name, n).is_none()); m.things.insert(n, Thing::Link(target)); count(1) }
                     Err(17) => assert!(m.dir(dir).contains_key(&name)),
                     Err(28) => full += 1,

@@ -33,6 +33,9 @@ sed -i -e 's/^# CONFIG_FEATURE_PREFER_APPLETS is not set/CONFIG_FEATURE_PREFER_A
        -e 's/^# CONFIG_FEATURE_SH_STANDALONE is not set/CONFIG_FEATURE_SH_STANDALONE=y/' \
        -e 's/^# CONFIG_FEATURE_SH_NOFORK is not set/CONFIG_FEATURE_SH_NOFORK=y/' \
        -e 's|^CONFIG_BUSYBOX_EXEC_PATH=.*|CONFIG_BUSYBOX_EXEC_PATH="/busybox"|' .config
+# `passwd` stores SHA-512 hashes: the default, DES, only looks at a
+# password's first eight characters.
+sed -i -e 's/^CONFIG_FEATURE_DEFAULT_PASSWD_ALGO=.*/CONFIG_FEATURE_DEFAULT_PASSWD_ALGO="sha512"/' .config
 # `yes` dies of SIGPIPE when make stops reading, which pipefail would
 # count as a failure.
 (yes "" || true) | make oldconfig CC=musl-gcc >/dev/null

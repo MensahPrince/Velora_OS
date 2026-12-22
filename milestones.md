@@ -17,10 +17,11 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - HTTPS: `curl` with mbedTLS and Mozilla's certificates, and a real `vfork` (see `https.md`).
 - `git` over HTTPS, and files' modification times (see `git.md`).
 - ext2 as the root filesystem, with our own driver: permissions, owners, links, device files, FIFOs, and write-back every 2 seconds (see `ext2.md`).
+- Users and permissions: an ordinary user, `su`, `login` and `passwd`, set-user-ID programs and capabilities (see `users.md`).
 
 ## Where we are
 
-ext2 replaced FAT on 2026-12-22 (branch `feat/ext2`). Files have permissions and owners now, but everybody is still root. The networking parts left, below, are for when something needs them.
+Users and permissions came on 2026-12-22 (branch `feat/users`), right after ext2. Velora still starts in a root shell. The networking parts left, below, are for when something needs them.
 
 ## Known bugs
 
@@ -47,7 +48,7 @@ None at the moment.
 ## The system
 
 - **Several CPUs:** the APIC, starting the other cores, and per-CPU scheduling and locks.
-- **Users and permissions:** uids other than 0, and enforcing the file modes and owners that ext2 keeps.
+- **Logging in at start** instead of a root shell, if wanted, and keeping accounts when the disk image is made again.
 - **More of the filesystem:** a journal (ext3) or `fsck` on Velora itself, mounting a second disk, indexed directories.
 - **Loading programs by mapping their page-cache pages** instead of copying them.
 - **Address space randomisation** for PIE programs, the stack and `mmap`.

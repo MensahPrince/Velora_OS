@@ -31,7 +31,7 @@ New syscalls: `setrlimit` (160), `sched_setaffinity` (203) and `sched_getaffinit
   - A resource number of 16 or more is EINVAL, and so is soft above hard.
   - RLIMIT_NOFILE's hard limit can't pass `nr_open` (2^20, EPERM).
   - `prlimit64` works on other processes too.
-  - Velora runs everything as root, so a hard limit can be raised.
+  - Only root can raise a hard limit (since `users.md`; before, everybody was root).
 - **Affinity.** Velora runs on one CPU, so the mask is CPU 0, 8 bytes.
   - `sched_getaffinity` checks the length (EINVAL for one too small or not a multiple of 8) and the pid or thread id (ESRCH), and returns the bytes it wrote.
   - `sched_setaffinity` reads the mask first (EFAULT), zero-filling a short one, then checks the pid. It's EINVAL unless the mask names CPU 0, and changes nothing.
