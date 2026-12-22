@@ -127,6 +127,8 @@ const SYS_SYMLINKAT: u64 = 266;
 const SYS_FCHMODAT: u64 = 268;
 const SYS_UMASK: u64 = 95;
 const SYS_SCHED_YIELD: u64 = 24;
+const SYS_CHROOT: u64 = 161;
+const SYS_CLOSE_RANGE: u64 = 436;
 const SYS_SETREUID: u64 = 113;
 const SYS_SETREGID: u64 = 114;
 const SYS_GETGROUPS: u64 = 115;
@@ -474,6 +476,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_OPENAT => with_at_path(a1, a2, |path| open(path, a3, a4)),
         SYS_CREAT => with_path(a1, |path| open(path, file::O_CREAT | file::O_WRONLY | file::O_TRUNC, a2)),
         SYS_CLOSE => kernel(|| file::close(a1).map(|_| 0)),
+        SYS_CLOSE_RANGE => linux_close_range(a1, a2, a3),
         SYS_PIPE => process::pipe(a1, 0),
         SYS_PIPE2 => process::pipe(a1, a2),
         SYS_DUP => process::dup(a1, 0, false),
@@ -557,6 +560,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_CHDIR => with_path(a1, |path| kernel(|| file::chdir(path).map(|_| 0))),
         SYS_FCHDIR => kernel(|| file::directory_path(a1).and_then(|path| file::chdir(&path)).map(|_| 0)),
         SYS_GETCWD => linux_getcwd(a1, a2),
+        SYS_CHROOT => with_path(a1, |path| kernel(|| file::chroot(path).map(|_| 0))),
         SYS_READLINK => with_path(a1, |path| linux_readlink(path, a2, a3)),
         SYS_READLINKAT => with_at_path(a1, a2, |path| linux_readlink(path, a3, a4)),
         SYS_FCNTL => linux_fcntl(a1, a2, a3),
@@ -1597,6 +1601,8 @@ fn linux_getcwd(buf: u64, size: u64) -> i64 {
     let mut out = [0u8; 256];
     let len = with_kernel_page_table(|| {
         let cwd = scheduler::current_cwd();
+        // From its root, or if it's outside that, as Linux says so.
+        let cwd = crate::fs::as_seen(&cwd).unwrap_or_else(|| alloc::format!("(unreachable){cwd}"));
         let len = cwd.len().min(255);
         out[..len].copy_from_slice(&cwd.as_bytes()[..len]);
         len
@@ -1920,6 +1926,8 @@ fn terminal_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
 fn linux_prctl(option: u64, arg: u64) -> i64 {
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
+    const PR_GET_DUMPABLE: u64 = 3;
+    const PR_SET_DUMPABLE: u64 = 4;
     const PR_GET_KEEPCAPS: u64 = 7;
     const PR_SET_KEEPCAPS: u64 = 8;
     const PR_CAPBSET_READ: u64 = 23;
@@ -1942,6 +1950,12 @@ fn linux_prctl(option: u64, arg: u64) -> i64 {
                 return -EFAULT;
             }
             copy_to_user(arg, &scheduler::current_name());
+            0
+        }
+        PR_GET_DUMPABLE => scheduler::dumpable() as i64,
+        PR_SET_DUMPABLE if arg > 1 => -EINVAL,
+        PR_SET_DUMPABLE => {
+            scheduler::set_dumpable(arg == 1);
             0
         }
         PR_GET_KEEPCAPS => cred::current().keep_capabilities as i64,
@@ -2119,6 +2133,22 @@ fn linux_getresid(ids: cred::Ids, to: [u64; 3]) -> i64 {
         }
         copy_to_user(ptr, &id.to_le_bytes());
     }
+    0
+}
+
+/// close_range(first, last, flags): the descriptors are ints, but `last`
+/// is usually given as the largest unsigned one.
+fn linux_close_range(first: u64, last: u64, flags: u64) -> i64 {
+    /// Its own copy of the table first: only for threads sharing it, which
+    /// this doesn't support.
+    const CLOSE_RANGE_UNSHARE: u64 = 2;
+    const CLOSE_RANGE_CLOEXEC: u64 = 4;
+    let (first, last) = (first as u32 as u64, last as u32 as u64);
+    let shared = flags & CLOSE_RANGE_UNSHARE != 0 && scheduler::has_sibling_threads();
+    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last || shared {
+        return -EINVAL;
+    }
+    with_kernel_page_table(|| file::close_range(first, last, flags & CLOSE_RANGE_CLOEXEC != 0));
     0
 }
 

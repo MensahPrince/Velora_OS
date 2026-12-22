@@ -19,10 +19,11 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - ext2 as the root filesystem, with our own driver: permissions, owners, links, device files, FIFOs, and write-back every 2 seconds (see `ext2.md`).
 - Users and permissions: an ordinary user, `su`, `login` and `passwd`, set-user-ID programs and capabilities (see `users.md`).
 - ptys: `/dev/ptmx` and `/dev/pts`, so Neovim's `:terminal`, `script` and `telnetd` work (see `pty.md`).
+- `ssh`: OpenSSH's client and server, and `git` over ssh (see `ssh.md`).
 
 ## Where we are
 
-Users and permissions came on 2026-12-22 (branch `feat/users`), right after ext2. Velora still starts in a root shell. ptys followed the same day (branch `feat/ptys`). The networking parts left, below, are for when something needs them.
+Users and permissions came on 2026-12-22 (branch `feat/users`), right after ext2. Velora still starts in a root shell. ptys (branch `feat/ptys`) and ssh (branch `feat/ssh`) followed the same day. The networking parts left, below, are for when something needs them.
 
 ## Known bugs
 
@@ -33,7 +34,7 @@ None at the moment.
 1. **More TCP**, when something needs it: SACK and timestamps (faster recovery from losses), urgent data, buffers that grow, SYN cookies. See the end of `tcp.md`.
 2. **More netlink**, when something needs it: address lifetimes, other routing tables and rules, route metrics. See the end of `netlink.md`. Also, on the loopback, `connect` returning only once the listener has the connection, as on Linux.
 3. **IP details:** fragmentation and reassembly, the error queue (IP_RECVERR, MSG_ERRQUEUE), control messages (IP_RECVTTL, IP_PKTINFO, SO_TIMESTAMP), rate limiting of ICMP errors, and multicast.
-4. **More network programs:** `ssh` (for `git@` addresses too), and HTTP/2 for `curl`, which needs nghttp2.
+4. **More network programs:** HTTP/2 for `curl`, which needs nghttp2, and RSA and ECDSA keys for `ssh`, which need OpenSSL's libcrypto.
 5. **IPv6**, perhaps: neighbour discovery, ICMPv6 and SLAAC.
 6. **Other cards and real hardware:** virtio's modern interface (MSI-X), then e1000 (QEMU's default, and common real hardware), then perhaps an RTL8139 or Intel's newer cards. Wi-Fi is a separate project of months (firmware, 802.11, WPA), and is a long way off.
 

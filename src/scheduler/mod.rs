@@ -293,6 +293,12 @@ struct Thread {
     /// Current working directory, as an absolute path; empty means the
     /// root. Relative paths start from it (`fs::walk`).
     cwd: String,
+    /// Where its paths start (`chroot`), as a path from the real root;
+    /// empty for the real root itself. The current directory is kept as a
+    /// path from the real root too.
+    root: String,
+    /// Whether others of its user may look into it (PR_SET_DUMPABLE).
+    dumpable: bool,
     /// The permissions new files don't get (`umask`).
     umask: u16,
     /// Who it acts as (src/cred.rs). Each thread has its own, as on Linux.
@@ -575,6 +581,8 @@ impl Thread {
             mmap_claim: None,
             open_files: None,
             cwd: String::new(),
+            root: String::new(),
+            dumpable: true,
             umask: 0o022,
             credentials: Credentials::ROOT,
             parent: 0,
@@ -909,7 +917,7 @@ fn sync_group(state: &mut SchedulerState, from: ThreadId, heap: bool) {
     let (memory, actions, parent, pgid, sid, identity, umask) =
         (source.user_memory, source.signals.actions, source.parent, source.pgid, source.sid, source.identity, source.umask);
     // The descriptor table is shared already: only the directory is copied.
-    let cwd = heap.then(|| source.cwd.clone());
+    let (cwd, dumpable) = (heap.then(|| (source.cwd.clone(), source.root.clone())), source.dumpable);
     for slot in 0..MAX_THREADS {
         if !is_sibling(state, slot, tgid, from) {
             continue;
@@ -922,8 +930,10 @@ fn sync_group(state: &mut SchedulerState, from: ThreadId, heap: bool) {
         thread.sid = sid;
         thread.identity = identity;
         thread.umask = umask;
-        if let Some(cwd) = &cwd {
+        thread.dumpable = dumpable;
+        if let Some((cwd, root)) = &cwd {
             thread.cwd = cwd.clone();
+            thread.root = root.clone();
         }
     }
 }
@@ -1293,6 +1303,51 @@ pub fn current_cwd() -> String {
 /// Change the running thread's current directory to absolute path `path`.
 pub fn set_current_cwd(path: String) {
     with_process(|thread| thread.cwd = path);
+}
+
+/// Where the running process's paths start, as a path from the real root:
+/// empty unless it used `chroot`.
+pub fn current_root() -> String {
+    with_current_thread(|thread| thread.root.clone())
+}
+
+/// `chroot`, to `path` from the real root ("/" for that itself).
+pub fn set_current_root(path: String) {
+    with_process(|thread| thread.root = if path == "/" { String::new() } else { path });
+}
+
+/// PR_GET_DUMPABLE.
+pub fn dumpable() -> bool {
+    with_current_thread(|thread| thread.dumpable)
+}
+
+/// PR_SET_DUMPABLE; and `execve` turns it back on.
+pub fn set_dumpable(dumpable: bool) {
+    with_process(|thread| thread.dumpable = dumpable);
+}
+
+/// `dumpable` for process `pid`.
+pub fn dumpable_of(pid: Pid) -> bool {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let Some(state) = guard.as_ref() else { return false };
+        process_slot(state, pid).and_then(|slot| state.threads[slot].as_ref()).is_some_and(|thread| thread.dumpable)
+    })
+}
+
+/// `close_range`: free descriptors `first` to `last`, handing them back,
+/// or with `cloexec` only have `execve` close them.
+pub fn fd_take_range(first: u64, last: u64, cloexec: bool) -> Vec<Handle> {
+    with_files(|files| {
+        let mut taken = Vec::new();
+        for (_, slot) in (0..).zip(&mut files.slots).filter(|(fd, _)| (first..=last).contains(fd)) {
+            match slot {
+                Some(entry) if cloexec => entry.cloexec = true,
+                slot => taken.extend(slot.take().map(|entry| entry.handle)),
+            }
+        }
+        taken
+    })
 }
 
 /// The running process's umask: the permissions files it makes don't get.
@@ -3375,14 +3430,16 @@ pub fn fork_current(
         let current = state.current;
         let (child_slot, _) = unpack_pid(child);
         let credentials = state.threads[current].as_ref().expect("current thread missing").credentials;
-        let (files, cwd, umask, user_memory, pgid, sid, signals, identity, grandparent, own_exit_signal) = {
+        let (files, (cwd, root, dumpable), umask, user_memory, pgid, sid, signals, identity, grandparent, own_exit_signal) = {
             let me = state.threads[current].as_mut().expect("current thread missing");
             let files = files_of(me).lock().copy();
-            (Some(Arc::new(spin::Mutex::new(files))), me.cwd.clone(), me.umask, me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity, me.parent, me.exit_signal)
+            (Some(Arc::new(spin::Mutex::new(files))), (me.cwd.clone(), me.root.clone(), me.dumpable), me.umask, me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity, me.parent, me.exit_signal)
         };
         let thread = state.threads[child_slot].as_mut().expect("fork child missing");
         thread.open_files = files; // the console defaults it was given are dropped here
         thread.cwd = cwd;
+        thread.root = root;
+        thread.dumpable = dumpable;
         thread.umask = umask;
         thread.credentials = credentials;
         thread.user_memory = user_memory;
@@ -3471,12 +3528,14 @@ pub fn spawn_thread(
         let me = state.threads[current].as_mut().expect("current thread missing");
         let files = Some(files_of(me).clone()); // the same table
         let credentials = me.credentials;
-        let (files, cwd, umask, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
-            (files, me.cwd.clone(), me.umask, me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
+        let (files, (cwd, root, dumpable), umask, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
+            (files, (me.cwd.clone(), me.root.clone(), me.dumpable), me.umask, me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
         let signals = me.signals.for_thread();
         let thread = state.threads[child_slot].as_mut().expect("new thread missing");
         thread.open_files = files;
         thread.cwd = cwd;
+        thread.root = root;
+        thread.dumpable = dumpable;
         thread.umask = umask;
         thread.credentials = credentials;
         thread.user_memory = user_memory;

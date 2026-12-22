@@ -1,6 +1,7 @@
 // usertest: users and permissions (users.md): changing ids and groups,
 // capabilities, who may open, make, remove, rename and change files,
-// set-user-ID programs, signals between users, and what else is root's.
+// set-user-ID programs, signals between users, what else is root's, and
+// chroot.
 // Run it as root (on Linux: unshare --map-auto -r), in a directory other
 // users can reach. Prints one line per check and "usertest: OK" if every
 // one passed. `usertest NAME` runs one part.
@@ -476,6 +477,52 @@ static void rest_part(void) {
     as(BOB, 1, rest_as_bob);
 }
 
+// ---- A root of its own, and other things a server gives up.
+
+static void root_as_bob(void) {
+    FAILS(chroot("jail"), EPERM, "chroot: EPERM");
+    CHECK(prctl(PR_GET_DUMPABLE) != 1, "changing user makes a process undumpable");
+}
+static void in_jail(void) {
+    char cwd[300];
+    CHECK(getcwd(cwd, sizeof cwd) && !strcmp(cwd, "/"), "getcwd in the new root: /");
+    CHECK(opens("/inside", O_RDONLY) == 0 && opens("inside", O_RDONLY) == 0, "paths start there");
+    CHECK(opens("/../../inside", O_RDONLY) == 0 && opens("../inside", O_RDONLY) == 0, "...and .. doesn't leave it");
+    CHECK(opens("/sub/link", O_RDONLY) == 0, "...nor an absolute symbolic link");
+    CHECK(opens("/sub/up", O_RDONLY) == 0, "...nor one with too many ..");
+    FAILS(opens("/etc/passwd", O_RDONLY), ENOENT, "what's outside isn't there");
+    CHECK(chdir("sub") == 0 && getcwd(cwd, sizeof cwd) && !strcmp(cwd, "/sub"), "chdir in it");
+    int dir = open("/sub", O_RDONLY | O_DIRECTORY), fd = openat(dir, "../inside", O_RDONLY);
+    CHECK(fd >= 0, "openat from a directory in it");
+    close(fd), close(dir);
+    CHECK(chroot("/sub") == 0 && chdir("/") == 0 && opens("/link", O_RDONLY) == -1 && errno == ENOENT, "a root within the root");
+}
+static void root_part(void) {
+    mkdir("jail", 0755), mkdir("jail/sub", 0755), put("jail/inside", 0644), put("file", 0644);
+    symlink("/inside", "jail/sub/link"), symlink("../../../inside", "jail/sub/up");
+    FAILS(chroot("none"), ENOENT, "chroot to nothing: ENOENT");
+    FAILS(chroot("file"), ENOTDIR, "...to a file: ENOTDIR");
+    as(BOB, 0, root_as_bob);
+    fflush(stdout);
+    if (fork() == 0) {
+        CHECK(chroot("jail") == 0 && opens("file", O_RDONLY) == 0, "chroot leaves the current directory alone");
+        CHECK(chdir("/") == 0, "chdir to the new root");
+        in_jail();
+        _exit(0);
+    }
+    wait(NULL);
+    CHECK(opens("jail/inside", O_RDONLY) == 0, "its parent's root is as it was");
+    if (fork() == 0) {
+        CHECK(prctl(PR_SET_DUMPABLE, 0) == 0 && prctl(PR_GET_DUMPABLE) == 0, "PR_SET_DUMPABLE");
+        int a = open("file", O_RDONLY), b = dup(a), c = dup(a);
+        CHECK(syscall(SYS_close_range, b, c, 4) == 0 && fcntl(b, F_GETFD) == FD_CLOEXEC && fcntl(a, F_GETFD) == 0, "close_range with CLOSE_RANGE_CLOEXEC");
+        CHECK(syscall(SYS_close_range, b, ~0U, 0) == 0 && fcntl(a, F_GETFD) == 0 && fcntl(b, F_GETFD) == -1 && fcntl(c, F_GETFD) == -1, "...and without, to the end");
+        FAILS(syscall(SYS_close_range, 5, 4, 0), EINVAL, "...backwards: EINVAL");
+        _exit(0);
+    }
+    wait(NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[argc - 1], "--report")) goto report;
     if (argc > 2 && !strcmp(argv[1], "--report")) { // from a script
@@ -488,7 +535,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     static const struct { const char *name; void (*run)(void); } parts[] = {
-        {"ids", ids_part}, {"caps", caps_part}, {"files", files_part}, {"exec", exec_part}, {"signals", signals_part}, {"rest", rest_part},
+        {"ids", ids_part}, {"caps", caps_part}, {"files", files_part}, {"exec", exec_part}, {"signals", signals_part}, {"rest", rest_part}, {"root", root_part},
     };
     static char where[400];
     self = realpath(argv[0], where);

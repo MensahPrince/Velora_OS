@@ -50,5 +50,5 @@ That clone then took 20 seconds. If Velora is stopped without shutting down, the
 - FAT keeps times to 2 seconds, and only the last change: `stat` gives it for all three times. A directory's time is when it was made.
 - FAT has no executable bit, so git ignores changes to it (`core.filemode` is false), and symbolic links are checked out as plain files.
 - Names differing only in case are one file, as on Windows.
-- No `ssh`, so only `https://` and `http://` addresses. Pushing to GitHub needs an access token as the password.
+- `git@` addresses need `ssh`, which came later (see `ssh.md`). Over HTTPS, pushing to GitHub needs an access token as the password.
 - Parts of git written in Perl, Python or Tcl (`git send-email`, `gitk`) aren't built.

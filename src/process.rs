@@ -368,6 +368,8 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     let old_table = scheduler::replace_current_image(new_table, memory);
     scheduler::set_current_identity(identity);
     scheduler::set_current_credentials(credentials);
+    // A program running as someone else isn't its starter's to look into.
+    scheduler::set_dumpable(!credentials.gained());
     if let Some(old_table) = old_table {
         let stack = scheduler::current_kernel_stack();
         with_kernel_page_table(|| {

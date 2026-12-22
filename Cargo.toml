@@ -33,8 +33,9 @@ futures-util = { version = "0.3.4", default-features = false, features = ["alloc
 run-args = [
     "-drive", "format=raw,file=fs.img,if=ide,index=1",
     # A network card on QEMU's user-mode network: Velora is 10.0.2.15, and
-    # 10.0.2.2 is the gateway (and the host).
-    "-nic", "user,model=virtio-net-pci"
+    # 10.0.2.2 is the gateway (and the host). The host's port 2222, for
+    # itself only, leads to Velora's sshd, if that's been started.
+    "-nic", "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22"
 ]
 test-args = [
     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "stdio",
