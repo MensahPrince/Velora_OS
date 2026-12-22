@@ -12,7 +12,7 @@
 //   something with a place in a directory, which that directory's watches
 //   hear about with its name, and then its own; `itself` for only its own.
 //   What reads and writes report is said once per system call, by
-//   src/linux.rs.
+//   src/personality/linux/mod.rs.
 // - A `Place` is where an open file was found: its directory and name. An
 //   open file is reported by the name it has now, so there's a table of the
 //   places of open files, and `rename` moves them, as Linux's dentries do.
@@ -21,6 +21,7 @@
 // are taken while others are held, but never the other way round.
 // ============================================================
 
+use crate::error::Error;
 use crate::file::EventCounts;
 use crate::scheduler;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -30,11 +31,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
-
-const EEXIST: i64 = 17;
-const EINVAL: i64 = 22;
-const EMFILE: i64 = 24;
-const ENOSPC: i64 = 28;
 
 pub const IN_ACCESS: u32 = 0x1;
 pub const IN_MODIFY: u32 = 0x2;
@@ -147,8 +143,8 @@ impl State {
 }
 
 impl Instance {
-    /// A new one, for `user`: EMFILE if they have too many.
-    pub fn new(user: u32) -> Result<Arc<Instance>, i64> {
+    /// A new one, for `user`: TooManyOpen if they have too many.
+    pub fn new(user: u32) -> Result<Arc<Instance>, Error> {
         without_interrupts(|| {
             let mut instances = INSTANCES.lock();
             instances.retain(|instance| instance.strong_count() > 0);
@@ -156,7 +152,7 @@ impl Instance {
             // last to let go of one.
             let theirs = instances.iter().filter(|i| i.upgrade().is_some_and(|i| i.user == user)).count();
             if theirs >= MAX_INSTANCES {
-                return Err(EMFILE);
+                return Err(Error::TooManyOpen);
             }
             let instance = Arc::new(Instance { user, state: Mutex::new(State::default()) });
             instances.push(Arc::downgrade(&instance));
@@ -182,16 +178,16 @@ impl Instance {
         without_interrupts(|| self.state.lock().events.iter().map(Event::size).sum())
     }
 
-    /// Take as many events as fit into `buf`. EINVAL if the first doesn't;
+    /// Take as many events as fit into `buf`. InvalidArgument if the first doesn't;
     /// `None` if there are none.
-    pub fn read(&self, buf: &mut [u8]) -> Result<Option<usize>, i64> {
+    pub fn read(&self, buf: &mut [u8]) -> Result<Option<usize>, Error> {
         without_interrupts(|| {
             let mut state = self.state.lock();
             let mut at = 0;
             while let Some(event) = state.events.front() {
                 let size = event.size();
                 if at + size > buf.len() {
-                    return if at == 0 { Err(EINVAL) } else { Ok(Some(at)) };
+                    return if at == 0 { Err(Error::InvalidArgument) } else { Ok(Some(at)) };
                 }
                 let out = &mut buf[at..at + size];
                 out.fill(0);
@@ -209,19 +205,19 @@ impl Instance {
 
     /// Watch `inode` as `mask` says, changing the watch there is if it's
     /// watched already. Returns the watch's number.
-    pub fn watch(&self, inode: u64, mask: u32) -> Result<i32, i64> {
+    pub fn watch(&self, inode: u64, mask: u32) -> Result<i32, Error> {
         let kept = mask & (IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK);
         without_interrupts(|| {
             let mut state = self.state.lock();
             if let Some(watch) = state.watches.iter_mut().find(|watch| watch.inode == inode) {
                 if mask & IN_MASK_CREATE != 0 {
-                    return Err(EEXIST);
+                    return Err(Error::AlreadyExists);
                 }
                 watch.mask = if mask & IN_MASK_ADD != 0 { watch.mask | kept } else { kept };
                 return Ok(watch.number);
             }
             if WATCHES.load(Ordering::Relaxed) >= MAX_WATCHES {
-                return Err(ENOSPC);
+                return Err(Error::DiskFull);
             }
             state.last += 1;
             let number = state.last;
@@ -232,12 +228,12 @@ impl Instance {
     }
 
     /// Stop watch `number`.
-    pub fn unwatch(&self, number: i32) -> Result<(), i64> {
+    pub fn unwatch(&self, number: i32) -> Result<(), Error> {
         without_interrupts(|| {
             let mut state = self.state.lock();
-            let index = state.watches.iter().position(|watch| watch.number == number).ok_or(EINVAL)?;
+            let index = state.watches.iter().position(|watch| watch.number == number).ok_or(Error::InvalidArgument)?;
             state.remove(index);
-            Ok::<(), i64>(())
+            Ok::<(), Error>(())
         })?;
         scheduler::wake(self.channel());
         Ok(())

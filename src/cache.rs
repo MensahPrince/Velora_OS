@@ -50,6 +50,7 @@
 // active.
 // ============================================================
 
+use crate::error::Error;
 use crate::fs;
 use crate::memory::{self, GlobalFrameAllocator};
 use alloc::collections::BTreeMap;
@@ -214,7 +215,7 @@ impl State {
 
     /// Make sure page `index` is cached, reading it (and the uncached pages
     /// after it, up to `READ_AHEAD`) from the disk if it isn't. Returns it.
-    fn page(&mut self, index: u64) -> Result<&mut Page, i64> {
+    fn page(&mut self, index: u64) -> Result<&mut Page, Error> {
         if !self.pages.contains_key(&index) {
             let end = self.size.div_ceil(PAGE_SIZE as u64);
             let count = if index >= end {
@@ -227,7 +228,7 @@ impl State {
                 match self.new_frame() {
                     Some(frame) => frames.push(frame),
                     None if !frames.is_empty() => break, // read what fits
-                    None => return Err(crate::file::ENOMEM),
+                    None => return Err(Error::OutOfMemory),
                 }
             }
             if index < end {
@@ -252,7 +253,7 @@ impl State {
     /// Write every dirty page back. With `mapped`, also those a program has
     /// mapped shared and writable: whether they changed can't be seen, so
     /// that says they did.
-    fn write_back(&mut self, mapped: bool) -> Result<(), i64> {
+    fn write_back(&mut self, mapped: bool) -> Result<(), Error> {
         let mapped = mapped && self.pages.values().any(|page| page.shared_writable);
         if !mapped && !self.pages.values().any(|page| page.dirty) {
             return Ok(());
@@ -294,14 +295,14 @@ impl State {
 
     /// Write `data` at `within` in page `index`, growing the file if that's
     /// past its end.
-    fn write_page(&mut self, index: u64, within: usize, data: &[u8]) -> Result<(), i64> {
+    fn write_page(&mut self, index: u64, within: usize, data: &[u8]) -> Result<(), Error> {
         let start = index * PAGE_SIZE as u64 + within as u64;
         let end = start + data.len() as u64;
         // In memory first: the file mustn't grow over a page there's no
         // memory for.
         if data.len() == PAGE_SIZE && !self.pages.contains_key(&index) {
             // Every byte gets replaced: no need to read it first.
-            let frame = self.new_frame().ok_or(crate::file::ENOMEM)?;
+            let frame = self.new_frame().ok_or(Error::OutOfMemory)?;
             if let Err(errno) = fs::lock().and_then(|mut volume| volume.prepare_write(self.number, start, end)) {
                 free_frame(frame);
                 return Err(errno);
@@ -406,7 +407,7 @@ impl Inode {
 
     /// Read from `offset` into `buf`, as far as the end of the file.
     /// Returns how many bytes were read.
-    pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
+    pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
         let mut state = lock(&self.state);
         if offset >= state.size {
             return Ok(0);
@@ -427,10 +428,10 @@ impl Inode {
     /// Write `data` at `offset`, growing the file if it goes past the end.
     /// A gap left between the old end and `offset` reads as zeros. Returns
     /// how much was written: less than all of it if the disk filled up on the
-    /// way, and ENOSPC if it was full already.
-    pub fn write(&self, offset: u64, data: &[u8]) -> Result<usize, i64> {
+    /// way, and DiskFull if it was full already.
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<usize, Error> {
         let mut state = lock(&self.state);
-        let end = offset.checked_add(data.len() as u64).ok_or(crate::file::EFBIG)?;
+        let end = offset.checked_add(data.len() as u64).ok_or(Error::FileTooLarge)?;
         let mut position = offset;
         while position < end {
             let index = position / PAGE_SIZE as u64;
@@ -448,7 +449,7 @@ impl Inode {
     }
 
     /// Cut the file down, or extend it with zeros, to `length` bytes.
-    pub fn set_size(&self, length: u64) -> Result<(), i64> {
+    pub fn set_size(&self, length: u64) -> Result<(), Error> {
         let mut state = lock(&self.state);
         if length < state.size {
             let within = (length % PAGE_SIZE as u64) as usize;
@@ -468,7 +469,7 @@ impl Inode {
     }
 
     /// Write the file's changes back to the disk now.
-    pub fn flush(&self) -> Result<(), i64> {
+    pub fn flush(&self) -> Result<(), Error> {
         lock(&self.state).write_back(true)
     }
 
@@ -476,11 +477,11 @@ impl Inode {
     /// that mapping already counted as a sharer of its frame (so it can't
     /// be evicted from under it, and unmapping it drops the share).
     /// `shared_writable` for a shared, writable mapping, whose writes
-    /// reach the file. ENXIO if the page starts past the end of the file.
-    pub fn map_page(&self, index: u64, shared_writable: bool) -> Result<PhysFrame, i64> {
+    /// reach the file. NothingThere if the page starts past the end of the file.
+    pub fn map_page(&self, index: u64, shared_writable: bool) -> Result<PhysFrame, Error> {
         let mut state = lock(&self.state);
         if index * PAGE_SIZE as u64 >= state.size {
-            return Err(crate::file::ENXIO);
+            return Err(Error::NothingThere);
         }
         state.page(index)?;
         if shared_writable {
@@ -491,7 +492,7 @@ impl Inode {
         }
         let page = state.page(index)?;
         if !memory::share_frame(page.frame) {
-            return Err(crate::file::ENOMEM);
+            return Err(Error::OutOfMemory);
         }
         if shared_writable && !page.shared_writable {
             page.shared_writable = true;

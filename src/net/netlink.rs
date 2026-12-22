@@ -19,31 +19,17 @@
 // like), and rules other than the three there always are.
 // ============================================================
 
+use crate::error::Error;
+use crate::personality::linux::errno::{EADDRINUSE, EADDRNOTAVAIL, EBUSY, ECONNREFUSED, EEXIST, EFAULT, EINVAL, EMSGSIZE, ENOBUFS, ENODATA, ENODEV, ENOENT, ENOPROTOOPT, EOPNOTSUPP, ESRCH};
 use crate::cred;
 use super::iface::{self, Address, Device, Entry, Mode, Wanted, ETH0, LO};
 use super::inet::{self, Held, Kind, Name, Sock, State};
 use super::{Ip, ANY};
 use crate::scheduler::{self, with_kernel_page_table};
 use crate::socket::Buffers;
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-
-const ENOENT: i64 = 2;
-const ESRCH: i64 = 3;
-const EFAULT: i64 = 14;
-const EBUSY: i64 = 16;
-const EEXIST: i64 = 17;
-const ENODEV: i64 = 19;
-const EINVAL: i64 = 22;
-const ENODATA: i64 = 61;
-const EMSGSIZE: i64 = 90;
-const ENOPROTOOPT: i64 = 92;
-const EOPNOTSUPP: i64 = 95;
-const EADDRINUSE: i64 = 98;
-const EADDRNOTAVAIL: i64 = 99;
-const ENOBUFS: i64 = 105;
-const ECONNREFUSED: i64 = 111;
 
 pub const AF_NETLINK: u16 = 16;
 const AF_UNSPEC: u8 = 0;
@@ -195,7 +181,7 @@ fn name_of(number: u32, groups: u32) -> Name {
 
 /// Give the socket the number `wanted`, or (0) the process's id, or one
 /// nobody has if that's taken. EADDRINUSE if `wanted` is.
-fn take_number(sock: &Arc<Sock>, wanted: u32) -> Result<(), i64> {
+fn take_number(sock: &Arc<Sock>, wanted: u32) -> Result<(), Error> {
     static CHOOSING: spin::Mutex<()> = spin::Mutex::new(());
     let _choosing = CHOOSING.lock();
     let taken = |number: u32| {
@@ -220,7 +206,7 @@ fn take_number(sock: &Arc<Sock>, wanted: u32) -> Result<(), i64> {
     Ok(())
 }
 
-fn bind_any(held: &Held) -> Result<(), i64> {
+fn bind_any(held: &Held) -> Result<(), Error> {
     if held.with(|state| state.port_nl.number) != 0 {
         return Ok(());
     }
@@ -228,7 +214,7 @@ fn bind_any(held: &Held) -> Result<(), i64> {
 }
 
 /// A struct sockaddr_nl from the program: its number and groups.
-fn read_address(ptr: u64, len: u64) -> Result<(u32, u32), i64> {
+fn read_address(ptr: u64, len: u64) -> Result<(u32, u32), Error> {
     if !(ADDRESS as i32..=128).contains(&(len as i32)) {
         return Err(EINVAL);
     }
@@ -243,7 +229,7 @@ fn read_address(ptr: u64, len: u64) -> Result<(u32, u32), i64> {
     Ok((u32_at(&raw, 4), u32_at(&raw, 8)))
 }
 
-pub(super) fn bind(held: &Held, addr: u64, len: u64) -> Result<i64, i64> {
+pub(super) fn bind(held: &Held, addr: u64, len: u64) -> Result<i64, Error> {
     let (wanted, groups) = read_address(addr, len)?;
     let number = held.with(|state| state.port_nl.number);
     if number == 0 {
@@ -256,7 +242,7 @@ pub(super) fn bind(held: &Held, addr: u64, len: u64) -> Result<i64, i64> {
     Ok(0)
 }
 
-pub(super) fn connect(held: &Held, addr: u64, len: u64) -> Result<i64, i64> {
+pub(super) fn connect(held: &Held, addr: u64, len: u64) -> Result<i64, Error> {
     if (len as i32) < 2 {
         return Err(EINVAL);
     }
@@ -288,7 +274,7 @@ const CAP_ACK: u64 = 10;
 const EXT_ACK: u64 = 11;
 const GET_STRICT_CHK: u64 = 12;
 
-fn option(port: &mut Port, name: u64) -> Result<&mut bool, i64> {
+fn option(port: &mut Port, name: u64) -> Result<&mut bool, Error> {
     Ok(match name {
         NO_ENOBUFS => &mut port.lose_quietly,
         CAP_ACK => &mut port.short_errors,
@@ -300,7 +286,7 @@ fn option(port: &mut Port, name: u64) -> Result<&mut bool, i64> {
     })
 }
 
-pub(super) fn setsockopt(held: &Held, name: u64, value: u64, len: usize) -> Result<i64, i64> {
+pub(super) fn setsockopt(held: &Held, name: u64, value: u64, len: usize) -> Result<i64, Error> {
     let mut raw = [0u8; 4];
     if len >= 4 {
         if !user_range_ok(value, 4, false) {
@@ -322,7 +308,7 @@ pub(super) fn setsockopt(held: &Held, name: u64, value: u64, len: usize) -> Resu
     Ok(0)
 }
 
-pub(super) fn getsockopt(held: &Held, name: u64, value: u64, len_ptr: u64, room: usize) -> Result<i64, i64> {
+pub(super) fn getsockopt(held: &Held, name: u64, value: u64, len_ptr: u64, room: usize) -> Result<i64, Error> {
     let (raw, len) = if name == LIST_MEMBERSHIPS {
         // As much as fits, and how much there is.
         (held.with(|state| state.port_nl.groups).to_le_bytes(), 8)
@@ -345,7 +331,7 @@ pub(super) fn getsockopt(held: &Held, name: u64, value: u64, len_ptr: u64, room:
 }
 
 /// netlink_sendmsg: to the kernel, to another socket, or to a group.
-pub(super) fn send(held: &Held, buffers: Buffers, flags: u64, dest: Option<(u64, u64)>) -> Result<i64, i64> {
+pub(super) fn send(held: &Held, buffers: Buffers, flags: u64, dest: Option<(u64, u64)>) -> Result<i64, Error> {
     if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -391,7 +377,7 @@ fn give(sock: &Sock, data: &[u8], from: Name) {
         if state.port_nl.lose_quietly {
             return;
         }
-        state.error = ENOBUFS;
+        state.error = Some(ENOBUFS);
         state.events.input += 1;
     }
     scheduler::wake(sock.channel());
@@ -483,7 +469,7 @@ impl Message {
 struct Attributes<'a>(Vec<(u16, &'a [u8])>);
 
 impl<'a> Attributes<'a> {
-    fn read(mut data: &'a [u8]) -> Result<Attributes<'a>, i64> {
+    fn read(mut data: &'a [u8]) -> Result<Attributes<'a>, Error> {
         let mut out = Vec::new();
         while data.len() >= 4 {
             let len = u16_at(data, 0) as usize;
@@ -501,11 +487,11 @@ impl<'a> Attributes<'a> {
     }
 
     /// EINVAL if it's there but too short.
-    fn u32(&self, kind: u16) -> Result<Option<u32>, i64> {
+    fn u32(&self, kind: u16) -> Result<Option<u32>, Error> {
         self.get(kind).map(|data| if data.len() < 4 { Err(EINVAL) } else { Ok(u32_at(data, 0)) }).transpose()
     }
 
-    fn ip(&self, kind: u16) -> Result<Option<Ip>, i64> {
+    fn ip(&self, kind: u16) -> Result<Option<Ip>, Error> {
         Ok(self.u32(kind)?.map(u32::to_le_bytes))
     }
 }
@@ -521,7 +507,7 @@ struct Request<'a> {
 
 impl<'a> Request<'a> {
     /// The fixed part, `N` bytes, and the attributes.
-    fn parts<const N: usize>(&self) -> Result<([u8; N], Attributes<'a>), i64> {
+    fn parts<const N: usize>(&self) -> Result<([u8; N], Attributes<'a>), Error> {
         let fixed = self.body.first_chunk::<N>().ok_or(EINVAL)?;
         Ok((*fixed, Attributes::read(&self.body[align(N).min(self.body.len())..])?))
     }
@@ -576,15 +562,15 @@ fn requests(sock: &Arc<Sock>, number: u32, mut data: &[u8]) {
             }
             Ok(Answer::One(message)) => {
                 give(sock, &message, name_of(0, 0));
-                0
+                None
             }
-            Ok(Answer::Nothing) => 0,
-            Err(errno) => errno,
+            Ok(Answer::Nothing) => None,
+            Err(errno) => Some(errno),
         };
-        if error != 0 || request.has(ACK) {
-            let short = error == 0 || port.short_errors;
+        if error.is_some() || request.has(ACK) {
+            let short = error.is_none() || port.short_errors;
             let mut fixed = Vec::with_capacity(4 + len);
-            fixed.extend_from_slice(&(-error as i32).to_le_bytes());
+            fixed.extend_from_slice(&(error.map_or(0, |error| -error) as i32).to_le_bytes());
             fixed.extend_from_slice(if short { &whole[..HEADER] } else { whole });
             let to = To { flags: if short { CAPPED } else { 0 }, ..request.to };
             give(sock, &Message::new(NLMSG_ERROR, to, &fixed).done(), name_of(0, 0));
@@ -611,7 +597,7 @@ fn listing(state: &State) -> bool {
 }
 
 /// rtnetlink_rcv_msg.
-fn answer(sock: &Arc<Sock>, request: &Request) -> Result<Answer, i64> {
+fn answer(sock: &Arc<Sock>, request: &Request) -> Result<Answer, Error> {
     if request.body.is_empty() {
         return Ok(Answer::Nothing);
     }
@@ -711,7 +697,7 @@ fn link_message(kind: u16, to: To, device: &Device, changed: u32) -> Vec<u8> {
 }
 
 /// The interface a request names, by its index or else its name.
-fn find_link<'a>(request: &Request<'a>) -> Result<(Device, [u8; LINK_HEAD], Attributes<'a>), i64> {
+fn find_link<'a>(request: &Request<'a>) -> Result<(Device, [u8; LINK_HEAD], Attributes<'a>), Error> {
     let (fixed, attributes) = request.parts::<LINK_HEAD>()?;
     let index = u32_at(&fixed, 4) as i32;
     let device = match attributes.get(IFLA_IFNAME) {
@@ -724,12 +710,12 @@ fn find_link<'a>(request: &Request<'a>) -> Result<(Device, [u8; LINK_HEAD], Attr
     Ok((device.ok_or(ENODEV)?, fixed, attributes))
 }
 
-fn get_link(request: &Request) -> Result<Vec<u8>, i64> {
+fn get_link(request: &Request) -> Result<Vec<u8>, Error> {
     find_link(request).map(|(device, _, _)| link_message(NEW_LINK, request.to, &device, 0))
 }
 
 /// rtnl_newlink and do_setlink: up or down, and the MTU.
-fn change_link(request: &Request) -> Result<(), i64> {
+fn change_link(request: &Request) -> Result<(), Error> {
     let (device, fixed, attributes) = match find_link(request) {
         // Making one of a kind there isn't.
         Err(ENODEV) if request.kind == NEW_LINK && request.has(CREATE) => return Err(EOPNOTSUPP),
@@ -795,7 +781,7 @@ fn address_message(kind: u16, to: To, index: u32, own: &Address) -> Vec<u8> {
     out.done()
 }
 
-fn list_addresses(request: &Request, mut to: To, family: u8) -> Result<Answer, i64> {
+fn list_addresses(request: &Request, mut to: To, family: u8) -> Result<Answer, Error> {
     let mut only = 0;
     if request.strict {
         only = u32_at(&request.parts::<ADDR_HEAD>()?.0, 4);
@@ -814,7 +800,7 @@ fn list_addresses(request: &Request, mut to: To, family: u8) -> Result<Answer, i
 }
 
 /// inet_rtm_newaddr.
-fn new_address(request: &Request) -> Result<(), i64> {
+fn new_address(request: &Request) -> Result<(), Error> {
     let (fixed, attributes) = request.parts::<ADDR_HEAD>()?;
     let [_, prefix, flags, scope, ..] = fixed;
     let ip = attributes.ip(IFA_LOCAL)?;
@@ -866,7 +852,7 @@ fn new_address(request: &Request) -> Result<(), i64> {
 }
 
 /// inet_rtm_deladdr: the first that's as described.
-fn delete_address(request: &Request) -> Result<(), i64> {
+fn delete_address(request: &Request) -> Result<(), Error> {
     let (fixed, attributes) = request.parts::<ADDR_HEAD>()?;
     let device = iface::device(u32_at(&fixed, 4)).ok_or(ENODEV)?;
     let (ip, near) = (attributes.ip(IFA_LOCAL)?, attributes.ip(IFA_ADDRESS)?);
@@ -914,7 +900,7 @@ fn route_message(kind: u16, to: To, table: u32, route: &Entry) -> Vec<u8> {
 
 /// inet_dump_fib: the main table, then the local one. Asked strictly, only
 /// those of the table, protocol, type and interface given.
-fn list_routes(request: &Request, mut to: To, family: u8) -> Result<Answer, i64> {
+fn list_routes(request: &Request, mut to: To, family: u8) -> Result<Answer, Error> {
     let fixed: [u8; ROUTE_HEAD] = request.loose();
     if !concerns(family) || u32_at(&fixed, 8) & (ROUTE_CLONED | ROUTE_PREFIX) != 0 {
         return Ok(Answer::List(Vec::new()));
@@ -947,7 +933,7 @@ fn list_routes(request: &Request, mut to: To, family: u8) -> Result<Answer, i64>
 }
 
 /// inet_rtm_getroute: how a packet to an address would go.
-fn get_route(request: &Request) -> Result<Vec<u8>, i64> {
+fn get_route(request: &Request) -> Result<Vec<u8>, Error> {
     let (fixed, attributes) = request.parts::<ROUTE_HEAD>()?;
     let flags = u32_at(&fixed, 8);
     if attributes.u32(RTA_IIF)?.is_some_and(|index| index != 0) {
@@ -990,7 +976,7 @@ fn get_route(request: &Request) -> Result<Vec<u8>, i64> {
 }
 
 /// inet_rtm_newroute and inet_rtm_delroute.
-fn change_route(request: &Request) -> Result<(), i64> {
+fn change_route(request: &Request) -> Result<(), Error> {
     let (fixed, attributes) = request.parts::<ROUTE_HEAD>()?;
     let [_, prefix, _, tos, table, protocol, scope, kind, ..] = fixed;
     let new = request.kind == NEW_ROUTE;
@@ -1070,7 +1056,7 @@ fn neighbour_message(kind: u16, to: To, (ip, mac, permanent): (Ip, Option<super:
     out.done()
 }
 
-fn list_neighbours(request: &Request, to: To, family: u8) -> Result<Answer, i64> {
+fn list_neighbours(request: &Request, to: To, family: u8) -> Result<Answer, Error> {
     let only = u32_at(&request.loose::<NEIGH_HEAD>(), 4);
     if !concerns(family) || (request.strict && only != 0 && only != ETH0) {
         return Ok(Answer::List(Vec::new()));
@@ -1079,7 +1065,7 @@ fn list_neighbours(request: &Request, to: To, family: u8) -> Result<Answer, i64>
 }
 
 /// The neighbour a request is about, if it's there.
-fn find_neighbour<'a>(request: &Request<'a>) -> Result<(Ip, Option<(Ip, Option<super::Mac>, bool)>, [u8; NEIGH_HEAD], Attributes<'a>), i64> {
+fn find_neighbour<'a>(request: &Request<'a>) -> Result<(Ip, Option<(Ip, Option<super::Mac>, bool)>, [u8; NEIGH_HEAD], Attributes<'a>), Error> {
     let (fixed, attributes) = request.parts::<NEIGH_HEAD>()?;
     let ip = attributes.ip(NDA_DST)?.ok_or(EINVAL)?;
     let index = u32_at(&fixed, 4);
@@ -1094,13 +1080,13 @@ fn find_neighbour<'a>(request: &Request<'a>) -> Result<(Ip, Option<(Ip, Option<s
     Ok((ip, known, fixed, attributes))
 }
 
-fn get_neighbour(request: &Request) -> Result<Vec<u8>, i64> {
+fn get_neighbour(request: &Request) -> Result<Vec<u8>, Error> {
     let (_, known, _, _) = find_neighbour(request)?;
     Ok(neighbour_message(NEW_NEIGH, request.to, known.ok_or(ENOENT)?))
 }
 
 /// neigh_add and neigh_delete.
-fn change_neighbour(request: &Request) -> Result<(), i64> {
+fn change_neighbour(request: &Request) -> Result<(), Error> {
     let (ip, known, fixed, attributes) = find_neighbour(request)?;
     if request.kind == DEL_NEIGH {
         let known = known.ok_or(ENOENT)?;

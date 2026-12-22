@@ -7,12 +7,12 @@
 // /dev/pts/N, which programs use like any other (src/tty.rs does the line
 // editing, Ctrl+C and the rest for both kinds).
 //
-// - Opening the slave fails with EIO until the master has unlocked it
+// - Opening the slave fails with DeviceFailed until the master has unlocked it
 //   (TIOCSPTLCK, `unlockpt`).
 // - When the last slave closes, the master reads what's left and then gets
-//   EIO, until a slave is opened again.
+//   DeviceFailed, until a slave is opened again.
 // - When the master closes, the terminal is hung up: its name goes, reads
-//   from it give end of file and everything else EIO, and the leader of
+//   from it give end of file and everything else DeviceFailed, and the leader of
 //   the session it controls gets SIGHUP.
 //
 // The behaviour is Linux's (pty(7), and drivers/tty/pty.c as a reference);
@@ -25,8 +25,9 @@
 // before its pty's `Side`.
 // ============================================================
 
+use crate::error::Error;
 use crate::ext2::{self, Inode};
-use crate::file::{self, EventCounts, PollStatus, EIO, ENOENT, WOULD_BLOCK};
+use crate::file::{self, EventCounts, PollStatus};
 use crate::scheduler;
 use crate::signal::{self, SIGCONT, SIGHUP};
 use crate::tty::{self, Action, Echo, Terminal, Termios};
@@ -37,7 +38,7 @@ use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
 /// How many there can be at once (Linux's kernel.pty.max is 4096). One
-/// more is ENOSPC.
+/// more is DiskFull.
 const MAX_PTYS: usize = 256;
 
 /// How much the slave can write before the master reads any of it.
@@ -147,12 +148,12 @@ impl Pty {
         })
     }
 
-    /// The slave writes: as much of `data` as there's room for. EIO if
+    /// The slave writes: as much of `data` as there's room for. DeviceFailed if
     /// nobody's at the other end.
-    pub fn show(&self, termios: &Termios, data: &[u8]) -> Result<usize, i64> {
+    pub fn show(&self, termios: &Termios, data: &[u8]) -> Result<usize, Error> {
         self.with(|side| {
             if !side.master {
-                return Err(EIO);
+                return Err(Error::DeviceFailed);
             }
             let mut count = 0;
             for &byte in data {
@@ -163,7 +164,7 @@ impl Pty {
                 count += 1;
             }
             if count == 0 && !data.is_empty() {
-                return Err(WOULD_BLOCK);
+                return Err(Error::MustWait);
             }
             side.shown += 1;
             Ok(count)
@@ -225,15 +226,14 @@ pub struct Master(pub Arc<Terminal>);
 pub struct Slave(pub Arc<Terminal>);
 
 impl Master {
-    /// A new pty, locked, belonging to the user and group given. ENOSPC if
+    /// A new pty, locked, belonging to the user and group given. DiskFull if
     /// there are too many.
-    pub fn new(uid: u32) -> Result<Master, i64> {
-        const ENOSPC: i64 = 28;
+    pub fn new(uid: u32) -> Result<Master, Error> {
         without_interrupts(|| {
             let mut ptys = PTYS.lock();
             ptys.retain(|terminal| terminal.strong_count() > 0);
             if ptys.len() >= MAX_PTYS {
-                return Err(ENOSPC);
+                return Err(Error::DiskFull);
             }
             let taken = |index: u32| {
                 ptys.iter().filter_map(Weak::upgrade).any(|terminal| terminal.pty().is_some_and(|pty| pty.index == index))
@@ -262,15 +262,15 @@ impl Master {
         self.0.pty().expect("a master without a pty")
     }
 
-    /// What the terminal shows. EIO once there's nothing left and the
+    /// What the terminal shows. DeviceFailed once there's nothing left and the
     /// slave is closed.
-    pub fn read(&self, buf: &mut [u8]) -> Result<usize, i64> {
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize, Error> {
         if buf.is_empty() {
             return Ok(0);
         }
         let count = self.pty().with(|side| {
             if side.output.is_empty() {
-                return Err(if side.closed { EIO } else { WOULD_BLOCK });
+                return Err(if side.closed { Error::DeviceFailed } else { Error::MustWait });
             }
             let count = side.output.len().min(buf.len());
             for (byte, from) in buf.iter_mut().zip(side.output.drain(..count)) {
@@ -285,7 +285,7 @@ impl Master {
 
     /// Type `data` on the terminal: as much as there's room for. It needn't
     /// be open: whoever opens it next finds what was typed.
-    pub fn write(&self, data: &[u8]) -> Result<usize, i64> {
+    pub fn write(&self, data: &[u8]) -> Result<usize, Error> {
         let pty = self.pty();
         let mut done = 0;
         while done < data.len() {
@@ -317,7 +317,7 @@ impl Master {
             }
         }
         if done == 0 && !data.is_empty() {
-            return Err(WOULD_BLOCK);
+            return Err(Error::MustWait);
         }
         scheduler::wake(self.0.channel());
         Ok(done)
@@ -359,16 +359,16 @@ impl Drop for Master {
 }
 
 impl Slave {
-    /// Open the terminal: EIO while it's locked, ENOENT if it has been
+    /// Open the terminal: DeviceFailed while it's locked, NotFound if it has been
     /// hung up.
-    pub fn open(terminal: Arc<Terminal>) -> Result<Slave, i64> {
-        let pty = terminal.pty().ok_or(ENOENT)?;
+    pub fn open(terminal: Arc<Terminal>) -> Result<Slave, Error> {
+        let pty = terminal.pty().ok_or(Error::NotFound)?;
         pty.with(|side| {
             if !side.master {
-                return Err(ENOENT);
+                return Err(Error::NotFound);
             }
             if side.locked {
-                return Err(EIO);
+                return Err(Error::DeviceFailed);
             }
             side.slaves += 1;
             side.closed = false;

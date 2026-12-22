@@ -24,9 +24,11 @@
 // waiters it doesn't share a bit with, without counting them.
 // ============================================================
 
+use crate::error::Error;
+use crate::personality::linux::errno::{EAGAIN, EFAULT, EINTR, EINVAL, ENOSYS, ERESTARTSYS, ETIMEDOUT};
 use crate::process;
 use crate::scheduler::{self, Channel};
-use crate::syscall::{copy_from_user, user_range_ok};
+use crate::user_copy::{copy_from_user, user_range_ok};
 use x86_64::VirtAddr;
 
 const FUTEX_WAIT: u64 = 0;
@@ -42,13 +44,6 @@ const FUTEX_PRIVATE_FLAG: u64 = 128;
 const FUTEX_CLOCK_REALTIME: u64 = 256;
 /// What FUTEX_WAIT and FUTEX_WAKE use: every bit.
 const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
-
-const EINTR: i64 = 4;
-const EAGAIN: i64 = 11;
-const EFAULT: i64 = 14;
-const EINVAL: i64 = 22;
-const ENOSYS: i64 = 38;
-const ETIMEDOUT: i64 = 110;
 
 /// A futex channel: a tag in the top byte, the key hashed below it.
 const CHANNEL_FUTEX: Channel = 0xF7 << 56;
@@ -139,7 +134,7 @@ enum Deadline {
     Realtime,
 }
 
-fn read_word(addr: u64) -> Result<u32, i64> {
+fn read_word(addr: u64) -> Result<u32, Error> {
     if !user_range_ok(addr, 4, false) {
         return Err(EFAULT);
     }
@@ -193,7 +188,7 @@ fn wait(addr: u64, expected: u32, timeout: u64, kind: Deadline, bitset: u32) -> 
     // Interrupted: a wait with no timeout can start over under SA_RESTART
     // (Linux's ERESTARTSYS); one with a timeout is EINTR, as Linux gives
     // a handler there unless it restarts the wait with its time left.
-    let interrupted = if deadline.is_none() { -crate::linux::ERESTARTSYS } else { -EINTR };
+    let interrupted = if deadline.is_none() { -ERESTARTSYS } else { -EINTR };
     if !scheduler::futex_woken() && process::interrupted() {
         return interrupted;
     }

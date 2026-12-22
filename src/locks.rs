@@ -13,12 +13,10 @@
 // Checked against Linux's fs/locks.c for behaviour; the code is Velora's
 // own.
 
+use crate::error::Error;
 use crate::scheduler::{self, Channel, Pid};
 use alloc::vec::Vec;
 use spin::Mutex;
-
-pub const EAGAIN: i64 = 11;
-pub const EDEADLK: i64 = 35;
 
 /// The last byte there can be: a range to the end of the file, however
 /// long it gets, ends here.
@@ -148,10 +146,10 @@ impl Locks {
 }
 
 /// flock: take the lock on `file` for the description at `owner`, shared or
-/// `exclusive`, or give it up for `None`. EAGAIN if somebody else's is in
+/// `exclusive`, or give it up for `None`. WouldWait if somebody else's is in
 /// the way. As on Linux, changing from one kind to the other gives up the
 /// old one first, and it stays given up if the new one can't be had.
-pub fn lock_whole(file: u64, owner: usize, exclusive: Option<bool>) -> Result<(), i64> {
+pub fn lock_whole(file: u64, owner: usize, exclusive: Option<bool>) -> Result<(), Error> {
     let (freed, result) = with(|locks| {
         if locks.whole.iter().any(|l| l.owner == owner && Some(l.exclusive) == exclusive) {
             return (false, Ok(()));
@@ -161,7 +159,7 @@ pub fn lock_whole(file: u64, owner: usize, exclusive: Option<bool>) -> Result<()
         let freed = locks.whole.len() != before;
         let result = match exclusive {
             None => Ok(()),
-            Some(exclusive) if locks.whole.iter().any(|l| l.file == file && (exclusive || l.exclusive)) => Err(EAGAIN),
+            Some(exclusive) if locks.whole.iter().any(|l| l.file == file && (exclusive || l.exclusive)) => Err(Error::WouldWait),
             Some(exclusive) => {
                 locks.whole.push(Whole { file, owner, exclusive });
                 Ok(())
@@ -175,24 +173,24 @@ pub fn lock_whole(file: u64, owner: usize, exclusive: Option<bool>) -> Result<()
     result
 }
 
-/// F_SETLK: take `wanted`, replacing what its owner had there. EAGAIN if
+/// F_SETLK: take `wanted`, replacing what its owner had there. WouldWait if
 /// somebody else's is in the way; with `wait` (F_SETLKW), the caller is then
-/// noted as waiting for it, until `stop_waiting`, or it's EDEADLK if they
+/// noted as waiting for it, until `stop_waiting`, or it's Deadlock if they
 /// are waiting for the caller.
-pub fn lock_record(wanted: Record, wait: bool) -> Result<(), i64> {
+pub fn lock_record(wanted: Record, wait: bool) -> Result<(), Error> {
     let changed = with(|locks| {
         if let Some(other) = locks.in_the_way(&wanted) {
             // An open file description doesn't wait: any process that has
             // it might give its lock up.
             if wait && matches!(wanted.owner, Owner::Process(_)) {
                 if locks.would_deadlock(wanted.owner, other.owner) {
-                    return Err(EDEADLK);
+                    return Err(Error::Deadlock);
                 }
                 let thread = scheduler::current_pid();
                 locks.waiters.retain(|w| w.thread != thread);
                 locks.waiters.push(Waiter { thread, owner: wanted.owner, blocker: other.owner });
             }
-            return Err(EAGAIN);
+            return Err(Error::WouldWait);
         }
         let changed = locks.cut(wanted.file, wanted.owner, wanted.start, wanted.end);
         locks.add(wanted);

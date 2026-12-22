@@ -7,7 +7,7 @@
 #
 # Which fault is picked by the first argument byte (the shell passes
 # everything after the first space through as argument bytes — see
-# disk/shell.s and SYS_SPAWN in src/syscall.rs):
+# disk/shell.s and SYS_SPAWN in src/personality/velora.rs):
 #   FAULT.ELF        page fault: write to address 0
 #   FAULT.ELF p      the same
 #   FAULT.ELF u      invalid opcode: `ud2`
@@ -17,7 +17,7 @@
 # Any other letter prints the usage line and exits normally.
 #
 # Entry state (src/elf.rs): RDI = args_ptr, RSI = args_len.
-# Calling convention (see src/syscall.rs): RAX = syscall number in, RDI/
+# Calling convention (see src/personality/velora.rs): RAX = syscall number in, RDI/
 # RSI/RDX = arguments, `int 0x80`.
 #   SYS_WRITE = 0  write(fd, buf, len)
 #   SYS_EXIT  = 2  exit()

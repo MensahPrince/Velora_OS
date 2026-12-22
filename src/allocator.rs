@@ -1,6 +1,5 @@
 // in src/allocator.rs
 
-
 use linked_list_allocator::LockedHeap;
 
 static ALLOCATOR: LockedHeap = LockedHeap::empty();

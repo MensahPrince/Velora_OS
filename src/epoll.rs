@@ -37,24 +37,16 @@
 // reverse links, for those checks.
 // ============================================================
 
+use crate::error::Error;
+use crate::personality::linux::errno::{EBADF, EEXIST, EFAULT, EINTR, EINVAL, ELOOP, EMFILE, ENOENT, EPERM};
 use crate::file::{self, Description, EventCounts};
-use crate::linux::kernel;
+use crate::personality::linux::kernel;
 use crate::process;
 use crate::scheduler::{self, with_kernel_page_table};
-use crate::syscall::{copy_to_user, user_range_ok};
+use crate::user_copy::{copy_to_user, user_range_ok};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use spin::Mutex;
-
-const EINTR: i64 = 4;
-const EBADF: i64 = 9;
-const EFAULT: i64 = 14;
-const EEXIST: i64 = 17;
-const ENOENT: i64 = 2;
-const EINVAL: i64 = 22;
-const EPERM: i64 = 1;
-const ELOOP: i64 = 40;
-const EMFILE: i64 = 24;
 
 pub const EPOLLIN: u32 = 0x1;
 pub const EPOLLOUT: u32 = 0x4;
@@ -284,7 +276,7 @@ impl Epoll {
     }
 
     /// EPOLL_CTL_ADD, DEL or MOD of `target` as descriptor `fd`.
-    fn change(&mut self, op: u64, target: &Arc<Description>, fd: i32, event: (u32, u64)) -> Result<(), i64> {
+    fn change(&mut self, op: u64, target: &Arc<Description>, fd: i32, event: (u32, u64)) -> Result<(), Error> {
         self.prune();
         let key = (Arc::as_ptr(target) as usize, fd);
         let found = self.entries.iter().position(|entry| entry.key() == key);
@@ -361,7 +353,7 @@ fn depth_above(instance: &Description, level: usize) -> usize {
 }
 
 /// Whether `target`, an epoll instance, may be added to `into`.
-fn loop_check(into: &Description, target: &Description) -> Result<(), i64> {
+fn loop_check(into: &Description, target: &Description) -> Result<(), Error> {
     let below = depth_below(target, into, 0).map_err(|_| ELOOP)?;
     if below + 1 + depth_above(into, 0) > MAX_NESTS {
         return Err(ELOOP);
@@ -412,7 +404,7 @@ pub fn ctl(epfd: u64, op: u64, fd: u64, event_ptr: u64) -> i64 {
             return -EFAULT;
         }
         let mut raw = [0u8; EVENT_SIZE];
-        crate::syscall::copy_from_user(event_ptr, &mut raw);
+        crate::user_copy::copy_from_user(event_ptr, &mut raw);
         event = (u32::from_le_bytes(raw[0..4].try_into().unwrap()), u64::from_le_bytes(raw[4..12].try_into().unwrap()));
     }
     let (epfd, fd) = (epfd as i32, fd as i32);
@@ -442,7 +434,7 @@ pub fn ctl(epfd: u64, op: u64, fd: u64, event_ptr: u64) -> i64 {
 
 /// The description descriptor `fd` refers to; EBADF for a negative or
 /// closed one.
-fn descriptor(fd: i32) -> Result<Arc<Description>, i64> {
+fn descriptor(fd: i32) -> Result<Arc<Description>, Error> {
     if fd < 0 {
         return Err(EBADF);
     }

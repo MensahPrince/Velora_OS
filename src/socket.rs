@@ -37,39 +37,19 @@
 // is held, since freeing one locks its peer.
 // ============================================================
 
+use crate::error::Error;
+use crate::personality::linux::errno::{EADDRINUSE, EAFNOSUPPORT, EAGAIN, EBADF, ECONNREFUSED, ECONNRESET, EEXIST, EFAULT, EINVAL, EISCONN, EMFILE, EMSGSIZE, ENOBUFS, ENOENT, ENOMEM, ENOPROTOOPT, ENOTCONN, EOPNOTSUPP, EPERM, EPIPE, EPROTONOSUPPORT, EPROTOTYPE, ERESTARTSYS, ESOCKTNOSUPPORT};
 use crate::cred;
 use crate::file::{self, EventCounts, Handle, PollStatus};
-use crate::linux::{kernel, ERESTARTSYS};
+use crate::personality::linux::kernel;
 use crate::process;
 use crate::scheduler::{self, with_kernel_page_table, Channel};
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use spin::Mutex;
-
-const EPERM: i64 = 1;
-const ENOENT: i64 = 2;
-const EBADF: i64 = 9;
-const EAGAIN: i64 = 11;
-const EFAULT: i64 = 14;
-const EINVAL: i64 = 22;
-const EMFILE: i64 = 24;
-const EPIPE: i64 = 32;
-const EMSGSIZE: i64 = 90;
-const EPROTOTYPE: i64 = 91;
-const ENOPROTOOPT: i64 = 92;
-const EPROTONOSUPPORT: i64 = 93;
-const ESOCKTNOSUPPORT: i64 = 94;
-const EOPNOTSUPP: i64 = 95;
-const EAFNOSUPPORT: i64 = 97;
-const EADDRINUSE: i64 = 98;
-const ENOBUFS: i64 = 105;
-const ECONNRESET: i64 = 104;
-const EISCONN: i64 = 106;
-const ENOTCONN: i64 = 107;
-const ECONNREFUSED: i64 = 111;
 
 const AF_UNSPEC: u16 = 0;
 const AF_UNIX: u16 = 1;
@@ -250,7 +230,7 @@ struct State {
     shutdown: u8,
     /// SO_ERROR: set by a peer that went away without reading what it was
     /// sent (ECONNRESET); taken by the next read or SO_ERROR.
-    error: i64,
+    error: Option<Error>,
     /// What this socket has sent that hasn't been read yet (Linux's
     /// sk_wmem_alloc, without its per-buffer overhead).
     in_flight: usize,
@@ -330,7 +310,7 @@ impl Core {
                 conn: Conn::None,
                 queue: VecDeque::new(),
                 shutdown: 0,
-                error: 0,
+                error: None,
                 in_flight: 0,
                 sndbuf: BUFFER_DEFAULT,
                 rcvbuf: BUFFER_DEFAULT,
@@ -391,7 +371,7 @@ impl Drop for Core {
                         let mut other = peer.state.lock();
                         other.shutdown = SHUTDOWN_MASK;
                         if reset {
-                            other.error = ECONNRESET;
+                            other.error = Some(ECONNRESET);
                         }
                         other.events.input += 1;
                         other.events.output += 1;
@@ -474,7 +454,7 @@ enum Address {
 /// `move_addr_to_kernel` and `unix_validate_addr`: EINVAL for a length
 /// past 128 bytes, or one that leaves no room for a name, or past
 /// sockaddr_un, or a family not AF_UNIX.
-fn read_address(ptr: u64, len: u64) -> Result<Address, i64> {
+fn read_address(ptr: u64, len: u64) -> Result<Address, Error> {
     let len = len as i32;
     if !(0..=128).contains(&len) {
         return Err(EINVAL);
@@ -508,7 +488,7 @@ fn read_address(ptr: u64, len: u64) -> Result<Address, i64> {
 }
 
 /// The name an address gives: EINVAL for a bare family or AF_UNSPEC.
-fn named(address: Address) -> Result<Name, i64> {
+fn named(address: Address) -> Result<Name, Error> {
     match address {
         Address::Named(name) => Ok(name),
         _ => Err(EINVAL),
@@ -518,7 +498,7 @@ fn named(address: Address) -> Result<Name, i64> {
 /// Give an address back to the program, as Linux's `move_addr_to_user`:
 /// as much as fits at `ptr`, and its real length at `len_ptr`. EINVAL
 /// for a negative length.
-pub(crate) fn write_address(ptr: u64, len_ptr: u64, address: &[u8]) -> Result<(), i64> {
+pub(crate) fn write_address(ptr: u64, len_ptr: u64, address: &[u8]) -> Result<(), Error> {
     if ptr == 0 {
         return Ok(());
     }
@@ -549,8 +529,8 @@ fn path_of(given: &[u8]) -> &str {
 
 /// Make the socket file at a path a socket binds to: its inode number.
 /// EADDRINUSE if something's there already.
-fn make_socket_file(path: &str) -> Result<u32, i64> {
-    file::mknod(path, crate::ext2::S_IFSOCK as u64 | 0o777, 0).map_err(|errno| if errno == file::EEXIST { EADDRINUSE } else { errno })
+fn make_socket_file(path: &str) -> Result<u32, Error> {
+    file::mknod(path, crate::ext2::S_IFSOCK as u64 | 0o777, 0).map_err(|errno| if errno == EEXIST { EADDRINUSE } else { errno })
 }
 
 // ------------------------------------------------------------------
@@ -585,7 +565,7 @@ impl Drop for Held {
 
 /// The socket descriptor `fd` refers to: EBADF if it isn't open,
 /// ENOTSOCK if it isn't a socket.
-fn held(fd: u64) -> Result<Held, i64> {
+fn held(fd: u64) -> Result<Held, Error> {
     let fd = fd as i32;
     if fd < 0 {
         return Err(EBADF);
@@ -600,7 +580,7 @@ fn with_state<R>(held: &Held, f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 /// Install `core` as a new descriptor.
-fn install(core: Arc<Core>, flags: u64) -> Result<u64, i64> {
+fn install(core: Arc<Core>, flags: u64) -> Result<u64, Error> {
     let handle = file::socket(core, flags);
     scheduler::fd_install(handle, flags & SOCK_CLOEXEC != 0, 0).ok_or(EMFILE)
 }
@@ -608,7 +588,7 @@ fn install(core: Arc<Core>, flags: u64) -> Result<u64, i64> {
 /// Wait on `channels` until `attempt` gives something, as `scheduler::
 /// Wait`'s pattern: EAGAIN at once if `nonblocking`, ERESTARTSYS (EINTR,
 /// or the call made again under SA_RESTART) on a signal.
-pub(crate) fn blocking<T>(channels: &[Channel], nonblocking: bool, mut attempt: impl FnMut() -> Option<Result<T, i64>>) -> Result<T, i64> {
+pub(crate) fn blocking<T>(channels: &[Channel], nonblocking: bool, mut attempt: impl FnMut() -> Option<Result<T, Error>>) -> Result<T, Error> {
     let wait = scheduler::Wait::new(channels, None);
     loop {
         if let Some(done) = attempt() {
@@ -641,7 +621,7 @@ pub(crate) fn raise_sigpipe() {
 
 /// The kind a `socket`/`socketpair` type names, with its flags; checked
 /// as Linux's `__sys_socket_create` and `unix_create`.
-fn kind_of(family: u64, kind: u64, protocol: u64) -> Result<(Kind, u64), i64> {
+fn kind_of(family: u64, kind: u64, protocol: u64) -> Result<(Kind, u64), Error> {
     let flags = kind & !SOCK_TYPE_MASK;
     if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
         return Err(EINVAL);
@@ -785,7 +765,7 @@ pub fn bind(fd: u64, addr: u64, len: u64) -> i64 {
 }
 
 /// A free abstract name of five hex digits, as Linux's `unix_autobind`.
-fn autoname(kind: Kind) -> Result<Name, i64> {
+fn autoname(kind: Kind) -> Result<Name, Error> {
     static NEXT: Mutex<u32> = Mutex::new(0);
     let mut next = NEXT.lock();
     if *next == 0 {
@@ -802,7 +782,7 @@ fn autoname(kind: Kind) -> Result<Name, i64> {
             return Ok(name);
         }
     }
-    Err(crate::file::ENOMEM)
+    Err(ENOMEM)
 }
 
 /// listen(fd, backlog): EOPNOTSUPP for a datagram socket, EINVAL if it
@@ -851,7 +831,7 @@ pub fn listen(fd: u64, backlog: u64) -> i64 {
 /// The socket bound to `name`, of kind `kind`. For a path: ENOENT if
 /// there's no file, ECONNREFUSED if it isn't a socket's; for an abstract
 /// name, ECONNREFUSED if nothing has it. EPROTOTYPE for another kind.
-fn find(name: &Name, kind: Kind) -> Result<Arc<Core>, i64> {
+fn find(name: &Name, kind: Kind) -> Result<Arc<Core>, Error> {
     match name {
         Name::Path { given, .. } => {
             let found = lookup(&Key::File(file::socket_file(path_of(given))?)).ok_or(ECONNREFUSED)?;
@@ -909,7 +889,7 @@ pub fn connect(fd: u64, addr: u64, len: u64) -> i64 {
 /// One try at connecting `client` to `listener`: `Ok(None)` if its
 /// backlog is full, to wait. As Linux's `unix_stream_connect`, the
 /// listener is checked before the client's own state. One lock at a time.
-fn try_connect(client: &Arc<Core>, listener: &Arc<Core>) -> Result<Option<()>, i64> {
+fn try_connect(client: &Arc<Core>, listener: &Arc<Core>) -> Result<Option<()>, Error> {
     let listening = |state: &State| state.shutdown & RCV_SHUTDOWN == 0 && matches!(state.conn, Conn::Listening { .. });
     let full = |state: &State| matches!(&state.conn, Conn::Listening { backlog, pending } if pending.len() > *backlog);
     let (listener_name, listener_cred) = {
@@ -967,7 +947,7 @@ fn try_connect(client: &Arc<Core>, listener: &Arc<Core>) -> Result<Option<()>, i
 
 /// connect on a datagram socket: the socket it sends to by default, and
 /// the only one it receives from. AF_UNSPEC disconnects.
-fn connect_dgram(core: &Arc<Core>, address: Address) -> Result<i64, i64> {
+fn connect_dgram(core: &Arc<Core>, address: Address) -> Result<i64, Error> {
     let peer = match address {
         Address::Unspecified => None,
         Address::Unnamed => return Err(EINVAL),
@@ -1184,7 +1164,7 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> i
         return -EINVAL;
     }
     let kind = held.kind;
-    let answer: Result<[u8; 16], i64> = with_state(&held, |state| {
+    let answer: Result<[u8; 16], Error> = with_state(&held, |state| {
         let int = |value: i64| {
             let mut out = [0u8; 16];
             out[0..4].copy_from_slice(&(value as i32).to_le_bytes());
@@ -1192,7 +1172,7 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, len_ptr: u64) -> i
         };
         Ok(match name as u32 as u64 {
             SO_TYPE => int(kind.number() as i64),
-            SO_ERROR => int(core::mem::take(&mut state.error)),
+            SO_ERROR => int(state.error.take().map_or(0, Error::errno)),
             SO_SNDBUF => int(state.sndbuf as i64),
             SO_RCVBUF => int(state.rcvbuf as i64),
             SO_PASSCRED => int(state.pass_cred as i64),
@@ -1290,7 +1270,7 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> i64 {
 pub fn poll_status(core: &Core) -> PollStatus {
     let state = core.state.lock();
     let mut status = PollStatus { events: state.events, ..PollStatus::default() };
-    status.error = state.error != 0;
+    status.error = state.error.is_some();
     if state.shutdown == SHUTDOWN_MASK {
         status.hung_up = true;
     }
@@ -1380,7 +1360,7 @@ impl Buffers {
     /// Check the iovec array and add up the lengths: EFAULT for an array
     /// that isn't there, EINVAL for a length that's negative as a
     /// `ssize_t` or a total past it.
-    pub(crate) fn total(&self) -> Result<usize, i64> {
+    pub(crate) fn total(&self) -> Result<usize, Error> {
         if let Buffers::Vector { ptr, count } = *self {
             if count > 0 && !user_range_ok(ptr, count * 16, false) {
                 return Err(EFAULT);
@@ -1398,7 +1378,7 @@ impl Buffers {
     }
 
     /// Visit the byte ranges [start, start + len) covers, piece by piece.
-    fn ranges(&self, start: usize, len: usize, mut visit: impl FnMut(u64, usize, usize) -> Result<(), i64>) -> Result<(), i64> {
+    fn ranges(&self, start: usize, len: usize, mut visit: impl FnMut(u64, usize, usize) -> Result<(), Error>) -> Result<(), Error> {
         let (mut skip, mut left, mut done) = (start, len, 0);
         for i in 0..self.pieces() {
             if left == 0 {
@@ -1420,7 +1400,7 @@ impl Buffers {
 
     /// Bytes [start, start + len) of what the program gave, into a new
     /// heap buffer. EFAULT if any of it isn't readable.
-    pub(crate) fn gather(&self, start: usize, len: usize) -> Result<Vec<u8>, i64> {
+    pub(crate) fn gather(&self, start: usize, len: usize) -> Result<Vec<u8>, Error> {
         let mut out = with_kernel_page_table(|| Vec::with_capacity(len));
         let result = self.ranges(start, len, |base, n, _| {
             let mut stage = [0u8; 512];
@@ -1486,7 +1466,7 @@ struct Control {
 /// isn't open) and SCM_CREDENTIALS at SOL_SOCKET; EINVAL for any other
 /// type there, or a malformed header. Other levels are skipped. Runs
 /// under the kernel's page table; `raw` has the bytes.
-fn parse_control(raw: &[u8]) -> Result<Control, i64> {
+fn parse_control(raw: &[u8]) -> Result<Control, Error> {
     let mut control = Control::default();
     let mut at = 0;
     while raw.len() - at >= 16 {
@@ -1574,7 +1554,7 @@ fn discard<T>(value: T) {
     with_kernel_page_table(|| drop(value));
 }
 
-fn send_stream(held: &Held, buffers: Buffers, flags: u64, dest: Option<Name>, control: Control, nonblocking: bool) -> Result<usize, i64> {
+fn send_stream(held: &Held, buffers: Buffers, flags: u64, dest: Option<Name>, control: Control, nonblocking: bool) -> Result<usize, Error> {
     let total = match buffers.total() {
         Ok(total) => total,
         Err(errno) => {
@@ -1613,8 +1593,8 @@ fn send_stream(held: &Held, buffers: Buffers, flags: u64, dest: Option<Name>, co
                 if state.shutdown & SEND_SHUTDOWN != 0 {
                     return Some(Err(EPIPE));
                 }
-                if state.error != 0 {
-                    return Some(Err(core::mem::take(&mut state.error)));
+                if let Some(error) = state.error.take() {
+                    return Some(Err(error));
                 }
                 (state.in_flight < state.sndbuf).then_some(Ok(state.sndbuf))
             })
@@ -1648,7 +1628,7 @@ fn send_stream(held: &Held, buffers: Buffers, flags: u64, dest: Option<Name>, co
 /// Put `data` in the receive queue of `to` (the peer, if `None`), from
 /// `from`. For a stream (`stream`), EPIPE if the peer is gone or has
 /// shut its reading. Charges the bytes to `from`'s send buffer.
-fn push(from: &Arc<Core>, to: Option<&Arc<Core>>, data: Vec<u8>, control: Control, stream: bool) -> Result<(), i64> {
+fn push(from: &Arc<Core>, to: Option<&Arc<Core>>, data: Vec<u8>, control: Control, stream: bool) -> Result<(), Error> {
     let (peer, from_name) = {
         let mut state = from.state.lock();
         let peer = match (to, &state.conn) {
@@ -1705,7 +1685,7 @@ fn release_quiet(core: &Arc<Core>, len: usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn send_message(held: &Held, kind: Kind, buffers: Buffers, flags: u64, dest: Option<Name>, control: Control, nonblocking: bool) -> Result<usize, i64> {
+fn send_message(held: &Held, kind: Kind, buffers: Buffers, flags: u64, dest: Option<Name>, control: Control, nonblocking: bool) -> Result<usize, Error> {
     let total = match buffers.total() {
         Ok(total) => total,
         Err(errno) => {
@@ -1721,7 +1701,7 @@ fn send_message(held: &Held, kind: Kind, buffers: Buffers, flags: u64, dest: Opt
     } else {
         dest
     };
-    let target = with_kernel_page_table(|| -> Result<Arc<Core>, i64> {
+    let target = with_kernel_page_table(|| -> Result<Arc<Core>, Error> {
         if flags & MSG_OOB != 0 {
             return Err(EOPNOTSUPP);
         }
@@ -1827,7 +1807,7 @@ struct Received {
 
 /// Receive into `buffers` from socket `fd`. As Linux's
 /// `unix_stream_read_generic` and `__unix_dgram_recvmsg`.
-fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Received, i64> {
+fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Received, Error> {
     let total = buffers.total()?;
     let nonblocking = flags & MSG_DONTWAIT != 0 || nonblocking(fd);
     match held.kind {
@@ -1836,7 +1816,7 @@ fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Receive
     }
 }
 
-fn receive_stream(held: &Held, buffers: Buffers, total: usize, flags: u64, nonblocking: bool) -> Result<Received, i64> {
+fn receive_stream(held: &Held, buffers: Buffers, total: usize, flags: u64, nonblocking: bool) -> Result<Received, Error> {
     if flags & MSG_OOB != 0 {
         return Err(EINVAL);
     }
@@ -1860,8 +1840,8 @@ fn receive_stream(held: &Held, buffers: Buffers, total: usize, flags: u64, nonbl
                 if received.count >= target {
                     return Some(Ok(None));
                 }
-                if state.error != 0 {
-                    return Some(Err(core::mem::take(&mut state.error)));
+                if let Some(error) = state.error.take() {
+                    return Some(Err(error));
                 }
                 if state.shutdown & RCV_SHUTDOWN != 0 {
                     return Some(Ok(None));
@@ -1946,7 +1926,7 @@ fn receive_stream(held: &Held, buffers: Buffers, total: usize, flags: u64, nonbl
     Ok(received)
 }
 
-fn receive_message(held: &Held, kind: Kind, buffers: Buffers, total: usize, flags: u64, nonblocking: bool) -> Result<Received, i64> {
+fn receive_message(held: &Held, kind: Kind, buffers: Buffers, total: usize, flags: u64, nonblocking: bool) -> Result<Received, Error> {
     if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -1961,8 +1941,8 @@ fn receive_message(held: &Held, kind: Kind, buffers: Buffers, total: usize, flag
             if let Some(packet) = state.queue.front() {
                 return Some(Ok(Some(packet.data.len())));
             }
-            if state.error != 0 {
-                return Some(Err(core::mem::take(&mut state.error)));
+            if let Some(error) = state.error.take() {
+                return Some(Err(error));
             }
             if state.shutdown & RCV_SHUTDOWN != 0 {
                 return Some(Ok(None));
@@ -2119,7 +2099,7 @@ pub fn recvfrom(fd: u64, buf: u64, len: u64, flags: u64, addr: u64, len_ptr: u64
 
 /// Hand a receive's result back: the sender's address (`recvfrom`), and
 /// `extra` for the rest (`recvmsg`'s control data and flags).
-fn finish_receive(received: Result<Received, i64>, addr: u64, len_ptr: u64, extra: impl FnOnce(&mut Received)) -> i64 {
+fn finish_receive(received: Result<Received, Error>, addr: u64, len_ptr: u64, extra: impl FnOnce(&mut Received)) -> i64 {
     let mut received = match received {
         Ok(received) => received,
         Err(errno) => return -errno,
@@ -2153,7 +2133,7 @@ pub(crate) struct MessageHeader {
     control_len: usize,
 }
 
-pub(crate) fn read_header(ptr: u64) -> Result<MessageHeader, i64> {
+pub(crate) fn read_header(ptr: u64) -> Result<MessageHeader, Error> {
     if !user_range_ok(ptr, 56, false) {
         return Err(EFAULT);
     }

@@ -6,7 +6,7 @@ A program can ask to be told when files and directories change, instead of looki
 
 - **`src/inotify.rs`** has the instances, their watches and the events waiting to be read. Watches go by inode number, so they stay with a file when it's renamed.
 - **`src/file.rs`** says what happens to files as it does it: opening, closing, making, removing, renaming, and changing attributes or size.
-- **Reads and writes** are reported once for each system call, by `src/linux.rs`, however many pieces the kernel does them in.
+- **Reads and writes** are reported once for each system call, by `src/personality/linux/mod.rs`, however many pieces the kernel does them in.
 - **An open file is reported by the name it has now.** A table of the places of open files is kept up to date by `rename` and `unlink`.
 - **With nobody watching,** all of this comes down to looking at one counter, apart from the table of places.
 

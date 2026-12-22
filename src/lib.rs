@@ -32,7 +32,8 @@ pub mod memory;
 pub mod task;
 pub mod scheduler;
 pub mod userspace;
-pub mod syscall;
+pub mod spawn;
+pub mod user_copy;
 pub mod elf;
 pub mod acpi;
 pub mod ahci;
@@ -46,7 +47,7 @@ pub mod fs;
 pub mod cache;
 pub mod file;
 pub mod locks;
-pub mod linux;
+pub mod personality;
 pub mod process;
 pub mod pty;
 pub mod futex;
@@ -55,14 +56,15 @@ pub mod tty;
 pub mod procfs;
 pub mod signal;
 pub mod power;
+pub mod entry;
 pub mod epoll;
+pub mod error;
 pub mod inotify;
 pub mod socket;
 pub mod random;
 pub mod pci;
 pub mod net;
 use core::panic::PanicInfo;
-
 
 // ------------------------------------------------------------------
 // TEST INFRASTRUCTURE
@@ -195,7 +197,7 @@ pub fn init() {
     enable_sse();
     enable_write_protect();
     time::init();
-    linux::init();
+    entry::init();
     interrupts::init_idt();
     unsafe {
         let mut pics = interrupts::PICS.lock();

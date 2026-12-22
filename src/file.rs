@@ -2,8 +2,8 @@
 // file.rs
 // Open files, as a process sees them: what a file descriptor refers to,
 // and the operations on it (read, write, seek, list, stat, close). Both
-// syscall interfaces use this — Velora's own (src/syscall.rs) and Linux's
-// (src/linux.rs).
+// syscall interfaces use this — Velora's own (src/personality/velora.rs) and Linux's
+// (src/personality/linux/mod.rs).
 //
 // As on Linux there are two layers. A *descriptor* is a small number in a
 // process's own table (kept in its scheduler entry: `scheduler::fd_get`
@@ -26,10 +26,11 @@
 // of this lives on the kernel heap); callers copy to and from user memory
 // themselves, outside these calls. Nothing here blocks: an operation that
 // would have to wait (reading an empty pipe, or the keyboard before
-// anything's typed) returns `WOULD_BLOCK`, and the caller waits, outside
+// anything's typed) returns `Error::MustWait`, and the caller waits, outside
 // the kernel's page table, and tries again.
 // ============================================================
 
+use crate::error::Error;
 use crate::locks;
 use crate::cred::{self, Credentials};
 use crate::cache;
@@ -44,34 +45,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
-
-// errno values (negated when returned to Linux programs).
-pub const EPERM: i64 = 1;
-pub const ENOENT: i64 = 2;
-pub const EIO: i64 = 5;
-pub const ENXIO: i64 = 6;
-pub const EACCES: i64 = 13;
-pub const EBADF: i64 = 9;
-pub const EBUSY: i64 = 16;
-pub const ENOMEM: i64 = 12;
-pub const EAGAIN: i64 = 11;
-pub const EEXIST: i64 = 17;
-pub const ENODEV: i64 = 19;
-pub const ENOTDIR: i64 = 20;
-pub const EISDIR: i64 = 21;
-pub const EINVAL: i64 = 22;
-pub const EMFILE: i64 = 24;
-pub const ESPIPE: i64 = 29;
-pub const EPIPE: i64 = 32;
-pub const ENOTEMPTY: i64 = 39;
-pub const EFBIG: i64 = 27;
-pub const EXDEV: i64 = 18;
-pub const ELOOP: i64 = 40;
-pub const ENOTTY: i64 = 25;
-
-/// Not an errno: "nothing yet, wait and retry". Callers turn it into
-/// waiting, or into EAGAIN for a non-blocking descriptor.
-pub const WOULD_BLOCK: i64 = -1;
 
 // open() flags.
 pub const O_ACCMODE: u64 = 3;
@@ -335,7 +308,7 @@ impl Drop for PipeEnd {
             buffer.events.output += 1;
         }
         // A reader waiting for data now sees end of file, or a writer
-        // waiting for room sees EPIPE.
+        // waiting for room sees NoReader.
         scheduler::wake(self.channel());
     }
 }
@@ -459,27 +432,27 @@ pub fn tell(fd: u64, event: u32) {
 }
 
 /// inotify_init1: a new instance, with O_NONBLOCK from `flags`.
-pub fn inotify(flags: u64) -> Result<Handle, i64> {
+pub fn inotify(flags: u64) -> Result<Handle, Error> {
     let instance = inotify::Instance::new(cred::current().user.real)?;
     Ok(new_handle(Object::Inotify(instance), O_RDONLY | (flags & O_NONBLOCK), String::from("anon_inode:inotify")))
 }
 
-/// The inotify instance `fd` is: EINVAL if it's something else.
-fn inotify_of(fd: u64) -> Result<Arc<inotify::Instance>, i64> {
+/// The inotify instance `fd` is: InvalidArgument if it's something else.
+fn inotify_of(fd: u64) -> Result<Arc<inotify::Instance>, Error> {
     match &*handle(fd)?.object.lock() {
         Object::Inotify(instance) => Ok(instance.clone()),
-        _ => Err(EINVAL),
+        _ => Err(Error::InvalidArgument),
     }
 }
 
-/// Whether `fd` is an inotify instance: EINVAL if not.
-pub fn check_inotify(fd: u64) -> Result<(), i64> {
+/// Whether `fd` is an inotify instance: InvalidArgument if not.
+pub fn check_inotify(fd: u64) -> Result<(), Error> {
     inotify_of(fd).map(drop)
 }
 
 /// inotify_add_watch: watch what's at `path`, which must be readable. (In
 /// /proc nothing ever happens, but it can be asked for.)
-pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
+pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, Error> {
     let instance = inotify_of(fd)?;
     let who = cred::current();
     let mut volume = fs::lock()?;
@@ -487,12 +460,12 @@ pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
     let (inode, is_dir) = match &found {
         Some((number, inode)) => (*number as u64, inode.is_dir()),
         None => {
-            let node = procfs::lookup(&walk.path).ok_or(ENOENT)?;
+            let node = procfs::lookup(&walk.path).ok_or(Error::NotFound)?;
             (inode_of(&walk.path) | 1 << 63, matches!(node, procfs::Node::Dir(_)))
         }
     };
     if mask & inotify::IN_ONLYDIR != 0 && !is_dir {
-        return Err(ENOTDIR);
+        return Err(Error::NotADirectory);
     }
     if let Some((_, inode)) = &found
         && mask & inotify::IN_ALL_EVENTS != 0
@@ -503,7 +476,7 @@ pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
 }
 
 /// inotify_rm_watch.
-pub fn remove_watch(fd: u64, number: i32) -> Result<i64, i64> {
+pub fn remove_watch(fd: u64, number: i32) -> Result<i64, Error> {
     inotify_of(fd)?.unwatch(number).map(|()| 0)
 }
 
@@ -524,7 +497,7 @@ fn lock_key(handle: &Handle) -> u64 {
 
 /// flock(fd): take the lock, shared or `exclusive`, or give it up for
 /// `None`.
-pub fn flock(fd: u64, exclusive: Option<bool>) -> Result<(), i64> {
+pub fn flock(fd: u64, exclusive: Option<bool>) -> Result<(), Error> {
     let handle = handle(fd)?;
     locks::lock_whole(lock_key(&handle), &*handle as *const Description as usize, exclusive)
 }
@@ -544,27 +517,26 @@ pub const F_UNLCK: i16 = 2;
 
 /// The bytes `lock` is about, first and last, and who'd own it: the
 /// process, or with `open` (F_OFD_*) the description.
-fn lock_range(fd: u64, handle: &Handle, lock: &Flock, open: bool) -> Result<locks::Record, i64> {
-    const EOVERFLOW: i64 = 75;
+fn lock_range(fd: u64, handle: &Handle, lock: &Flock, open: bool) -> Result<locks::Record, Error> {
     let from = match lock.whence {
         0 => 0,
         1 => lseek(fd, 0, 1).unwrap_or(0) as i64,
         2 => fstat(fd)?.size as i64,
-        _ => return Err(EINVAL),
+        _ => return Err(Error::InvalidArgument),
     };
-    let start = from.checked_add(lock.start).ok_or(EOVERFLOW)?;
+    let start = from.checked_add(lock.start).ok_or(Error::TooLargeToTell)?;
     if start < 0 {
-        return Err(EINVAL);
+        return Err(Error::InvalidArgument);
     }
     // A negative length is the bytes before `start`; 0 is to the end.
     let (start, end) = match lock.len {
         0 => (start, i64::MAX),
-        1.. => (start, start.checked_add(lock.len - 1).ok_or(EOVERFLOW)?),
-        _ if start + lock.len < 0 => return Err(EINVAL),
+        1.. => (start, start.checked_add(lock.len - 1).ok_or(Error::TooLargeToTell)?),
+        _ if start + lock.len < 0 => return Err(Error::InvalidArgument),
         _ => (start + lock.len, start - 1),
     };
     if !(0..=F_UNLCK).contains(&lock.kind) {
-        return Err(EINVAL);
+        return Err(Error::InvalidArgument);
     }
     let owner = if open {
         locks::Owner::Open(&**handle as *const Description as usize)
@@ -575,17 +547,17 @@ fn lock_range(fd: u64, handle: &Handle, lock: &Flock, open: bool) -> Result<lock
 }
 
 /// F_SETLK and F_SETLKW (`wait`), and their F_OFD_ versions (`open`).
-/// `locks::EAGAIN` if it can't be had yet.
-pub fn set_record_lock(fd: u64, lock: &Flock, open: bool, wait: bool) -> Result<(), i64> {
+/// `WouldWait` if it can't be had yet.
+pub fn set_record_lock(fd: u64, lock: &Flock, open: bool, wait: bool) -> Result<(), Error> {
     let handle = handle(fd)?;
     let record = lock_range(fd, &handle, lock, open)?;
     // A lock for reading needs it open for that, and one for writing too.
     let mode = *handle.flags.lock() & O_ACCMODE;
     if lock.kind == 0 && mode == O_WRONLY || lock.kind == 1 && mode == O_RDONLY {
-        return Err(EBADF);
+        return Err(Error::NotOpen);
     }
     if open && lock.pid != 0 {
-        return Err(EINVAL);
+        return Err(Error::InvalidArgument);
     }
     if lock.kind == F_UNLCK {
         locks::unlock_record(record.file, record.owner, record.start, record.end);
@@ -596,21 +568,21 @@ pub fn set_record_lock(fd: u64, lock: &Flock, open: bool, wait: bool) -> Result<
     // were then: this one came too late for that.
     if !open && !scheduler::fd_get(fd).is_some_and(|now| Arc::ptr_eq(&now, &handle)) {
         closed(&[handle]);
-        return Err(EBADF);
+        return Err(Error::NotOpen);
     }
     Ok(())
 }
 
 /// F_GETLK: what's in the way of `lock`, or `lock` itself with F_UNLCK for
 /// its kind if nothing is.
-pub fn get_record_lock(fd: u64, lock: &Flock, open: bool) -> Result<Flock, i64> {
+pub fn get_record_lock(fd: u64, lock: &Flock, open: bool) -> Result<Flock, Error> {
     let handle = handle(fd)?;
     if !open && lock.kind == F_UNLCK {
-        return Err(EINVAL);
+        return Err(Error::InvalidArgument);
     }
     let record = lock_range(fd, &handle, lock, open)?;
     if open && lock.pid != 0 {
-        return Err(EINVAL);
+        return Err(Error::InvalidArgument);
     }
     let other = if lock.kind == F_UNLCK { None } else { locks::find_record(&record) };
     Ok(match other {
@@ -680,10 +652,10 @@ pub fn pipe(flags: u64) -> (Handle, Handle) {
 static FIFOS: Mutex<Vec<(u32, alloc::sync::Weak<Pipe>)>> = Mutex::new(Vec::new());
 
 /// Open the FIFO that is inode `number`, as Linux's `fifo_open`: everyone
-/// who has it open shares one pipe. ENXIO for writing without waiting
+/// who has it open shares one pipe. NothingThere for writing without waiting
 /// (O_NONBLOCK) when nobody reads it; other opens for reading or writing
 /// only may have to wait (`must_wait`).
-fn open_fifo(number: u32, flags: u64) -> Result<Object, i64> {
+fn open_fifo(number: u32, flags: u64) -> Result<Object, Error> {
     let pipe = {
         let mut fifos = FIFOS.lock();
         fifos.retain(|(_, pipe)| pipe.strong_count() > 0);
@@ -700,7 +672,7 @@ fn open_fifo(number: u32, flags: u64) -> Result<Object, i64> {
         O_RDONLY => Object::PipeRead(PipeEnd::new(&pipe, true)),
         O_WRONLY => {
             if flags & O_NONBLOCK != 0 && pipe.buffer.lock().readers == 0 {
-                return Err(ENXIO);
+                return Err(Error::NothingThere);
             }
             Object::PipeWrite(PipeEnd::new(&pipe, false))
         }
@@ -763,14 +735,14 @@ pub fn inet_of(fd: u64) -> Option<Arc<crate::net::inet::SockFile>> {
     }
 }
 
-/// The socket descriptor `fd` refers to: EBADF if it isn't open, ENOTSOCK
+/// The socket descriptor `fd` refers to: NotOpen if it isn't open, NotASocket
 /// if it isn't a socket.
-pub fn socket_of(fd: u64) -> Result<Arc<crate::socket::Core>, i64> {
+pub fn socket_of(fd: u64) -> Result<Arc<crate::socket::Core>, Error> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     match &*object {
         Object::Socket(core) => Ok(core.clone()),
-        _ => Err(88), // ENOTSOCK
+        _ => Err(Error::NotASocket),
     }
 }
 
@@ -803,20 +775,20 @@ fn last_part(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
 }
 
-/// For a call that adds, removes or renames the entry `path` names: EBUSY
+/// For a call that adds, removes or renames the entry `path` names: Busy
 /// (`rename`), or `dot` (`rmdir`, `unlink`), if it ends in `.`, `..` or is
 /// the root, as on Linux, where those don't name an entry of a directory.
-/// rmdir of `.` is EINVAL, of `..` ENOTEMPTY (its parent holds the
-/// directory you're in), of `/` EBUSY; unlink of any of them is EISDIR.
-fn check_entry_name(path: &str, rmdir: Option<bool>) -> Result<(), i64> {
+/// rmdir of `.` is InvalidArgument, of `..` NotEmpty (its parent holds the
+/// directory you're in), of `/` Busy; unlink of any of them is IsADirectory.
+fn check_entry_name(path: &str, rmdir: Option<bool>) -> Result<(), Error> {
     let root = path.trim_end_matches('/').is_empty() && path.starts_with('/');
     let errno = match (last_part(path), rmdir) {
         _ if !root && !matches!(last_part(path), "." | "..") => return Ok(()),
-        (_, None) => EBUSY,
-        (_, Some(false)) => EISDIR,
-        _ if root => EBUSY,
-        (".", Some(true)) => EINVAL,
-        _ => ENOTEMPTY,
+        (_, None) => Error::Busy,
+        (_, Some(false)) => Error::IsADirectory,
+        _ if root => Error::Busy,
+        (".", Some(true)) => Error::InvalidArgument,
+        _ => Error::NotEmpty,
     };
     Err(errno)
 }
@@ -838,14 +810,14 @@ fn new_mode(kind: u16, mode: u64) -> u16 {
 }
 
 /// Give `handle` a descriptor.
-pub fn install(handle: Handle, flags: u64) -> Result<u64, i64> {
-    scheduler::fd_install(handle, flags & O_CLOEXEC != 0, 0).ok_or(EMFILE)
+pub fn install(handle: Handle, flags: u64) -> Result<u64, Error> {
+    scheduler::fd_install(handle, flags & O_CLOEXEC != 0, 0).ok_or(Error::TooManyOpen)
 }
 
 /// Open `path` as a description, without giving it a descriptor yet. If it
 /// makes a file, that gets `mode`'s permissions, less the umask. A FIFO's
 /// may have to wait before it counts as open (`must_wait`).
-pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
+pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, Error> {
     let access = flags & O_ACCMODE;
     let writable = access == O_WRONLY || access == O_RDWR;
     let readable = access != O_WRONLY;
@@ -863,10 +835,10 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
     }
     let Some(number) = walk.inode else {
         if !creating {
-            return Err(ENOENT);
+            return Err(Error::NotFound);
         }
         if walk.slash {
-            return Err(EISDIR);
+            return Err(Error::IsADirectory);
         }
         let number = create(&mut volume, &who, walk.parent, &walk.name, new_mode(ext2::S_IFREG, mode), 0)?;
         let contents = Contents::Cached(cache::open(number, 0));
@@ -875,12 +847,12 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
         return Ok(inode_handle(Object::File(file), kept_flags, number, walk));
     };
     if exclusive {
-        return Err(EEXIST);
+        return Err(Error::AlreadyExists);
     }
     let inode = volume.inode(number)?;
     if inode.is_dir() {
         if writable || creating {
-            return Err(EISDIR);
+            return Err(Error::IsADirectory);
         }
         who.may(&inode, cred::READ)?;
         let entries = fs::list(&mut volume, number)?;
@@ -888,10 +860,10 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
         return Ok(inode_handle(Object::Dir(directory), kept_flags, number, walk));
     }
     if flags & O_DIRECTORY != 0 || walk.slash {
-        return Err(ENOTDIR);
+        return Err(Error::NotADirectory);
     }
     if inode.is_link() {
-        return Err(ELOOP); // O_NOFOLLOW
+        return Err(Error::TooManyLinksFollowed); // O_NOFOLLOW
     }
     let cut = flags & O_TRUNC != 0;
     who.may(&inode, if readable { cred::READ } else { 0 } | if writable || cut { cred::WRITE } else { 0 })?;
@@ -917,14 +889,14 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
         ext2::S_IFCHR if inode.device() == DEV_TTY => match tty::controlling(scheduler::current_sid()) {
             Some(tty::Line::Console) => Object::Console,
             Some(tty::Line::Pty(terminal)) => Object::Slave(pty::Slave::open(terminal)?),
-            None => return Err(ENXIO),
+            None => return Err(Error::NothingThere),
         },
         ext2::S_IFCHR if inode.device() == pty::PTMX => Object::Master(pty::Master::new(who.user.file)?),
         ext2::S_IFCHR => {
-            let contents = memory_device(inode.device()).ok_or(ENXIO)?;
+            let contents = memory_device(inode.device()).ok_or(Error::NothingThere)?;
             Object::File(RegularFile { path: String::new(), contents, offset: 0, readable, writable })
         }
-        _ => return Err(ENXIO), // a socket, or a disk
+        _ => return Err(Error::NothingThere), // a socket, or a disk
     };
     let handle = inode_handle(object, kept_flags, number, walk);
     if writable && cut && inode.is_file() {
@@ -934,7 +906,7 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
 }
 
 /// Open pty `terminal`: as `path`, or by TIOCGPTPEER.
-fn open_slave(terminal: Arc<tty::Terminal>, flags: u64) -> Result<Handle, i64> {
+fn open_slave(terminal: Arc<tty::Terminal>, flags: u64) -> Result<Handle, Error> {
     let slave = pty::Slave::open(terminal)?;
     if flags & O_ACCMODE != O_WRONLY && flags & O_NOCTTY == 0 {
         slave.0.opened();
@@ -944,36 +916,36 @@ fn open_slave(terminal: Arc<tty::Terminal>, flags: u64) -> Result<Handle, i64> {
 }
 
 /// TIOCGPTPEER: open the terminal whose master `fd` is, without a path.
-pub fn open_peer(fd: u64, flags: u64) -> Result<u64, i64> {
+pub fn open_peer(fd: u64, flags: u64) -> Result<u64, Error> {
     let terminal = match &*handle(fd)?.object.lock() {
         Object::Master(master) => master.0.clone(),
-        _ => return Err(ENOTTY),
+        _ => return Err(Error::NotForThisFile),
     };
     install(open_slave(terminal, flags)?, flags)
 }
 
 /// `open_handle` for what's at `path` in /proc or /dev/pts.
-fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, i64> {
-    let node = procfs::lookup(&path).ok_or(ENOENT)?;
+fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, Error> {
+    let node = procfs::lookup(&path).ok_or(Error::NotFound)?;
     if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
-        return Err(EEXIST);
+        return Err(Error::AlreadyExists);
     }
     if let procfs::Node::Terminal(terminal) = node {
         if flags & O_DIRECTORY != 0 {
-            return Err(ENOTDIR);
+            return Err(Error::NotADirectory);
         }
         let access = flags & O_ACCMODE;
         let want = if access != O_WRONLY { cred::READ } else { 0 } | if access != O_RDONLY { cred::WRITE } else { 0 };
-        cred::current().may(&terminal.pty().ok_or(ENOENT)?.node(), want)?;
+        cred::current().may(&terminal.pty().ok_or(Error::NotFound)?.node(), want)?;
         return open_slave(terminal, flags);
     }
     if flags & O_ACCMODE != O_RDONLY {
-        return Err(EACCES);
+        return Err(Error::AccessDenied);
     }
     let name = path.clone();
     Ok(match node {
         // Followed already, unless O_NOFOLLOW said not to.
-        procfs::Node::Link(_) | procfs::Node::Terminal(_) => return Err(ELOOP),
+        procfs::Node::Link(_) | procfs::Node::Terminal(_) => return Err(Error::TooManyLinksFollowed),
         procfs::Node::Dir(entries) => {
             let dot = |name: &str, path: &str| fs::DirEntry { name: String::from(name), inode: inode_of(path), kind: ext2::S_IFDIR };
             let mut all = alloc::vec![dot(".", &path), dot("..", &path[..path.rfind('/').unwrap_or(0)])];
@@ -986,7 +958,7 @@ fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, i64> {
             }));
             new_handle(Object::Dir(Directory { path, entries: all, next: 0 }), kept_flags, name)
         }
-        procfs::Node::File(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
+        procfs::Node::File(_) if flags & O_DIRECTORY != 0 => return Err(Error::NotADirectory),
         procfs::Node::File(data) => {
             let contents = Contents::Memory(data);
             new_handle(Object::File(RegularFile { path, contents, offset: 0, readable: true, writable: false }), kept_flags, name)
@@ -994,9 +966,9 @@ fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, i64> {
     })
 }
 
-/// Make `name` in directory `parent`, belonging to `who`: EACCES if `who`
+/// Make `name` in directory `parent`, belonging to `who`: AccessDenied if `who`
 /// may not write there.
-fn create(volume: &mut Locked, who: &Credentials, parent: u32, name: &str, mut mode: u16, device: u64) -> Result<u32, i64> {
+fn create(volume: &mut Locked, who: &Credentials, parent: u32, name: &str, mut mode: u16, device: u64) -> Result<u32, Error> {
     let directory = volume.inode(parent)?;
     who.may(&directory, cred::WRITE | cred::EXECUTE)?;
     // A program that would run as the directory's group isn't for others
@@ -1015,7 +987,7 @@ fn create(volume: &mut Locked, who: &Credentials, parent: u32, name: &str, mut m
 
 /// `who` is about to change what's in file `number`: it's not the program
 /// it was, so it loses its set-user-ID and set-group-ID bits.
-fn drop_set_ids(volume: &mut Locked, who: &Credentials, number: u32) -> Result<(), i64> {
+fn drop_set_ids(volume: &mut Locked, who: &Credentials, number: u32) -> Result<(), Error> {
     if who.capable(cred::CAP_FSETID) {
         return Ok(());
     }
@@ -1024,32 +996,32 @@ fn drop_set_ids(volume: &mut Locked, who: &Credentials, number: u32) -> Result<(
     if mode != inode.mode { volume.update(number, |inode| inode.mode = mode) } else { Ok(()) }
 }
 
-/// The regular file at `path`, for the kernel's own use: EACCES if it's
+/// The regular file at `path`, for the kernel's own use: AccessDenied if it's
 /// something else, or can't be read.
-pub fn open_inode(path: &str) -> Result<Arc<cache::Inode>, i64> {
+pub fn open_inode(path: &str) -> Result<Arc<cache::Inode>, Error> {
     open_for(path, cred::READ).map(|(cached, ..)| cached)
 }
 
 /// The program at `path`, for `execve`, its inode, which may say to run it as
-/// its owner, and its path without links: EACCES if it's no regular file, or not to be run.
-pub fn open_program(path: &str) -> Result<(Arc<cache::Inode>, Inode, String), i64> {
+/// its owner, and its path without links: AccessDenied if it's no regular file, or not to be run.
+pub fn open_program(path: &str) -> Result<(Arc<cache::Inode>, Inode, String), Error> {
     open_for(path, cred::EXECUTE)
 }
 
-fn open_for(path: &str, want: u16) -> Result<(Arc<cache::Inode>, Inode, String), i64> {
+fn open_for(path: &str, want: u16) -> Result<(Arc<cache::Inode>, Inode, String), Error> {
     let mut volume = fs::lock()?;
     let who = cred::current();
     let (walk, found) = find(&mut volume, &who, path, Last::Follow)?;
-    let (number, inode) = found.ok_or(EACCES)?; // nothing in /proc can be run
+    let (number, inode) = found.ok_or(Error::AccessDenied)?; // nothing in /proc can be run
     if !inode.is_file() {
-        return Err(EACCES);
+        return Err(Error::AccessDenied);
     }
     who.may(&inode, want)?;
     Ok((cache::open(number, inode.size), inode, walk.path))
 }
 
-fn handle(fd: u64) -> Result<Handle, i64> {
-    scheduler::fd_get(fd).ok_or(EBADF)
+fn handle(fd: u64) -> Result<Handle, Error> {
+    scheduler::fd_get(fd).ok_or(Error::NotOpen)
 }
 
 /// Whether descriptor `fd` is non-blocking (O_NONBLOCK).
@@ -1057,21 +1029,21 @@ pub fn nonblocking(fd: u64) -> bool {
     scheduler::fd_get(fd).is_some_and(|h| *h.flags.lock() & O_NONBLOCK != 0)
 }
 
-/// read(fd, buf): fills `buf` from the current position. `WOULD_BLOCK` if
+/// read(fd, buf): fills `buf` from the current position. `Error::MustWait` if
 /// nothing's available yet (an empty pipe, or the keyboard).
-pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
+pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, Error> {
     let handle = handle(fd)?;
     let access = *handle.flags.lock() & O_ACCMODE;
     let mut object = handle.object.lock();
     match &mut *object {
-        _ if access == O_WRONLY => Err(EBADF),
+        _ if access == O_WRONLY => Err(Error::NotOpen),
         // Just what's ready: `read` itself goes to the terminal directly,
         // to apply VTIME's timer from when it began.
         Object::Console | Object::Slave(_) => {
-            let terminal = line_of(&object).ok_or(ENOTTY)?;
+            let terminal = line_of(&object).ok_or(Error::NotForThisFile)?;
             match terminal.read(buf, crate::time::uptime_nanos(), false) {
                 tty::Read::Done(count) => Ok(count),
-                tty::Read::Wait(_) => Err(WOULD_BLOCK),
+                tty::Read::Wait(_) => Err(Error::MustWait),
             }
         }
         Object::Master(master) => master.read(buf),
@@ -1098,20 +1070,20 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
             f.offset += count;
             Ok(count)
         }
-        Object::File(_) | Object::PipeWrite(_) => Err(EBADF),
-        Object::Dir(_) => Err(EISDIR),
-        // No read operation: EINVAL, as Linux's `vfs_read`. Sockets are
+        Object::File(_) | Object::PipeWrite(_) => Err(Error::NotOpen),
+        Object::Dir(_) => Err(Error::IsADirectory),
+        // No read operation: InvalidArgument, as Linux's `vfs_read`. Sockets are
         // read through src/socket.rs.
-        Object::Epoll(_) | Object::Socket(_) | Object::Inet(_) => Err(EINVAL),
-        Object::Inotify(instance) => instance.read(buf)?.ok_or(WOULD_BLOCK),
+        Object::Epoll(_) | Object::Socket(_) | Object::Inet(_) => Err(Error::InvalidArgument),
+        Object::Inotify(instance) => instance.read(buf)?.ok_or(Error::MustWait),
         // As Linux's `eventfd_read`: 8 bytes, the count (or 1 for a
         // semaphore), taken from it; nothing to take waits.
         Object::EventFd(event) => {
             if buf.len() < 8 {
-                return Err(EINVAL);
+                return Err(Error::InvalidArgument);
             }
             if event.count == 0 {
-                return Err(WOULD_BLOCK);
+                return Err(Error::MustWait);
             }
             let value = if event.semaphore { 1 } else { event.count };
             event.count -= value;
@@ -1125,7 +1097,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
                 let mut pipe = end.pipe.buffer.lock();
                 if pipe.bytes.is_empty() {
                     // Empty: end of data once every writer has gone.
-                    return if pipe.writers == 0 { Ok(0) } else { Err(WOULD_BLOCK) };
+                    return if pipe.writers == 0 { Ok(0) } else { Err(Error::MustWait) };
                 }
                 // Linux wakes writers only when a read frees room in a
                 // full pipe (all its pages in use: past 15 of the 16).
@@ -1158,11 +1130,11 @@ pub enum Written {
 
 /// Write to the terminal `fd` is. `None` for the console: the caller prints
 /// it (printing from under a description's lock isn't wanted).
-/// `WOULD_BLOCK` while Ctrl+S holds output back.
-pub fn write_terminal(fd: u64, data: &[u8]) -> Result<Option<usize>, i64> {
+/// `Error::MustWait` while Ctrl+S holds output back.
+pub fn write_terminal(fd: u64, data: &[u8]) -> Result<Option<usize>, Error> {
     let terminal = terminal_of(fd)?;
     if terminal.stopped() && !terminal.hung_up() {
-        return Err(WOULD_BLOCK);
+        return Err(Error::MustWait);
     }
     let Some(pty) = terminal.pty() else { return Ok(None) };
     let count = pty.show(&terminal.termios(), data)?;
@@ -1171,7 +1143,7 @@ pub fn write_terminal(fd: u64, data: &[u8]) -> Result<Option<usize>, i64> {
 }
 
 /// Read from the terminal `fd` is: see `tty::Terminal::read`.
-pub fn read_terminal(fd: u64, buf: &mut [u8], started: u64, nonblocking: bool) -> Result<tty::Read, i64> {
+pub fn read_terminal(fd: u64, buf: &mut [u8], started: u64, nonblocking: bool) -> Result<tty::Read, Error> {
     Ok(terminal_of(fd)?.read(buf, started, nonblocking))
 }
 
@@ -1183,33 +1155,33 @@ fn line_of(object: &Object) -> Option<tty::Line> {
     }
 }
 
-/// The terminal `fd` is: EBADF if it's not open, ENOTTY if it's no
+/// The terminal `fd` is: NotOpen if it's not open, NotForThisFile if it's no
 /// terminal. A pty's master isn't one here.
-pub fn terminal_of(fd: u64) -> Result<tty::Line, i64> {
-    line_of(&handle(fd)?.object.lock()).ok_or(ENOTTY)
+pub fn terminal_of(fd: u64) -> Result<tty::Line, Error> {
+    line_of(&handle(fd)?.object.lock()).ok_or(Error::NotForThisFile)
 }
 
 /// The terminal `fd` is about, for `ioctl`, and whether it's the master:
 /// most of what's asked of that is about the terminal.
-pub fn terminal_behind(fd: u64) -> Result<(tty::Line, bool), i64> {
+pub fn terminal_behind(fd: u64) -> Result<(tty::Line, bool), Error> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     match &*object {
         Object::Master(master) => Ok((tty::Line::Pty(master.0.clone()), true)),
-        other => line_of(other).map(|line| (line, false)).ok_or(ENOTTY),
+        other => line_of(other).map(|line| (line, false)).ok_or(Error::NotForThisFile),
     }
 }
 
 /// write(fd, data): writes at the current position (or the end, for a file
-/// opened with O_APPEND), growing the file as needed. EPIPE if nobody's
-/// left to read a pipe. `WOULD_BLOCK` if a pipe is full, or if `data` is
+/// opened with O_APPEND), growing the file as needed. NoReader if nobody's
+/// left to read a pipe. `Error::MustWait` if a pipe is full, or if `data` is
 /// at most PIPE_BUF bytes and doesn't all fit: those go in whole or not
 /// at all, as on Linux. A longer write puts in what fits.
-pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
+pub fn write(fd: u64, data: &[u8]) -> Result<Written, Error> {
     let handle = handle(fd)?;
     let flags = *handle.flags.lock();
     if flags & O_ACCMODE == O_RDONLY {
-        return Err(EBADF);
+        return Err(Error::NotOpen);
     }
     let mut object = handle.object.lock();
     match &mut *object {
@@ -1226,11 +1198,11 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
                 f.offset = inode.size() as usize;
             }
             // A write that would go past the longest a file can be writes
-            // what fits, and one starting there is EFBIG.
+            // what fits, and one starting there is FileTooLarge.
             let offset = f.offset as u64;
             let limit = fs::lock()?.max_file_size();
             if offset >= limit && !data.is_empty() {
-                return Err(EFBIG);
+                return Err(Error::FileTooLarge);
             }
             let data = &data[..data.len().min((limit - offset.min(limit)) as usize)];
             let who = cred::current();
@@ -1244,11 +1216,11 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
         Object::PipeWrite(end) | Object::PipeBoth(_, end) => {
             let mut pipe = end.pipe.buffer.lock();
             if pipe.readers == 0 {
-                return Err(EPIPE);
+                return Err(Error::NoReader);
             }
             let room = PIPE_CAPACITY - pipe.bytes.len();
             if room == 0 || (data.len() <= PIPE_BUF && room < data.len()) {
-                return Err(WOULD_BLOCK);
+                return Err(Error::MustWait);
             }
             let count = room.min(data.len());
             pipe.bytes.extend(&data[..count]);
@@ -1257,46 +1229,46 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
             scheduler::wake(end.channel()); // data for a waiting reader
             Ok(Written::Count(count))
         }
-        Object::Epoll(_) => Err(EINVAL),
+        Object::Epoll(_) => Err(Error::InvalidArgument),
         // Only TCP: what sendfile is used with.
         Object::Inet(sock) if sock.sock().is_stream() => match crate::net::tcp::write(sock.sock(), data)? {
             Some(count) => Ok(Written::Count(count)),
-            None => Err(WOULD_BLOCK),
+            None => Err(Error::MustWait),
         },
         // As Linux's `eventfd_write`: exactly 8 bytes, a value added to
         // the count, waiting while it would reach u64::MAX, which can't be
         // added.
         Object::EventFd(event) => {
-            let Ok(bytes) = <[u8; 8]>::try_from(data) else { return Err(EINVAL) };
+            let Ok(bytes) = <[u8; 8]>::try_from(data) else { return Err(Error::InvalidArgument) };
             let value = u64::from_le_bytes(bytes);
             if value == u64::MAX {
-                return Err(EINVAL);
+                return Err(Error::InvalidArgument);
             }
             if u64::MAX - event.count <= value {
-                return Err(WOULD_BLOCK);
+                return Err(Error::MustWait);
             }
             event.count += value;
             event.events.input += 1;
             scheduler::wake(event.channel()); // a waiting reader
             Ok(Written::Count(8))
         }
-        _ => Err(EBADF),
+        _ => Err(Error::NotOpen),
     }
 }
 
 /// Whether `sendfile` can read from `fd`: files can, and what they come from
-/// in small pieces, as they arrive, can't. EBADF if it's not open to read.
-pub fn can_sendfile(fd: u64) -> Result<bool, i64> {
+/// in small pieces, as they arrive, can't. NotOpen if it's not open to read.
+pub fn can_sendfile(fd: u64) -> Result<bool, Error> {
     let handle = handle(fd)?;
     if *handle.flags.lock() & O_ACCMODE == O_WRONLY {
-        return Err(EBADF);
+        return Err(Error::NotOpen);
     }
     let object = handle.object.lock();
     Ok(matches!(&*object, Object::File(_)))
 }
 
 /// lseek(fd, offset, whence): SEEK_SET (0), SEEK_CUR (1) or SEEK_END (2).
-pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
+pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, Error> {
     let handle = handle(fd)?;
     let mut object = handle.object.lock();
     let (position, length) = match &mut *object {
@@ -1311,15 +1283,15 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
         // Seeking does nothing and gives the position, always 0, as
         // Linux's `noop_llseek`.
         Object::Epoll(_) | Object::EventFd(_) | Object::Inotify(_) => return Ok(0),
-        _ => return Err(ESPIPE),
+        _ => return Err(Error::NoPosition),
     };
     let base = match whence {
         0 => 0,
         1 => *position as i64,
         2 => length as i64,
-        _ => return Err(EINVAL),
+        _ => return Err(Error::InvalidArgument),
     };
-    let target = base.checked_add(offset).filter(|t| *t >= 0).ok_or(EINVAL)?;
+    let target = base.checked_add(offset).filter(|t| *t >= 0).ok_or(Error::InvalidArgument)?;
     *position = target as usize;
     // Rewinding a directory looks at it afresh.
     if let Object::Dir(d) = &mut *object
@@ -1332,12 +1304,12 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
 }
 
 /// What's in the directory at `path` now, if it's still inode `inode`.
-fn list_again(path: &str, inode: u32) -> Result<Vec<fs::DirEntry>, i64> {
+fn list_again(path: &str, inode: u32) -> Result<Vec<fs::DirEntry>, Error> {
     let mut volume = fs::lock()?;
-    let path = fs::as_seen(path).ok_or(ENOENT)?;
+    let path = fs::as_seen(path).ok_or(Error::NotFound)?;
     match fs::walk(&mut volume, &cred::current(), &path, Last::Name)?.inode {
         Some(number) if number == inode => fs::list(&mut volume, number),
-        _ => Err(ENOENT),
+        _ => Err(Error::NotFound),
     }
 }
 
@@ -1352,10 +1324,10 @@ pub struct DirEntryOut {
 /// The next entries of directory `fd`, as many as `fits` accepts (it's
 /// called with each candidate and says whether there's room). Returns them
 /// and advances past them; an empty result means the end.
-pub fn read_dir(fd: u64, mut fits: impl FnMut(&str) -> bool) -> Result<Vec<DirEntryOut>, i64> {
+pub fn read_dir(fd: u64, mut fits: impl FnMut(&str) -> bool) -> Result<Vec<DirEntryOut>, Error> {
     let handle = handle(fd)?;
     let mut object = handle.object.lock();
-    let Object::Dir(d) = &mut *object else { return Err(ENOTDIR) };
+    let Object::Dir(d) = &mut *object else { return Err(Error::NotADirectory) };
     let mut out = Vec::new();
     while let Some(entry) = d.entries.get(d.next) {
         if !fits(&entry.name) {
@@ -1368,21 +1340,21 @@ pub fn read_dir(fd: u64, mut fits: impl FnMut(&str) -> bool) -> Result<Vec<DirEn
 }
 
 /// The absolute path of the directory open as `fd`, for the `*at` calls
-/// and `fchdir`. ENOTDIR for any other kind of descriptor. It's the path
+/// and `fchdir`. NotADirectory for any other kind of descriptor. It's the path
 /// the directory was opened by: renaming the directory while it's open
 /// leaves this pointing at the old name.
-pub fn directory_path(fd: u64) -> Result<String, i64> {
+pub fn directory_path(fd: u64) -> Result<String, Error> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     match &*object {
         // Outside its root (opened before `chroot`), there's no path to it.
-        Object::Dir(d) => fs::as_seen(&d.path).ok_or(ENOENT),
-        _ => Err(ENOTDIR),
+        Object::Dir(d) => fs::as_seen(&d.path).ok_or(Error::NotFound),
+        _ => Err(Error::NotADirectory),
     }
 }
 
 /// stat for an open descriptor.
-pub fn fstat(fd: u64) -> Result<Stat, i64> {
+pub fn fstat(fd: u64) -> Result<Stat, Error> {
     let handle = handle(fd)?;
     if handle.inode != 0 {
         let mut volume = fs::lock()?;
@@ -1396,8 +1368,8 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     Ok(match &*object {
         Object::File(f) => Stat::proc(&f.path, false),
         Object::Dir(d) => Stat::proc(&d.path, true),
-        Object::Slave(slave) => slave.0.pty().map(Stat::pty).ok_or(EIO)?,
-        Object::Console | Object::Master(_) => return Err(EIO), // dealt with above
+        Object::Slave(slave) => slave.0.pty().map(Stat::pty).ok_or(Error::DeviceFailed)?,
+        Object::Console | Object::Master(_) => return Err(Error::DeviceFailed), // dealt with above
         Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => {
             Stat::other(ext2::S_IFIFO | 0o600, Arc::as_ptr(&end.pipe) as u64)
         }
@@ -1419,7 +1391,7 @@ pub struct PollStatus {
     /// then returns what's left, then end of file.
     pub hung_up: bool,
     /// POLLERR: a pipe's write end whose readers have all gone. A write
-    /// then fails with EPIPE.
+    /// then fails with NoReader.
     pub error: bool,
     /// POLLRDHUP: a socket whose reading is shut (by its peer's writing
     /// side, or itself).
@@ -1529,14 +1501,14 @@ pub fn is_epoll(handle: &Description) -> bool {
 
 /// FIONREAD: how many bytes a read could have at once, as Linux answers
 /// it: on a pipe, what's in it; on the terminal, what's ready; on a
-/// regular file, what's left after the position. ENOTTY for a directory
+/// regular file, what's left after the position. NotForThisFile for a directory
 /// or a device (/dev/null, /dev/zero).
-pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
+pub fn bytes_ready(fd: u64) -> Result<usize, Error> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     match &*object {
         Object::Console => Ok(tty::CONSOLE.bytes_ready()),
-        Object::Slave(slave) if slave.0.hung_up() => Err(EIO),
+        Object::Slave(slave) if slave.0.hung_up() => Err(Error::DeviceFailed),
         Object::Slave(slave) => Ok(slave.0.bytes_ready()),
         Object::Master(master) => Ok(master.bytes_ready()),
         Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => Ok(end.pipe.buffer.lock().bytes.len()),
@@ -1545,25 +1517,25 @@ pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
             Contents::Memory(data) => data.len().saturating_sub(f.offset),
             // Linux's FIONREAD only answers for regular files, leaving the
             // rest to the device: /dev/null and /dev/zero have no ioctl
-            // (ENOTTY), and the random devices' say EINVAL.
-            Contents::Null | Contents::Zero => return Err(ENOTTY),
-            Contents::Random { .. } => return Err(EINVAL),
+            // (NotForThisFile), and the random devices' say InvalidArgument.
+            Contents::Null | Contents::Zero => return Err(Error::NotForThisFile),
+            Contents::Random { .. } => return Err(Error::InvalidArgument),
         }),
         Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),
         Object::Inet(sock) => crate::net::inet::bytes_ready(sock.sock()),
         Object::Inotify(instance) => Ok(instance.bytes_ready()),
-        Object::Dir(_) | Object::Epoll(_) | Object::EventFd(_) => Err(ENOTTY),
+        Object::Dir(_) | Object::Epoll(_) | Object::EventFd(_) => Err(Error::NotForThisFile),
     }
 }
 
 /// SIOCOUTQ: how much a socket has sent that isn't acknowledged. None if
 /// `fd` isn't an IPv4 socket.
-pub fn bytes_unsent(fd: u64) -> Option<Result<usize, i64>> {
+pub fn bytes_unsent(fd: u64) -> Option<Result<usize, Error>> {
     inet_of(fd).map(|sock| crate::net::inet::bytes_unsent(sock.sock()))
 }
 
 /// Whether `fd` is a pipe (either end), for F_GETPIPE_SZ.
-pub fn is_pipe(fd: u64) -> Result<bool, i64> {
+pub fn is_pipe(fd: u64) -> Result<bool, Error> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     Ok(matches!(&*object, Object::PipeRead(_) | Object::PipeWrite(_) | Object::PipeBoth(..)))
@@ -1609,35 +1581,35 @@ pub fn is_regular_file(fd: u64) -> bool {
 }
 
 /// Whether `fd` is /dev/random or /dev/urandom, for their ioctls.
-pub fn is_random_device(fd: u64) -> Result<bool, i64> {
+pub fn is_random_device(fd: u64) -> Result<bool, Error> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     Ok(matches!(&*object, Object::File(RegularFile { contents: Contents::Random { .. }, .. })))
 }
 
-/// What's at `path` on the disk: ENOENT if nothing is, ENOTDIR if it's no
+/// What's at `path` on the disk: NotFound if nothing is, NotADirectory if it's no
 /// directory but the path ends in a slash. `None` if it's in /proc, with
 /// its path there.
-fn find(volume: &mut Locked, who: &Credentials, path: &str, last: Last) -> Result<(Walk, Option<(u32, Inode)>), i64> {
+fn find(volume: &mut Locked, who: &Credentials, path: &str, last: Last) -> Result<(Walk, Option<(u32, Inode)>), Error> {
     let walk = fs::walk(volume, who, path, last)?;
     if walk.proc {
         return Ok((walk, None));
     }
-    let number = walk.inode.ok_or(ENOENT)?;
+    let number = walk.inode.ok_or(Error::NotFound)?;
     let inode = volume.inode(number)?;
     if walk.slash && !inode.is_dir() {
-        return Err(ENOTDIR);
+        return Err(Error::NotADirectory);
     }
     Ok((walk, Some((number, inode))))
 }
 
-/// The inode at `path`, for a call that changes it: EPERM in /proc.
-fn find_inode(volume: &mut Locked, who: &Credentials, path: &str, last: Last) -> Result<(fs::Walk, u32, Inode), i64> {
+/// The inode at `path`, for a call that changes it: NotPermitted in /proc.
+fn find_inode(volume: &mut Locked, who: &Credentials, path: &str, last: Last) -> Result<(fs::Walk, u32, Inode), Error> {
     match find(volume, who, path, last)? {
         (walk, Some((number, inode))) => Ok((walk, number, inode)),
         (walk, None) => {
-            procfs::lookup(&walk.path).ok_or(ENOENT)?;
-            Err(EPERM)
+            procfs::lookup(&walk.path).ok_or(Error::NotFound)?;
+            Err(Error::NotPermitted)
         }
     }
 }
@@ -1649,15 +1621,15 @@ fn last(follow: bool) -> Last {
 
 /// stat for a path; for the link itself if it's a symbolic link and not
 /// `follow` (lstat).
-pub fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
+pub fn stat(path: &str, follow: bool) -> Result<Stat, Error> {
     let mut volume = fs::lock()?;
     match find(&mut volume, &cred::current(), path, last(follow))? {
         (_, Some((number, inode))) => Ok(Stat::of(number, &inode, volume.block_size())),
         (walk, None) => {
             drop(volume);
-            let node = procfs::lookup(&walk.path).ok_or(ENOENT)?;
+            let node = procfs::lookup(&walk.path).ok_or(Error::NotFound)?;
             if walk.slash && !matches!(node, procfs::Node::Dir(_)) {
-                return Err(ENOTDIR);
+                return Err(Error::NotADirectory);
             }
             Ok(Stat::node(&walk.path, &node))
         }
@@ -1667,9 +1639,9 @@ pub fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
 /// access(path, mode): whether the file can be read (4), written (2) and
 /// run (1), as `mode` asks: by the real user, unless `effective`
 /// (AT_EACCESS).
-pub fn access(path: &str, mode: u64, follow: bool, effective: bool) -> Result<(), i64> {
+pub fn access(path: &str, mode: u64, follow: bool, effective: bool) -> Result<(), Error> {
     if mode & !7 != 0 {
-        return Err(EINVAL);
+        return Err(Error::InvalidArgument);
     }
     let who = if effective { cred::current() } else { cred::current().as_real() };
     let mut volume = fs::lock()?;
@@ -1677,59 +1649,58 @@ pub fn access(path: &str, mode: u64, follow: bool, effective: bool) -> Result<()
         (_, Some((_, inode))) => who.may(&inode, mode as u16),
         (walk, None) => {
             drop(volume);
-            let node = procfs::lookup(&walk.path).ok_or(ENOENT)?;
+            let node = procfs::lookup(&walk.path).ok_or(Error::NotFound)?;
             let mode = mode as u16;
             if let procfs::Node::Terminal(terminal) = &node {
-                return who.may(&terminal.pty().ok_or(ENOENT)?.node(), mode);
+                return who.may(&terminal.pty().ok_or(Error::NotFound)?.node(), mode);
             }
             let is_dir = matches!(node, procfs::Node::Dir(_));
             let refused = (mode & cred::WRITE != 0 && !who.capable(cred::CAP_DAC_OVERRIDE)) || (mode & cred::EXECUTE != 0 && !is_dir);
-            if refused { Err(EACCES) } else { Ok(()) }
+            if refused { Err(Error::AccessDenied) } else { Ok(()) }
         }
     }
 }
 
 /// The inode number of the socket file at `path`, for `connect`, which has
-/// to be able to write to it. ECONNREFUSED if it isn't a socket.
-pub fn socket_file(path: &str) -> Result<u32, i64> {
-    const ECONNREFUSED: i64 = 111;
+/// to be able to write to it. ConnectionRefused if it isn't a socket.
+pub fn socket_file(path: &str) -> Result<u32, Error> {
     let mut volume = fs::lock()?;
     let who = cred::current();
     let (_, found) = find(&mut volume, &who, path, Last::Follow)?;
-    let (number, inode) = found.ok_or(ECONNREFUSED)?;
+    let (number, inode) = found.ok_or(Error::ConnectionRefused)?;
     who.may(&inode, cred::WRITE)?;
-    if inode.kind() == ext2::S_IFSOCK { Ok(number) } else { Err(ECONNREFUSED) }
+    if inode.kind() == ext2::S_IFSOCK { Ok(number) } else { Err(Error::ConnectionRefused) }
 }
 
 /// If `path` isn't on the disk but in /proc or /dev/pts, where, for
 /// `statfs`.
-pub fn made_up_path(path: &str) -> Result<Option<String>, i64> {
+pub fn made_up_path(path: &str) -> Result<Option<String>, Error> {
     let mut volume = fs::lock()?;
     let walk = find(&mut volume, &cred::current(), path, Last::Follow)?.0;
     Ok(walk.proc.then_some(walk.path))
 }
 
-/// Where the symbolic link at `path` points: EINVAL if it isn't one.
-pub fn read_link(path: &str) -> Result<Vec<u8>, i64> {
+/// Where the symbolic link at `path` points: InvalidArgument if it isn't one.
+pub fn read_link(path: &str) -> Result<Vec<u8>, Error> {
     let mut volume = fs::lock()?;
     match find(&mut volume, &cred::current(), path, Last::Keep)? {
         (_, Some((number, _))) => volume.read_link(number),
         (walk, None) => {
-            match procfs::lookup(&walk.path).ok_or(ENOENT)? {
+            match procfs::lookup(&walk.path).ok_or(Error::NotFound)? {
                 procfs::Node::Link(target) => Ok(target.into_bytes()),
-                _ => Err(EINVAL),
+                _ => Err(Error::InvalidArgument),
             }
         }
     }
 }
 
 /// A length for `truncate`/`ftruncate` (an `off_t`, so negative if its top
-/// bit is set): EINVAL if negative, EFBIG past what a file can hold.
-fn check_length(length: u64) -> Result<(), i64> {
+/// bit is set): InvalidArgument if negative, FileTooLarge past what a file can hold.
+fn check_length(length: u64) -> Result<(), Error> {
     if (length as i64) < 0 {
-        Err(EINVAL)
+        Err(Error::InvalidArgument)
     } else if length > fs::lock()?.max_file_size() {
-        Err(EFBIG)
+        Err(Error::FileTooLarge)
     } else {
         Ok(())
     }
@@ -1737,7 +1708,7 @@ fn check_length(length: u64) -> Result<(), i64> {
 
 /// ftruncate(fd, length): cut the file down (or extend it with zeros) to
 /// `length` bytes. The position stays where it was.
-pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
+pub fn truncate(fd: u64, length: u64) -> Result<(), Error> {
     check_length(length)?;
     let handle = handle(fd)?;
     let mut object = handle.object.lock();
@@ -1749,51 +1720,48 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
                 handle.tell(inotify::IN_MODIFY);
                 Ok(())
             }
-            // Not a regular file: EINVAL, as Linux's `do_ftruncate`.
+            // Not a regular file: InvalidArgument, as Linux's `do_ftruncate`.
             Contents::Memory(_) => Ok(()),
-            _ => Err(EINVAL),
+            _ => Err(Error::InvalidArgument),
         },
-        Object::Dir(_) => Err(EISDIR),
-        _ => Err(EINVAL),
+        Object::Dir(_) => Err(Error::IsADirectory),
+        _ => Err(Error::InvalidArgument),
     }
 }
 
-/// fallocate(fd, mode, offset, length): Linux's checks, then EOPNOTSUPP,
+/// fallocate(fd, mode, offset, length): Linux's checks, then NotSupported,
 /// which is what its ext2 says too: programs ask for the space, and do
 /// without if it can't be had (Go's linker, musl's `posix_fallocate`).
-pub fn fallocate(fd: u64, mode: u64, offset: u64, length: u64) -> Result<i64, i64> {
-    const ENODEV: i64 = 19;
-    const EFBIG: i64 = 27;
-    const EOPNOTSUPP: i64 = 95;
+pub fn fallocate(fd: u64, mode: u64, offset: u64, length: u64) -> Result<i64, Error> {
     const KEEP_SIZE: u32 = 0x01;
     const PUNCH_HOLE: u32 = 0x02;
     let handle = handle(fd)?;
     if (offset as i64) < 0 || length as i64 <= 0 {
-        return Err(EINVAL);
+        return Err(Error::InvalidArgument);
     }
     // Punching a hole must keep the size; the other modes need nothing
     // said here, as they aren't supported either way.
     if mode as u32 & !(KEEP_SIZE | PUNCH_HOLE) != 0 || mode as u32 == PUNCH_HOLE {
-        return Err(EOPNOTSUPP);
+        return Err(Error::NotSupported);
     }
     if *handle.flags.lock() & O_ACCMODE == O_RDONLY {
-        return Err(EBADF);
+        return Err(Error::NotOpen);
     }
     let object = handle.object.lock();
     match &*object {
         Object::File(f) if f.contents.device().is_none() => {}
-        Object::PipeRead(_) | Object::PipeWrite(_) | Object::PipeBoth(..) => return Err(ESPIPE),
-        Object::Dir(_) => return Err(EISDIR),
-        _ => return Err(ENODEV),
+        Object::PipeRead(_) | Object::PipeWrite(_) | Object::PipeBoth(..) => return Err(Error::NoPosition),
+        Object::Dir(_) => return Err(Error::IsADirectory),
+        _ => return Err(Error::NoSuchDevice),
     }
     if (offset as i64).checked_add(length as i64).is_none() {
-        return Err(EFBIG);
+        return Err(Error::FileTooLarge);
     }
-    Err(EOPNOTSUPP)
+    Err(Error::NotSupported)
 }
 
 /// truncate(path, length): `ftruncate` on a file by name.
-pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
+pub fn truncate_path(path: &str, length: u64) -> Result<(), Error> {
     check_length(length)?;
     let (cached, walk) = {
         let mut volume = fs::lock()?;
@@ -1801,8 +1769,8 @@ pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
         let (walk, number, inode) = find_inode(&mut volume, &who, path, Last::Follow)?;
         match inode.kind() {
             ext2::S_IFREG => {}
-            ext2::S_IFDIR => return Err(EISDIR),
-            _ => return Err(EINVAL),
+            ext2::S_IFDIR => return Err(Error::IsADirectory),
+            _ => return Err(Error::InvalidArgument),
         }
         who.may(&inode, cred::WRITE)?;
         drop_set_ids(&mut volume, &who, number)?;
@@ -1832,18 +1800,18 @@ pub enum Target<'a> {
 fn change(
     target: Target,
     event: u32,
-    allowed: impl FnOnce(&Credentials, &Inode) -> Result<(), i64>,
+    allowed: impl FnOnce(&Credentials, &Inode) -> Result<(), Error>,
     f: impl FnOnce(&Credentials, &mut Inode),
-) -> Result<(), i64> {
+) -> Result<(), Error> {
     let who = cred::current();
     let (mut volume, number, place) = match target {
         Target::Path(path, follow) => {
             let mut volume = fs::lock()?;
             match find(&mut volume, &who, path, last(follow))? {
                 (walk, Some((number, _))) => (volume, number, inotify::place(walk.parent, &walk.name)),
-                (walk, None) => match procfs::lookup(&walk.path).ok_or(ENOENT)? {
+                (walk, None) => match procfs::lookup(&walk.path).ok_or(Error::NotFound)? {
                     procfs::Node::Terminal(terminal) => return change_pty(&terminal, &who, allowed, f),
-                    _ => return Err(EPERM),
+                    _ => return Err(Error::NotPermitted),
                 },
             }
         }
@@ -1853,7 +1821,7 @@ fn change(
                 let terminal = line_of(&handle.object.lock());
                 return terminal.map_or(Ok(()), |terminal| change_pty(&terminal, &who, allowed, f));
             }
-            let place = handle.place.clone().ok_or(EBADF)?; // it has one, being on the disk
+            let place = handle.place.clone().ok_or(Error::NotOpen)?; // it has one, being on the disk
             (fs::lock()?, handle.inode, place)
         }
     };
@@ -1869,9 +1837,9 @@ fn change(
 fn change_pty(
     terminal: &tty::Terminal,
     who: &Credentials,
-    allowed: impl FnOnce(&Credentials, &Inode) -> Result<(), i64>,
+    allowed: impl FnOnce(&Credentials, &Inode) -> Result<(), Error>,
     f: impl FnOnce(&Credentials, &mut Inode),
-) -> Result<(), i64> {
+) -> Result<(), Error> {
     let Some(pty) = terminal.pty() else { return Ok(()) };
     let mut node = pty.node();
     allowed(who, &node)?;
@@ -1882,18 +1850,17 @@ fn change_pty(
 }
 
 /// chmod: the twelve permission bits, for the owner to change. (Linux
-/// doesn't do it to symbolic links: EOPNOTSUPP.)
-pub fn set_mode(target: Target, mode: u64) -> Result<(), i64> {
-    const EOPNOTSUPP: i64 = 95;
+/// doesn't do it to symbolic links: NotSupported.)
+pub fn set_mode(target: Target, mode: u64) -> Result<(), Error> {
     if let Target::Path(path, false) = target
         && stat(path, false)?.kind() == ext2::S_IFLNK
     {
-        return Err(EOPNOTSUPP);
+        return Err(Error::NotSupported);
     }
     change(
         target,
         inotify::IN_ATTRIB,
-        |who, inode| if who.owns(inode) { Ok(()) } else { Err(EPERM) },
+        |who, inode| if who.owns(inode) { Ok(()) } else { Err(Error::NotPermitted) },
         |who, inode| inode.mode = who.changed_mode(inode, mode as u16),
     )
 }
@@ -1901,13 +1868,13 @@ pub fn set_mode(target: Target, mode: u64) -> Result<(), i64> {
 /// chown: the owner and group, each left alone if it's -1. Like Linux, it
 /// takes the set-user-ID bit off anything but a directory, and the
 /// set-group-ID bit if the group can run it.
-pub fn set_owner(target: Target, uid: u64, gid: u64) -> Result<(), i64> {
+pub fn set_owner(target: Target, uid: u64, gid: u64) -> Result<(), Error> {
     let given = |id: u64| (id as u32 != u32::MAX).then_some(id as u32);
     let (uid, gid) = (given(uid), given(gid));
     change(
         target,
         if uid.or(gid).is_some() { inotify::IN_ATTRIB } else { 0 },
-        |who, inode| if who.may_chown(inode, uid, gid) { Ok(()) } else { Err(EPERM) },
+        |who, inode| if who.may_chown(inode, uid, gid) { Ok(()) } else { Err(Error::NotPermitted) },
         |who, inode| {
             inode.mode = who.without_set_ids(inode);
             inode.uid = uid.unwrap_or(inode.uid);
@@ -1919,7 +1886,7 @@ pub fn set_owner(target: Target, uid: u64, gid: u64) -> Result<(), i64> {
 /// utimensat: when it was last used and last changed, each left alone if
 /// it's `None`. That's for the owner; but anybody who can write to it can
 /// say it was `touched`, both of them now.
-pub fn set_times(target: Target, accessed: Option<Time>, modified: Option<Time>, touched: bool) -> Result<(), i64> {
+pub fn set_times(target: Target, accessed: Option<Time>, modified: Option<Time>, touched: bool) -> Result<(), Error> {
     let (accessed, modified) = {
         let volume = fs::lock()?;
         (accessed.map(|time| volume.clamp_time(time)), modified.map(|time| volume.clamp_time(time)))
@@ -1936,7 +1903,7 @@ pub fn set_times(target: Target, accessed: Option<Time>, modified: Option<Time>,
         |who, inode| match who.owns(inode) {
             true => Ok(()),
             false if touched => who.may(inode, cred::WRITE),
-            false => Err(EPERM),
+            false => Err(Error::NotPermitted),
         },
         |_, inode| {
             inode.accessed = accessed.unwrap_or(inode.accessed);
@@ -1946,7 +1913,7 @@ pub fn set_times(target: Target, accessed: Option<Time>, modified: Option<Time>,
 }
 
 /// fsync(fd): write the file back now, and everything it takes to find it.
-pub fn sync(fd: u64) -> Result<(), i64> {
+pub fn sync(fd: u64) -> Result<(), Error> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     match &*object {
@@ -1955,17 +1922,17 @@ pub fn sync(fd: u64) -> Result<(), i64> {
             fs::flush(false)
         }
         Object::Dir(_) => fs::flush(false),
-        _ => Err(EINVAL), // nothing to write, as on Linux
+        _ => Err(Error::InvalidArgument), // nothing to write, as on Linux
     }
 }
 
 /// F_GETFL.
-pub fn get_flags(fd: u64) -> Result<u64, i64> {
+pub fn get_flags(fd: u64) -> Result<u64, Error> {
     Ok(*handle(fd)?.flags.lock())
 }
 
 /// F_SETFL: only O_APPEND and O_NONBLOCK can change.
-pub fn set_flags(fd: u64, new: u64) -> Result<(), i64> {
+pub fn set_flags(fd: u64, new: u64) -> Result<(), Error> {
     let handle = handle(fd)?;
     let mut flags = handle.flags.lock();
     let changeable = O_APPEND | O_NONBLOCK;
@@ -1975,8 +1942,8 @@ pub fn set_flags(fd: u64, new: u64) -> Result<(), i64> {
 
 /// close(fd): free the descriptor. If it was the last one for its
 /// description, that closes too.
-pub fn close(fd: u64) -> Result<(), i64> {
-    closed(&[scheduler::fd_take(fd).ok_or(EBADF)?]);
+pub fn close(fd: u64) -> Result<(), Error> {
+    closed(&[scheduler::fd_take(fd).ok_or(Error::NotOpen)?]);
     Ok(())
 }
 
@@ -1998,21 +1965,21 @@ pub enum MmapSource {
     Zero,
 }
 
-/// The file behind `fd`, for `mmap`. EACCES if it isn't open for reading,
-/// ENODEV for things that can't be mapped (pipes, the terminal,
+/// The file behind `fd`, for `mmap`. AccessDenied if it isn't open for reading,
+/// NoSuchDevice for things that can't be mapped (pipes, the terminal,
 /// directories, /proc files).
-pub fn mmap_source(fd: u64) -> Result<MmapSource, i64> {
+pub fn mmap_source(fd: u64) -> Result<MmapSource, Error> {
     let handle = handle(fd)?;
     let access = *handle.flags.lock() & O_ACCMODE;
     let object = handle.object.lock();
     match &*object {
         Object::File(f) => match &f.contents {
-            _ if access == O_WRONLY => Err(EACCES),
+            _ if access == O_WRONLY => Err(Error::AccessDenied),
             Contents::Cached(inode) => Ok(MmapSource::File(inode.clone(), access == O_RDWR)),
             Contents::Zero => Ok(MmapSource::Zero),
-            _ => Err(ENODEV),
+            _ => Err(Error::NoSuchDevice),
         },
-        _ => Err(ENODEV),
+        _ => Err(Error::NoSuchDevice),
     }
 }
 
@@ -2020,24 +1987,24 @@ pub fn mmap_source(fd: u64) -> Result<MmapSource, i64> {
 // Making, naming and removing.
 // ------------------------------------------------------------------
 
-/// The directory and name for something new at `path`. EEXIST if there's
+/// The directory and name for something new at `path`. AlreadyExists if there's
 /// something already, a symbolic link to nowhere included. A name that ends
-/// in a slash is only for a directory (`dir`): ENOENT for others. EACCES
+/// in a slash is only for a directory (`dir`): NotFound for others. AccessDenied
 /// if `who` may not write to the directory.
-fn new_name(volume: &mut Locked, who: &Credentials, path: &str, dir: bool) -> Result<(u32, String), i64> {
+fn new_name(volume: &mut Locked, who: &Credentials, path: &str, dir: bool) -> Result<(u32, String), Error> {
     let walk = fs::walk(volume, who, path, Last::Name)?;
     if walk.inode.is_some() || (walk.proc && procfs::lookup(&walk.path).is_some()) {
-        return Err(EEXIST);
+        return Err(Error::AlreadyExists);
     }
     if walk.proc || (walk.slash && !dir) {
-        return Err(ENOENT);
+        return Err(Error::NotFound);
     }
     who.may(&volume.inode(walk.parent)?, cred::WRITE | cred::EXECUTE)?;
     Ok((walk.parent, walk.name))
 }
 
 /// mkdir(path, mode).
-pub fn mkdir(path: &str, mode: u64) -> Result<(), i64> {
+pub fn mkdir(path: &str, mode: u64) -> Result<(), Error> {
     let who = cred::current();
     let mut volume = fs::lock()?;
     let (parent, name) = new_name(&mut volume, &who, path, true)?;
@@ -2048,20 +2015,20 @@ pub fn mkdir(path: &str, mode: u64) -> Result<(), i64> {
 }
 
 /// mknod(path, mode, device): a file, FIFO, socket or device file, as the
-/// type in `mode` says; none means a file. EPERM for a directory, and for a
+/// type in `mode` says; none means a file. NotPermitted for a directory, and for a
 /// device without CAP_MKNOD. Returns its inode number.
-pub fn mknod(path: &str, mode: u64, device: u64) -> Result<u32, i64> {
+pub fn mknod(path: &str, mode: u64, device: u64) -> Result<u32, Error> {
     let kind = match mode as u16 & ext2::S_IFMT {
         0 => ext2::S_IFREG,
-        ext2::S_IFDIR => return Err(EPERM),
+        ext2::S_IFDIR => return Err(Error::NotPermitted),
         kind @ (ext2::S_IFREG | ext2::S_IFIFO | ext2::S_IFSOCK | ext2::S_IFCHR | ext2::S_IFBLK) => kind,
-        _ => return Err(EINVAL),
+        _ => return Err(Error::InvalidArgument),
     };
     let who = cred::current();
     let mut volume = fs::lock()?;
     let (parent, name) = new_name(&mut volume, &who, path, false)?;
     if matches!(kind, ext2::S_IFCHR | ext2::S_IFBLK) && !who.capable(cred::CAP_MKNOD) {
-        return Err(EPERM);
+        return Err(Error::NotPermitted);
     }
     // The number is 32 bits.
     let number = create(&mut volume, &who, parent, &name, new_mode(kind, mode), device as u32 as u64)?;
@@ -2071,7 +2038,7 @@ pub fn mknod(path: &str, mode: u64, device: u64) -> Result<u32, i64> {
 
 /// symlink(target, path): `path` becomes a link to `target`, whatever that
 /// is.
-pub fn symlink(target: &str, path: &str) -> Result<(), i64> {
+pub fn symlink(target: &str, path: &str) -> Result<(), Error> {
     let who = cred::current();
     let mut volume = fs::lock()?;
     let (parent, name) = new_name(&mut volume, &who, path, false)?;
@@ -2080,9 +2047,9 @@ pub fn symlink(target: &str, path: &str) -> Result<(), i64> {
     Ok(())
 }
 
-/// link(from, to): another name for the file at `from`. EPERM for a
-/// directory; EXDEV out of /proc.
-pub fn link(from: Target, to: &str) -> Result<(), i64> {
+/// link(from, to): another name for the file at `from`. NotPermitted for a
+/// directory; OtherFilesystem out of /proc.
+pub fn link(from: Target, to: &str) -> Result<(), Error> {
     let who = cred::current();
     let mut volume = match from {
         // Looked at before the volume is locked: it needs the descriptor.
@@ -2090,18 +2057,18 @@ pub fn link(from: Target, to: &str) -> Result<(), i64> {
             let number = handle(fd)?.inode;
             let mut volume = fs::lock()?;
             let (parent, name) = new_name(&mut volume, &who, to, false)?;
-            return if number == 0 { Err(EXDEV) } else { link_inode(&mut volume, number, parent, &name) };
+            return if number == 0 { Err(Error::OtherFilesystem) } else { link_inode(&mut volume, number, parent, &name) };
         }
         Target::Path(..) => fs::lock()?,
     };
     let Target::Path(from, follow) = from else { unreachable!() };
     let (_, found) = find(&mut volume, &who, from, last(follow))?;
     let (parent, name) = new_name(&mut volume, &who, to, false)?;
-    link_inode(&mut volume, found.ok_or(EXDEV)?.0, parent, &name)
+    link_inode(&mut volume, found.ok_or(Error::OtherFilesystem)?.0, parent, &name)
 }
 
 /// Give inode `number` another name, `name` in directory `parent`.
-fn link_inode(volume: &mut Locked, number: u32, parent: u32, name: &str) -> Result<(), i64> {
+fn link_inode(volume: &mut Locked, number: u32, parent: u32, name: &str) -> Result<(), Error> {
     volume.link(number, parent, name.as_bytes())?;
     inotify::attributes(number);
     inotify::created(parent, name, false);
@@ -2110,7 +2077,7 @@ fn link_inode(volume: &mut Locked, number: u32, parent: u32, name: &str) -> Resu
 
 /// A call removed inode `number`'s last name: it's freed, now or when the
 /// last descriptor for it closes. Unlocks the volume.
-fn removed(mut volume: Locked, number: u32) -> Result<(), i64> {
+fn removed(mut volume: Locked, number: u32) -> Result<(), Error> {
     // A socket bound there can't be found by it any more, nor a FIFO.
     crate::socket::forget_file(number);
     FIFOS.lock().retain(|(inode, _)| *inode != number);
@@ -2128,24 +2095,24 @@ fn removed(mut volume: Locked, number: u32) -> Result<(), i64> {
 }
 
 /// unlink(path) (`dir == false`) or rmdir(path) (`dir == true`).
-pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
+pub fn remove(path: &str, dir: bool) -> Result<(), Error> {
     check_entry_name(path, Some(dir))?;
     let who = cred::current();
     let mut volume = fs::lock()?;
     let walk = fs::walk(&mut volume, &who, path, Last::Name)?;
     if walk.proc {
-        procfs::lookup(&walk.path).ok_or(ENOENT)?;
-        return Err(if walk.path == "/proc" { EBUSY } else { EPERM });
+        procfs::lookup(&walk.path).ok_or(Error::NotFound)?;
+        return Err(if walk.path == "/proc" { Error::Busy } else { Error::NotPermitted });
     }
-    let number = walk.inode.ok_or(ENOENT)?;
+    let number = walk.inode.ok_or(Error::NotFound)?;
     let inode = volume.inode(number)?;
     let name = walk.name.as_bytes();
     if walk.slash && !dir && !inode.is_dir() {
-        return Err(ENOTDIR);
+        return Err(Error::NotADirectory);
     }
     who.may_remove(&volume.inode(walk.parent)?, &inode)?;
     if dir {
-        volume.rmdir(walk.parent, name)?; // ENOTDIR if it isn't one
+        volume.rmdir(walk.parent, name)?; // NotADirectory if it isn't one
         inotify::gone(number);
         inotify::unlinked(walk.parent, &walk.name);
         inotify::deleted(walk.parent, &walk.name, true);
@@ -2166,13 +2133,13 @@ pub const RENAME_EXCHANGE: u64 = 2;
 /// rename(from, to). Replaces an existing file at `to`, or an empty
 /// directory if `from` is one too.
 ///
-/// `flags` are renameat2's: RENAME_NOREPLACE fails with EEXIST if `to`
-/// exists, RENAME_EXCHANGE swaps the two; anything else, or both, is EINVAL
+/// `flags` are renameat2's: RENAME_NOREPLACE fails with AlreadyExists if `to`
+/// exists, RENAME_EXCHANGE swaps the two; anything else, or both, is InvalidArgument
 /// (RENAME_WHITEOUT included). Checked in Linux's order: the names, then
-/// both parent directories (ENOENT, ENOTDIR), then what's there.
-pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), i64> {
+/// both parent directories (NotFound, NotADirectory), then what's there.
+pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), Error> {
     if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 || flags == RENAME_NOREPLACE | RENAME_EXCHANGE {
-        return Err(EINVAL);
+        return Err(Error::InvalidArgument);
     }
     check_entry_name(from, None)?;
     check_entry_name(to, None)?;
@@ -2181,26 +2148,26 @@ pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), i64> {
     let source = fs::walk(&mut volume, &who, from, Last::Name)?;
     let target = fs::walk(&mut volume, &who, to, Last::Name)?;
     if source.proc || target.proc {
-        return Err(if source.proc && target.proc { EPERM } else { EXDEV });
+        return Err(if source.proc && target.proc { Error::NotPermitted } else { Error::OtherFilesystem });
     }
-    let number = source.inode.ok_or(ENOENT)?;
+    let number = source.inode.ok_or(Error::NotFound)?;
     let exchange = flags & RENAME_EXCHANGE != 0;
     if exchange && target.inode.is_none() {
-        return Err(ENOENT);
+        return Err(Error::NotFound);
     }
     if flags & RENAME_NOREPLACE != 0 && target.inode.is_some() {
-        return Err(EEXIST);
+        return Err(Error::AlreadyExists);
     }
     // A name that ends in a slash is a directory's: whichever is moved to
     // `to`, and there's `from` for the other in an exchange.
     let slash = source.slash || (target.slash && !exchange);
     if slash && !volume.inode(number)?.is_dir() {
-        return Err(ENOTDIR);
+        return Err(Error::NotADirectory);
     }
     if let Some(there) = target.inode.filter(|_| exchange && target.slash)
         && !volume.inode(there)?.is_dir()
     {
-        return Err(ENOTDIR);
+        return Err(Error::NotADirectory);
     }
     let is_dir = volume.inode(number)?.is_dir();
     let there_is_dir = match target.inode {
@@ -2250,7 +2217,7 @@ pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), i64> {
 }
 
 /// chdir(path).
-pub fn chdir(path: &str) -> Result<(), i64> {
+pub fn chdir(path: &str) -> Result<(), Error> {
     let who = cred::current();
     let mut volume = fs::lock()?;
     let (walk, found) = find(&mut volume, &who, path, Last::Follow)?;
@@ -2262,10 +2229,10 @@ pub fn chdir(path: &str) -> Result<(), i64> {
             }
             inode.is_dir()
         }
-        None => matches!(procfs::lookup(&walk.path).ok_or(ENOENT)?, procfs::Node::Dir(_)),
+        None => matches!(procfs::lookup(&walk.path).ok_or(Error::NotFound)?, procfs::Node::Dir(_)),
     };
     if !is_dir {
-        return Err(ENOTDIR);
+        return Err(Error::NotADirectory);
     }
     scheduler::set_current_cwd(walk.path);
     Ok(())
@@ -2273,17 +2240,17 @@ pub fn chdir(path: &str) -> Result<(), i64> {
 
 /// chroot(path): from now on the process's paths start there. The current
 /// directory stays where it is, as on Linux.
-pub fn chroot(path: &str) -> Result<(), i64> {
+pub fn chroot(path: &str) -> Result<(), Error> {
     let who = cred::current();
     let mut volume = fs::lock()?;
     let (walk, found) = find(&mut volume, &who, path, Last::Follow)?;
-    let inode = found.ok_or(EPERM)?.1; // nothing to run in /proc
+    let inode = found.ok_or(Error::NotPermitted)?.1; // nothing to run in /proc
     if !inode.is_dir() {
-        return Err(ENOTDIR);
+        return Err(Error::NotADirectory);
     }
     who.may(&inode, cred::EXECUTE)?;
     if !who.capable(cred::CAP_SYS_CHROOT) {
-        return Err(EPERM);
+        return Err(Error::NotPermitted);
     }
     drop(volume);
     scheduler::set_current_root(walk.path);

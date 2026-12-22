@@ -5,6 +5,7 @@
 // this.
 // ============================================================
 
+use crate::error::Error;
 use crate::{ahci, ata, pci};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -56,7 +57,7 @@ impl Drive {
     /// Read from sector `lba` on into `buffers`, one after another, each a
     /// whole number of sectors long. (The IDE driver panics when the disk
     /// reports an error, rather than returning one.)
-    pub fn read(self, lba: u64, buffers: &mut [&mut [u8]]) -> Result<(), i64> {
+    pub fn read(self, lba: u64, buffers: &mut [&mut [u8]]) -> Result<(), Error> {
         match self {
             Drive::Ide(drive) => {
                 ata::read(drive, lba as u32, buffers);
@@ -68,7 +69,7 @@ impl Drive {
 
     /// Write `buffers` from sector `lba` on. It may stay in the disk's
     /// write cache until `flush`.
-    pub fn write(self, lba: u64, buffers: &[&[u8]]) -> Result<(), i64> {
+    pub fn write(self, lba: u64, buffers: &[&[u8]]) -> Result<(), Error> {
         match self {
             Drive::Ide(drive) => {
                 ata::write(drive, lba as u32, buffers);
@@ -79,7 +80,7 @@ impl Drive {
     }
 
     /// Have the disk store for good what's been written.
-    pub fn flush(self) -> Result<(), i64> {
+    pub fn flush(self) -> Result<(), Error> {
         match self {
             Drive::Ide(drive) => {
                 ata::flush_cache(drive);

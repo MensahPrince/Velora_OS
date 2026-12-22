@@ -19,32 +19,18 @@
 // Not there: aliases for the ioctls (eth0:1), and other routing tables.
 // ============================================================
 
+use crate::error::Error;
+use crate::personality::linux::errno::{EACCES, EADDRNOTAVAIL, EAFNOSUPPORT, EEXIST, EFAULT, EHOSTUNREACH, EINVAL, ENETDOWN, ENETUNREACH, ENOBUFS, ENODEV, ENOENT, ENOTTY, EOPNOTSUPP, ESRCH};
 use crate::cred;
 use super::{Ip, Mac, ANY};
 use crate::scheduler::with_kernel_page_table;
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
-
-const ESRCH: i64 = 3;
-const EFAULT: i64 = 14;
-const EEXIST: i64 = 17;
-const ENODEV: i64 = 19;
-const EINVAL: i64 = 22;
-const ENOTTY: i64 = 25;
-const EOPNOTSUPP: i64 = 95;
-const EAFNOSUPPORT: i64 = 97;
-const EADDRNOTAVAIL: i64 = 99;
-const ENOBUFS: i64 = 105;
-const EHOSTUNREACH: i64 = 113;
-const EACCES: i64 = 13;
-const ENOENT: i64 = 2;
-const ENETDOWN: i64 = 100;
-const ENETUNREACH: i64 = 101;
 
 const SIOCADDRT: u64 = 0x890B;
 const SIOCDELRT: u64 = 0x890C;
@@ -346,7 +332,7 @@ pub fn local_routes() -> Vec<Entry> {
 
 /// The route to `dst`, through `device` unless that's 0: the longest
 /// prefix, then the lowest metric. The errno if it's one that refuses.
-pub fn lookup(dst: Ip, device: u32) -> Option<Result<Entry, i64>> {
+pub fn lookup(dst: Ip, device: u32) -> Option<Result<Entry, Error>> {
     let dst = u32::from_be_bytes(dst);
     let routes = ROUTES.lock();
     let matching = routes.iter().filter(|route| dst & mask(route.prefix) == route.dst && (device == 0 || route.device == device));
@@ -394,7 +380,7 @@ fn update(index: u32, change: impl FnOnce(&mut Device)) {
 
 /// Put a route among those there: `after` others just like it, or before
 /// them, so that it's the one used.
-fn insert(route: Entry, after: bool) -> Result<(), i64> {
+fn insert(route: Entry, after: bool) -> Result<(), Error> {
     let mut routes = ROUTES.lock();
     if routes.len() >= ROUTES_MAX {
         return Err(ENOBUFS);
@@ -412,7 +398,7 @@ fn broadcast_of(ip: Ip, prefix: u8) -> Ip {
 
 /// Give interface `index` another address, as `__inet_insert_ifa`:
 /// EEXIST if it has it. The route to its network comes with it.
-pub fn add_address(index: u32, mut new: Address) -> Result<(), i64> {
+pub fn add_address(index: u32, mut new: Address) -> Result<(), Error> {
     let device = device(index).ok_or(ENODEV)?;
     new.flags &= !SECONDARY;
     let mut count = 0;
@@ -488,7 +474,7 @@ pub fn delete_address(index: u32, old: &Address) {
 
 /// Replace the first address (and with it those secondary to it), or give
 /// one if there's none: what the ioctls do. `None` only takes it away.
-fn replace_first(index: u32, new: Option<Address>) -> Result<(), i64> {
+fn replace_first(index: u32, new: Option<Address>) -> Result<(), Error> {
     if let Some(old) = device(index).and_then(|device| device.first()) {
         delete_address(index, &old);
     }
@@ -502,7 +488,7 @@ fn replace_first(index: u32, new: Option<Address>) -> Result<(), i64> {
     Ok(())
 }
 
-fn set_address(device: &Device, ip: Ip) -> Result<(), i64> {
+fn set_address(device: &Device, ip: Ip) -> Result<(), Error> {
     let prefix = class_prefix(ip).ok_or(EINVAL)?;
     if device.first().is_some_and(|own| own.ip == ip) {
         return Ok(());
@@ -518,7 +504,7 @@ fn set_address(device: &Device, ip: Ip) -> Result<(), i64> {
     }))
 }
 
-fn set_mask(device: &Device, wanted: Ip) -> Result<(), i64> {
+fn set_mask(device: &Device, wanted: Ip) -> Result<(), Error> {
     let own = device.first().ok_or(EADDRNOTAVAIL)?;
     let prefix = prefix_of(wanted).ok_or(EINVAL)?;
     if prefix == own.prefix {
@@ -555,7 +541,7 @@ pub fn set_flags(device: &Device, flags: u16) {
     }
 }
 
-pub fn set_mtu(device: &Device, mtu: i32) -> Result<(), i64> {
+pub fn set_mtu(device: &Device, mtu: i32) -> Result<(), Error> {
     // The least IPv4 works with, and the most a buffer holds.
     if !(MTU_MIN..=mtu_max(device.index)).contains(&mtu) {
         return Err(EINVAL);
@@ -612,7 +598,7 @@ pub struct Mode {
 
 /// What SIOCADDRT and SIOCDELRT ask for, checked as
 /// `rtentry_to_fib_config`.
-fn wanted(raw: &[u8; RTENTRY], name: Option<[u8; NAME]>) -> Result<Wanted, i64> {
+fn wanted(raw: &[u8; RTENTRY], name: Option<[u8; NAME]>) -> Result<Wanted, Error> {
     let family = |at: usize| u16::from_le_bytes([raw[at], raw[at + 1]]);
     let address = |at: usize| [raw[at + 4], raw[at + 5], raw[at + 6], raw[at + 7]];
     let flags = u16::from_le_bytes([raw[56], raw[57]]);
@@ -648,7 +634,7 @@ fn wanted(raw: &[u8; RTENTRY], name: Option<[u8; NAME]>) -> Result<Wanted, i64> 
 
 /// Add a route, as `fib_table_insert`: its gateway has to be on the wire,
 /// and its source address one of ours.
-pub fn add_route(wanted: &Wanted, mode: Mode) -> Result<(), i64> {
+pub fn add_route(wanted: &Wanted, mode: Mode) -> Result<(), Error> {
     if wanted.source != ANY && owner(wanted.source).is_none() {
         return Err(EINVAL);
     }
@@ -723,7 +709,7 @@ pub fn add_route(wanted: &Wanted, mode: Mode) -> Result<(), i64> {
     Ok(())
 }
 
-pub fn delete_route(wanted: &Wanted) -> Result<(), i64> {
+pub fn delete_route(wanted: &Wanted) -> Result<(), Error> {
     let matches = |route: &Entry| {
         route.dst == wanted.dst
             && route.prefix == wanted.prefix
@@ -757,7 +743,7 @@ pub fn ioctl(request: u64, arg: u64, inet: bool) -> i64 {
     }
 }
 
-fn read<const N: usize>(ptr: u64) -> Result<[u8; N], i64> {
+fn read<const N: usize>(ptr: u64) -> Result<[u8; N], Error> {
     if !user_range_ok(ptr, N, false) {
         return Err(EFAULT);
     }
@@ -766,7 +752,7 @@ fn read<const N: usize>(ptr: u64) -> Result<[u8; N], i64> {
     Ok(raw)
 }
 
-fn run(request: u64, arg: u64, inet: bool) -> Result<(), i64> {
+fn run(request: u64, arg: u64, inet: bool) -> Result<(), Error> {
     match request {
         SIOCADDRT | SIOCDELRT if inet => return cred::require(cred::CAP_NET_ADMIN).and_then(|()| route_ioctl(request, arg)),
         SIOCGIFCONF => return list(arg),
@@ -793,7 +779,7 @@ fn run(request: u64, arg: u64, inet: bool) -> Result<(), i64> {
             let ip = of(device.first().ok_or(EADDRNOTAVAIL)?);
             answer[..2].copy_from_slice(&AF_INET.to_le_bytes());
             answer[4..8].copy_from_slice(&ip);
-            Ok::<(), i64>(())
+            Ok::<(), Error>(())
         };
         match request {
             SIOCGIFNAME => {
@@ -851,7 +837,7 @@ pub fn hardware_type(device: u32) -> u16 {
 
 /// SIOCGIFCONF: the interfaces that have an address, as many as there's
 /// room for; with no buffer, how much room they'd take.
-fn list(arg: u64) -> Result<(), i64> {
+fn list(arg: u64) -> Result<(), Error> {
     let raw: [u8; 16] = read(arg)?;
     let room = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]).max(0) as usize;
     let buffer = u64::from_le_bytes([raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]]);
@@ -882,7 +868,7 @@ fn list(arg: u64) -> Result<(), i64> {
     Ok(())
 }
 
-fn route_ioctl(request: u64, arg: u64) -> Result<(), i64> {
+fn route_ioctl(request: u64, arg: u64) -> Result<(), Error> {
     let raw: [u8; RTENTRY] = read(arg)?;
     let mut name_ptr = [0u8; 8];
     name_ptr.copy_from_slice(&raw[88..96]);

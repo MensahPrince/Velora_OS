@@ -1,6 +1,6 @@
 # ============================================================
 # greet.s
-# A second disk-resident test program, for src/syscall.rs's SYS_SPAWN/
+# A second disk-resident test program, for src/personality/velora.rs's SYS_SPAWN/
 # SYS_WAIT demo (see src/userspace.rs's spawn_wait_demo). echo.s (the
 # other one) loops forever and never exits — fine for a demo that only
 # ever proves ring 3 can read/write, but useless as something to `wait()`
@@ -18,7 +18,7 @@
 # line, SYS_SPAWN carries it, elf::load maps it into this program's own
 # address space — actually worked.
 #
-# Calling convention (see src/syscall.rs): RAX = syscall number in, RDI/
+# Calling convention (see src/personality/velora.rs): RAX = syscall number in, RDI/
 # RSI/RDX/RCX = up to four arguments, `int 0x80`, RAX = return value.
 #   SYS_WRITE = 0  write(fd, buf, len)
 #   SYS_EXIT  = 2  exit()

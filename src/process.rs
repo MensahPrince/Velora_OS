@@ -3,7 +3,7 @@
 // The Linux syscalls that create, replace, wait for and signal processes
 // (fork/vfork/clone, execve, wait4, kill, sigaction, sigprocmask,
 // sigreturn, process groups), plus the descriptor plumbing a shell needs
-// to connect them (pipe, dup, poll). src/linux.rs dispatches to these.
+// to connect them (pipe, dup, poll). src/personality/linux/mod.rs dispatches to these.
 //
 // The model, briefly: a process is one or more scheduler threads sharing
 // an address space (memory.rs), descriptor table (file.rs) and signal
@@ -16,27 +16,22 @@
 // (scheduler::ExitRecord).
 // ============================================================
 
-use crate::cred::{self, EPERM};
-use crate::file::{self, EAGAIN, EBADF, EINVAL};
+use crate::error::Error;
+use crate::personality::linux::errno::{E2BIG, EAGAIN, EBADF, ECHILD, EFAULT, EINTR, EINVAL, EIO, ELOOP, EMFILE, ENAMETOOLONG, ENOENT, ENOEXEC, ENOMEM, EPERM, ERESTARTSYS, ESRCH};
+use crate::cred;
+use crate::file;
 use crate::interrupts::TrapFrame;
-use crate::linux::{kernel, SyscallFrame, MMAP_BASE};
+use crate::entry::SyscallFrame;
+use crate::memory::MMAP_BASE;
+use crate::personality::{self, Personality};
+use crate::personality::linux::kernel;
 use crate::memory;
 use crate::scheduler::{self, with_kernel_page_table, UserMemory, WaitResult, FORK_FRAME_WORDS};
 use crate::signal::{self, SigAction, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::string::String;
 use alloc::vec::Vec;
 use x86_64::registers::rflags::RFlags;
-
-const ENOENT: i64 = 2;
-const ESRCH: i64 = 3;
-const EINTR: i64 = 4;
-const E2BIG: i64 = 7;
-const ENOEXEC: i64 = 8;
-const ENAMETOOLONG: i64 = 36;
-const ECHILD: i64 = 10;
-const ENOMEM: i64 = 12;
-const EFAULT: i64 = 14;
 
 /// The low byte of `clone`'s flags: the child's exit signal.
 const CSIGNAL: u64 = 0xff;
@@ -244,7 +239,7 @@ const PATH_MAX: usize = 4096;
 /// (a new entry, so whatever is copied is freed with the list, under the
 /// kernel's page table, even on failure). EFAULT if it isn't all mapped;
 /// `too_long` once it's `max` bytes or more with its NUL.
-fn copy_user_string(ptr: u64, max: usize, too_long: i64, out: &mut Vec<Vec<u8>>) -> Result<usize, i64> {
+fn copy_user_string(ptr: u64, max: usize, too_long: Error, out: &mut Vec<Vec<u8>>) -> Result<usize, Error> {
     with_kernel_page_table(|| out.push(Vec::new()));
     let mut chunk = [0u8; 512];
     let mut len = 0usize;
@@ -272,7 +267,7 @@ fn copy_user_string(ptr: u64, max: usize, too_long: i64, out: &mut Vec<Vec<u8>>)
 /// the program, onto the kernel heap, adding the bytes it takes (strings,
 /// their NULs) to `total`. E2BIG once that's past ARG_SPACE, or a string
 /// is longer than MAX_ARG_STRLEN; EFAULT for a bad pointer.
-fn copy_string_array(array: u64, out: &mut Vec<Vec<u8>>, total: &mut usize) -> Result<(), i64> {
+fn copy_string_array(array: u64, out: &mut Vec<Vec<u8>>, total: &mut usize) -> Result<(), Error> {
     if array == 0 {
         return Ok(()); // Linux accepts NULL as an empty list
     }
@@ -316,7 +311,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         // With no arguments the pointer for argv[0] still takes room.
         .and_then(|_| if argv.is_empty() && total + 8 > ARG_SPACE { Err(E2BIG) } else { Ok(()) });
 
-    let loaded = with_kernel_page_table(|| -> Result<_, i64> {
+    let loaded = with_kernel_page_table(|| -> Result<_, Error> {
         copied?;
         let path = core::str::from_utf8(&path[0]).map_err(|_| ENOENT)?;
         if path.is_empty() {
@@ -333,7 +328,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     });
     // The lists are on the kernel heap: free them under its page table.
     with_kernel_page_table(move || drop((path, argv, envp)));
-    let (((new_table, entry, stack_top, brk_start), credentials, exe), identity) = match loaded {
+    let (((new_table, entry, stack_top, brk_start), personality, credentials, exe), identity) = match loaded {
         Ok(loaded) => loaded,
         Err(errno) => return -errno,
     };
@@ -366,7 +361,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     // Past the point of no return: the old program is gone from here on.
     with_kernel_page_table(|| file::closed(&scheduler::fd_take_cloexec()));
     let memory = UserMemory { brk_start, brk: brk_start, mmap_base: MMAP_BASE };
-    let old_table = scheduler::replace_current_image(new_table, memory);
+    let old_table = scheduler::replace_current_image(new_table, personality, memory);
     scheduler::set_current_identity(identity);
     with_kernel_page_table(move || scheduler::set_exe_of(scheduler::current_pid(), exe));
     scheduler::set_current_credentials(credentials);
@@ -400,7 +395,7 @@ const SCRIPT_LINE: usize = 256;
 /// read a page at a time as it's loaded, never whole: see
 /// `elf::ElfFile`): ENOENT if it isn't there, EACCES if it isn't a file or
 /// can't be run by this user, as Linux's `do_open_execat`.
-fn open_executable(path: &str) -> Result<(crate::elf::ElfFile<'static>, crate::ext2::Inode, String), i64> {
+fn open_executable(path: &str) -> Result<(crate::elf::ElfFile<'static>, crate::ext2::Inode, String), Error> {
     let (file, inode, path) = file::open_program(path)?;
     Ok((crate::elf::ElfFile::new(crate::elf::Source::File(file)), inode, path))
 }
@@ -411,7 +406,7 @@ fn open_executable(path: &str) -> Result<(crate::elf::ElfFile<'static>, crate::e
 /// after it, trailing ones trimmed). ENOEXEC if there's no interpreter
 /// named, or no newline and the name runs to the end of what's read (it
 /// may be cut short).
-fn parse_shebang(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), i64> {
+fn parse_shebang(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), Error> {
     // What's read, zero-padded as Linux's buffer is for a shorter file.
     let mut buf = [0u8; SCRIPT_LINE];
     let n = data.len().min(SCRIPT_LINE);
@@ -452,14 +447,13 @@ fn parse_shebang(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), i64> {
 /// with the script's path added to the arguments, and so on if the
 /// interpreter is a script too, MAX_SCRIPT_DEPTH times at most (then
 /// ELOOP). Returns the new page table, entry point, initial stack pointer
-/// and heap start, who the program runs as, and which file it is.
+/// heap start, which system the program is for, who it runs as, and which file it is.
 #[allow(clippy::type_complexity)]
 fn load_program(
     path: &str,
     argv: &mut Vec<Vec<u8>>,
     envp: &[Vec<u8>],
-) -> Result<((x86_64::structures::paging::PhysFrame, u64, u64, u64), cred::Credentials, String), i64> {
-    const ELOOP: i64 = 40;
+) -> Result<((x86_64::structures::paging::PhysFrame, u64, u64, u64), &'static Personality, cred::Credentials, String), Error> {
     let (mut elf, mut inode, mut exe) = open_executable(path)?;
     let mut depth = 0;
     while elf.starts_with(b"#!") {
@@ -485,6 +479,7 @@ fn load_program(
         (elf, inode, exe) = open_executable(interpreter)?;
     }
 
+    let personality = personality::of(elf.header()).ok_or(ENOEXEC)?;
     // A dynamically linked program names its interpreter (musl's dynamic
     // linker), which is loaded alongside it and runs first.
     let interpreter = match crate::elf::interpreter_path(&elf)? {
@@ -511,7 +506,7 @@ fn load_program(
         };
         return Err(ENOMEM);
     }
-    Ok(((loaded.page_table, loaded.entry.as_u64(), loaded.stack_top.as_u64(), loaded.brk_start), credentials, exe))
+    Ok(((loaded.page_table, loaded.entry.as_u64(), loaded.stack_top.as_u64(), loaded.brk_start), personality, credentials, exe))
 }
 
 /// exit(code) / exit_group(code).
@@ -600,7 +595,7 @@ pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
             WaitResult::NotYet if options & WNOHANG != 0 => return 0,
             WaitResult::NotYet => {
                 if interrupted() {
-                    return -crate::linux::ERESTARTSYS; // EINTR, or waits again under SA_RESTART
+                    return -ERESTARTSYS; // EINTR, or waits again under SA_RESTART
                 }
                 // Armed, then one more look, then sleep until a child exits.
                 match &wait {
@@ -677,7 +672,7 @@ pub fn sigpending(set: u64, sigsetsize: u64) -> i64 {
     }
     let waiting = scheduler::with_signals(|signals| signals.pending & signals.blocked);
     if !user_range_ok(set, sigsetsize as usize, true) {
-        return -crate::linux::EFAULT;
+        return -EFAULT;
     }
     copy_to_user(set, &waiting.to_le_bytes()[..sigsetsize as usize]);
     0
@@ -698,7 +693,7 @@ pub fn sigaltstack(ss: u64, oss: u64, user_rsp: u64) -> i64 {
     let mut new = None;
     if ss != 0 {
         if !user_range_ok(ss, 24, false) {
-            return -crate::linux::EFAULT;
+            return -EFAULT;
         }
         let mut raw = [0u8; 24];
         copy_from_user(ss, &mut raw);
@@ -706,18 +701,18 @@ pub fn sigaltstack(ss: u64, oss: u64, user_rsp: u64) -> i64 {
         let flags = u32::from_le_bytes(raw[8..12].try_into().unwrap());
         let size = u64::from_le_bytes(raw[16..24].try_into().unwrap());
         if current.contains(user_rsp) {
-            return -crate::linux::EPERM;
+            return -EPERM;
         }
         new = Some(match flags & !SS_AUTODISARM {
             signal::SS_DISABLE => signal::AltStack::default(),
-            0 | signal::SS_ONSTACK if size < MINSIGSTKSZ => return -crate::linux::ENOMEM,
+            0 | signal::SS_ONSTACK if size < MINSIGSTKSZ => return -ENOMEM,
             0 | signal::SS_ONSTACK => signal::AltStack { base, size },
             _ => return -EINVAL,
         });
     }
     if oss != 0 {
         if !user_range_ok(oss, 24, true) {
-            return -crate::linux::EFAULT;
+            return -EFAULT;
         }
         let flags = if current.size == 0 {
             signal::SS_DISABLE
@@ -836,7 +831,7 @@ pub fn sigsuspend(mask_ptr: u64, size: u64) -> i64 {
         return -EINVAL;
     }
     if !user_range_ok(mask_ptr, 8, false) {
-        return -crate::linux::EFAULT;
+        return -EFAULT;
     }
     let mut raw = [0u8; 8];
     copy_from_user(mask_ptr, &mut raw);
@@ -852,7 +847,7 @@ pub fn sigsuspend(mask_ptr: u64, size: u64) -> i64 {
     while !interrupted() {
         wait.sleep();
     }
-    -crate::linux::EINTR
+    -EINTR
 }
 
 ///
@@ -1233,7 +1228,7 @@ pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
     // A blocking syscall a signal interrupted, which may start over
     // (Linux's ERESTARTSYS): whether it does depends on the handler
     // (SA_RESTART). Its number is still in RAX.
-    let restart = (result as i64 == -crate::linux::ERESTARTSYS).then_some(frame.rax);
+    let restart = (result as i64 == -ERESTARTSYS).then_some(frame.rax);
     let result = if restart.is_some() { (-EINTR) as u64 } else { result };
     let mut context = UserContext::from_syscall(frame, result);
     if !deliver_pending(&mut context, restart) {
@@ -1323,7 +1318,7 @@ pub fn sigreturn(frame: &mut SyscallFrame) -> ! {
     }
     wait_while_stopped();
     deliver_pending(&mut context, None);
-    crate::linux::return_to_user_context(&context.to_words())
+    crate::entry::return_to_user_context(&context.to_words())
 }
 
 // ------------------------------------------------------------------
@@ -1351,7 +1346,7 @@ pub enum TerminalUse {
 /// is ignored or blocked, while a write or change just goes ahead if
 /// SIGTTOU is; and in an orphaned group, where nobody could continue it,
 /// it's EIO.
-pub fn terminal_access(fd: u64, kind: TerminalUse) -> Result<(), i64> {
+pub fn terminal_access(fd: u64, kind: TerminalUse) -> Result<(), Error> {
     loop {
         let terminal = scheduler::with_kernel_page_table(|| crate::file::terminal_behind(fd).map(|(terminal, _)| terminal.job_control()))?;
         let foreground = terminal.foreground;
@@ -1368,17 +1363,17 @@ pub fn terminal_access(fd: u64, kind: TerminalUse) -> Result<(), i64> {
             signals.actions[sig as usize - 1].handler == SIG_IGN || signals.blocked & signal::bit(sig) != 0
         });
         if refused {
-            return if kind == TerminalUse::Read { Err(crate::file::EIO) } else { Ok(()) };
+            return if kind == TerminalUse::Read { Err(EIO) } else { Ok(()) };
         }
         if scheduler::current_group_orphaned() {
-            return Err(crate::file::EIO);
+            return Err(EIO);
         }
         scheduler::signal_group(group, sig, signal::SigInfo::KERNEL);
         // Stops here until continued, unless the signal is handled: then
         // EINTR, or the call starts over under SA_RESTART, as Linux's
         // terminal job control does.
         if interrupted() {
-            return Err(crate::linux::ERESTARTSYS);
+            return Err(ERESTARTSYS);
         }
     }
 }
@@ -1406,12 +1401,12 @@ pub fn pipe(fds_ptr: u64, flags: u64) -> i64 {
     let fds = kernel(|| {
         let (read_end, write_end) = file::pipe(flags);
         let cloexec = flags & file::O_CLOEXEC != 0;
-        let read_fd = scheduler::fd_install(read_end, cloexec, 0).ok_or(file::EMFILE)?;
+        let read_fd = scheduler::fd_install(read_end, cloexec, 0).ok_or(EMFILE)?;
         match scheduler::fd_install(write_end, cloexec, 0) {
             Some(write_fd) => Ok(((write_fd as i64) << 32) | read_fd as i64),
             None => {
                 drop(scheduler::fd_take(read_fd));
-                Err(file::EMFILE)
+                Err(EMFILE)
             }
         }
     });
@@ -1436,7 +1431,7 @@ pub fn dup(fd: u64, min: u64, cloexec: bool) -> i64 {
             drop(handle);
             return Err(EINVAL);
         }
-        scheduler::fd_install(handle, cloexec, min).map(|new| new as i64).ok_or(file::EMFILE)
+        scheduler::fd_install(handle, cloexec, min).map(|new| new as i64).ok_or(EMFILE)
     })
 }
 
@@ -1472,7 +1467,6 @@ const POLLNVAL: u16 = 0x20;
 const POLLRDNORM: u16 = 0x40;
 const POLLRDHUP: u16 = 0x2000;
 const POLLWRNORM: u16 = 0x100;
-
 
 /// How many `struct pollfd`s are looked at at a time, on the stack.
 const POLL_CHUNK: usize = 64;
@@ -1733,7 +1727,7 @@ pub fn select(n: u64, sets: [u64; 3], deadline: Option<u64>) -> i64 {
 /// mask at `mask_ptr` (nothing if it's NULL), keeping the old one in
 /// `saved_mask` as `sigsuspend` does. True if a mask went in, which
 /// `end_wait_mask` then takes out again.
-pub fn begin_wait_mask(mask_ptr: u64, size: u64) -> Result<bool, i64> {
+pub fn begin_wait_mask(mask_ptr: u64, size: u64) -> Result<bool, Error> {
     if mask_ptr == 0 {
         return Ok(false);
     }
@@ -1741,7 +1735,7 @@ pub fn begin_wait_mask(mask_ptr: u64, size: u64) -> Result<bool, i64> {
         return Err(EINVAL);
     }
     if !user_range_ok(mask_ptr, 8, false) {
-        return Err(crate::linux::EFAULT);
+        return Err(EFAULT);
     }
     let mut raw = [0u8; 8];
     copy_from_user(mask_ptr, &mut raw);

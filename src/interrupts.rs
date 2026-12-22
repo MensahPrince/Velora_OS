@@ -63,13 +63,13 @@ lazy_static! {
         idt[(PIC_2_OFFSET + 6) as usize].set_handler_fn(irq14_handler);
         idt[(PIC_2_OFFSET + 7) as usize].set_handler_fn(irq15_handler);
 
-        // The syscall gate (src/syscall.rs). DPL 3 so ring-3 code is
+        // The syscall gate (src/entry.rs). DPL 3 so ring-3 code is
         // actually allowed to reach it with `int 0x80` — every other gate
         // above defaults to DPL 0, meaning only the kernel itself could
         // ever trigger them with a software `int`, which is what we want
         // for those.
         //
-        // `set_handler_addr`, not `set_handler_fn`: syscall::entry is a
+        // `set_handler_addr`, not `set_handler_fn`: entry::interrupt_entry is a
         // naked function with no parameters, not an `extern "x86-interrupt"
         // fn` — see its doc comment for why. `set_handler_fn` only accepts
         // the latter (it's the only thing implementing `HandlerFuncType`);
@@ -77,14 +77,13 @@ lazy_static! {
         // takes a raw address instead.
         unsafe {
             idt[SYSCALL_VECTOR as usize]
-                .set_handler_addr(x86_64::VirtAddr::new(crate::syscall::entry as *const () as u64))
+                .set_handler_addr(x86_64::VirtAddr::new(crate::entry::interrupt_entry as *const () as u64))
                 .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
         }
 
         idt
     };
 }
-
 
 pub fn init_idt() {
     IDT.load();
@@ -340,13 +339,12 @@ extern "C" fn fault_body(frame: &mut FaultFrame) {
     frame.set_from_trap(&trap);
 }
 
-// Ring-3 code (src/userspace.rs) reaches src/syscall.rs via `int 0x80`.
+// Ring-3 code (src/userspace.rs) reaches src/personality/velora.rs via `int 0x80`.
 // 0x80 sits well clear of both the CPU exception range (0-31) and the
 // PIC's hardware IRQ range (32-47), so it can't collide with either.
 const SYSCALL_VECTOR: u8 = 0x80;
 
 // IPC Interrupts
-
 
 use pic8259::ChainedPics;
 use spin;
@@ -356,7 +354,6 @@ pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
 
 pub static PICS: spin::Mutex<ChainedPics> =
     spin::Mutex::new(unsafe { ChainedPics::new(PIC_1_OFFSET, PIC_2_OFFSET) });
-
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
@@ -442,7 +439,7 @@ unhandled_pic_interrupt!(irq15_handler, PIC_2_OFFSET + 7);
 
 /// Every register of the code a timer interrupt interrupted: the
 /// general-purpose ones `timer_entry` pushes (in the same order as
-/// `linux::SyscallFrame`'s first fifteen), then what the CPU pushed. Rust
+/// `entry::SyscallFrame`'s first fifteen), then what the CPU pushed. Rust
 /// code can change any of them, and `timer_entry` returns with what's here.
 #[repr(C)]
 pub struct TrapFrame {

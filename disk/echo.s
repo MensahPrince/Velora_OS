@@ -13,7 +13,7 @@
 # — the same read/write echo loop every ring-3 demo in this kernel runs,
 # just arrived at via a real on-disk ELF instead of an embedded one.
 #
-# Calling convention (see src/syscall.rs): RAX = syscall number in, RDI/
+# Calling convention (see src/personality/velora.rs): RAX = syscall number in, RDI/
 # RSI/RDX = up to three arguments, `int 0x80`, RAX = return value.
 #   SYS_WRITE = 0  write(fd, buf, len)
 #   SYS_READ  = 1  read(fd, buf, len)

@@ -12,7 +12,7 @@
 // Everything here runs under the kernel's page table.
 //
 // Not yet: fragments (dropped when received, and a packet bigger than the
-// card's MTU is EMSGSIZE instead of being split), routing between interfaces, and IPv6.
+// card's MTU is MessageTooLong instead of being split), routing between interfaces, and IPv6.
 // ============================================================
 
 pub mod iface;
@@ -24,6 +24,7 @@ pub mod card;
 mod e1000;
 mod virtio_net;
 
+use crate::error::Error;
 use crate::scheduler::{self, Channel};
 use iface::{ETH0, LO};
 use alloc::collections::VecDeque;
@@ -290,11 +291,10 @@ pub fn is_broadcast(ip: Ip) -> bool {
 /// `ip_route_output_key_hash_rcu` finds it. 0.0.0.0 is the socket's own
 /// address, or else 127.0.0.1. A local address goes to the loopback, with
 /// itself as the source; anything else needs an entry in the routing
-/// table (ENETUNREACH without one, or the error of a route that
+/// table (NetworkUnreachable without one, or the error of a route that
 /// refuses), but for a socket bound to an interface
 /// everything is taken to be on its wire.
-pub fn route(dst: Ip, src: Ip, device: u32) -> Result<Route, i64> {
-    const ENETUNREACH: i64 = 101;
+pub fn route(dst: Ip, src: Ip, device: u32) -> Result<Route, Error> {
     let dst = match (dst, src) {
         (ANY, ANY) => LOOPBACK,
         (ANY, own) => own,
@@ -315,10 +315,10 @@ pub fn route(dst: Ip, src: Ip, device: u32) -> Result<Route, i64> {
         // The end of a network of the card's that has no route.
         None if broadcast && dst != BROADCAST => (ETH0, ANY, ANY),
         // Everyone on the network the source address is of.
-        None if dst == BROADCAST || is_multicast(dst) => (iface::owner(src).filter(|own| own.index != LO).ok_or(ENETUNREACH)?.index, ANY, ANY),
-        None => return Err(ENETUNREACH),
+        None if dst == BROADCAST || is_multicast(dst) => (iface::owner(src).filter(|own| own.index != LO).ok_or(Error::NetworkUnreachable)?.index, ANY, ANY),
+        None => return Err(Error::NetworkUnreachable),
     };
-    let own = iface::device(index).filter(|own| own.up).ok_or(ENETUNREACH)?;
+    let own = iface::device(index).filter(|own| own.up).ok_or(Error::NetworkUnreachable)?;
     let next_hop = if direct || gateway == ANY { dst } else { gateway };
     let src = if source != ANY { source } else { own.source(next_hop) };
     Ok(Route { dst, src, local: false, broadcast, device: index, next_hop, mtu: own.mtu })
@@ -328,15 +328,14 @@ pub fn route(dst: Ip, src: Ip, device: u32) -> Result<Route, i64> {
 // Sending.
 // ------------------------------------------------------------------
 
-/// Send `payload` as an IPv4 packet of `protocol` along `route`. EMSGSIZE
+/// Send `payload` as an IPv4 packet of `protocol` along `route`. MessageTooLong
 /// if it doesn't fit the route's MTU (it isn't fragmented). `df`: set
 /// "don't fragment", as a socket's packets have it (IP_PMTUDISC_WANT) and
 /// the kernel's own ICMP messages don't.
-pub fn send(route: &Route, src: Ip, protocol: u8, ttl: u8, tos: u8, df: bool, payload: &[u8]) -> Result<(), i64> {
-    const EMSGSIZE: i64 = 90;
+pub fn send(route: &Route, src: Ip, protocol: u8, ttl: u8, tos: u8, df: bool, payload: &[u8]) -> Result<(), Error> {
     let total = 20 + payload.len();
     if total > route.mtu {
-        return Err(EMSGSIZE);
+        return Err(Error::MessageTooLong);
     }
     let mut packet = Vec::with_capacity(total);
     packet.extend_from_slice(&[0x45, tos]);
@@ -355,10 +354,9 @@ pub fn send(route: &Route, src: Ip, protocol: u8, ttl: u8, tos: u8, df: bool, pa
 }
 
 /// Send a whole IPv4 packet, header and all, along `route`.
-pub fn send_packet(route: &Route, packet: Vec<u8>) -> Result<(), i64> {
-    const EMSGSIZE: i64 = 90;
+pub fn send_packet(route: &Route, packet: Vec<u8>) -> Result<(), Error> {
     if packet.len() > route.mtu {
-        return Err(EMSGSIZE);
+        return Err(Error::MessageTooLong);
     }
     if route.local {
         iface::count_sent(LO, packet.len());

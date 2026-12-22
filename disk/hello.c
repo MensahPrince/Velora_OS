@@ -2,7 +2,7 @@
  * hello.c — a real Linux program: C, linked statically against musl libc
  * with musl-gcc (see build.rs). Nothing in it knows
  * about Velora: it runs here because the kernel implements the Linux
- * syscall interface (src/linux.rs).
+ * syscall interface (src/personality/linux/mod.rs).
  *
  * It exercises printf (writev), stderr, argv from the initial stack, and
  * reading a file from the disk through fopen/fgets (open/read/close).

@@ -669,7 +669,7 @@ impl Terminal {
     ///   each after it, returning what has arrived when it runs out.
     ///
     /// `nonblocking` (O_NONBLOCK): return what's ready rather than wait for
-    /// more; `Wait` then means there's nothing at all, which is EAGAIN.
+    /// more; `Wait` then means there's nothing at all, which is WouldWait.
     pub fn read(&self, buf: &mut [u8], started: u64, nonblocking: bool) -> Read {
         if buf.is_empty() || self.hung_up() {
             return Read::Done(0);

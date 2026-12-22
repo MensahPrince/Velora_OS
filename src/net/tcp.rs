@@ -24,35 +24,20 @@
 // Sequence numbers wrap: they're compared only with `before` and `after`.
 // ============================================================
 
+use crate::error::Error;
+use crate::personality::linux::errno::{EADDRNOTAVAIL, EAGAIN, EALREADY, ECONNABORTED, ECONNREFUSED, ECONNRESET, EFAULT, EINPROGRESS, EINVAL, EISCONN, EMFILE, ENETUNREACH, ENOPROTOOPT, ENOTCONN, EPIPE, ETIMEDOUT, ENOENT};
 use super::inet::{self, Dest, Held, Kind, Received, Sock, State};
 use super::Ip;
 use crate::file::PollStatus;
 use crate::scheduler::{self, with_kernel_page_table};
 use crate::socket::{nonblocking, Buffers};
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
-
-const EAGAIN: i64 = 11;
-const EFAULT: i64 = 14;
-const EINVAL: i64 = 22;
-const EMFILE: i64 = 24;
-const EPIPE: i64 = 32;
-const ENOPROTOOPT: i64 = 92;
-const EADDRNOTAVAIL: i64 = 99;
-const ENETUNREACH: i64 = 101;
-const ECONNABORTED: i64 = 103;
-const ECONNRESET: i64 = 104;
-const EISCONN: i64 = 106;
-const ENOTCONN: i64 = 107;
-const ETIMEDOUT: i64 = 110;
-const ECONNREFUSED: i64 = 111;
-const EALREADY: i64 = 114;
-const EINPROGRESS: i64 = 115;
 
 const MSG_OOB: u64 = 0x1;
 const MSG_PEEK: u64 = 0x2;
@@ -263,7 +248,7 @@ pub struct Tcb {
     send_capacity: usize,
     receive_capacity: usize,
     pub linger: Option<u32>,
-    soft_error: i64,
+    soft_error: Option<Error>,
 
     // Listening.
     backlog: usize,
@@ -389,7 +374,7 @@ impl Tcb {
             send_capacity: SEND_CAPACITY,
             receive_capacity: RECEIVE_CAPACITY,
             linger: None,
-            soft_error: 0,
+            soft_error: None,
             backlog: 0,
             opening: Vec::new(),
             ready: VecDeque::new(),
@@ -575,7 +560,7 @@ struct Path {
 impl Path {
     /// Send one segment. Losing it (no route, say) is what
     /// retransmission is for.
-    fn send(&self, flags: u8, seq: u32, ack: u32, window: u16, options: &[u8], data: &[u8]) -> Result<(), i64> {
+    fn send(&self, flags: u8, seq: u32, ack: u32, window: u16, options: &[u8], data: &[u8]) -> Result<(), Error> {
         let route = super::route(self.dst.0, self.src.0, self.device)?;
         let header = HEADER + options.len();
         let mut segment = Vec::with_capacity(header + data.len());
@@ -645,7 +630,7 @@ impl State {
         self.events.output += output as u64;
     }
 
-    fn send_syn(&mut self) -> Result<(), i64> {
+    fn send_syn(&mut self) -> Result<(), Error> {
         let path = self.path();
         let t = self.tcb();
         let answering = t.phase == Phase::SynReceived;
@@ -782,10 +767,10 @@ impl State {
         self.send_data(seq, len);
     }
 
-    /// The connection is over: `errno` (if not 0) is what the program is
-    /// told.
-    fn finish(&mut self, errno: i64) {
-        if errno != 0 {
+    /// The connection is over: `errno`, if any, is what the program
+    /// is told.
+    fn finish(&mut self, errno: Option<Error>) {
+        if errno.is_some() {
             self.error = errno;
         }
         self.shutdown = SHUTDOWN_MASK;
@@ -895,7 +880,7 @@ impl State {
         }
         t.duplicates = 0;
         t.retries = 0;
-        t.soft_error = 0;
+        t.soft_error = None;
         t.stalled_since = now;
         match t.timed {
             Some((end, at)) if !before(t.una, end) => {
@@ -1073,7 +1058,7 @@ impl State {
                     Phase::CloseWait => EPIPE,
                     _ => ECONNRESET,
                 };
-                self.finish(errno);
+                self.finish(Some(errno));
             } else {
                 self.send_ack();
             }
@@ -1130,7 +1115,7 @@ impl State {
                     return outcome;
                 }
                 Phase::LastAck => {
-                    self.finish(0);
+                    self.finish(None);
                     return outcome;
                 }
                 _ => {}
@@ -1142,7 +1127,7 @@ impl State {
                 let new = after(segment.seq.wrapping_add(segment.data.len() as u32), t.rcv_nxt);
                 if t.orphan && new {
                     // Data for a socket nobody has: they're told.
-                    self.finish(0);
+                    self.finish(None);
                     outcome.reset = true;
                     return outcome;
                 }
@@ -1164,7 +1149,7 @@ impl State {
         }
         if segment.has(RST) {
             if segment.has(ACK) {
-                self.finish(ECONNREFUSED);
+                self.finish(Some(ECONNREFUSED));
             }
             return outcome;
         }
@@ -1190,11 +1175,11 @@ impl State {
         let t = self.tcb();
         if segment.has(RST) {
             if segment.seq == t.rcv_nxt {
-                self.finish(0);
+                self.finish(None);
             }
         } else if segment.has(SYN) && !segment.has(ACK) && after(segment.seq, t.rcv_nxt) {
             // A new connection between the same ports.
-            self.finish(0);
+            self.finish(None);
             outcome.again = true;
         } else if segment.len() > 0 || segment.seq != t.rcv_nxt {
             t.end_at = Some(now() + TIME_WAIT);
@@ -1210,7 +1195,7 @@ impl State {
         let events = (self.events.input, self.events.output);
         let t = self.tcb();
         if due(t.end_at) {
-            self.finish(0);
+            self.finish(None);
             return true;
         }
         if due(t.ack_at) {
@@ -1231,8 +1216,8 @@ impl State {
         let too_long = t.user_timeout != 0 && now.saturating_sub(t.stalled_since) >= t.user_timeout as u64 * MS;
         if due(t.retransmit_at) {
             if t.retries >= limit || too_long {
-                let errno = if t.soft_error != 0 { t.soft_error } else { ETIMEDOUT };
-                self.finish(errno);
+                let errno = t.soft_error.unwrap_or(ETIMEDOUT);
+                self.finish(Some(errno));
                 return true;
             }
             t.retries += 1;
@@ -1259,7 +1244,7 @@ impl State {
             t.probe_at = None;
             if t.sending() && t.flight() == 0 && !t.send.is_empty() {
                 if t.probe_backoff >= limit && now.saturating_sub(t.heard_at) > RTO_MAX || (t.orphan && t.probe_backoff >= limit) {
-                    self.finish(ETIMEDOUT);
+                    self.finish(Some(ETIMEDOUT));
                     return true;
                 }
                 t.probe_backoff += 1;
@@ -1277,7 +1262,7 @@ impl State {
             if quiet >= (t.keep_idle as u64 + t.keep_probes as u64 * t.keep_interval as u64) * SECOND {
                 if t.keep_probes >= t.keep_count {
                     self.send_reset();
-                    self.finish(ETIMEDOUT);
+                    self.finish(Some(ETIMEDOUT));
                     return true;
                 }
                 t.keep_probes += 1;
@@ -1299,7 +1284,7 @@ impl State {
         if told {
             self.send_reset();
         }
-        let errno = if told || phase == Phase::SynSent { ECONNRESET } else { 0 };
+        let errno = if told || phase == Phase::SynSent { Some(ECONNRESET) } else { None };
         self.finish(errno);
         waiting
     }
@@ -1558,7 +1543,7 @@ pub fn timers() {
 /// number `seq`, as `tcp_v4_err`: it ends a connection being opened, and
 /// is remembered in case one that's open times out. `mtu` is what a
 /// router said fits (0: nothing).
-pub fn error(errno: i64, src: (Ip, u16), dst: (Ip, u16), device: u32, seq: u32, mtu: usize) {
+pub fn error(errno: Error, src: (Ip, u16), dst: (Ip, u16), device: u32, seq: u32, mtu: usize) {
     let Some(sock) = lookup(dst, src, device) else { return };
     {
         let mut state = sock.state.lock();
@@ -1578,12 +1563,12 @@ pub fn error(errno: i64, src: (Ip, u16), dst: (Ip, u16), device: u32, seq: u32, 
             return;
         }
         if t.opening_phase() {
-            state.finish(errno);
+            state.finish(Some(errno));
         } else if receive_errors {
-            state.error = errno;
+            state.error = Some(errno);
             state.changed(true, true);
         } else {
-            t.soft_error = errno;
+            t.soft_error = Some(errno);
             return;
         }
     }
@@ -1597,7 +1582,7 @@ pub fn error(errno: i64, src: (Ip, u16), dst: (Ip, u16), device: u32, seq: u32, 
 /// listen: on an unbound socket, at a port of its own choosing. Listening
 /// already, only the backlog changes. EADDRINUSE if another socket got to
 /// listen on the port first.
-pub(super) fn listen(held: &Held, backlog: u64) -> Result<i64, i64> {
+pub(super) fn listen(held: &Held, backlog: u64) -> Result<i64, Error> {
     let backlog = (backlog as u32).min(4096) as usize;
     with_kernel_page_table(|| {
         let sock = held.sock();
@@ -1627,7 +1612,7 @@ pub(super) fn listen(held: &Held, backlog: u64) -> Result<i64, i64> {
 
 /// accept: the next connection waiting. EINVAL if it isn't listening, or
 /// stops while this waits.
-pub(super) fn accept(held: &Held, fd: u64, flags: u64) -> Result<(u64, (Ip, u16)), i64> {
+pub(super) fn accept(held: &Held, fd: u64, flags: u64) -> Result<(u64, (Ip, u16)), Error> {
     if held.with(|state| state.tcb().phase != Phase::Listen) {
         return Err(EINVAL);
     }
@@ -1651,7 +1636,7 @@ pub(super) fn accept(held: &Held, fd: u64, flags: u64) -> Result<(u64, (Ip, u16)
 }
 
 /// connect, as `__inet_stream_connect` and `tcp_v4_connect`.
-pub(super) fn connect(held: &Held, fd: u64, dest: impl FnOnce() -> Result<(Ip, u16), i64>) -> Result<i64, i64> {
+pub(super) fn connect(held: &Held, fd: u64, dest: impl FnOnce() -> Result<(Ip, u16), Error>) -> Result<i64, Error> {
     let nonblock = nonblocking(fd);
     let (stage, phase) = held.with(|state| (state.tcb().connect, state.tcb().phase));
     let mut errno = EALREADY;
@@ -1685,9 +1670,9 @@ pub(super) fn connect(held: &Held, fd: u64, dest: impl FnOnce() -> Result<(Ip, u
             return Ok(0);
         }
         // It failed: why, once, and the socket can be used again.
-        let errno = core::mem::take(&mut state.error);
+        let errno = state.error.take();
         reset_socket(state);
-        Err(if errno != 0 { errno } else { ECONNABORTED })
+        Err(errno.unwrap_or(ECONNABORTED))
     })
 }
 
@@ -1700,7 +1685,7 @@ fn reset_socket(state: &mut State) {
 }
 
 /// Choose the addresses and the port, and send the SYN.
-fn begin(sock: &Arc<Sock>, ip: Ip, port: u16) -> Result<(), i64> {
+fn begin(sock: &Arc<Sock>, ip: Ip, port: u16) -> Result<(), Error> {
     let (source, device) = {
         let state = sock.state.lock();
         (state.saddr, state.device)
@@ -1729,7 +1714,7 @@ fn begin(sock: &Arc<Sock>, ip: Ip, port: u16) -> Result<(), i64> {
     state.saddr = source;
     state.rcv_saddr = source;
     state.peer = Some(peer);
-    state.error = 0;
+    state.error = None;
     let t = state.tcb();
     t.phase = Phase::SynSent;
     t.connect = Connect::Under;
@@ -1757,7 +1742,7 @@ pub(super) fn disconnect(held: &Held) {
 
 /// shutdown, as `inet_shutdown`: a listener stops listening, a connection
 /// being opened is given up, and the sending side ends with a FIN.
-pub(super) fn shutdown(held: &Held, flags: u8) -> Result<i64, i64> {
+pub(super) fn shutdown(held: &Held, flags: u8) -> Result<i64, Error> {
     let done = with_kernel_page_table(|| {
         let mut waiting = Vec::new();
         let done = {
@@ -1830,19 +1815,16 @@ pub fn close(sock: &Arc<Sock>) {
 }
 
 /// Why nothing can be sent: the connection's error, told once, or EPIPE.
-fn send_failure(state: &mut State) -> i64 {
-    match core::mem::take(&mut state.error) {
-        0 => EPIPE,
-        errno => errno,
-    }
+fn send_failure(state: &mut State) -> Error {
+    state.error.take().unwrap_or(EPIPE)
 }
 
 fn can_send(state: &mut State) -> bool {
-    state.error == 0 && state.shutdown & SEND_SHUTDOWN == 0 && matches!(state.tcb().phase, Phase::Established | Phase::CloseWait)
+    state.error.is_none() && state.shutdown & SEND_SHUTDOWN == 0 && matches!(state.tcb().phase, Phase::Established | Phase::CloseWait)
 }
 
 /// tcp_sendmsg. The address is ignored.
-pub(super) fn send(held: &Held, fd: u64, buffers: Buffers, flags: u64, dest: Result<Dest, i64>) -> Result<i64, i64> {
+pub(super) fn send(held: &Held, fd: u64, buffers: Buffers, flags: u64, dest: Result<Dest, Error>) -> Result<i64, Error> {
     dest?;
     match send_all(held, fd, buffers, flags) {
         Err(EPIPE) => {
@@ -1855,7 +1837,7 @@ pub(super) fn send(held: &Held, fd: u64, buffers: Buffers, flags: u64, dest: Res
     }
 }
 
-fn send_all(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<i64, i64> {
+fn send_all(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<i64, Error> {
     let total = buffers.total()?;
     let nonblock = flags & MSG_DONTWAIT != 0 || nonblocking(fd);
     let timeout = held.with(|state| state.send_timeout);
@@ -1921,7 +1903,7 @@ fn put(state: &mut State, data: &[u8], more: bool) {
 
 /// Data from the kernel (sendfile), under its page table: how much was
 /// taken, or `None` if there's no room now.
-pub fn write(sock: &Sock, data: &[u8]) -> Result<Option<usize>, i64> {
+pub fn write(sock: &Sock, data: &[u8]) -> Result<Option<usize>, Error> {
     let mut state = sock.state.lock();
     if state.tcb().opening_phase() {
         return Ok(None);
@@ -1946,7 +1928,7 @@ enum Step {
 
 /// tcp_recvmsg: what's there, waiting for the first byte, or with
 /// MSG_WAITALL for all of it. MSG_TRUNC throws the bytes away.
-pub(super) fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Received, i64> {
+pub(super) fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Result<Received, Error> {
     if flags & MSG_ERRQUEUE != 0 {
         return Err(EAGAIN);
     }
@@ -1985,13 +1967,13 @@ pub(super) fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Res
                 }
                 let (ended, closed) = (t.ended, t.phase == Phase::Closed);
                 if copied > 0 {
-                    return (copied >= target || error != 0 || shut || closed).then_some(Ok(Step::Stop));
+                    return (copied >= target || error.is_some() || shut || closed).then_some(Ok(Step::Stop));
                 }
                 if ended {
                     return Some(Ok(Step::Stop));
                 }
-                if error != 0 {
-                    return Some(Err(core::mem::take(&mut state.error)));
+                if let Some(error) = state.error.take() {
+                    return Some(Err(error));
                 }
                 if shut {
                     return Some(Ok(Step::Stop));
@@ -2047,7 +2029,7 @@ pub(super) fn receive(held: &Held, fd: u64, buffers: Buffers, flags: u64) -> Res
 
 /// getsockopt at level IPPROTO_TCP: `room` is how much the program has
 /// space for.
-pub(super) fn getsockopt(held: &Held, name: u64, value: u64, len_ptr: u64, room: usize) -> Result<i64, i64> {
+pub(super) fn getsockopt(held: &Held, name: u64, value: u64, len_ptr: u64, room: usize) -> Result<i64, Error> {
     let mut out = [0u8; 104];
     let size = held.with(|state| {
         let t = state.tcb();
@@ -2124,7 +2106,7 @@ fn info(t: &Tcb, out: &mut [u8; 104]) {
 }
 
 /// setsockopt at level IPPROTO_TCP, as `do_tcp_setsockopt`.
-pub(super) fn setsockopt(held: &Held, name: u64, value: u64, len: usize) -> Result<i64, i64> {
+pub(super) fn setsockopt(held: &Held, name: u64, value: u64, len: usize) -> Result<i64, Error> {
     if name == TCP_CONGESTION {
         let mut raw = [0u8; 16];
         let count = len.min(15);
@@ -2136,7 +2118,7 @@ pub(super) fn setsockopt(held: &Held, name: u64, value: u64, len: usize) -> Resu
         }
         copy_from_user(value, &mut raw[..count]);
         let name = raw.split(|&b| b == 0).next().unwrap_or(&[]);
-        return if name == b"reno" { Ok(0) } else { Err(2) }; // ENOENT
+        return if name == b"reno" { Ok(0) } else { Err(ENOENT) };
     }
     if len < 4 {
         return Err(EINVAL);
@@ -2184,7 +2166,7 @@ pub(super) fn setsockopt(held: &Held, name: u64, value: u64, len: usize) -> Resu
 /// As `tcp_poll`.
 pub(super) fn poll_status(state: &mut State) -> PollStatus {
     let mut status = PollStatus { events: state.events, ..PollStatus::default() };
-    let (error, shutdown, least) = (state.error != 0, state.shutdown, state.receive_least());
+    let (error, shutdown, least) = (state.error.is_some(), state.shutdown, state.receive_least());
     let t = state.tcb();
     if t.phase == Phase::Listen {
         status.readable = !t.ready.is_empty();
@@ -2202,12 +2184,12 @@ pub(super) fn poll_status(state: &mut State) -> PollStatus {
 
 /// FIONREAD, EINVAL for a listener; and SIOCOUTQ, what's been written and
 /// not acknowledged.
-pub(super) fn bytes_ready(state: &mut State) -> Result<usize, i64> {
+pub(super) fn bytes_ready(state: &mut State) -> Result<usize, Error> {
     let t = state.tcb();
     if t.phase == Phase::Listen { Err(EINVAL) } else { Ok(t.receive.len()) }
 }
 
-pub(super) fn bytes_unsent(state: &mut State) -> Result<usize, i64> {
+pub(super) fn bytes_unsent(state: &mut State) -> Result<usize, Error> {
     let t = state.tcb();
     match t.phase {
         Phase::Listen => Err(EINVAL),

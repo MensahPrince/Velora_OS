@@ -24,6 +24,7 @@
 // and the dynamic linker relocate themselves. No section headers.
 // ============================================================
 
+use crate::error::Error;
 use crate::memory;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -63,7 +64,7 @@ const STACK_INITIAL: u64 = 32 * PAGE_SIZE;
 pub const STACK_LIMIT: u64 = 8 << 20;
 pub const STACK_END: u64 = 0x0000_7FFF_FFFF_0000;
 /// Lowest address a program's segments may reach: everything from here up
-/// to the stack is left for its heap and `mmap` regions (src/linux.rs).
+/// to the stack is left for its heap and `mmap` regions (src/personality/linux/mod.rs).
 const PROGRAM_LIMIT: u64 = 0x0000_7F80_0000_0000;
 /// One past the highest address a program can map anything at: the top of
 /// the user half (the stack and argument page included).
@@ -72,7 +73,7 @@ pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
 /// Where a position-independent program (ET_DYN: static-PIE, or PIE with
 /// an interpreter) is loaded, as Linux's 0x5555_5555_4000 without its
 /// randomisation: well above the kernel heap, below the `mmap` region
-/// (src/linux.rs), with room for its heap to grow between.
+/// (src/personality/linux/mod.rs), with room for its heap to grow between.
 const PIE_BASE: u64 = 0x0000_5555_5555_0000;
 /// Where a dynamic program's interpreter (PT_INTERP, musl's
 /// `ld-musl-x86_64.so.1`) is loaded: above the `mmap` region, below the
@@ -103,27 +104,21 @@ const AT_RANDOM: u64 = 25;
 const AT_HWCAP2: u64 = 26;
 const AT_EXECFN: u64 = 31;
 
-// What `load` fails with, as Linux's `execve` would.
-const EIO: i64 = 5;
-const E2BIG: i64 = 7;
-const ENOEXEC: i64 = 8;
-const ENOMEM: i64 = 12;
-const ENOENT: i64 = 2;
 
 /// The size of an ELF64 program header, which `e_phentsize` must be.
 const PHDR_SIZE: u16 = 56;
 /// The most a PT_INTERP name can take, its NUL included (PATH_MAX).
 const INTERP_MAX: u64 = 4096;
 
-/// `?` for an `Option` in a function returning `Result<_, i64>`: a file
-/// that doesn't hold together is ENOEXEC.
+/// `?` for an `Option` in a function returning `Result<_, Error>`: a file
+/// that doesn't hold together is NotAProgram.
 trait OrNoexec<T> {
-    fn or_noexec(self) -> Result<T, i64>;
+    fn or_noexec(self) -> Result<T, Error>;
 }
 
 impl<T> OrNoexec<T> for Option<T> {
-    fn or_noexec(self) -> Result<T, i64> {
-        self.ok_or(ENOEXEC)
+    fn or_noexec(self) -> Result<T, Error> {
+        self.ok_or(Error::NotAProgram)
     }
 }
 /// Where `args` (see `load`) ends up in the new address space: one more
@@ -151,7 +146,7 @@ pub struct LoadedElf {
     pub args_ptr: VirtAddr,
     pub args_len: u64,
     /// Where the program's heap starts: the first page boundary above its
-    /// highest segment. `brk` (src/linux.rs) grows the heap up from here.
+    /// highest segment. `brk` (src/personality/linux/mod.rs) grows the heap up from here.
     pub brk_start: u64,
 }
 
@@ -256,6 +251,11 @@ impl<'a> ElfFile<'a> {
         Some(out)
     }
 
+    /// The file's first 64 bytes, or fewer if it's shorter.
+    pub fn header(&self) -> &[u8] {
+        &self.header
+    }
+
     /// Whether the file starts with `prefix` (`#!`, for a script).
     pub fn starts_with(&self, prefix: &[u8]) -> bool {
         self.header.starts_with(prefix)
@@ -290,7 +290,7 @@ impl<'a> ElfFile<'a> {
 /// by path, and a malformed one panicking the entire kernel over one
 /// process's bad choice of file is exactly the class of bug this kernel
 /// spent real effort closing elsewhere (see `fs::read_file`,
-/// `syscall::copy_from_user`) — this loader needed the same treatment.
+/// `user_copy::copy_from_user`) — this loader needed the same treatment.
 ///
 /// On failure, whatever `memory::new_address_space` (and any segment
 /// already mapped before the failure) allocated is freed back
@@ -311,22 +311,22 @@ pub struct StartInfo<'a> {
 }
 
 /// The ELF type (ET_EXEC or ET_DYN) of an x86-64 ELF64 file this loader
-/// accepts; ENOEXEC otherwise. As Linux's `load_elf_binary`, the program
+/// accepts; NotAProgram otherwise. As Linux's `load_elf_binary`, the program
 /// headers must be ELF64's size (`e_phentsize` 56), and there must be at
 /// least one and at most 64 KiB of them.
-fn elf_type(elf: &ElfFile) -> Result<u16, i64> {
+fn elf_type(elf: &ElfFile) -> Result<u16, Error> {
     let header = &elf.header;
     if header.len() < 64 || header[0..4] != EI_MAG || header[4] != ELFCLASS64 || header[5] != ELFDATA2LSB {
-        return Err(ENOEXEC);
+        return Err(Error::NotAProgram);
     }
     let kind = read_u16(elf, 0, 16).or_noexec()?;
     if (kind != ET_EXEC && kind != ET_DYN) || read_u16(elf, 0, 18).or_noexec()? != EM_X86_64 {
-        return Err(ENOEXEC);
+        return Err(Error::NotAProgram);
     }
     let phentsize = read_u16(elf, 0, 54).or_noexec()?;
     let phnum = read_u16(elf, 0, 56).or_noexec()? as u64;
     if phentsize != PHDR_SIZE || phnum == 0 || phnum * PHDR_SIZE as u64 > 65536 {
-        return Err(ENOEXEC);
+        return Err(Error::NotAProgram);
     }
     Ok(kind)
 }
@@ -334,31 +334,31 @@ fn elf_type(elf: &ElfFile) -> Result<u16, i64> {
 /// The interpreter a dynamically linked program names (its first
 /// PT_INTERP segment, e.g. `/lib/ld-musl-x86_64.so.1`), for the caller to
 /// read and hand to `load`; `None` for a static program. As Linux's
-/// `load_elf_binary`: ENOEXEC if the name takes fewer than 2 or more than
-/// PATH_MAX bytes or doesn't end in a NUL, EIO if it's past the end of
+/// `load_elf_binary`: NotAProgram if the name takes fewer than 2 or more than
+/// PATH_MAX bytes or doesn't end in a NUL, DeviceFailed if it's past the end of
 /// the file. A name that isn't UTF-8, or is empty, can't name a file
-/// (ENOENT).
-pub fn interpreter_path(elf: &ElfFile) -> Result<Option<String>, i64> {
+/// (NotFound).
+pub fn interpreter_path(elf: &ElfFile) -> Result<Option<String>, Error> {
     elf_type(elf)?;
     let phoff = read_u64(elf, 0, 32).or_noexec()? as usize;
     let phnum = read_u16(elf, 0, 56).or_noexec()? as usize;
     for i in 0..phnum {
         let ph = phoff.checked_add(i * PHDR_SIZE as usize).or_noexec()?;
-        if read_u32(elf, ph, 0).ok_or(EIO)? != PT_INTERP {
+        if read_u32(elf, ph, 0).ok_or(Error::DeviceFailed)? != PT_INTERP {
             continue;
         }
-        let offset = read_u64(elf, ph, 8).ok_or(EIO)?;
-        let size = read_u64(elf, ph, 32).ok_or(EIO)?;
+        let offset = read_u64(elf, ph, 8).ok_or(Error::DeviceFailed)?;
+        let size = read_u64(elf, ph, 32).ok_or(Error::DeviceFailed)?;
         if !(2..=INTERP_MAX).contains(&size) {
-            return Err(ENOEXEC);
+            return Err(Error::NotAProgram);
         }
-        let name = elf.read_vec(offset, size as usize).ok_or(EIO)?;
+        let name = elf.read_vec(offset, size as usize).ok_or(Error::DeviceFailed)?;
         if name[name.len() - 1] != 0 {
-            return Err(ENOEXEC);
+            return Err(Error::NotAProgram);
         }
         let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
-        let name = core::str::from_utf8(name).map_err(|_| ENOENT)?;
-        return if name.is_empty() { Err(ENOENT) } else { Ok(Some(String::from(name))) };
+        let name = core::str::from_utf8(name).map_err(|_| Error::NotFound)?;
+        return if name.is_empty() { Err(Error::NotFound) } else { Ok(Some(String::from(name))) };
     }
     Ok(None)
 }
@@ -370,13 +370,13 @@ pub fn load(
     frame_allocator: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     args: &[u8],
     start: &StartInfo,
-) -> Result<(OffsetPageTable<'static>, LoadedElf), i64> {
+) -> Result<(OffsetPageTable<'static>, LoadedElf), Error> {
     elf_type(elf)?;
     // An interpreter is a shared object (musl's is its libc.so), loaded at
     // its own base. A PT_INTERP of its own is ignored, as Linux ignores it.
     if let Some(interpreter) = interpreter {
         if elf_type(interpreter)? != ET_DYN {
-            return Err(ENOEXEC);
+            return Err(Error::NotAProgram);
         }
     }
 
@@ -418,7 +418,7 @@ fn load_segments_and_stack(
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
     args: &[u8],
     start: &StartInfo,
-) -> Result<(VirtAddr, VirtAddr, VirtAddr, u64, u64), i64> {
+) -> Result<(VirtAddr, VirtAddr, VirtAddr, u64, u64), Error> {
     // A position-independent program goes at PIE_BASE; a fixed-address
     // one where it says. Either must end below the interpreter, if any.
     let base = if elf_type(elf)? == ET_DYN { PIE_BASE } else { 0 };
@@ -523,7 +523,7 @@ fn map_image(
     mapper: &mut OffsetPageTable<'_>,
     physical_memory_offset: VirtAddr,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
-) -> Result<Image, i64> {
+) -> Result<Image, Error> {
     let entry = base.checked_add(read_u64(elf, 0, 24).or_noexec()?).or_noexec()?;
     let phoff = read_u64(elf, 0, 32).or_noexec()?;
     let phentsize = read_u16(elf, 0, 54).or_noexec()? as usize;
@@ -557,24 +557,24 @@ fn map_image(
         let p_filesz = read_u64(elf, ph, 32).or_noexec()?;
         let p_memsz = read_u64(elf, ph, 40).or_noexec()?;
         if p_filesz > p_memsz {
-            return Err(ENOEXEC);
+            return Err(Error::NotAProgram);
         }
         let vaddr = base.checked_add(p_vaddr).or_noexec()?;
         let end = vaddr.checked_add(p_memsz).or_noexec()?;
         if vaddr < base || end > limit {
-            return Err(ENOEXEC);
+            return Err(Error::NotAProgram);
         }
         // More zeros than there is memory: Linux's overcommit check
         // refuses an allocation bigger than all of RAM.
         if p_memsz - p_filesz > memory::memory_stats().0 {
-            return Err(ENOMEM);
+            return Err(Error::OutOfMemory);
         }
 
         let writable = p_flags & PF_W != 0;
         let executable = p_flags & PF_X != 0;
         // The segment's file bytes must all be in the file.
         if p_offset.checked_add(p_filesz).is_none_or(|file_end| file_end > elf.size) {
-            return Err(ENOEXEC);
+            return Err(Error::NotAProgram);
         }
         // Frames for the pages the file's bytes are in (the last one's
         // tail zeroed); the pages after them only when touched.
@@ -594,7 +594,7 @@ fn map_image(
         highest = highest.max(end);
     }
     if highest == 0 {
-        return Err(ENOEXEC); // nothing to run
+        return Err(Error::NotAProgram); // nothing to run
     }
     for (start, end, writable, executable) in zero_fill {
         for page in (start..end).step_by(PAGE_SIZE as usize) {
@@ -623,10 +623,10 @@ fn zero_fill_page(
     page_addr: u64,
     writable: bool,
     executable: bool,
-) -> Result<(), i64> {
+) -> Result<(), Error> {
     use x86_64::structures::paging::mapper::TranslateResult;
     if memory::kernel_uses_region(page_addr, physical_memory_offset) {
-        return Err(ENOEXEC);
+        return Err(Error::NotAProgram);
     }
     let virt = VirtAddr::try_new(page_addr).ok().or_noexec()?;
     let page = Page::<Size4KiB>::containing_address(virt);
@@ -640,7 +640,7 @@ fn zero_fill_page(
                 new -= PageTableFlags::NO_EXECUTE;
             }
             if new != old {
-                unsafe { mapper.update_flags(page, new).map_err(|_| ENOEXEC)?.ignore() };
+                unsafe { mapper.update_flags(page, new).map_err(|_| Error::NotAProgram)?.ignore() };
             }
             Ok(())
         }
@@ -648,10 +648,10 @@ fn zero_fill_page(
             if memory::map_zero_fill(l4_frame, page_addr, physical_memory_offset, writable, executable) {
                 Ok(())
             } else {
-                Err(ENOMEM)
+                Err(Error::OutOfMemory)
             }
         }
-        TranslateResult::InvalidFrameAddress(_) => Err(ENOEXEC),
+        TranslateResult::InvalidFrameAddress(_) => Err(Error::NotAProgram),
     }
 }
 
@@ -671,7 +671,7 @@ fn zero_fill_page(
 ///   "x86_64" (AT_PLATFORM) and AT_RANDOM's 16 bytes
 /// ```
 ///
-/// RSP is 16-byte aligned, as the ABI requires at process entry. E2BIG if
+/// RSP is 16-byte aligned, as the ABI requires at process entry. TooManyArguments if
 /// it all takes more than half the stack limit (`execve` holds what it's
 /// given to a quarter first).
 fn build_initial_stack(
@@ -682,7 +682,7 @@ fn build_initial_stack(
     executable_stack: bool,
     start: &StartInfo,
     auxv: &[(u64, u64)],
-) -> Result<VirtAddr, i64> {
+) -> Result<VirtAddr, Error> {
     use alloc::vec::Vec;
 
     // Strings first, at the very top: the arguments, the environment,
@@ -710,7 +710,7 @@ fn build_initial_stack(
     // `execve` holds the strings and their pointers to a quarter of the
     // stack limit; the rest of this is small, so half is plenty.
     if needed > STACK_LIMIT / 2 {
-        return Err(E2BIG);
+        return Err(Error::TooManyArguments);
     }
     let size = align_up(needed, PAGE_SIZE).or_noexec()?.max(STACK_INITIAL);
     map_segment(mapper, physical_memory_offset, frame_allocator, &[], stack_end - size, size, true, executable_stack)?;
@@ -790,7 +790,7 @@ fn copy_segment(
     vaddr: u64,
     mapper: &OffsetPageTable<'_>,
     physical_memory_offset: VirtAddr,
-) -> Result<(), i64> {
+) -> Result<(), Error> {
     let mut chunk = alloc::vec![0u8; PAGE_SIZE as usize];
     let mut done = 0;
     while done < len {
@@ -815,10 +815,10 @@ fn copy_segment(
 /// ends in) is reused rather than mapped twice, and made writable if
 /// either segment needs it.
 ///
-/// ENOEXEC — not a panic — if the range overflows, reaches the
+/// NotAProgram — not a panic — if the range overflows, reaches the
 /// non-canonical hole (bit 47 must be clear), or touches a 2 MiB region
 /// the kernel itself uses (`memory::kernel_uses_region`: mapping there
-/// would write into page tables every address space shares); ENOMEM if
+/// would write into page tables every address space shares); OutOfMemory if
 /// memory runs out.
 fn map_segment(
     mapper: &mut OffsetPageTable<'_>,
@@ -829,13 +829,13 @@ fn map_segment(
     mem_size: u64,
     writable: bool,
     executable: bool,
-) -> Result<(), i64> {
+) -> Result<(), Error> {
     if mem_size == 0 {
         return Ok(());
     }
     let last_byte = vaddr.checked_add(mem_size).and_then(|end| end.checked_sub(1)).or_noexec()?;
     if last_byte >= 0x0000_8000_0000_0000 {
-        return Err(ENOEXEC);
+        return Err(Error::NotAProgram);
     }
 
     let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
@@ -855,7 +855,7 @@ fn map_segment(
     for page in Page::range_inclusive(start_page, end_page) {
         let page_addr = page.start_address().as_u64();
         if memory::kernel_uses_region(page_addr, physical_memory_offset) {
-            return Err(ENOEXEC);
+            return Err(Error::NotAProgram);
         }
         match mapper.translate_page(page) {
             Ok(_) => {
@@ -871,19 +871,19 @@ fn map_segment(
                         if executable {
                             new -= PageTableFlags::NO_EXECUTE;
                         }
-                        unsafe { mapper.update_flags(page, new).map_err(|_| ENOEXEC)?.ignore() };
+                        unsafe { mapper.update_flags(page, new).map_err(|_| Error::NotAProgram)?.ignore() };
                     }
                 }
             }
             Err(_) => {
-                let frame = frame_allocator.allocate_frame().ok_or(ENOMEM)?;
+                let frame = frame_allocator.allocate_frame().ok_or(Error::OutOfMemory)?;
                 // Zeroed through the physical-offset alias, not through
                 // `page`'s own address: this table isn't the active one yet.
                 let dst = (physical_memory_offset + frame.start_address().as_u64()).as_mut_ptr::<u8>();
                 unsafe { core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize) };
                 // `ignore`, not `flush`: this table isn't active, so the
                 // TLB holds nothing for it.
-                unsafe { mapper.map_to(page, frame, flags, frame_allocator).map_err(|_| ENOMEM)?.ignore() };
+                unsafe { mapper.map_to(page, frame, flags, frame_allocator).map_err(|_| Error::OutOfMemory)?.ignore() };
             }
         }
     }
