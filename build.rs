@@ -114,6 +114,11 @@ const GIT_REMOTE: &str = "disk/git-remote-https";
 const GIT_CORE: &str = "usr/local/libexec/git-core";
 const GIT_LINKS: &[&str] = &["git", "git-upload-pack", "git-receive-pack", "git-upload-archive"];
 
+/// A prebuilt static tmux, copied onto `fs.img` as `/bin/tmux` if it's
+/// there, and descriptions of the terminals it may meet, as
+/// `/usr/share/terminfo`; `scripts/build-tmux.sh` puts both here.
+const TMUX: &str = "disk/tmux";
+const TERMINFO: &str = "disk/terminfo";
 /// Prebuilt static OpenSSH programs, each at (name in `disk/ssh`, directory
 /// on `fs.img`) if they're there; `scripts/build-ssh.sh` puts them here.
 const SSH: &str = "disk/ssh";
@@ -143,6 +148,7 @@ const SSHD_CONFIG: &str = "\
 HostKey /etc/ssh/ssh_host_ed25519_key
 ListenAddress 0.0.0.0
 Subsystem sftp /usr/libexec/sftp-server
+SetEnv LANG=C.UTF-8
 ";
 
 fn main() {
@@ -186,6 +192,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", manifest_dir.join(GIT).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(GIT_REMOTE).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(SSH).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(TMUX).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(TERMINFO).display());
     for script in SCRIPTS {
         println!("cargo:rerun-if-changed={}", manifest_dir.join("disk").join(script).display());
     }
@@ -443,6 +451,13 @@ fn build_fs_image(
         tree.write("etc/ssh/sshd_config", SSHD_CONFIG.as_bytes(), 0o600)?;
         tree.dir("var/empty")?; // the root of the server's unprivileged part
         tree.dir("var/run")?;
+    }
+
+    let tmux = manifest_dir.join(TMUX);
+    let terminfo = manifest_dir.join(TERMINFO);
+    if tmux.exists() && terminfo.is_dir() {
+        tree.program(&tmux, "bin/tmux")?;
+        tree.copy_dir(&terminfo, "usr/share/terminfo")?;
     }
 
     let neovim = manifest_dir.join(NEOVIM);

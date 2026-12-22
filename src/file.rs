@@ -430,6 +430,68 @@ fn inode_handle(object: Object, flags: u64, inode: u32, name: String) -> Handle 
     Arc::new(Description { object: Mutex::new(object), flags: Mutex::new(flags), inode, name })
 }
 
+impl Drop for Description {
+    fn drop(&mut self) {
+        unlock(self);
+    }
+}
+
+/// A `flock` lock: on the file `inode`, held by an open file description
+/// (its address), so by every descriptor made from it by `dup` or `fork`.
+struct FileLock {
+    inode: u64,
+    owner: usize,
+    exclusive: bool,
+}
+
+/// Every `flock` lock held. A leaf lock: nothing else is taken under it.
+static FILE_LOCKS: Mutex<Vec<FileLock>> = Mutex::new(Vec::new());
+
+/// What `flock` waits on: any lock being given up.
+pub fn flock_channel() -> scheduler::Channel {
+    &FILE_LOCKS as *const _ as scheduler::Channel
+}
+
+/// Give up `description`'s `flock` lock, if it has one.
+fn unlock(description: &Description) {
+    let owner = description as *const Description as usize;
+    let had = {
+        let mut locks = FILE_LOCKS.lock();
+        let before = locks.len();
+        locks.retain(|lock| lock.owner != owner);
+        locks.len() != before
+    };
+    if had {
+        scheduler::wake(flock_channel());
+    }
+}
+
+/// flock(fd): take the lock, shared or `exclusive`, or give it up for
+/// `None`. WOULD_BLOCK if somebody else's is in the way. As on Linux,
+/// changing from one kind to the other gives up the old one first, and
+/// it stays given up if the new one can't be had.
+pub fn flock(fd: u64, exclusive: Option<bool>) -> Result<(), i64> {
+    let handle = handle(fd)?;
+    let Some(exclusive) = exclusive else {
+        unlock(&handle);
+        return Ok(());
+    };
+    let owner = &*handle as *const Description as usize;
+    // Something that isn't on the disk is only itself: its own address
+    // stands for it (all above any inode number).
+    let inode = if handle.inode == 0 { owner as u64 } else { handle.inode as u64 };
+    if FILE_LOCKS.lock().iter().any(|lock| lock.owner == owner && lock.exclusive == exclusive) {
+        return Ok(());
+    }
+    unlock(&handle);
+    let mut locks = FILE_LOCKS.lock();
+    if locks.iter().any(|lock| lock.inode == inode && (exclusive || lock.exclusive)) {
+        return Err(WOULD_BLOCK);
+    }
+    locks.push(FileLock { inode, owner, exclusive });
+    Ok(())
+}
+
 impl Description {
     /// See `name`.
     pub fn name(&self) -> &str {

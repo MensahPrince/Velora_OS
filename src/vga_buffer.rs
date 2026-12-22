@@ -151,7 +151,29 @@ pub struct Writer {
     report: [u8; REPORT_SIZE], // replies the terminal owes the program (ESC [ 6 n, ESC [ c),
     report_len: usize,         //   in order, collected by take_report()
     utf8: Utf8,             // a character whose UTF-8 bytes are still arriving
+    charsets: Charsets,     // letters, or the pieces lines are drawn with
+    newline_returns: bool,  // whether a newline goes back to column 0 as well as down
 }
+
+/// The two character sets a program can have at hand, G0 and G1, and which
+/// is in use. Each is ASCII or DEC's line drawing, whose letters show as
+/// corners and lines: how programs draw boxes without UTF-8.
+#[derive(Debug, Clone, Copy)]
+struct Charsets {
+    drawing: [bool; 2], // whether G0 (ESC ( 0) and G1 (ESC ) 0) are line drawing
+    current: usize,     // 0, or 1 after SO; SI goes back
+}
+
+impl Charsets {
+    /// G1 starts as line drawing, as on the Linux console.
+    const START: Charsets = Charsets { drawing: [false, true], current: 0 };
+}
+
+/// DEC's line drawing set: what 0x60 to 0x7E show as.
+const DEC_DRAWING: [char; 31] = [
+    '♦', '▒', '\u{2409}', '\u{240C}', '\u{240D}', '\u{240A}', '°', '±', '\u{2424}', '\u{240B}', '┘', '┐', '┌', '└', '┼', '⎺',
+    '⎻', '─', '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
+];
 
 /// A UTF-8 decoder's state between bytes, so a character split across two
 /// writes still comes out whole.
@@ -173,6 +195,7 @@ struct SavedCursor {
     color_code: ColorCode,
     bold: bool,
     reverse: bool,
+    charsets: Charsets,
 }
 
 // The writer understands the escape sequences that full-screen programs
@@ -194,7 +217,8 @@ enum EscapeState {
     Csi,                // inside ESC [ ..., collecting parameters into `csi`
     CsiIgnore,          // a CSI sequence that can't be valid: swallowed up to its final byte
     FunctionKey,        // ESC [ [: one more byte to swallow
-    Charset,            // ESC ( or ESC ), ESC % or ESC #: one more byte to swallow
+    Charset(usize),     // ESC ( or ESC ): one more byte says what G0 or G1 is
+    Skip,               // ESC % or ESC #: one more byte to swallow
     Osc,                // just saw ESC ]: P (a palette entry), R (reset), or a number
     Palette(u8),        // ESC ] P: seven hex digits, this many seen
     String,             // an OSC, DCS, APC or PM string: swallowed up to BEL or ESC
@@ -319,7 +343,14 @@ impl Writer {
             return;
         }
         match self.escape {
-            EscapeState::Ground => self.put_glyph(byte),
+            EscapeState::Ground => {
+                let drawing = self.charsets.drawing[self.charsets.current];
+                self.put_glyph(match byte {
+                    b'_' if drawing => b' ',
+                    0x60..=0x7E if drawing => cp437_glyph(DEC_DRAWING[byte as usize - 0x60]),
+                    _ => byte,
+                });
+            }
             EscapeState::Escape => {
                 self.escape = EscapeState::Ground;
                 match byte {
@@ -329,7 +360,9 @@ impl Writer {
                     }
                     b']' => self.escape = EscapeState::Osc,
                     b'P' | b'_' | b'^' => self.escape = EscapeState::String,
-                    b'(' | b')' | b'%' | b'#' => self.escape = EscapeState::Charset,
+                    b'(' => self.escape = EscapeState::Charset(0),
+                    b')' => self.escape = EscapeState::Charset(1),
+                    b'%' | b'#' => self.escape = EscapeState::Skip,
                     b'7' => self.save_cursor(),
                     b'8' => self.restore_cursor(),
                     b'D' => self.line_feed(),
@@ -343,7 +376,11 @@ impl Writer {
                     _ => {} // not a sequence we know (ESC \ ends a string): drop it
                 }
             }
-            EscapeState::Charset | EscapeState::FunctionKey => self.escape = EscapeState::Ground,
+            EscapeState::Charset(which) => {
+                self.charsets.drawing[which] = byte == b'0';
+                self.escape = EscapeState::Ground;
+            }
+            EscapeState::Skip | EscapeState::FunctionKey => self.escape = EscapeState::Ground,
             EscapeState::Osc => {
                 self.escape = match byte {
                     b'P' => EscapeState::Palette(0),
@@ -427,10 +464,11 @@ impl Writer {
             0x07 if in_string => self.escape = EscapeState::Ground,
             _ if in_string => {}
 
-            // A newline also returns to column 0, as the console's output
-            // processing (ONLCR) would. Vertical tab and form feed are
-            // line feeds too.
-            b'\n' | 0x0B | 0x0C => self.new_line(),
+            // A newline also returns to column 0 if the terminal's settings
+            // say so (ONLCR), as they do unless a full-screen program has
+            // turned it off. Vertical tab and form feed only go down.
+            b'\n' if self.newline_returns => self.new_line(),
+            b'\n' | 0x0B | 0x0C => self.line_feed(),
 
             b'\r' => self.column_position = 0,
 
@@ -445,7 +483,10 @@ impl Writer {
                 self.column_position = self.column_position.min(BUFFER_WIDTH - 1).saturating_sub(1);
             }
 
-            // Other control characters (the bell, SO and SI, ...) do nothing.
+            0x0E => self.charsets.current = 1, // SO
+            0x0F => self.charsets.current = 0, // SI
+
+            // Other control characters (the bell, ...) do nothing.
             _ => {}
         }
     }
@@ -703,6 +744,7 @@ impl Writer {
             color_code: self.color_code,
             bold: self.bold,
             reverse: self.reverse,
+            charsets: self.charsets,
         };
     }
 
@@ -713,6 +755,7 @@ impl Writer {
         self.color_code = saved.color_code;
         self.bold = saved.bold;
         self.reverse = saved.reverse;
+        self.charsets = saved.charsets;
     }
 
     /// ESC c: back to how the screen started, and cleared.
@@ -721,6 +764,7 @@ impl Writer {
         self.bold = false;
         self.reverse = false;
         self.cursor_visible = true;
+        self.charsets = Charsets::START;
         self.scroll_top = 0;
         self.scroll_bottom = BUFFER_HEIGHT - 1;
         for row in 0..BUFFER_HEIGHT {
@@ -1159,12 +1203,15 @@ lazy_static! {
             color_code: ColorCode::new(Color::Yellow, Color::Black),
             bold: false,
             reverse: false,
+            charsets: Charsets::START,
         },
         scroll_top: 0,
         scroll_bottom: BUFFER_HEIGHT - 1,
         report: [0; REPORT_SIZE],
         report_len: 0,
         utf8: Utf8::EMPTY,
+        charsets: Charsets::START,
+        newline_returns: true,
     });
 }
 
@@ -1209,14 +1256,16 @@ pub fn take_report() -> Option<([u8; REPORT_SIZE], usize)> {
 }
 
 /// A program's output, as bytes: UTF-8, decoded across calls
-/// (`Writer::write_utf8_byte`).
-pub fn write_bytes(bytes: &[u8]) {
+/// (`Writer::write_utf8_byte`). `newline_returns` is the terminal's ONLCR.
+pub fn write_bytes(bytes: &[u8], newline_returns: bool) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut writer = WRITER.lock();
         writer.scroll_to_live();
+        writer.newline_returns = newline_returns;
         for &byte in bytes {
             writer.write_utf8_byte(byte);
         }
+        writer.newline_returns = true; // for the kernel's own messages
         writer.update_hardware_cursor();
     });
 }
@@ -1365,6 +1414,29 @@ fn test_color_escape_sequences() {
         assert_eq!(cell(&writer, 3).ascii_character, b'z');
         assert_eq!(cell(&writer, 3).color_code, ColorCode::new(Color::Yellow, Color::Black));
         assert_eq!(writer.column_position, 4);
+    });
+}
+
+#[test_case]
+fn test_line_drawing() {
+    use x86_64::instructions::interrupts;
+
+    interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        writer.new_line();
+        let row = BUFFER_HEIGHT - 1;
+        let glyph = |writer: &Writer, col: usize| writer.buffer.chars[row][col].read().ascii_character;
+        // G1 by SO, back by SI; then G0 itself, saved and restored.
+        writer.write_string("q\x0eqxA\x0fq\x1b(0lk\x1b7\x1b(Bl\x1b8j\x1b(Bj");
+        let shown: [u8; 9] = core::array::from_fn(|col| glyph(&writer, col));
+        assert_eq!(shown, [b'q', 0xC4, 0xB3, b'A', b'q', 0xDA, 0xBF, 0xD9, b'j']);
+
+        // A newline that only goes down, as with ONLCR off.
+        writer.newline_returns = false;
+        writer.write_string("\r\nab\nc");
+        writer.newline_returns = true;
+        assert_eq!(glyph(&writer, 2), b'c');
+        assert_eq!(writer.column_position, 3);
     });
 }
 
