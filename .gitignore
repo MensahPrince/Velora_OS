@@ -5,6 +5,9 @@
 # — a generated build artifact, not source; regenerated automatically.
 /fs.img
 
+# Made by scripts/make-disk.sh.
+/velora.*
+
 # Built by scripts/build-busybox.sh, copied onto fs.img by build.rs.
 /disk/busybox
 

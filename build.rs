@@ -37,6 +37,8 @@ use std::process::Command;
 /// How big the volume is. The image is a sparse file: it takes only as much
 /// room on this machine as what's on it.
 const FS_IMAGE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
+/// An untouched copy of it, for scripts/make-disk.sh (see `main`).
+const FRESH_IMAGE: &str = "target/fs-fresh.img";
 /// How many files it can hold: a big source tree's worth.
 const FS_INODES: u32 = 32768;
 
@@ -207,6 +209,16 @@ fn main() {
              real filesystem `cargo run` can load from (see src/fs.rs)."
         );
         write_placeholder_image(&fs_image);
+        return;
+    }
+    // A copy that nobody runs, and so changes: what scripts/make-disk.sh
+    // puts on a disk for somewhere else.
+    let fresh = manifest_dir.join(FRESH_IMAGE);
+    let copied = std::fs::create_dir_all(fresh.parent().unwrap()).map_err(|e| e.to_string()).and_then(|()| {
+        run(Command::new("cp").args(["--reflink=auto", "--sparse=always"]).arg(&fs_image).arg(&fresh))
+    });
+    if let Err(reason) = copied {
+        println!("cargo:warning=fs.img: no copy for scripts/make-disk.sh ({reason})");
     }
 }
 

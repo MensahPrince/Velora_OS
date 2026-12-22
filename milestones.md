@@ -23,6 +23,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - `tmux`, `flock`, and line drawing on the console (see `tmux.md`).
 - `fcntl` record locks, and 256 threads instead of 32 (see `locks.md`).
 - Intel wired network cards, and a layer that picks the driver for the card it finds (see `cards.md`).
+- One disk with everything on it, for VirtualBox, VMware and QEMU: `scripts/make-disk.sh` (see `vm.md`).
 
 ## Where we are
 
@@ -56,4 +57,5 @@ None at the moment.
 - **Loading programs by mapping their page-cache pages** instead of copying them.
 - **Address space randomisation** for PIE programs, the stack and `mmap`.
 - **Power:** ACPI for real machines (shutting down without QEMU's port), and an RTC alarm.
+- **SATA (AHCI) disks,** with DMA: what virtual machines offer by default and real PCs have. It should also cure slow writing: past what fits in memory, files are written at about 1.4 MB/s in QEMU.
 - **USB** (xHCI): keyboards and storage on real hardware.

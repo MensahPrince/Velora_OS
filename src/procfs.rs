@@ -149,7 +149,7 @@ pub fn lookup(path: &str) -> Option<Node> {
         "stat" => system_stat(),
         "uptime" => uptime(),
         "loadavg" => loadavg(),
-        "mounts" => String::from("/dev/hdb / ext2 rw,noatime 0 0\nproc /proc proc rw 0 0\ndevpts /dev/pts devpts rw,gid=5,mode=620 0 0\n"),
+        "mounts" => alloc::format!("/dev/{} / ext2 rw,noatime 0 0\nproc /proc proc rw 0 0\ndevpts /dev/pts devpts rw,gid=5,mode=620 0 0\n", crate::fs::device_name()),
         "cpuinfo" => cpuinfo(),
         "version" => format!("Velora OS version {} (rustc, no_std)\n", env!("CARGO_PKG_VERSION")),
         "filesystems" => String::from("\text2\nnodev\tproc\nnodev\tdevpts\n"),

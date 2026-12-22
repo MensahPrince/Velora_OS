@@ -2,7 +2,7 @@
 // ata.rs
 // A minimal ATA PIO (Programmed I/O) driver: enough to read and write
 // sectors on either drive on the primary IDE bus, by polling. No
-// interrupts, no DMA, no drive identification — the standard legacy ATA I/O ports
+// interrupts, no DMA — the standard legacy ATA I/O ports
 // (0x1F0-0x1F7) work unchanged from 1990s hardware through today's
 // chipsets running in IDE-compatibility mode, and QEMU emulates them for
 // its `-drive` disks without any extra configuration. The master drive is
@@ -28,6 +28,7 @@ const COMMAND_STATUS: u16 = 0x1F7;
 const CMD_READ_SECTORS: u8 = 0x20;
 const CMD_WRITE_SECTORS: u8 = 0x30;
 const CMD_CACHE_FLUSH: u8 = 0xE7;
+const CMD_IDENTIFY: u8 = 0xEC;
 
 const STATUS_ERR: u8 = 1 << 0;
 const STATUS_DRQ: u8 = 1 << 3;
@@ -61,10 +62,8 @@ pub const SECTOR_SIZE: usize = 512;
 pub enum Drive {
     /// The disk this kernel itself boots from (QEMU's first `-drive`).
     Primary,
-    /// A second disk attached purely for data (this kernel's
-    /// filesystem lives here — see `src/fs.rs`), independent of the boot
-    /// disk's own contents so the bootloader's sector-0 layout there is
-    /// never disturbed.
+    /// A second disk attached purely for data: the filesystem, unless
+    /// it's in a partition of the first (see `fs::find`).
     Secondary,
 }
 
@@ -78,6 +77,39 @@ impl Drive {
             Drive::Primary => 0x00,
             Drive::Secondary => 0x10,
         }
+    }
+}
+
+/// How many sectors `drive` has, or `None` if there's no such disk (ATA
+/// IDENTIFY DEVICE). A CD drive isn't one: it answers with an error.
+pub fn sectors(drive: Drive) -> Option<u32> {
+    let mut status = Port::<u8>::new(COMMAND_STATUS);
+    unsafe {
+        Port::<u8>::new(DRIVE_HEAD).write(0xE0 | drive.select_bit());
+        // The drive has 400 ns to answer to being selected; each read of
+        // the port takes about 100. With no drive there, nothing drives
+        // the bus (all ones), or the other one answers for it with 0.
+        for _ in 0..15 {
+            status.read();
+        }
+        if matches!(status.read(), 0 | 0xFF) {
+            return None;
+        }
+        wait_until_not_busy();
+        Port::<u8>::new(COMMAND_STATUS).write(CMD_IDENTIFY);
+        for _ in 0..POLL_ATTEMPTS {
+            let now = status.read();
+            if now == 0 || now & STATUS_BSY == 0 && now & STATUS_ERR != 0 {
+                return None;
+            }
+            if now & STATUS_BSY == 0 && now & STATUS_DRQ != 0 {
+                let mut data = Port::<u16>::new(DATA);
+                let words: [u16; 256] = core::array::from_fn(|_| data.read());
+                // Words 60 and 61: what 28-bit addresses reach.
+                return Some(words[60] as u32 | (words[61] as u32) << 16);
+            }
+        }
+        None
     }
 }
 

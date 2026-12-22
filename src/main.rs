@@ -122,7 +122,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // signature BIOS required to be there in order to boot it at all —
     // proof against an independently-known-correct disk, not just "the
     // driver agrees with itself".
-    {
+    if velora_os::ata::sectors(velora_os::ata::Drive::Primary).is_none() {
+        println!("No disk on the IDE controller, so there are no files.");
+        println!("In a virtual machine, attach Velora's disk to IDE, not SATA or SCSI.");
+        serial_println!("[ata]   no disk on the IDE controller");
+    } else {
         let mut sector = [0u8; velora_os::ata::SECTOR_SIZE];
         velora_os::ata::read_sector(velora_os::ata::Drive::Primary, 0, &mut sector);
         let has_boot_signature = sector[510] == 0x55 && sector[511] == 0xAA;
