@@ -11,8 +11,8 @@
 // for the boot signature BIOS itself required to be there — a check
 // against a real, independently-verifiable disk rather than something
 // this driver invented for itself to pass. The slave drive carries no
-// boot code at all; it exists purely to hold the FAT16 filesystem
-// `src/fs.rs` reads from (see `Drive::Secondary`).
+// boot code at all; it exists purely to hold the filesystem
+// `src/fs.rs` keeps there (see `Drive::Secondary`).
 // ============================================================
 
 use x86_64::instructions::port::Port;
@@ -61,7 +61,7 @@ pub const SECTOR_SIZE: usize = 512;
 pub enum Drive {
     /// The disk this kernel itself boots from (QEMU's first `-drive`).
     Primary,
-    /// A second disk attached purely for data (this kernel's FAT16
+    /// A second disk attached purely for data (this kernel's
     /// filesystem lives here — see `src/fs.rs`), independent of the boot
     /// disk's own contents so the bootloader's sector-0 layout there is
     /// never disturbed.
@@ -84,6 +84,19 @@ impl Drive {
 /// Read one 512-byte sector at LBA `lba` from `drive` into `buf`.
 ///
 /// # Panics
+/// As `read`.
+pub fn read_sector(drive: Drive, lba: u32, buf: &mut [u8; SECTOR_SIZE]) {
+    read(drive, lba, &mut [buf]);
+}
+
+/// The most sectors one command moves.
+const MAX_SECTORS: usize = 256;
+
+/// Read from sector `lba` of `drive` on into `buffers`, one after another.
+/// Each is a whole number of sectors long. One command asks for up to 256
+/// sectors, which is much faster than one each.
+///
+/// # Panics
 /// If the drive reports an error, or never becomes ready. This is a
 /// synchronous, polling-only driver with no way to report an I/O error
 /// back to a caller yet — the same "fail loudly with a clear message"
@@ -92,59 +105,67 @@ impl Drive {
 /// allocator running out of memory). A real block-device abstraction that
 /// returns `Result` is natural follow-up work once something actually
 /// needs to recover from a bad read instead of just reporting one.
-pub fn read_sector(drive: Drive, lba: u32, buf: &mut [u8; SECTOR_SIZE]) {
-    assert!(lba < (1 << 28), "LBA28 only supports 28-bit sector addresses");
-
-    unsafe {
-        wait_until_not_busy();
-        select_and_address(drive, lba);
-        Port::<u8>::new(COMMAND_STATUS).write(CMD_READ_SECTORS);
-
-        wait_for_data();
-
-        // The data port is 16 bits wide; a 512-byte sector is 256 words.
-        // `rep insw` reads them all straight into `buf` in one instruction,
-        // which an emulator handles far faster than 256 separate reads.
-        // The words arrive little-endian, the order the bytes sit on disk.
-        core::arch::asm!(
-            "rep insw",
-            in("dx") DATA,
-            inout("rdi") buf.as_mut_ptr() => _,
-            inout("rcx") SECTOR_SIZE / 2 => _,
-            options(nostack, preserves_flags),
-        );
+pub fn read(drive: Drive, lba: u32, buffers: &mut [&mut [u8]]) {
+    let count: usize = buffers.iter().map(|buffer| buffer.len() / SECTOR_SIZE).sum();
+    let sectors = buffers.iter_mut().flat_map(|buffer| buffer.chunks_exact_mut(SECTOR_SIZE));
+    for (done, sector) in sectors.enumerate() {
+        unsafe {
+            if done % MAX_SECTORS == 0 {
+                wait_until_not_busy();
+                select_and_address(drive, lba + done as u32, (count - done).min(MAX_SECTORS));
+                Port::<u8>::new(COMMAND_STATUS).write(CMD_READ_SECTORS);
+            }
+            // The drive says when each sector is ready.
+            wait_for_data();
+            // The data port is 16 bits wide; a 512-byte sector is 256 words.
+            // `rep insw` reads them all straight into the buffer in one
+            // instruction, which an emulator handles far faster than 256
+            // separate reads. The words arrive little-endian, the order the
+            // bytes sit on disk.
+            core::arch::asm!(
+                "rep insw",
+                in("dx") DATA,
+                inout("rdi") sector.as_mut_ptr() => _,
+                inout("rcx") SECTOR_SIZE / 2 => _,
+                options(nostack, preserves_flags),
+            );
+        }
     }
 }
 
-/// Write one 512-byte sector from `buf` to LBA `lba` on `drive`.
+/// Write `buffers`, one after another, from sector `lba` of `drive` on:
+/// `read` the other way.
 ///
 /// The drive may hold the data in its own write cache after this returns;
 /// call `flush_cache` to be sure it has reached the disk.
 ///
 /// # Panics
-/// Same conditions as `read_sector`.
-pub fn write_sector(drive: Drive, lba: u32, buf: &[u8; SECTOR_SIZE]) {
-    assert!(lba < (1 << 28), "LBA28 only supports 28-bit sector addresses");
-
-    unsafe {
-        wait_until_not_busy();
-        select_and_address(drive, lba);
-        Port::<u8>::new(COMMAND_STATUS).write(CMD_WRITE_SECTORS);
-
-        // The drive raises DRQ when it's ready to accept the sector.
-        wait_for_data();
-
-        // All 256 words in one `rep outsw`, as `read_sector` does.
-        core::arch::asm!(
-            "rep outsw",
-            in("dx") DATA,
-            inout("rsi") buf.as_ptr() => _,
-            inout("rcx") SECTOR_SIZE / 2 => _,
-            options(nostack, preserves_flags, readonly),
-        );
-
-        wait_until_not_busy();
-        check_error();
+/// Same conditions as `read`.
+pub fn write(drive: Drive, lba: u32, buffers: &[&[u8]]) {
+    let count: usize = buffers.iter().map(|buffer| buffer.len() / SECTOR_SIZE).sum();
+    let sectors = buffers.iter().flat_map(|buffer| buffer.chunks_exact(SECTOR_SIZE));
+    for (done, sector) in sectors.enumerate() {
+        unsafe {
+            if done % MAX_SECTORS == 0 {
+                wait_until_not_busy();
+                select_and_address(drive, lba + done as u32, (count - done).min(MAX_SECTORS));
+                Port::<u8>::new(COMMAND_STATUS).write(CMD_WRITE_SECTORS);
+            }
+            // The drive raises DRQ when it's ready to accept a sector.
+            wait_for_data();
+            // All 256 words in one `rep outsw`, as `read` does.
+            core::arch::asm!(
+                "rep outsw",
+                in("dx") DATA,
+                inout("rsi") sector.as_ptr() => _,
+                inout("rcx") SECTOR_SIZE / 2 => _,
+                options(nostack, preserves_flags, readonly),
+            );
+            if (done + 1) % MAX_SECTORS == 0 || done + 1 == count {
+                wait_until_not_busy();
+                check_error();
+            }
+        }
     }
 }
 
@@ -160,17 +181,18 @@ pub fn flush_cache(drive: Drive) {
     }
 }
 
-/// Select `drive` and load `lba` and a sector count of 1 into the task-file
-/// registers, ready for a read or write command.
+/// Select `drive` and load `lba` and a count of `sectors` (up to 256) into
+/// the task-file registers, ready for a read or write command.
 ///
 /// # Safety
 /// Same requirement as `wait_until_not_busy`.
-unsafe fn select_and_address(drive: Drive, lba: u32) {
+unsafe fn select_and_address(drive: Drive, lba: u32, sectors: usize) {
+    assert!(lba < (1 << 28), "LBA28 only supports 28-bit sector addresses");
     unsafe {
         // 0xE0: LBA mode, plus the drive-select bit, plus the top 4 bits of
         // the LBA (bits 24-27) in the low nibble.
         Port::<u8>::new(DRIVE_HEAD).write(0xE0 | drive.select_bit() | ((lba >> 24) & 0x0F) as u8);
-        Port::<u8>::new(SECTOR_COUNT).write(1);
+        Port::<u8>::new(SECTOR_COUNT).write(sectors as u8); // 0 means 256
         Port::<u8>::new(LBA_LOW).write((lba & 0xFF) as u8);
         Port::<u8>::new(LBA_MID).write(((lba >> 8) & 0xFF) as u8);
         Port::<u8>::new(LBA_HIGH).write(((lba >> 16) & 0xFF) as u8);

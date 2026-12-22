@@ -6,7 +6,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 
 - Boot, paging, heap, interrupts, preemptive scheduling, ring 3, isolated address spaces.
 - Linux's syscall interface: static, static-PIE and dynamically linked musl programs.
-- Files (FAT with a page cache), `/proc`, processes and threads, copy-on-write `fork`, signals, job control, the terminal, pipes.
+- Files (ext2 with a page cache), `/proc`, processes and threads, copy-on-write `fork`, signals, job control, the terminal, pipes.
 - epoll and eventfd, Unix-domain sockets, descriptor limits, `getrandom`.
 - BusyBox as the shell, and Neovim.
 - Networking, first round: PCI, virtio-net, ARP, IPv4, ICMP, ping and raw sockets, interval timers. `ping` works (see `networking.md`).
@@ -16,10 +16,11 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Networking, fifth round: netlink, so `ip` works, several addresses on an interface, and `/proc/net/tcp` and the like for `netstat` (see `netlink.md`).
 - HTTPS: `curl` with mbedTLS and Mozilla's certificates, and a real `vfork` (see `https.md`).
 - `git` over HTTPS, and files' modification times (see `git.md`).
+- ext2 as the root filesystem, with our own driver: permissions, owners, links, device files, FIFOs, and write-back every 2 seconds (see `ext2.md`).
 
 ## Where we are
 
-`git` over HTTPS was done on 2026-12-22 (branch `feat/git`). It clones from GitHub and pushes over HTTPS. The networking parts left, below, are for when something needs them. What git showed most is the filesystem: ext2 would bring permissions, symlinks and quicker lookups.
+ext2 replaced FAT on 2026-12-22 (branch `feat/ext2`). Files have permissions and owners now, but everybody is still root. The networking parts left, below, are for when something needs them.
 
 ## Known bugs
 
@@ -46,9 +47,9 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 ## The system
 
 - **Several CPUs:** the APIC, starting the other cores, and per-CPU scheduling and locks.
-- **Users and permissions:** uids other than 0, file modes (which FAT can't keep, so an ext2 filesystem first).
-- **ext2** (or ext4) as the root filesystem: permissions, symlinks, hard links, timestamps, device nodes.
-- **Loading programs by mapping their page-cache pages** instead of copying them, and periodic write-back of dirty pages.
+- **Users and permissions:** uids other than 0, and enforcing the file modes and owners that ext2 keeps.
+- **More of the filesystem:** a journal (ext3) or `fsck` on Velora itself, mounting a second disk, indexed directories.
+- **Loading programs by mapping their page-cache pages** instead of copying them.
 - **Address space randomisation** for PIE programs, the stack and `mmap`.
 - **Power:** ACPI for real machines (shutting down without QEMU's port), and an RTC alarm.
 - **USB** (xHCI): keyboards and storage on real hardware.

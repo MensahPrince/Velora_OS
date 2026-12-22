@@ -22,16 +22,12 @@ linked_list_allocator = "0.9.0"
 crossbeam-queue = { version = "0.3.11", default-features = false, features = ["alloc"] }
 conquer-once = { version = "0.4.0", default-features = false }
 futures-util = { version = "0.3.4", default-features = false, features = ["alloc"] }
-# FAT12/16/32 with writes, subdirectories and long filenames (MIT). The
-# crates.io release (0.3.x) only supports no_std through the abandoned
-# core_io crate; the repository's main branch has its own no_std I/O traits.
-fatfs = { git = "https://github.com/rafalh/rust-fatfs", rev = "38b3a7950bf0e765e34286d1dfe76c519ee347e2", default-features = false, features = ["alloc", "lfn"] }
 
 
 [package.metadata.bootimage]
 # The second drive here (primary-bus slave, see src/ata.rs's `Drive`) is
-# the FAT16 filesystem disk build.rs assembles from disk/echo.s — deliberately
-# left off test-args below, so `cargo test` keeps working even before
+# the ext2 filesystem build.rs makes — deliberately left off
+# test-args below, so `cargo test` keeps working even before
 # `fs.img` exists (its QEMU boots from the primary drive only). `index=1`
 # pins it to that slave position rather than trusting `-drive` ordering.
 run-args = [
@@ -52,8 +48,8 @@ test-timeout =  300
 name = "stack_overflow"
 harness = false
 
-# Light optimization even in dev builds. Unoptimized, every byte the disk
-# driver and fatfs copy goes through several function calls, and loading
+# Light optimization even in dev builds. Unoptimized, every byte
+# the disk driver copies goes through several function calls, and loading
 # BusyBox (1.2 MB) off the disk took about 2 seconds. Debug info and
 # overflow checks are unaffected.
 [profile.dev]

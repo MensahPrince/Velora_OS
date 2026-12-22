@@ -35,6 +35,7 @@ pub mod userspace;
 pub mod syscall;
 pub mod elf;
 pub mod ata;
+pub mod ext2;
 pub mod fs;
 pub mod cache;
 pub mod file;

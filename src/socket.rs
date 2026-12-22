@@ -14,9 +14,8 @@
 //   the socket connected to.
 // - SOCK_SEQPACKET: messages that keep their boundaries, over a connection.
 //
-// Names are paths (a file is made there, as Linux makes a socket inode;
-// FAT can't mark it as one, so the kernel keeps a table of which files
-// are sockets) or abstract names (starting with a NUL byte, in no
+// Names are paths (a socket file is made there, whose inode number the
+// socket is then found by) or abstract names (starting with a NUL byte, in no
 // filesystem). `connect` on a stream or seqpacket socket completes at
 // once, as on Linux: the server's end is made then and waits in the
 // listener's queue for `accept`, and the client can write to it already.
@@ -189,10 +188,10 @@ impl Cred {
 /// A socket's name.
 #[derive(Clone, PartialEq, Eq)]
 enum Name {
-    /// A path, as given (`getsockname` gives it back so), and as an
-    /// absolute path. Once bound, `absolute` is the file's canonical path
-    /// (FAT names ignore case), which the table of names goes by.
-    Path { given: Vec<u8>, absolute: String },
+    /// A path, as given (`getsockname` gives it back so). Once bound, the
+    /// inode number of the socket file made there, which the table of names
+    /// goes by; 0 before.
+    Path { given: Vec<u8>, file: u32 },
     /// An abstract name: sun_path's bytes, the leading NUL included.
     Abstract(Vec<u8>),
 }
@@ -424,18 +423,18 @@ fn release(from: &Weak<Core>, len: usize) {
 // ------------------------------------------------------------------
 
 /// Every bound name: abstract names with their kind (each kind has its
-/// own), paths by their absolute path.
+/// own), paths by the inode number of the file there.
 static NAMES: Mutex<Vec<(Key, Weak<Core>)>> = Mutex::new(Vec::new());
 
 #[derive(PartialEq, Eq)]
 enum Key {
-    Path(String),
+    File(u32),
     Abstract(Vec<u8>, Kind),
 }
 
 fn key_of(name: &Name, kind: Kind) -> Key {
     match name {
-        Name::Path { absolute, .. } => Key::Path(absolute.clone()),
+        Name::Path { file, .. } => Key::File(*file),
         Name::Abstract(bytes) => Key::Abstract(bytes.clone(), kind),
     }
 }
@@ -453,15 +452,11 @@ fn unregister(name: &Name, core: *const Core) {
     let _ = name;
 }
 
-/// Whether the file at `absolute` is a socket's: for `stat`.
-pub fn is_socket_path(absolute: &str) -> bool {
-    NAMES.lock().iter().any(|(key, weak)| matches!(key, Key::Path(p) if p == absolute) && weak.strong_count() > 0)
-}
-
-/// The file at `absolute` was removed: a socket bound there can't be
-/// found by it any more, as on Linux (it stays bound and listening).
-pub fn forget_path(absolute: &str) {
-    NAMES.lock().retain(|(key, _)| !matches!(key, Key::Path(p) if p == absolute));
+/// The socket file that is inode `number` was removed: a socket bound there
+/// can't be found by it any more, as on Linux (it stays bound and
+/// listening).
+pub fn forget_file(number: u32) {
+    NAMES.lock().retain(|(key, _)| !matches!(key, Key::File(file) if *file == number));
 }
 
 /// A `struct sockaddr_un` read from the program.
@@ -507,7 +502,7 @@ fn read_address(ptr: u64, len: u64) -> Result<Address, i64> {
     }
     let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
     let text = core::str::from_utf8(&path[..end]).map_err(|_| ENOENT)?;
-    Ok(Address::Named(with_kernel_page_table(|| Name::Path { given: text.as_bytes().to_vec(), absolute: file::resolve(text) })))
+    Ok(Address::Named(with_kernel_page_table(|| Name::Path { given: text.as_bytes().to_vec(), file: 0 })))
 }
 
 /// The name an address gives: EINVAL for a bare family or AF_UNSPEC.
@@ -545,14 +540,15 @@ pub(crate) fn write_address(ptr: u64, len_ptr: u64, address: &[u8]) -> Result<()
     Ok(())
 }
 
-/// A file made at a path a socket binds to, as Linux makes a socket
-/// inode there. EADDRINUSE if something's there already.
-fn make_socket_file(absolute: &str) -> Result<(), i64> {
-    let handle = file::open_handle(absolute, file::O_CREAT | file::O_EXCL | file::O_WRONLY).map_err(|errno| {
-        if errno == 17 { EADDRINUSE } else { errno }
-    })?;
-    drop(handle);
-    Ok(())
+/// The path a name was given as. (It was read as a string: `read_address`.)
+fn path_of(given: &[u8]) -> &str {
+    core::str::from_utf8(given).unwrap_or("")
+}
+
+/// Make the socket file at a path a socket binds to: its inode number.
+/// EADDRINUSE if something's there already.
+fn make_socket_file(path: &str) -> Result<u32, i64> {
+    file::mknod(path, crate::ext2::S_IFSOCK as u64 | 0o777, 0).map_err(|errno| if errno == file::EEXIST { EADDRINUSE } else { errno })
 }
 
 // ------------------------------------------------------------------
@@ -761,15 +757,14 @@ pub fn bind(fd: u64, addr: u64, len: u64) -> i64 {
             Address::Unspecified => unreachable!(),
         };
         let mut name = name;
-        if let Name::Path { absolute, .. } = &mut name {
+        if let Name::Path { given, file } = &mut name {
             // As Linux: the file first (EADDRINUSE if it's there), then
             // whether the socket already has a name.
-            make_socket_file(absolute)?;
+            *file = make_socket_file(path_of(given))?;
             if core.state.lock().name.is_some() {
-                let _ = file::remove(absolute, false);
+                let _ = file::remove(path_of(given), false);
                 return Err(EINVAL);
             }
-            *absolute = file::canonical(absolute).ok_or(crate::file::EIO)?;
         } else if core.state.lock().name.is_some() {
             return Err(EINVAL);
         }
@@ -856,13 +851,12 @@ pub fn listen(fd: u64, backlog: u64) -> i64 {
 /// name, ECONNREFUSED if nothing has it. EPROTOTYPE for another kind.
 fn find(name: &Name, kind: Kind) -> Result<Arc<Core>, i64> {
     match name {
-        Name::Path { absolute, .. } => {
-            let stat = file::stat(absolute)?;
-            if stat.kind != file::Kind::Socket {
+        Name::Path { given, .. } => {
+            let stat = file::stat(path_of(given), true)?;
+            if stat.kind() != crate::ext2::S_IFSOCK {
                 return Err(ECONNREFUSED);
             }
-            let canonical = file::canonical(absolute).ok_or(ECONNREFUSED)?;
-            let found = lookup(&Key::Path(canonical)).ok_or(ECONNREFUSED)?;
+            let found = lookup(&Key::File(stat.inode as u32)).ok_or(ECONNREFUSED)?;
             if found.kind != kind {
                 return Err(EPROTOTYPE);
             }

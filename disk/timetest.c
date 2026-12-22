@@ -1,8 +1,7 @@
 // timetest: when files last changed (git.md). stat's st_mtime after making,
 // writing, cutting, renaming and copying files, through the page cache and
-// from the disk; setting it with utimensat and its relatives; and, on FAT,
-// chmod, chown, link and symlink. Works in the directory it's run in.
-// Prints one line per check and "timetest: OK" if every one passed.
+// from the disk; and setting it with utimensat and its relatives. Works in
+// the directory it's run in. (exttest checks the other times.) Prints one line per check and "timetest: OK" if every one passed.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -10,7 +9,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/statfs.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -25,7 +23,6 @@ static time_t mtime(const char *path) {
     struct stat st;
     return stat(path, &st) ? -1 : st.st_mtime;
 }
-// FAT keeps even seconds, rounded down.
 static int recent(time_t t) {
     time_t now = time(NULL);
     return t >= now - 3 && t <= now;
@@ -100,19 +97,6 @@ int main(void) {
     check(age("tt.none") == -1 && errno == ENOENT, "a missing file: ENOENT");
     mkdir("tt.d", 0755);
     check(recent(mtime("tt.d")), "a new directory is from now");
-
-    struct statfs fs;
-    if (statfs(".", &fs) == 0 && fs.f_type == 0x4d44) {
-        stat("tt.b", &st);
-        mode_t mode = st.st_mode;
-        check(chmod("tt.b", 0600) == 0 && stat("tt.b", &st) == 0 && st.st_mode == mode, "FAT: chmod succeeds, and changes nothing");
-        fd = open("tt.b", O_RDONLY);
-        check(fchmod(fd, 0444) == 0 && fchown(fd, 0, 0) == 0 && chown("tt.b", 1, 1) == 0, "FAT: fchmod, fchown, chown too");
-        close(fd);
-        check(chmod("tt.none", 0600) == -1 && errno == ENOENT && fchmod(99, 0) == -1 && errno == EBADF, "FAT: ...of what's there");
-        check(link("tt.b", "tt.c") == -1 && errno == EPERM && symlink("tt.b", "tt.c") == -1 && errno == EPERM, "FAT: link and symlink are EPERM");
-        check(link("tt.none", "tt.c") == -1 && errno == ENOENT && symlink("x", "tt.b") == -1 && errno == EEXIST, "FAT: ...after ENOENT and EEXIST");
-    }
     unlink("tt.b"); rmdir("tt.d");
     if (failures == 0) printf("timetest: OK\n");
     return failures != 0;

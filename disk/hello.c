@@ -5,7 +5,7 @@
  * syscall interface (src/linux.rs).
  *
  * It exercises printf (writev), stderr, argv from the initial stack, and
- * reading a file from the FAT disk through fopen/fgets (open/read/close).
+ * reading a file from the disk through fopen/fgets (open/read/close).
  */
 #include <stdio.h>
 #include <unistd.h>

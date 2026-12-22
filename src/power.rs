@@ -6,8 +6,7 @@
 // Two ways in, as on Linux:
 //
 // - The `reboot` syscall (`linux_reboot` in src/linux.rs) acts at once,
-//   writing nothing back first: that's `reboot -f`, after BusyBox has
-//   called `sync` itself.
+//   once the disk is up to date: that's `reboot -f`.
 // - Signals to init, pid 1 (`signal_init`), which is how BusyBox's
 //   `reboot`, `poweroff` and `halt` ask, and what Ctrl+Alt+Del sends.
 //   Velora's init is a kernel thread (`init_loop` in src/main.rs), not a

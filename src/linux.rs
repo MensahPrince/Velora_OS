@@ -21,7 +21,8 @@
 // and the individual man pages).
 // ============================================================
 
-use crate::file::{self, EBADF, EINVAL, ENOENT};
+use crate::ext2::Time;
+use crate::file::{self, EBADF, EINVAL, ENOENT, Target};
 use crate::scheduler::{self, with_kernel_page_table, FORK_FRAME_WORDS};
 use crate::process;
 use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
@@ -125,6 +126,12 @@ const SYS_LINKAT: u64 = 265;
 const SYS_SYMLINKAT: u64 = 266;
 const SYS_FCHMODAT: u64 = 268;
 const SYS_UMASK: u64 = 95;
+const SYS_CREAT: u64 = 85;
+const SYS_MKNOD: u64 = 133;
+const SYS_MKNODAT: u64 = 259;
+const SYS_SYNCFS: u64 = 306;
+const SYS_FACCESSAT2: u64 = 439;
+const SYS_FCHMODAT2: u64 = 452;
 const SYS_GETTIMEOFDAY: u64 = 96;
 const SYS_SYSINFO: u64 = 99;
 const SYS_TRUNCATE: u64 = 76;
@@ -204,6 +211,12 @@ const TIOCGWINSZ: u64 = 0x5413;
 const AT_FDCWD: i64 = -100;
 const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_SYMLINK_FOLLOW: u64 = 0x400;
+/// For faccessat2: check with the effective ids. They're always the same.
+const AT_EACCESS: u64 = 0x200;
+/// The current directory, as the calls without a directory argument take it.
+const HERE: u64 = AT_FDCWD as u64;
 const F_GETFD: u64 = 1;
 const F_GETFL: u64 = 3;
 const MAP_SHARED: u64 = 0x01;
@@ -447,8 +460,9 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_READV => linux_readv(a1, a2, a3),
         SYS_WRITEV => linux_writev(a1, a2, a3),
         SYS_SENDFILE => linux_sendfile(a1, a2, a3, a4),
-        SYS_OPEN => with_path(a1, |path| open(path, a2)),
-        SYS_OPENAT => with_at_path(a1, a2, |path| open(path, a3)),
+        SYS_OPEN => with_path(a1, |path| open(path, a2, a3)),
+        SYS_OPENAT => with_at_path(a1, a2, |path| open(path, a3, a4)),
+        SYS_CREAT => with_path(a1, |path| open(path, file::O_CREAT | file::O_WRONLY | file::O_TRUNC, a2)),
         SYS_CLOSE => kernel(|| file::close(a1).map(|_| 0)),
         SYS_PIPE => process::pipe(a1, 0),
         SYS_PIPE2 => process::pipe(a1, a2),
@@ -493,28 +507,34 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         // Which file a range maps isn't recorded, so every file with
         // shared writable pages is written back.
         SYS_MSYNC => linux_msync(a1, a2, a3),
+        SYS_SYNCFS => kernel(|| {
+            file::get_flags(a1)?; // EBADF; there's one filesystem to sync
+            crate::cache::sync_all();
+            Ok(0)
+        }),
         SYS_SYNC => kernel(|| {
             crate::cache::sync_all();
             Ok(0)
         }),
         SYS_GETDENTS64 => linux_getdents64(a1, a2, a3),
-        SYS_STAT | SYS_LSTAT => with_path(a1, |path| stat_path(path, a2)),
+        SYS_STAT => with_path(a1, |path| stat_path(path, true, a2)),
+        SYS_LSTAT => with_path(a1, |path| stat_path(path, false, a2)),
         SYS_FSTAT => linux_fstat(a1, a2),
         SYS_TRUNCATE => with_path(a1, |path| kernel(|| file::truncate_path(path, a2).map(|_| 0))),
         SYS_FTRUNCATE => kernel(|| file::truncate(a1, a2).map(|_| 0)),
         SYS_STATFS => with_path(a1, |path| linux_statfs(Some(path), a2)),
         SYS_FSTATFS => linux_statfs(None, a2),
-        SYS_NEWFSTATAT => {
-            if a4 & AT_EMPTY_PATH != 0 && c_string_is_empty(a2) {
-                linux_fstat(a1, a3)
-            } else {
-                with_at_path(a1, a2, |path| stat_path(path, a3))
-            }
-        }
-        SYS_ACCESS => with_path(a1, |path| kernel(|| file::stat(path).map(|_| 0))),
-        SYS_FACCESSAT => with_at_path(a1, a2, |path| kernel(|| file::stat(path).map(|_| 0))),
-        SYS_MKDIR => with_path(a1, |path| kernel(|| file::mkdir(path).map(|_| 0))),
-        SYS_MKDIRAT => with_at_path(a1, a2, |path| kernel(|| file::mkdir(path).map(|_| 0))),
+        SYS_NEWFSTATAT => with_target(a1, a2, a4, |target| match target {
+            Target::Descriptor(fd) => linux_fstat(fd, a3),
+            Target::Path(path, follow) => stat_path(path, follow, a3),
+        }),
+        SYS_ACCESS => linux_access(HERE, a1, a2, 0),
+        SYS_FACCESSAT => linux_access(a1, a2, a3, 0),
+        SYS_FACCESSAT2 => linux_access(a1, a2, a3, a4),
+        SYS_MKDIR => with_path(a1, |path| kernel(|| file::mkdir(path, a2).map(|_| 0))),
+        SYS_MKDIRAT => with_at_path(a1, a2, |path| kernel(|| file::mkdir(path, a3).map(|_| 0))),
+        SYS_MKNOD => with_path(a1, |path| kernel(|| file::mknod(path, a2, a3).map(|_| 0))),
+        SYS_MKNODAT => with_at_path(a1, a2, |path| kernel(|| file::mknod(path, a3, a4).map(|_| 0))),
         SYS_RMDIR => with_path(a1, |path| kernel(|| file::remove(path, true).map(|_| 0))),
         SYS_UNLINK => with_path(a1, |path| kernel(|| file::remove(path, false).map(|_| 0))),
         SYS_UNLINKAT if a3 as u32 as u64 & !AT_REMOVEDIR != 0 => -EINVAL, // flags: an int
@@ -527,9 +547,8 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_CHDIR => with_path(a1, |path| kernel(|| file::chdir(path).map(|_| 0))),
         SYS_FCHDIR => kernel(|| file::directory_path(a1).and_then(|path| file::chdir(&path)).map(|_| 0)),
         SYS_GETCWD => linux_getcwd(a1, a2),
-        // No symbolic links on FAT: anything that exists isn't one.
-        SYS_READLINK => with_path(a1, not_a_link),
-        SYS_READLINKAT => with_at_path(a1, a2, not_a_link),
+        SYS_READLINK => with_path(a1, |path| linux_readlink(path, a2, a3)),
+        SYS_READLINKAT => with_at_path(a1, a2, |path| linux_readlink(path, a3, a4)),
         SYS_FCNTL => linux_fcntl(a1, a2, a3),
         SYS_IOCTL => linux_ioctl(a1, a2, a3),
 
@@ -586,7 +605,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_PRLIMIT64 => linux_prlimit(a1, a2, a3, a4, false),
         SYS_SCHED_GETAFFINITY => linux_sched_getaffinity(a1, a2, a3),
         SYS_SCHED_SETAFFINITY => linux_sched_setaffinity(a1, a2, a3),
-        SYS_UMASK => 0o022,
+        SYS_UMASK => scheduler::set_current_umask(a1 as u16 & 0o777) as i64,
         SYS_ARCH_PRCTL => linux_arch_prctl(a1, a2),
         SYS_UNAME => linux_uname(a1),
         SYS_EXIT => process::exit_thread(a1),
@@ -600,20 +619,21 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_NANOSLEEP => linux_nanosleep(1, 0, a1, a2),
         SYS_CLOCK_NANOSLEEP => linux_nanosleep(a1, a2, a3, a4),
         SYS_SYSINFO => linux_sysinfo(a1),
-        SYS_UTIMES => linux_utimes(AT_FDCWD as u64, a1, a2, false),
-        SYS_FUTIMESAT => linux_utimes(a1, a2, a3, false),
-        SYS_UTIMENSAT => linux_utimes(a1, a2, a3, true),
-        // FAT has no permission bits or owners. Changing them succeeds and
-        // does nothing, as on Linux's FAT mounted with `quiet`: git, for
-        // one, won't make a repository where chmod fails.
-        SYS_CHMOD | SYS_CHOWN | SYS_LCHOWN => with_path(a1, exists),
-        SYS_FCHMOD | SYS_FCHOWN => kernel(|| file::fstat(a1).map(|_| 0)),
-        SYS_FCHOWNAT if frame.r8 & AT_EMPTY_PATH != 0 && c_string_is_empty(a2) => kernel(|| file::fstat(a1).map(|_| 0)),
-        SYS_FCHMODAT | SYS_FCHOWNAT => with_at_path(a1, a2, exists),
-        SYS_LINK => linux_link(AT_FDCWD as u64, a1, AT_FDCWD as u64, a2),
-        SYS_LINKAT => linux_link(a1, a2, a3, a4),
-        SYS_SYMLINK => with_path(a1, |_| with_path(a2, |to| kernel(|| file::refuse_link(None, to)))),
-        SYS_SYMLINKAT => with_path(a1, |_| with_at_path(a2, a3, |to| kernel(|| file::refuse_link(None, to)))),
+        SYS_UTIMES => linux_utimes(HERE, a1, a2, 0, false),
+        SYS_FUTIMESAT => linux_utimes(a1, a2, a3, 0, false),
+        SYS_UTIMENSAT => linux_utimes(a1, a2, a3, a4, true),
+        SYS_CHMOD => linux_chmod(HERE, a1, a2, 0),
+        SYS_FCHMOD => kernel(|| file::set_mode(Target::Descriptor(a1), a2).map(|_| 0)),
+        SYS_FCHMODAT => linux_chmod(a1, a2, a3, 0),
+        SYS_FCHMODAT2 => linux_chmod(a1, a2, a3, a4),
+        SYS_CHOWN => linux_chown(HERE, a1, a2, a3, 0),
+        SYS_LCHOWN => linux_chown(HERE, a1, a2, a3, AT_SYMLINK_NOFOLLOW),
+        SYS_FCHOWN => kernel(|| file::set_owner(Target::Descriptor(a1), a2, a3).map(|_| 0)),
+        SYS_FCHOWNAT => linux_chown(a1, a2, a3, a4, frame.r8),
+        SYS_LINK => linux_link(HERE, a1, HERE, a2, 0),
+        SYS_LINKAT => linux_link(a1, a2, a3, a4, frame.r8),
+        SYS_SYMLINK => linux_symlink(a1, HERE, a2),
+        SYS_SYMLINKAT => linux_symlink(a1, a2, a3),
 
         number => {
             crate::serial_println!(
@@ -648,20 +668,108 @@ pub(crate) fn kernel(f: impl FnOnce() -> Result<i64, i64>) -> i64 {
     }
 }
 
-/// link and linkat: refused (`file::refuse_link`).
-fn linux_link(from_dir: u64, from: u64, to_dir: u64, to: u64) -> i64 {
-    with_at_path(from_dir, from, |from| with_at_path(to_dir, to, |to| kernel(|| file::refuse_link(Some(from), to))))
+/// What a call with a directory descriptor, a path and `AT_` flags is
+/// about: the path, not following a symbolic link at its end with
+/// AT_SYMLINK_NOFOLLOW; or, for an empty path with AT_EMPTY_PATH, the
+/// descriptor itself. Other flags are EINVAL.
+fn with_target(dirfd: u64, path: u64, flags: u64, f: impl FnOnce(Target) -> i64) -> i64 {
+    const AT_NO_AUTOMOUNT: u64 = 0x800; // nothing here is mounted on use
+    let flags = flags as u32 as u64;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT) != 0 {
+        return -EINVAL;
+    }
+    if flags & AT_EMPTY_PATH != 0 && c_string_is_empty(path) {
+        return match dirfd as u32 as i32 {
+            fd if fd as i64 == AT_FDCWD => f(Target::Path(".", true)),
+            fd if fd < 0 => -EBADF,
+            fd => f(Target::Descriptor(fd as u64)),
+        };
+    }
+    with_at_path(dirfd, path, |path| f(Target::Path(path, flags & AT_SYMLINK_NOFOLLOW == 0)))
+}
+
+/// access, faccessat and faccessat2.
+fn linux_access(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
+    with_target(dirfd, path, flags & !AT_EACCESS, |target| {
+        kernel(|| match target {
+            Target::Path(path, follow) => file::access(path, mode, follow).map(|_| 0),
+            Target::Descriptor(fd) => file::fstat(fd).map(|_| 0),
+        })
+    })
+}
+
+/// chmod, fchmodat and fchmodat2.
+fn linux_chmod(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
+    with_target(dirfd, path, flags, |target| kernel(|| file::set_mode(target, mode).map(|_| 0)))
+}
+
+/// chown, lchown and fchownat.
+fn linux_chown(dirfd: u64, path: u64, uid: u64, gid: u64, flags: u64) -> i64 {
+    with_target(dirfd, path, flags, |target| kernel(|| file::set_owner(target, uid, gid).map(|_| 0)))
+}
+
+/// link and linkat, which follows a symbolic link at the end of the first
+/// path only with AT_SYMLINK_FOLLOW.
+fn linux_link(from_dir: u64, from: u64, to_dir: u64, to: u64, flags: u64) -> i64 {
+    let flags = flags as u32 as u64;
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return -EINVAL;
+    }
+    let nofollow = if flags & AT_SYMLINK_FOLLOW == 0 { AT_SYMLINK_NOFOLLOW } else { 0 };
+    with_target(from_dir, from, flags & AT_EMPTY_PATH | nofollow, |target| {
+        // One path is copied to the stack while the other is read in.
+        let (path, follow) = match target {
+            Target::Path(path, follow) => (path, follow),
+            Target::Descriptor(_) => {
+                return with_at_path(to_dir, to, |to| kernel(|| file::link(target, to).map(|_| 0)));
+            }
+        };
+        let Some(path) = stack_copy(path) else { return -ENAMETOOLONG };
+        with_at_path(to_dir, to, |to| {
+            let path = core::str::from_utf8(&path.0[..path.1]).unwrap_or("");
+            kernel(|| file::link(Target::Path(path, follow), to).map(|_| 0))
+        })
+    })
+}
+
+/// symlink and symlinkat: `path` becomes a link to `target`.
+fn linux_symlink(target: u64, dirfd: u64, path: u64) -> i64 {
+    with_path(target, |target| with_at_path(dirfd, path, |path| kernel(|| file::symlink(target, path).map(|_| 0))))
+}
+
+/// readlink and readlinkat: where the symbolic link at `path` points, as
+/// much of it as fits in `size` bytes at `buf`, without a NUL. Returns how
+/// much that is.
+fn linux_readlink(path: &str, buf: u64, size: u64) -> i64 {
+    if size as i32 <= 0 {
+        return -EINVAL;
+    }
+    let mut out = [0u8; 4096];
+    let result = kernel(|| {
+        let target = file::read_link(path)?;
+        let count = target.len().min(size as i32 as usize).min(out.len());
+        out[..count].copy_from_slice(&target[..count]);
+        Ok(count as i64)
+    });
+    if result > 0 {
+        if !user_range_ok(buf, result as usize, true) {
+            return -EFAULT;
+        }
+        copy_to_user(buf, &out[..result as usize]);
+    }
+    result
 }
 
 /// utimes, futimesat (`nanos` false: two `timeval`s) and utimensat (`nanos`:
 /// two `timespec`s, either of which can say "now" or "leave it"): set when
 /// the file at `path`, or open as `dirfd` if that's null, was last used and
-/// last changed. Only the second is kept. A null `times` means now.
-fn linux_utimes(dirfd: u64, path: u64, times: u64, nanos: bool) -> i64 {
+/// last changed. A null `times` means now.
+fn linux_utimes(dirfd: u64, path: u64, times: u64, flags: u64, nanos: bool) -> i64 {
     const UTIME_NOW: u64 = 0x3fff_ffff;
     const UTIME_OMIT: u64 = 0x3fff_fffe;
-    let now = crate::time::now().0;
-    let mut modified = Some(now);
+    let (seconds, part) = crate::time::now();
+    let now = Time { seconds: seconds as i64, nanos: part as u32 };
+    let mut set = [Some(now); 2];
     if times != 0 {
         if !user_range_ok(times, 32, false) {
             return -EFAULT;
@@ -669,32 +777,27 @@ fn linux_utimes(dirfd: u64, path: u64, times: u64, nanos: bool) -> i64 {
         let mut raw = [0u8; 32];
         copy_from_user(times, &mut raw);
         let word = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
-        let special = |part: u64| nanos && (part == UTIME_NOW || part == UTIME_OMIT);
-        let limit = if nanos { 1_000_000_000 } else { 1_000_000 };
-        if [word(1), word(3)].iter().any(|&part| part >= limit && !special(part)) {
-            return -EINVAL;
+        let scale = if nanos { 1 } else { 1000 };
+        for (time, at) in set.iter_mut().zip([0, 2]) {
+            *time = match word(at + 1) {
+                UTIME_NOW if nanos => Some(now),
+                UTIME_OMIT if nanos => None,
+                part if part >= 1_000_000_000 / scale => return -EINVAL,
+                part => Some(Time { seconds: word(at) as i64, nanos: (part * scale) as u32 }),
+            };
         }
-        modified = match word(3) {
-            UTIME_NOW if nanos => Some(now),
-            UTIME_OMIT if nanos => None,
-            _ => Some((word(2) as i64).max(0) as u64), // FAT starts in 1980 anyway
-        };
-        if nanos && word(1) == UTIME_OMIT && modified.is_none() {
+        if set == [None, None] {
             return 0; // nothing to do, whatever the path
         }
     }
+    let [accessed, modified] = set;
     if path == 0 && nanos {
-        return kernel(|| match modified {
-            Some(seconds) => file::set_modified(dirfd, seconds).map(|_| 0),
-            None => file::fstat(dirfd).map(|_| 0),
-        });
+        if flags != 0 {
+            return -EINVAL;
+        }
+        return kernel(|| file::set_times(Target::Descriptor(dirfd), accessed, modified).map(|_| 0));
     }
-    with_at_path(dirfd, path, |path| {
-        kernel(|| match modified {
-            Some(seconds) => file::set_modified_path(path, seconds).map(|_| 0),
-            None => file::stat(path).map(|_| 0),
-        })
-    })
+    with_target(dirfd, path, flags, |target| kernel(|| file::set_times(target, accessed, modified).map(|_| 0)))
 }
 
 /// Copy the NUL-terminated path at `ptr` in from the program, then call `f`
@@ -772,15 +875,6 @@ fn linux_membarrier(cmd: u64) -> i64 {
         0 => SUPPORTED as i64,
         cmd if cmd & SUPPORTED == cmd && cmd.is_power_of_two() => 0,
         _ => -EINVAL,
-    }
-}
-
-/// readlink() on a filesystem without symbolic links: EINVAL ("not a
-/// link") for anything that exists, ENOENT otherwise.
-fn not_a_link(path: &str) -> i64 {
-    match kernel(|| file::stat(path).map(|_| 0)) {
-        0 => -EINVAL,
-        errno => errno,
     }
 }
 
@@ -1185,10 +1279,36 @@ fn c_string_is_empty(ptr: u64) -> bool {
     }
 }
 
-fn open(path: &str, flags: u64) -> i64 {
-    kernel(|| file::open(path, flags).map(|fd| fd as i64))
+/// open(path, flags, mode): the new descriptor. A FIFO opened only for
+/// reading, or only for writing, waits until somebody opens its other end.
+fn open(path: &str, flags: u64, mode: u64) -> i64 {
+    // Held in an option so that it's dropped under the kernel's page table.
+    let mut handle = None;
+    let mut wait = kernel(|| {
+        let opened = file::open_handle(path, flags, mode)?;
+        let channel = file::must_wait(&opened);
+        handle = Some(opened);
+        Ok(channel.map_or(0, |channel| channel as i64))
+    });
+    // The channel is a kernel address, so negative too: errors are small.
+    if (-4095..0).contains(&wait) {
+        return wait;
+    }
+    if wait != 0 {
+        let armed = scheduler::Wait::new(&[wait as u64], None);
+        while wait != 0 {
+            wait = with_kernel_page_table(|| file::must_wait(handle.as_ref().unwrap()).map_or(0, |c| c as i64));
+            if wait != 0 {
+                if process::interrupted() {
+                    with_kernel_page_table(|| drop(handle.take()));
+                    return -ERESTARTSYS;
+                }
+                armed.sleep();
+            }
+        }
+    }
+    kernel(|| file::install(handle.take().unwrap(), flags).map(|fd| fd as i64))
 }
-
 
 /// struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type;
 /// char d_name[]; }, each record padded to a multiple of 8 bytes.
@@ -1197,8 +1317,6 @@ fn open(path: &str, flags: u64) -> i64 {
 /// entries' names are heap strings, which the program's own page table
 /// doesn't map. Only the finished buffer is copied out under the program's.
 fn linux_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
-    const DT_DIR: u8 = 4;
-    const DT_REG: u8 = 8;
     let record_len = |name: &str| (19 + name.len() + 1 + 7) & !7;
     let capacity = (count as usize).min(4096);
     let mut out = [0u8; 4096];
@@ -1214,13 +1332,13 @@ fn linux_getdents64(fd: u64, buf: u64, count: u64) -> i64 {
             true
         })?;
         let mut offset = 0usize;
-        for entry in &entries {
+        for file::DirEntryOut { entry, next } in &entries {
             let len = record_len(&entry.name);
             let record = &mut out[offset..offset + len];
             record[0..8].copy_from_slice(&entry.inode.to_le_bytes());
-            record[8..16].copy_from_slice(&entry.next.to_le_bytes()); // for lseek: the next entry's index
+            record[8..16].copy_from_slice(&next.to_le_bytes()); // for lseek: the next entry's index
             record[16..18].copy_from_slice(&(len as u16).to_le_bytes());
-            record[18] = if entry.is_dir { DT_DIR } else { DT_REG };
+            record[18] = (entry.kind >> 12) as u8; // DT_REG and so on are the types in a mode
             record[19..19 + entry.name.len()].copy_from_slice(entry.name.as_bytes());
             offset += len;
         }
@@ -1308,71 +1426,53 @@ fn random_ioctl(request: u64, arg: u64) -> i64 {
     }
 }
 
-/// Fill in a `struct stat` (x86-64 layout, 144 bytes) at `buf`. Every file
-/// is reported as owned by root and readable by everyone; programs (see
-/// `file::looks_executable`) and directories are executable too. The three
-/// times are all the one that's kept, when it last changed.
+/// Fill in a `struct stat` (x86-64 layout, 144 bytes) at `buf`.
 fn write_stat(buf: u64, stat: &file::Stat) -> i64 {
     if !user_range_ok(buf, 144, true) {
         return -EFAULT;
     }
-    let mode: u32 = match stat.kind {
-        file::Kind::Console => 0o020620, // character device
-        file::Kind::Device(_) => 0o020666,
-        file::Kind::Pipe => 0o010600,    // FIFO
-        file::Kind::Anonymous => 0o600,
-        file::Kind::Socket => 0o140755,
-        file::Kind::Dir => 0o040755,
-        file::Kind::File if stat.executable => 0o100755,
-        file::Kind::File => 0o100644,
-    };
-    let device: u64 = if stat.kind == file::Kind::Console { 5 } else { 1 };
     let mut out = [0u8; 144];
-    out[0..8].copy_from_slice(&device.to_le_bytes()); // st_dev
-    out[8..16].copy_from_slice(&stat.inode.to_le_bytes()); // st_ino
-    out[16..24].copy_from_slice(&(if stat.kind == file::Kind::Dir { 2u64 } else { 1 }).to_le_bytes()); // st_nlink
-    out[24..28].copy_from_slice(&mode.to_le_bytes()); // st_mode
-    // st_uid, st_gid, padding stay 0.
-    if stat.kind == file::Kind::Console {
-        out[40..48].copy_from_slice(&((4u64 << 8) | 1).to_le_bytes()); // st_rdev: tty1
-    }
-    if let file::Kind::Device(device) = stat.kind {
-        out[40..48].copy_from_slice(&device.to_le_bytes()); // st_rdev
-    }
-    out[48..56].copy_from_slice(&stat.size.to_le_bytes()); // st_size
-    out[56..64].copy_from_slice(&512u64.to_le_bytes()); // st_blksize
-    out[64..72].copy_from_slice(&stat.size.div_ceil(512).to_le_bytes()); // st_blocks
-    for time in [72, 88, 104] {
-        out[time..time + 8].copy_from_slice(&stat.modified.to_le_bytes()); // st_atime, st_mtime, st_ctime
+    let mut put = |at: usize, value: u64| out[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    put(0, stat.device);
+    put(8, stat.inode);
+    put(16, stat.links);
+    put(24, stat.mode as u64 | (stat.uid as u64) << 32); // st_mode, st_uid
+    put(32, stat.gid as u64); // st_gid, padding
+    put(40, stat.represents); // st_rdev
+    put(48, stat.size);
+    put(56, stat.block_size);
+    put(64, stat.sectors); // st_blocks
+    for (at, time) in [(72, stat.accessed), (88, stat.modified), (104, stat.changed)] {
+        put(at, time.seconds as u64);
+        put(at + 8, time.nanos as u64);
     }
     copy_to_user(buf, &out);
     0
 }
 
-fn stat_path(path: &str, buf: u64) -> i64 {
-    match with_kernel_page_table(|| file::stat(path)) {
+fn stat_path(path: &str, follow: bool, buf: u64) -> i64 {
+    match with_kernel_page_table(|| file::stat(path, follow)) {
         Ok(stat) => write_stat(buf, &stat),
         Err(errno) => -errno,
     }
 }
 
 /// statfs(path, buf) / fstatfs(fd, buf): the filesystem's size and free
-/// space, for `df`. `/proc` reports nothing; everything else is the FAT
-/// volume (fstatfs always reports it).
+/// space, for `df`. `/proc` reports nothing; everything else is the disk
+/// (fstatfs always reports it).
 fn linux_statfs(path: Option<&str>, buf: u64) -> i64 {
-    const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+    const EXT2_SUPER_MAGIC: u64 = 0xef53;
     const PROC_SUPER_MAGIC: u64 = 0x9fa0;
     if !user_range_ok(buf, 120, true) {
         return -EFAULT;
     }
     let found = with_kernel_page_table(|| -> Result<_, i64> {
-        let Some(path) = path else { return Ok(Some(crate::fs::usage().ok_or(file::EIO)?)) };
-        file::stat(path)?;
-        if crate::procfs::is_proc_path(&file::resolve(path)) {
-            Ok(None)
-        } else {
-            Ok(Some(crate::fs::usage().ok_or(file::EIO)?))
+        if let Some(path) = path
+            && file::is_proc(path)?
+        {
+            return Ok(None);
         }
+        Ok(Some(crate::fs::lock()?.usage()?))
     });
     // struct statfs: type, bsize, blocks, bfree, bavail, files, ffree,
     // fsid (two ints), namelen, frsize, flags, 4 spare: 15 words.
@@ -1385,14 +1485,16 @@ fn linux_statfs(path: Option<&str>, buf: u64) -> i64 {
             words[8] = 255;
             words[9] = 4096;
         }
-        Ok(Some((cluster, total, free))) => {
-            words[0] = MSDOS_SUPER_MAGIC;
-            words[1] = cluster;
-            words[2] = total;
-            words[3] = free;
-            words[4] = free;
+        Ok(Some(usage)) => {
+            words[0] = EXT2_SUPER_MAGIC;
+            words[1] = usage.block_size;
+            words[2] = usage.blocks;
+            words[3] = usage.free_blocks;
+            words[4] = usage.available_blocks;
+            words[5] = usage.inodes;
+            words[6] = usage.free_inodes;
             words[8] = 255;
-            words[9] = cluster;
+            words[9] = usage.block_size;
         }
     }
     let mut bytes = [0u8; 120];
@@ -2218,11 +2320,6 @@ fn linux_gettimeofday(tv: u64) -> i64 {
     0
 }
 
-/// 0 if `path` exists, -ENOENT if not.
-fn exists(path: &str) -> i64 {
-    kernel(|| file::stat(path).map(|_| 0))
-}
-
 /// nanosleep(req, rem) and clock_nanosleep(clock, flags, req, rem): wait
 /// until the requested time has passed, letting other threads run
 /// meanwhile. With TIMER_ABSTIME in `flags`, `req` is a time on `clock` to
@@ -2328,8 +2425,9 @@ fn linux_brk(addr: u64) -> i64 {
 }
 
 /// reboot(magic1, magic2, cmd, arg): restart, power off or halt the
-/// machine at once (src/power.rs), as `reboot -f` asks; nothing is
-/// written back first (BusyBox calls `sync` before it). Or turn Ctrl+Alt+Del's
+/// machine at once (src/power.rs), as `reboot -f` asks, once what's been
+/// written is on the disk. (Linux leaves that to the caller; BusyBox calls
+/// `sync` first anyway.) Or turn Ctrl+Alt+Del's
 /// immediate restart on or off. EINVAL for the wrong magic numbers or an
 /// unknown command, as on Linux; everything runs as root, so never EPERM.
 fn linux_reboot(magic1: u64, magic2: u64, cmd: u64) -> i64 {
@@ -2341,7 +2439,7 @@ fn linux_reboot(magic1: u64, magic2: u64, cmd: u64) -> i64 {
     }
     use crate::power::{perform, set_ctrl_alt_del_restarts, Action};
     if !matches!(cmd as u32, 0 | 0x89AB_CDEF) {
-        with_kernel_page_table(crate::fs::sync); // what's been written so far, not the page cache
+        with_kernel_page_table(crate::cache::sync_all);
     }
     match cmd as u32 {
         0x0123_4567 | 0xA1B2_C3D4 => perform(Action::Restart), // RESTART, RESTART2
