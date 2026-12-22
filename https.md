@@ -43,5 +43,5 @@ Now the child of `vfork`, or of `clone` with CLONE_VM, runs in the parent's own 
 ## Where it falls short
 
 - **BusyBox's `wget` doesn't check certificates,** and says so. Use `curl` for anything that matters.
-- `curl` has no HTTP/2, no compression (`--compressed`) and no IPv6, as they need more libraries or the kernel's IPv6.
+- `curl` has no HTTP/2 and no IPv6, as they need another library and the kernel's IPv6. (Compression came with `git.md`'s zlib.)
 - `clone` with CLONE_VM but not CLONE_THREAD still copies the descriptors, directory and signal handlers, even with CLONE_FILES, CLONE_FS or CLONE_SIGHAND.

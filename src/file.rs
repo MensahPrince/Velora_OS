@@ -294,6 +294,8 @@ pub struct Stat {
     /// Whether to report it as executable. FAT has no permission bits, so
     /// this goes by name: see `looks_executable`.
     pub executable: bool,
+    /// When it last changed, in seconds since 1970; 0 if that isn't kept.
+    pub modified: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -576,7 +578,7 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
         Some(_) if flags & O_DIRECTORY != 0 || names_dir(written) => return Err(ENOTDIR),
         Some(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(EEXIST),
         Some(meta) => {
-            let inode = cache::open(&meta.canonical, meta.size);
+            let inode = cache::open(&meta);
             if writable && flags & O_TRUNC != 0 {
                 inode.set_size(0)?;
             }
@@ -588,7 +590,7 @@ pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
             // before the first write-back.
             fs::write_file(&path, &[]).ok_or(ENOENT)?;
             let meta = fs::metadata(&path).ok_or(EIO)?;
-            let inode = cache::open(&meta.canonical, 0);
+            let inode = cache::open(&meta);
             Object::File(RegularFile { path, contents: Contents::Cached(inode), offset: 0, readable: access != O_WRONLY, writable })
         }
         None => return Err(ENOENT),
@@ -862,26 +864,31 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         // As `stat` reports them: devices, not files.
         Object::File(RegularFile { contents, .. }) if contents.device().is_some() => {
             let device = contents.device().unwrap_or(0);
-            Stat { kind: Kind::Device(device), size: 0, inode: device, executable: false }
+            Stat { kind: Kind::Device(device), size: 0, inode: device, executable: false, modified: 0 }
         }
         Object::File(f) => Stat {
             kind: Kind::File,
             size: f.size() as u64,
             inode: inode_of(&f.path),
             executable: looks_executable(&f.path),
+            modified: match &f.contents {
+                Contents::Cached(inode) => inode.modified(),
+                _ => crate::time::now().0, // /proc: made when read
+            },
         },
-        Object::Dir(d) => Stat { kind: Kind::Dir, size: 0, inode: inode_of(&d.path), executable: true },
-        Object::Console => Stat { kind: Kind::Console, size: 0, inode: 2, executable: false },
+        Object::Dir(d) => Stat { kind: Kind::Dir, size: 0, inode: inode_of(&d.path), executable: true, modified: fs::metadata(&d.path).map_or(0, |m| m.modified) },
+        Object::Console => Stat { kind: Kind::Console, size: 0, inode: 2, executable: false, modified: 0 },
         Object::PipeRead(end) | Object::PipeWrite(end) => Stat {
             kind: Kind::Pipe,
             size: 0,
             inode: Arc::as_ptr(&end.pipe) as u64,
             executable: false,
+            modified: 0,
         },
         // Every anonymous inode is the same one on Linux.
-        Object::Epoll(_) | Object::EventFd(_) => Stat { kind: Kind::Anonymous, size: 0, inode: 3, executable: false },
-        Object::Socket(core) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(core) as u64, executable: false },
-        Object::Inet(sock) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(sock.sock()) as u64, executable: false },
+        Object::Epoll(_) | Object::EventFd(_) => Stat { kind: Kind::Anonymous, size: 0, inode: 3, executable: false, modified: 0 },
+        Object::Socket(core) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(core) as u64, executable: false, modified: 0 },
+        Object::Inet(sock) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(sock.sock()) as u64, executable: false, modified: 0 },
     })
 }
 
@@ -1065,29 +1072,33 @@ pub fn stat(path: &str) -> Result<Stat, i64> {
     let written = path;
     let path = resolve(path);
     if is_console_path(&path) {
-        return Ok(Stat { kind: Kind::Console, size: 0, inode: inode_of(&path), executable: false });
+        return Ok(Stat { kind: Kind::Console, size: 0, inode: inode_of(&path), executable: false, modified: 0 });
     }
     if let Some((_, device)) = memory_device(&path) {
-        return Ok(Stat { kind: Kind::Device(device), size: 0, inode: device, executable: false });
+        return Ok(Stat { kind: Kind::Device(device), size: 0, inode: device, executable: false, modified: 0 });
     }
     if procfs::is_proc_path(&path) {
         // Sizes are 0, as on Linux: the contents are made when read.
         let is_dir = matches!(procfs::lookup(&path).ok_or(ENOENT)?, procfs::Node::Dir(_));
-        return Ok(Stat { kind: if is_dir { Kind::Dir } else { Kind::File }, size: 0, inode: inode_of(&path), executable: is_dir });
+        return Ok(Stat { kind: if is_dir { Kind::Dir } else { Kind::File }, size: 0, inode: inode_of(&path), executable: is_dir, modified: crate::time::now().0 });
     }
     let meta = fs::metadata(&path).ok_or(ENOENT)?;
     if !meta.is_dir && names_dir(written) {
         return Err(ENOTDIR);
     }
-    let size = if meta.is_dir { 0 } else { cache::size_of(&meta.canonical).unwrap_or(meta.size) };
+    let (size, modified) = match meta.is_dir {
+        true => (0, meta.modified),
+        false => cache::size_and_time(&meta.canonical).unwrap_or((meta.size, meta.modified)),
+    };
     if !meta.is_dir && crate::socket::is_socket_path(&meta.canonical) {
-        return Ok(Stat { kind: Kind::Socket, size: 0, inode: inode_of(&path), executable: false });
+        return Ok(Stat { kind: Kind::Socket, size: 0, inode: inode_of(&path), executable: false, modified: 0 });
     }
     Ok(Stat {
         kind: if meta.is_dir { Kind::Dir } else { Kind::File },
         size,
         inode: inode_of(&path),
         executable: looks_executable(&path),
+        modified,
     })
 }
 
@@ -1139,14 +1150,48 @@ pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
     }
 }
 
+/// utimensat(path): say the file last changed at `seconds` since 1970.
+/// Other things only have to exist: their times aren't kept.
+pub fn set_modified_path(path: &str, seconds: u64) -> Result<(), i64> {
+    if stat(path)?.kind != Kind::File {
+        return Ok(());
+    }
+    match fs::metadata(&resolve(path)) {
+        Some(meta) => cache::open(&meta).set_modified(seconds),
+        None => Ok(()), // in /proc
+    }
+}
+
+/// futimens(fd): `set_modified_path` for an open file.
+pub fn set_modified(fd: u64, seconds: u64) -> Result<(), i64> {
+    let handle = handle(fd)?;
+    let object = handle.object.lock();
+    match &*object {
+        Object::File(RegularFile { contents: Contents::Cached(inode), .. }) => inode.set_modified(seconds),
+        _ => Ok(()),
+    }
+}
+
+/// link and symlink, which FAT has neither of: ENOENT without the file to
+/// link to (`from`), EEXIST if there's something at `to`, else EPERM, as
+/// on Linux's FAT.
+pub fn refuse_link(from: Option<&str>, to: &str) -> Result<i64, i64> {
+    if let Some(from) = from {
+        stat(from)?;
+    }
+    check_parent(&resolve(to))?;
+    Err(if stat(to).is_ok() { EEXIST } else { crate::linux::EPERM })
+}
+
 /// fsync(fd): write the file back now.
 pub fn sync(fd: u64) -> Result<(), i64> {
     let handle = handle(fd)?;
     let mut object = handle.object.lock();
-    match &mut *object {
-        Object::File(f) => f.flush(),
-        _ => Ok(()),
+    if let Object::File(f) = &mut *object {
+        f.flush()?;
+        fs::flush();
     }
+    Ok(())
 }
 
 /// F_GETFL.
