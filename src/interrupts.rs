@@ -383,7 +383,7 @@ macro_rules! unhandled_pic_interrupt {
     ($name:ident, $vector:expr) => {
         extern "x86-interrupt" fn $name(_stack_frame: InterruptStackFrame) {
             let irq = ($vector - PIC_1_OFFSET) as u8;
-            if crate::net::virtio_net::interrupt(irq) {
+            if crate::net::card::interrupt(irq) {
                 crate::net::wake();
             }
             unsafe {

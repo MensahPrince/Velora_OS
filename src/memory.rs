@@ -433,8 +433,6 @@ impl BootInfoFrameAllocator {
     }
 }
 
-/// `count` physically contiguous frames (see `allocate_contiguous`), the
-/// first of them returned. They're never freed.
 /// Whether frames can be asked for now: there's an allocator, and it isn't
 /// what's running (its free list is on the heap, so it can be what needs
 /// the heap to grow). Interrupts must be off for the answer to last.
@@ -442,6 +440,8 @@ pub fn frames_available() -> bool {
     FRAME_ALLOCATOR.try_lock().is_some_and(|allocator| allocator.is_some())
 }
 
+/// `count` physically contiguous frames (see `allocate_contiguous`), the
+/// first of them returned. They're never freed.
 pub fn allocate_contiguous(count: u64) -> Option<PhysFrame> {
     x86_64::instructions::interrupts::without_interrupts(|| {
         FRAME_ALLOCATOR.lock().as_mut().expect("memory::init_frame_allocator was never called").allocate_contiguous(count)
@@ -564,6 +564,21 @@ static PHYSICAL_MEMORY_OFFSET: Mutex<Option<VirtAddr>> = Mutex::new(None);
 
 pub fn set_physical_memory_offset(offset: VirtAddr) {
     *PHYSICAL_MEMORY_OFFSET.lock() = Some(offset);
+}
+
+/// Where a device's memory, `size` bytes at physical address `phys`, is
+/// reached: in the map of physical memory, which every address space has.
+/// None if that doesn't reach so far up. (The processor knows by itself,
+/// from what the firmware set up, not to cache such addresses.)
+pub fn device_memory(phys: u64, size: u64) -> Option<u64> {
+    use x86_64::structures::paging::{OffsetPageTable, Translate};
+    let offset = physical_memory_offset();
+    let table = unsafe { &mut *(offset + kernel_l4_frame().start_address().as_u64()).as_mut_ptr() };
+    let mapper = unsafe { OffsetPageTable::new(table, offset) };
+    let start = offset.as_u64() + phys;
+    (0..size.div_ceil(4096))
+        .all(|page| mapper.translate_addr(VirtAddr::new(start + page * 4096)).is_some())
+        .then_some(start)
 }
 
 pub fn physical_memory_offset() -> VirtAddr {

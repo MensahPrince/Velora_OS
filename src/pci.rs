@@ -133,6 +133,19 @@ impl Device {
         read32(self.bus, self.slot, self.function, BAR0 + index * 4)
     }
 
+    /// Where the memory that base address register `index` describes is,
+    /// if it's memory and has been given a place.
+    pub fn memory_bar(&self, index: u8) -> Option<u64> {
+        let low = self.bar(index);
+        if low & 1 != 0 {
+            return None; // I/O ports
+        }
+        // Bits 1-2 being 2: a 64-bit address, the rest in the next one.
+        let high = if low >> 1 & 3 == 2 { self.bar(index + 1) } else { 0 };
+        let address = (high as u64) << 32 | (low & !0xF) as u64;
+        (address != 0).then_some(address)
+    }
+
     /// Turn on the command register's `bits` (I/O decoding, memory
     /// decoding, bus mastering for DMA).
     pub fn enable(&self, bits: u16) {

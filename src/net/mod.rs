@@ -1,6 +1,6 @@
 // ============================================================
 // net/mod.rs
-// Velora's IPv4 network: one Ethernet card (virtio_net.rs) and the
+// Velora's IPv4 network: one Ethernet card (card.rs) and the
 // loopback, with ARP, IPv4 and ICMP, as Linux's net/ipv4 (arp.c,
 // ip_input.c, ip_output.c, icmp.c, route.c) behaves for them. Sockets on
 // top are in inet.rs; the interfaces' settings and the routes in iface.rs.
@@ -20,7 +20,9 @@ pub mod inet;
 pub mod netlink;
 pub mod packet;
 pub mod tcp;
-pub mod virtio_net;
+pub mod card;
+mod e1000;
+mod virtio_net;
 
 use crate::scheduler::{self, Channel};
 use iface::{ETH0, LO};
@@ -36,7 +38,7 @@ pub(crate) fn next_ip_id() -> u16 {
     IP_ID.fetch_add(1, Ordering::Relaxed)
 }
 use spin::Mutex;
-use virtio_net::VirtioNet;
+use card::Card;
 
 pub type Ip = [u8; 4];
 pub type Mac = [u8; 6];
@@ -87,7 +89,7 @@ const ARP_QUEUE: usize = 101;
 /// How often the network thread looks without being woken.
 const POLL_NANOS: u64 = 50_000_000;
 
-static CARD: Mutex<Option<VirtioNet>> = Mutex::new(None);
+static CARD: Mutex<Option<Card>> = Mutex::new(None);
 static ARP: Mutex<Arp> = Mutex::new(Arp { entries: Vec::new(), pending: Vec::new() });
 /// What was sent on the loopback, waiting for the network thread.
 enum Looped {
@@ -140,7 +142,7 @@ pub fn has_card() -> bool {
 
 /// Whether the card has a link.
 fn link_up() -> bool {
-    CARD.lock().as_ref().is_some_and(VirtioNet::link_up)
+    CARD.lock().as_ref().is_some_and(Card::link_up)
 }
 
 // ------------------------------------------------------------------
@@ -152,13 +154,13 @@ fn link_up() -> bool {
 pub fn init() {
     let devices = crate::pci::scan();
     crate::serial_println!("[pci]   {} device functions found", devices.len());
-    match VirtioNet::probe(&devices) {
+    match Card::probe(&devices) {
         Some(card) => {
-            let mac = card.mac;
+            let mac = card.mac();
             let irq = card.irq_line();
             crate::serial_println!(
-                "[net]   virtio-net: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, IRQ {}, link {}",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], irq,
+                "[net]   {}: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, IRQ {}, link {}",
+                card.name(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], irq,
                 if card.link_up() { "up" } else { "down" }
             );
             iface::init(Some(mac));
@@ -167,7 +169,10 @@ pub fn init() {
         }
         None => {
             iface::init(None);
-            crate::serial_println!("[net]   no network card (virtio-net) found: loopback only");
+            crate::serial_println!("[net]   no network card it knows: loopback only");
+            for d in devices.iter().filter(|d| d.class == 2) {
+                crate::serial_println!("[net]   (there is a {:04x}:{:04x}, which has no driver)", d.vendor, d.device);
+            }
         }
     }
     scheduler::spawn(network_thread);
@@ -197,7 +202,7 @@ fn network_thread() -> ! {
     loop {
         // Armed before looking, so a wake while working isn't lost.
         let wait = scheduler::Wait::new(&[channel()], Some(crate::time::uptime_nanos() + POLL_NANOS));
-        let frames = CARD.lock().as_mut().map(VirtioNet::receive).unwrap_or_default();
+        let frames = CARD.lock().as_mut().map(Card::receive).unwrap_or_default();
         for frame in frames {
             ethernet_input(&frame);
         }
