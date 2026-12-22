@@ -20,10 +20,11 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Users and permissions: an ordinary user, `su`, `login` and `passwd`, set-user-ID programs and capabilities (see `users.md`).
 - ptys: `/dev/ptmx` and `/dev/pts`, so Neovim's `:terminal`, `script` and `telnetd` work (see `pty.md`).
 - `ssh`: OpenSSH's client and server, and `git` over ssh (see `ssh.md`).
+- `tmux`, `flock`, and line drawing on the console (see `tmux.md`).
 
 ## Where we are
 
-Users and permissions came on 2026-12-22 (branch `feat/users`), right after ext2. Velora still starts in a root shell. ptys (branch `feat/ptys`) and ssh (branch `feat/ssh`) followed the same day. The networking parts left, below, are for when something needs them.
+Users and permissions came on 2026-12-22 (branch `feat/users`), right after ext2. Velora still starts in a root shell. ptys (branch `feat/ptys`), ssh (branch `feat/ssh`) and tmux (branch `feat/tmux`) followed the same day. The networking parts left, below, are for when something needs them.
 
 ## Known bugs
 
@@ -40,9 +41,9 @@ None at the moment.
 
 ## Terminal apps
 
-- **A terminal multiplexer** (`tmux`): the ptys it needs are there.
 - **inotify**, so Neovim and others notice files changing.
-- **flock and fcntl locks**, which some programs (and Neovim's swap files, partly) use.
+- **fcntl locks**, which some programs use: for now every one is granted. (`flock` is done.)
+- **More threads:** 32 at most for the whole system, which tmux and ssh together can reach.
 - **More of the terminal:** 256 colours and true colour (a framebuffer console instead of VGA text), underline, mouse reporting, and a clipboard (OSC 52).
 - **signalfd and timerfd**, if a libuv-based program wants them.
 - **A bigger disk image**, or a second disk, for more programs.

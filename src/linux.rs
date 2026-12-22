@@ -101,6 +101,7 @@ const SYS_SENDFILE: u64 = 40;
 const SYS_EXIT: u64 = 60;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
+const SYS_FLOCK: u64 = 73;
 const SYS_FSYNC: u64 = 74;
 const SYS_MSYNC: u64 = 26;
 const SYS_SYNC: u64 = 162;
@@ -516,6 +517,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_PREAD64 => linux_pread(a1, a2, a3, a4),
         SYS_PWRITE64 => linux_pwrite(a1, a2, a3, a4),
         SYS_LSEEK => kernel(|| file::lseek(a1, a2 as i64, a3).map(|p| p as i64)),
+        SYS_FLOCK => linux_flock(a1, a2),
         SYS_FSYNC | SYS_FDATASYNC => kernel(|| file::sync(a1).map(|_| 0)),
         // Which file a range maps isn't recorded, so every file with
         // shared writable pages is written back.
@@ -1266,7 +1268,9 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
 fn print_bytes(bytes: &[u8]) {
     // UTF-8, decoded by the screen itself, so a character split between
     // two writes still comes out whole.
-    crate::vga_buffer::write_bytes(bytes);
+    use crate::tty::{CONSOLE, ONLCR, OPOST};
+    let newline_returns = CONSOLE.termios().oflag & (OPOST | ONLCR) == OPOST | ONLCR;
+    crate::vga_buffer::write_bytes(bytes, newline_returns);
     // A query (where's the cursor?) is answered on the terminal's input.
     if let Some((reply, len)) = crate::vga_buffer::take_report() {
         for &byte in &reply[..len] {
@@ -1275,8 +1279,10 @@ fn print_bytes(bytes: &[u8]) {
     }
 }
 
-/// writev(fd, iov, iovcnt): `write` for each `struct iovec { void *base;
-/// size_t len; }` in turn. musl's printf goes through this.
+/// writev(fd, iov, iovcnt): one write of several buffers, each a `struct
+/// iovec { void *base; size_t len; }`. musl's printf goes through this. As
+/// `write`, it says how much was written if it has to stop partway, and
+/// what a pipe would take whole (up to 4096 bytes) isn't split.
 fn linux_writev(fd: u64, iov: u64, iovcnt: u64) -> i64 {
     if let Some(result) = crate::socket::writev(fd, iov, iovcnt) {
         return result;
@@ -1284,20 +1290,43 @@ fn linux_writev(fd: u64, iov: u64, iovcnt: u64) -> i64 {
     if iovcnt > 1024 {
         return -EINVAL;
     }
-    let mut total = 0i64;
-    for i in 0..iovcnt {
+    if !user_range_ok(iov, iovcnt as usize * 16, false) {
+        return -EFAULT;
+    }
+    let entry = |i: u64| {
         let mut entry = [0u8; 16];
         copy_from_user(iov + i * 16, &mut entry);
-        let base = u64::from_le_bytes(entry[0..8].try_into().unwrap());
-        let len = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+        (u64::from_le_bytes(entry[0..8].try_into().unwrap()), u64::from_le_bytes(entry[8..16].try_into().unwrap()))
+    };
+
+    // Small enough to go as one: put together first.
+    let mut staged = [0u8; 4096];
+    let mut gathered = Some(0);
+    for i in 0..iovcnt {
+        let (base, len) = entry(i);
+        gathered = gathered.filter(|&at| len <= (staged.len() - at) as u64 && (len == 0 || user_range_ok(base, len as usize, false)));
+        let Some(at) = gathered else { break };
+        copy_from_user(base, &mut staged[at..at + len as usize]);
+        gathered = Some(at + len as usize);
+    }
+    if let Some(len) = gathered.filter(|&len| len > 0) {
+        return write_bytes(fd, &staged[..len]).map_or_else(|errno| -errno, |written| written as i64);
+    }
+
+    let mut total = 0i64;
+    for i in 0..iovcnt {
+        let (base, len) = entry(i);
         if len == 0 {
             continue;
         }
         let result = linux_write(fd, base, len);
         if result < 0 {
-            return result;
+            return if total > 0 { total } else { result };
         }
         total += result;
+        if (result as u64) < len {
+            break;
+        }
     }
     total
 }
@@ -1612,6 +1641,34 @@ fn linux_getcwd(buf: u64, size: u64) -> i64 {
     }
     copy_to_user(buf, &out[..len + 1]);
     len as i64 + 1
+}
+
+/// flock(fd, operation): waits for the lock, unless LOCK_NB says not to.
+fn linux_flock(fd: u64, operation: u64) -> i64 {
+    const LOCK_SH: u32 = 1;
+    const LOCK_EX: u32 = 2;
+    const LOCK_NB: u32 = 4;
+    const LOCK_UN: u32 = 8;
+    let operation = operation as u32;
+    let exclusive = match operation & !LOCK_NB {
+        LOCK_SH => Some(false),
+        LOCK_EX => Some(true),
+        LOCK_UN => None,
+        _ => return -EINVAL,
+    };
+    let mut wait: Option<scheduler::Wait> = None;
+    loop {
+        match with_kernel_page_table(|| file::flock(fd, exclusive)) {
+            Ok(()) => return 0,
+            Err(file::WOULD_BLOCK) if operation & LOCK_NB != 0 => return -file::EAGAIN,
+            Err(file::WOULD_BLOCK) if process::interrupted() => return -ERESTARTSYS,
+            Err(file::WOULD_BLOCK) => match &wait {
+                Some(wait) => wait.sleep(),
+                None => wait = Some(scheduler::Wait::new(&[file::flock_channel()], None)),
+            },
+            Err(errno) => return -errno,
+        }
+    }
 }
 
 /// fcntl(fd, cmd, arg).

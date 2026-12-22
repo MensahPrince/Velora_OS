@@ -4,18 +4,22 @@
 // getdents64's d_off (telldir/seekdir) and the `.` and `..` entries;
 // rename's errno for a missing or non-directory parent; and the small
 // ones: unlinkat's flags, O_CREAT on a directory, fstat of /dev/null, and
-// a trailing slash on a file. Works in a directory `fstest.d` it makes
+// a trailing slash on a file. Then flock. Works in a directory `fstest.d` it makes
 // and removes. Prints one line per check and "fstest: OK" if every one
 // passed; `fstest NAME` runs one part.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef RENAME_NOREPLACE
@@ -229,10 +233,89 @@ static void small_part(void) {
     unlink("f");
 }
 
+static void on_alarm(int sig) { (void)sig; }
+
+static long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void flock_part(void) {
+    int a = open("lock", O_RDWR | O_CREAT, 0644), b = open("lock", O_RDONLY), c = open("lock", O_WRONLY);
+    check(flock(a, LOCK_EX) == 0, "flock: an exclusive lock");
+    check(flock(a, LOCK_EX | LOCK_NB) == 0, "...again, by the same open file");
+    check(err_of(flock(b, LOCK_SH | LOCK_NB)) == EWOULDBLOCK, "...keeps another open file from a shared one");
+    check(err_of(flock(b, LOCK_EX | LOCK_NB)) == EWOULDBLOCK, "...and from an exclusive one");
+    int other = open("other", O_RDWR | O_CREAT, 0644);
+    check(flock(other, LOCK_EX | LOCK_NB) == 0, "another file has its own lock");
+    close(other);
+    check(flock(b, LOCK_UN) == 0, "LOCK_UN with no lock is fine");
+    int copy = dup(a);
+    close(a);
+    check(err_of(flock(b, LOCK_SH | LOCK_NB)) == EWOULDBLOCK, "a dup keeps the lock after the first is closed");
+    close(copy);
+    check(flock(b, LOCK_SH | LOCK_NB) == 0, "closing the last gives it up");
+    check(flock(c, LOCK_SH | LOCK_NB) == 0, "two can share");
+    check(err_of(flock(b, LOCK_EX | LOCK_NB)) == EWOULDBLOCK, "a shared one can't become exclusive beside another");
+    check(flock(c, LOCK_EX | LOCK_NB) == 0, "...and is lost by trying");
+    check(err_of(flock(c, 0)) == EINVAL && err_of(flock(c, LOCK_SH | LOCK_EX)) == EINVAL, "neither kind, or both: EINVAL");
+    check(err_of(flock(99, LOCK_SH)) == EBADF, "not open: EBADF");
+
+    long start = now_ms();
+    pid_t child = fork();
+    if (child == 0) {
+        // It has the lock too, through its copy of c, until it's gone.
+        close(b);
+        usleep(200000);
+        _exit(0);
+    }
+    close(c);
+    check(flock(b, LOCK_EX) == 0 && now_ms() - start >= 150, "waiting for a lock, until its holder exits");
+    waitpid(child, NULL, 0);
+
+    int d = open("lock", O_RDWR);
+    struct sigaction action = {.sa_handler = on_alarm};
+    sigaction(SIGALRM, &action, NULL);
+    ualarm(100000, 0);
+    check(err_of(flock(d, LOCK_EX)) == EINTR, "a signal ends the wait: EINTR");
+    int ends[2];
+    pipe(ends);
+    check(flock(ends[0], LOCK_EX | LOCK_NB) == 0, "a pipe can be locked");
+    close(ends[0]), close(ends[1]), close(b), close(d);
+
+    // Four processes adding to one number, 100 times each.
+    int number = open("lock", O_RDWR | O_TRUNC);
+    write(number, "0", 1);
+    close(number);
+    for (int i = 0; i < 4; i++) {
+        if (fork() == 0) {
+            for (int j = 0; j < 100; j++) {
+                char text[16] = {0};
+                int fd = open("lock", O_RDWR);
+                flock(fd, LOCK_EX);
+                read(fd, text, 15);
+                if (j % 10 == 0) usleep(1000);
+                int len = snprintf(text, sizeof text, "%d", atoi(text) + 1);
+                pwrite(fd, text, len, 0);
+                close(fd);
+            }
+            _exit(0);
+        }
+    }
+    while (wait(NULL) > 0) {}
+    char text[16] = {0};
+    int fd = open("lock", O_RDONLY);
+    read(fd, text, 15);
+    close(fd);
+    check(atoi(text) == 400, "four processes taking turns lose nothing");
+    unlink("lock"), unlink("other");
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         {"rename", rename_part}, {"dots", dots_part}, {"dirents", dirents_part},
-        {"errors", errors_part}, {"small", small_part},
+        {"errors", errors_part}, {"small", small_part}, {"flock", flock_part},
     };
     mkdir("fstest.d", 0755);
     if (chdir("fstest.d") != 0) {

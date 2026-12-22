@@ -5,7 +5,7 @@
 // and F_GETPIPE_SZ work on any descriptor they apply to; dup3 refuses
 // unknown flags; tcsetpgrp checks the group; and a raw terminal read
 // waits VTIME. Prints one line per check and "ttytest: OK" if every one
-// passed; `ttytest NAME` runs one part (pipe, poll, ioctl, dup3, tty).
+// passed; `ttytest NAME` runs one part (pipe, writev, poll, ioctl, dup3, tty).
 //
 // The tty part needs the terminal as standard input, in the foreground;
 // it's skipped otherwise.
@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -179,6 +180,46 @@ static short poll_one(int fd, short events) {
     struct pollfd pfd = {fd, events, 0};
     int n = poll(&pfd, 1, 0);
     return n < 0 ? -1 : pfd.revents;
+}
+
+// writev to something that fills up partway.
+static void test_writev(void) {
+    static char big[200000];
+    int ends[2];
+    pipe(ends);
+    fcntl(ends[1], F_SETFL, O_NONBLOCK);
+    struct iovec two[2] = {{big, 10000}, {big, 100000}};
+    ssize_t first = writev(ends[1], two, 2);
+    // Linux fills it to the last byte; Velora may leave less than 4096.
+    check(first > 65536 - 4096 && first <= 65536, "writev that fills a pipe says how much went in");
+    check(writev(ends[1], two, 2) == -1 && errno == EAGAIN, "...and EAGAIN when nothing did");
+    read(ends[0], big, 4096);
+    // Room for 4096 now: a small one goes whole or not at all.
+    two[0].iov_len = 3000, two[1].iov_len = 1000;
+    check(writev(ends[1], two, 2) == 4000, "a small writev goes in whole");
+    check(writev(ends[1], two, 2) == -1 && errno == EAGAIN, "...or not at all");
+    int waiting = 0;
+    ioctl(ends[0], FIONREAD, &waiting);
+    check(waiting == first - 4096 + 4000, "...leaving nothing behind");
+    close(ends[0]);
+    signal(SIGPIPE, SIG_IGN);
+    check(writev(ends[1], two, 2) == -1 && errno == EPIPE, "writev to a pipe nobody reads: EPIPE");
+    signal(SIGPIPE, SIG_DFL);
+    close(ends[1]);
+
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    grantpt(master), unlockpt(master);
+    int slave = open(ptsname(master), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    two[0].iov_len = 10, two[1].iov_len = 100000;
+    first = writev(slave, two, 2);
+    check(first > 10 && first < 100010, "writev that fills a terminal says how much went in");
+    int calls = 1;
+    while (calls < 1000 && writev(slave, two, 2) > 0) calls++;
+    check(calls < 1000, "...and comes to an end");
+    close(slave), close(master);
+
+    check(writev(1, (struct iovec *)8, 1) == -1 && errno == EFAULT, "writev with a bad list: EFAULT");
+    check(writev(99, two, 2) == -1 && errno == EBADF, "writev to nothing: EBADF");
 }
 
 static void test_poll(void) {
@@ -389,7 +430,7 @@ int main(int argc, char **argv) {
         const char *name;
         void (*run)(void);
     } parts[] = {
-        {"pipe", test_pipe}, {"poll", test_poll}, {"ioctl", test_ioctl}, {"dup3", test_dup3}, {"tty", test_tty},
+        {"pipe", test_pipe}, {"writev", test_writev}, {"poll", test_poll}, {"ioctl", test_ioctl}, {"dup3", test_dup3}, {"tty", test_tty},
     };
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         if (!only || strcmp(only, parts[i].name) == 0) parts[i].run();

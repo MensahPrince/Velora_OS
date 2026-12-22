@@ -465,8 +465,8 @@ pub fn spawn_program(path: &str, name: &str, args: &[u8]) -> Option<scheduler::P
 /// The environment a program started by Velora's own `spawn` gets: where
 /// to find programs, the home directory, and what kind of terminal this
 /// is (one that understands the Linux console's escape sequences: see
-/// src/vga_buffer.rs).
-pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/", b"HOME=/", b"TERM=linux", b"PWD=/"];
+/// src/vga_buffer.rs), showing UTF-8.
+pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/", b"HOME=/", b"TERM=linux", b"LANG=C.UTF-8", b"PWD=/"];
 
 pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler::Pid> {
     // It has to be a program the caller may run, not only read. Unlike
