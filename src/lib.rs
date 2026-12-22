@@ -34,12 +34,14 @@ pub mod scheduler;
 pub mod userspace;
 pub mod syscall;
 pub mod elf;
+pub mod acpi;
 pub mod ahci;
 pub mod ata;
 pub mod cred;
 pub mod disk;
 pub mod ext2;
 pub mod framebuffer;
+pub mod handoff;
 pub mod fs;
 pub mod cache;
 pub mod file;
@@ -196,7 +198,12 @@ pub fn init() {
     linux::init();
     interrupts::init_idt();
     unsafe {
-        interrupts::PICS.lock().initialize();
+        let mut pics = interrupts::PICS.lock();
+        pics.initialize();
+        // Only the timer, the keyboard and the line to the second PIC: a
+        // BIOS leaves these on, and UEFI firmware leaves them all off.
+        // Devices' own come with their drivers (`interrupts::unmask_irq`).
+        pics.write_masks(!0b111, 0xFF);
     }
 }
 

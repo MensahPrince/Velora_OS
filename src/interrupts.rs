@@ -44,7 +44,7 @@ lazy_static! {
         idt[InterruptIndex::Keyboard.as_usize()].set_handler_fn(keyboard_interrupt_handler);
 
         // Every other PIC line (spurious IRQ7/IRQ15, RTC, a second serial
-        // port, ...) is left unmasked by PICS.initialize(). Without a
+        // port, ...) may be let through (`unmask_irq`). Without a
         // handler here, one of those firing would hit an empty IDT slot and
         // triple-fault the kernel. Give them all a minimal handler that just
         // acknowledges the interrupt.
@@ -375,8 +375,10 @@ impl InterruptIndex {
     }
 }
 
-/// Let interrupt line `irq` through the PICs (and the cascade line, for
-/// the second one).
+/// Let a PCI device's interrupt line `irq` through the PICs (and the
+/// cascade line, for the second one). PCI's interrupts are level-triggered,
+/// as devices share them, and the PICs have to be told; a BIOS does that,
+/// and UEFI firmware needn't.
 pub fn unmask_irq(irq: u8) {
     if irq >= 16 {
         return;
@@ -389,6 +391,15 @@ pub fn unmask_irq(irq: u8) {
         } else {
             second &= !(1 << (irq - 8));
             first &= !(1 << 2);
+        }
+        // The edge/level control registers: a bit for each line, which the
+        // timer's, the keyboard's and a few others don't have.
+        if !matches!(irq, 0 | 1 | 2 | 8 | 13) {
+            let mut levels = x86_64::instructions::port::Port::<u8>::new(if irq < 8 { 0x4D0 } else { 0x4D1 });
+            unsafe {
+                let set = levels.read() | 1 << (irq % 8);
+                levels.write(set);
+            }
         }
         unsafe { pics.write_masks(first, second) };
     });

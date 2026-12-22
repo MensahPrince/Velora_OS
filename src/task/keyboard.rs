@@ -58,6 +58,72 @@ pub fn init_queue() {
         .expect("keyboard::init_queue should only be called once");
 }
 
+/// Set up the keyboard controller (the 8042, or what imitates one): the
+/// keyboard on, with interrupts, and its codes translated to the older set
+/// this decodes. A BIOS leaves it like that; UEFI firmware needn't, and may
+/// leave a byte in it that would keep the next interrupt from ever coming.
+/// The mouse is off: nothing uses it. Called before interrupts are enabled.
+pub fn init_controller() {
+    use x86_64::instructions::port::Port;
+    const FULL: u8 = 1; // there's a byte to read
+    const BUSY: u8 = 2; // it hasn't taken the last one written
+    const READ_CONFIG: u8 = 0x20;
+    const WRITE_CONFIG: u8 = 0x60;
+    const MOUSE_OFF: u8 = 0xA7;
+    const KEYBOARD_OFF: u8 = 0xAD;
+    const KEYBOARD_ON: u8 = 0xAE;
+    /// In the configuration: interrupts for the keyboard and the mouse,
+    /// each one's clock stopped, and translation.
+    const INTERRUPT: u8 = 1;
+    const MOUSE_INTERRUPT: u8 = 1 << 1;
+    const STOPPED: u8 = 1 << 4;
+    const MOUSE_STOPPED: u8 = 1 << 5;
+    const TRANSLATE: u8 = 1 << 6;
+    /// To the keyboard itself: start sending keys. It answers 0xFA.
+    const START: u8 = 0xF4;
+
+    let (mut data, mut control) = (Port::<u8>::new(0x60), Port::<u8>::new(0x64));
+    // Every wait has an end, of a tenth of a second or so (reading a port
+    // takes about a microsecond), in case nothing answers.
+    let mut wait = |bit: u8, set: bool| (0..100_000).any(|_| (unsafe { control.read() } & bit != 0) == set);
+    let mut command = Port::<u8>::new(0x64);
+    let mut status = Port::<u8>::new(0x64);
+    unsafe {
+        if status.read() == 0xFF {
+            crate::serial_println!("[kbd]   no keyboard controller");
+            return;
+        }
+        for off in [KEYBOARD_OFF, MOUSE_OFF] {
+            wait(BUSY, false);
+            command.write(off);
+        }
+        wait(BUSY, false);
+        // Whatever was waiting: it holds 16 bytes at most.
+        for _ in 0..32 {
+            if status.read() & FULL == 0 {
+                break;
+            }
+            data.read();
+        }
+        command.write(READ_CONFIG);
+        if !wait(FULL, true) {
+            crate::serial_println!("[kbd]   the keyboard controller doesn't answer");
+            return;
+        }
+        let config = data.read();
+        wait(BUSY, false);
+        command.write(WRITE_CONFIG);
+        wait(BUSY, false);
+        data.write(config & !(MOUSE_INTERRUPT | STOPPED) | INTERRUPT | MOUSE_STOPPED | TRANSLATE);
+        wait(BUSY, false);
+        command.write(KEYBOARD_ON);
+        wait(BUSY, false);
+        data.write(START);
+        let answered = wait(FULL, true) && data.read() == 0xFA;
+        crate::serial_println!("[kbd]   the controller is set up, and a keyboard {}", if answered { "answers" } else { "doesn't answer" });
+    }
+}
+
 pub struct ScancodeStream {
     _private: (),
 }

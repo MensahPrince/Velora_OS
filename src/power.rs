@@ -206,11 +206,15 @@ fn restart() -> ! {
     halt_forever()
 }
 
-/// Power the machine off through the ACPI PM1a control register, setting
-/// SLP_EN with the sleep type for S5 (soft off), at the port each
-/// emulator puts it: QEMU's PIIX4 (0x604, SLP_TYP 0), Bochs and older
-/// QEMU (0xB004), VirtualBox (0x4004, SLP_TYP 5). Returns if none took.
+/// Power the machine off as its ACPI tables say to (src/acpi.rs). Without
+/// them, try the ACPI PM1a control register, setting SLP_EN with the sleep
+/// type for S5 (soft off), at the port each emulator puts it: QEMU's PIIX4
+/// (0x604, SLP_TYP 0), Bochs and older QEMU (0xB004), VirtualBox (0x4004,
+/// SLP_TYP 5). Returns if none took.
 fn power_off() {
+    if crate::acpi::power_off() {
+        return;
+    }
     unsafe {
         for (port, value) in [(0x604u16, 0x2000u16), (0xB004, 0x2000), (0x4004, 0x3400)] {
             Port::<u16>::new(port).write(value);
