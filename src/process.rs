@@ -402,7 +402,7 @@ fn open_executable(path: &str) -> Result<crate::elf::ElfFile<'static>, i64> {
     if meta.is_dir || !file::looks_executable(&resolved) {
         return Err(EACCES);
     }
-    let inode = crate::cache::open(&meta.canonical, meta.size);
+    let inode = crate::cache::open(&meta);
     Ok(crate::elf::ElfFile::new(crate::elf::Source::File(inode)))
 }
 

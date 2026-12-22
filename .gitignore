@@ -16,3 +16,7 @@
 # Built by scripts/build-curl.sh, copied onto fs.img by build.rs.
 /disk/curl
 /disk/cacert.pem
+
+# Built by scripts/build-git.sh, copied onto fs.img by build.rs.
+/disk/git
+/disk/git-remote-https

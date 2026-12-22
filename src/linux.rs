@@ -113,6 +113,17 @@ const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
 const SYS_UNLINK: u64 = 87;
 const SYS_READLINK: u64 = 89;
+const SYS_LINK: u64 = 86;
+const SYS_SYMLINK: u64 = 88;
+const SYS_CHMOD: u64 = 90;
+const SYS_FCHMOD: u64 = 91;
+const SYS_CHOWN: u64 = 92;
+const SYS_FCHOWN: u64 = 93;
+const SYS_LCHOWN: u64 = 94;
+const SYS_FCHOWNAT: u64 = 260;
+const SYS_LINKAT: u64 = 265;
+const SYS_SYMLINKAT: u64 = 266;
+const SYS_FCHMODAT: u64 = 268;
 const SYS_UMASK: u64 = 95;
 const SYS_GETTIMEOFDAY: u64 = 96;
 const SYS_SYSINFO: u64 = 99;
@@ -589,18 +600,20 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_NANOSLEEP => linux_nanosleep(1, 0, a1, a2),
         SYS_CLOCK_NANOSLEEP => linux_nanosleep(a1, a2, a3, a4),
         SYS_SYSINFO => linux_sysinfo(a1),
-        // File times aren't kept (FAT's are coarse, and nothing reads them
-        // back yet), so setting them only has to check the file exists.
-        // `touch` creates a missing file itself, with open(O_CREAT).
-        SYS_UTIMES => with_path(a1, exists),
-        SYS_FUTIMESAT => with_at_path(a1, a2, exists),
-        SYS_UTIMENSAT => {
-            if a2 == 0 {
-                kernel(|| file::fstat(a1).map(|_| 0)) // futimens(fd)
-            } else {
-                with_at_path(a1, a2, exists)
-            }
-        }
+        SYS_UTIMES => linux_utimes(AT_FDCWD as u64, a1, a2, false),
+        SYS_FUTIMESAT => linux_utimes(a1, a2, a3, false),
+        SYS_UTIMENSAT => linux_utimes(a1, a2, a3, true),
+        // FAT has no permission bits or owners. Changing them succeeds and
+        // does nothing, as on Linux's FAT mounted with `quiet`: git, for
+        // one, won't make a repository where chmod fails.
+        SYS_CHMOD | SYS_CHOWN | SYS_LCHOWN => with_path(a1, exists),
+        SYS_FCHMOD | SYS_FCHOWN => kernel(|| file::fstat(a1).map(|_| 0)),
+        SYS_FCHOWNAT if frame.r8 & AT_EMPTY_PATH != 0 && c_string_is_empty(a2) => kernel(|| file::fstat(a1).map(|_| 0)),
+        SYS_FCHMODAT | SYS_FCHOWNAT => with_at_path(a1, a2, exists),
+        SYS_LINK => linux_link(AT_FDCWD as u64, a1, AT_FDCWD as u64, a2),
+        SYS_LINKAT => linux_link(a1, a2, a3, a4),
+        SYS_SYMLINK => with_path(a1, |_| with_path(a2, |to| kernel(|| file::refuse_link(None, to)))),
+        SYS_SYMLINKAT => with_path(a1, |_| with_at_path(a2, a3, |to| kernel(|| file::refuse_link(None, to)))),
 
         number => {
             crate::serial_println!(
@@ -633,6 +646,55 @@ pub(crate) fn kernel(f: impl FnOnce() -> Result<i64, i64>) -> i64 {
         Ok(value) => value,
         Err(errno) => -errno,
     }
+}
+
+/// link and linkat: refused (`file::refuse_link`).
+fn linux_link(from_dir: u64, from: u64, to_dir: u64, to: u64) -> i64 {
+    with_at_path(from_dir, from, |from| with_at_path(to_dir, to, |to| kernel(|| file::refuse_link(Some(from), to))))
+}
+
+/// utimes, futimesat (`nanos` false: two `timeval`s) and utimensat (`nanos`:
+/// two `timespec`s, either of which can say "now" or "leave it"): set when
+/// the file at `path`, or open as `dirfd` if that's null, was last used and
+/// last changed. Only the second is kept. A null `times` means now.
+fn linux_utimes(dirfd: u64, path: u64, times: u64, nanos: bool) -> i64 {
+    const UTIME_NOW: u64 = 0x3fff_ffff;
+    const UTIME_OMIT: u64 = 0x3fff_fffe;
+    let now = crate::time::now().0;
+    let mut modified = Some(now);
+    if times != 0 {
+        if !user_range_ok(times, 32, false) {
+            return -EFAULT;
+        }
+        let mut raw = [0u8; 32];
+        copy_from_user(times, &mut raw);
+        let word = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+        let special = |part: u64| nanos && (part == UTIME_NOW || part == UTIME_OMIT);
+        let limit = if nanos { 1_000_000_000 } else { 1_000_000 };
+        if [word(1), word(3)].iter().any(|&part| part >= limit && !special(part)) {
+            return -EINVAL;
+        }
+        modified = match word(3) {
+            UTIME_NOW if nanos => Some(now),
+            UTIME_OMIT if nanos => None,
+            _ => Some((word(2) as i64).max(0) as u64), // FAT starts in 1980 anyway
+        };
+        if nanos && word(1) == UTIME_OMIT && modified.is_none() {
+            return 0; // nothing to do, whatever the path
+        }
+    }
+    if path == 0 && nanos {
+        return kernel(|| match modified {
+            Some(seconds) => file::set_modified(dirfd, seconds).map(|_| 0),
+            None => file::fstat(dirfd).map(|_| 0),
+        });
+    }
+    with_at_path(dirfd, path, |path| {
+        kernel(|| match modified {
+            Some(seconds) => file::set_modified_path(path, seconds).map(|_| 0),
+            None => file::stat(path).map(|_| 0),
+        })
+    })
 }
 
 /// Copy the NUL-terminated path at `ptr` in from the program, then call `f`
@@ -1248,8 +1310,8 @@ fn random_ioctl(request: u64, arg: u64) -> i64 {
 
 /// Fill in a `struct stat` (x86-64 layout, 144 bytes) at `buf`. Every file
 /// is reported as owned by root and readable by everyone; programs (see
-/// `file::looks_executable`) and directories are executable too. Times are
-/// all zero (FAT timestamps aren't kept yet).
+/// `file::looks_executable`) and directories are executable too. The three
+/// times are all the one that's kept, when it last changed.
 fn write_stat(buf: u64, stat: &file::Stat) -> i64 {
     if !user_range_ok(buf, 144, true) {
         return -EFAULT;
@@ -1280,6 +1342,9 @@ fn write_stat(buf: u64, stat: &file::Stat) -> i64 {
     out[48..56].copy_from_slice(&stat.size.to_le_bytes()); // st_size
     out[56..64].copy_from_slice(&512u64.to_le_bytes()); // st_blksize
     out[64..72].copy_from_slice(&stat.size.div_ceil(512).to_le_bytes()); // st_blocks
+    for time in [72, 88, 104] {
+        out[time..time + 8].copy_from_slice(&stat.modified.to_le_bytes()); // st_atime, st_mtime, st_ctime
+    }
     copy_to_user(buf, &out);
     0
 }
@@ -2275,6 +2340,9 @@ fn linux_reboot(magic1: u64, magic2: u64, cmd: u64) -> i64 {
         return -EINVAL;
     }
     use crate::power::{perform, set_ctrl_alt_del_restarts, Action};
+    if !matches!(cmd as u32, 0 | 0x89AB_CDEF) {
+        with_kernel_page_table(crate::fs::sync); // what's been written so far, not the page cache
+    }
     match cmd as u32 {
         0x0123_4567 | 0xA1B2_C3D4 => perform(Action::Restart), // RESTART, RESTART2
         0x4321_FEDC => perform(Action::PowerOff),

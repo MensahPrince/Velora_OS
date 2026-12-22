@@ -40,9 +40,9 @@ use std::process::Command;
 /// while staying small enough that formatting and copying a single small
 /// test binary onto it is effectively instant on every build.
 const FS_IMAGE_SIZE_BYTES: u64 = 16 * 1024 * 1024;
-/// With Neovim on it (8 MiB of program and 28 MiB of runtime files in
+/// With git, or with Neovim on it (8 MiB of program and 28 MiB of runtime files in
 /// some 2200 files, most smaller than a cluster), the image is bigger.
-const FS_IMAGE_SIZE_WITH_NEOVIM: u64 = 128 * 1024 * 1024;
+const FS_IMAGE_SIZE_LARGE: u64 = 128 * 1024 * 1024;
 
 /// Every disk-resident assembly program this kernel ships, as (source file
 /// stem, 8.3 name to give it on `fs.img`) — all built the same way (`as`,
@@ -61,7 +61,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/linux.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest")];
 
 /// C programs built the same way but without a C library (`-nostdlib`):
 /// they start at their own `_start` and make raw syscalls. `bare` is what
@@ -79,7 +79,7 @@ const MUSL_INTERPRETER: &str = "/lib/ld-musl-x86_64.so.1";
 /// compiling); `scripts/build-busybox.sh` builds it and puts it here.
 const BUSYBOX: &str = "disk/busybox";
 /// Shell scripts in `disk/` that go in `/bin` on `fs.img`, with BusyBox.
-const SCRIPTS: &[&str] = &["shutdown"];
+const SCRIPTS: &[&str] = &["shutdown", "less", "vi"];
 /// A prebuilt Neovim, its runtime files and its tree-sitter parsers,
 /// copied onto `fs.img` as `/bin/nvim`, `/usr/local/share/nvim/runtime`
 /// and `/usr/local/lib/nvim/parser` (where it looks for them) if they're
@@ -94,6 +94,20 @@ const NEOVIM_PARSERS: &str = "disk/nvim-parser";
 /// here.
 const CURL: &str = "disk/curl";
 const CERTIFICATES: &str = "disk/cacert.pem";
+/// A prebuilt static git, copied onto `fs.img` as `/bin/git` if it's there,
+/// and the program it runs for http and https, in its own directory;
+/// `scripts/build-git.sh` puts both here.
+const GIT: &str = "disk/git";
+const GIT_REMOTE: &str = "disk/git-remote-https";
+/// Where git looks for the programs it's made of. Most are git itself
+/// under other names; FAT has no links, so those are scripts.
+const GIT_CORE: &str = "usr/local/libexec/git-core";
+const GIT_SCRIPTS: &[(&str, &str)] = &[
+    ("git-remote-http", "#!/bin/sh\nexec /usr/local/libexec/git-core/git-remote-https \"$@\"\n"),
+    ("git-upload-pack", "#!/bin/sh\nexec git upload-pack \"$@\"\n"),
+    ("git-receive-pack", "#!/bin/sh\nexec git receive-pack \"$@\"\n"),
+    ("git-upload-archive", "#!/bin/sh\nexec git upload-archive \"$@\"\n"),
+];
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -133,6 +147,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", manifest_dir.join(NEOVIM).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(CURL).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(CERTIFICATES).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(GIT).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(GIT_REMOTE).display());
     for script in SCRIPTS {
         println!("cargo:rerun-if-changed={}", manifest_dir.join("disk").join(script).display());
     }
@@ -166,7 +182,10 @@ fn build_fs_image(
     if neovim.exists() && !Path::new(MUSL_INTERPRETER).exists() {
         println!("cargo:warning=fs.img: Neovim won't run: it needs {MUSL_INTERPRETER}, which isn't there.");
     }
-    write_image(fs_image, if with_neovim { FS_IMAGE_SIZE_WITH_NEOVIM } else { FS_IMAGE_SIZE_BYTES });
+    let git = manifest_dir.join(GIT);
+    let git_remote = manifest_dir.join(GIT_REMOTE);
+    let with_git = git.exists() && git_remote.exists();
+    write_image(fs_image, if with_neovim || with_git { FS_IMAGE_SIZE_LARGE } else { FS_IMAGE_SIZE_BYTES });
     run(Command::new("mkfs.fat")
         .args(["-F", "16", "-n", "VELORAFS"])
         .arg(fs_image))?;
@@ -283,7 +302,7 @@ fn build_fs_image(
     }
 
     let curl = manifest_dir.join(CURL);
-    if !busybox.exists() && (with_neovim || curl.exists()) {
+    if !busybox.exists() && (with_neovim || curl.exists() || with_git) {
         run(Command::new("mmd").arg("-i").arg(fs_image).arg("::bin"))?; // BusyBox's block makes it otherwise
     }
     if curl.exists() {
@@ -297,9 +316,27 @@ fn build_fs_image(
         run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&certificates).arg("::etc/ssl/certs/ca-certificates.crt"))?;
     }
 
+    if with_neovim || with_git {
+        run(Command::new("mmd").arg("-i").arg(fs_image).arg("::usr/local"))?;
+        run(Command::new("mmd").arg("-i").arg(fs_image).arg("::usr/local/share"))?;
+    }
+    if with_git {
+        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&git).arg("::bin/git"))?;
+        // It warns if there are no templates; an empty directory will do.
+        for dir in ["usr/local/libexec", GIT_CORE, "usr/local/share/git-core", "usr/local/share/git-core/templates"] {
+            run(Command::new("mmd").arg("-i").arg(fs_image).arg(format!("::{dir}")))?;
+        }
+        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&git_remote).arg(format!("::{GIT_CORE}/git-remote-https")))?;
+        for (name, contents) in GIT_SCRIPTS {
+            let file = out_dir.join(name);
+            std::fs::write(&file, contents).map_err(|e| format!("failed to write {}: {e}", file.display()))?;
+            run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&file).arg(format!("::{GIT_CORE}/{name}")))?;
+        }
+    }
+
     if with_neovim {
         run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&neovim).arg("::bin/nvim"))?;
-        for dir in ["usr/local", "usr/local/share", "usr/local/share/nvim", "usr/local/lib", "usr/local/lib/nvim"] {
+        for dir in ["usr/local/share/nvim", "usr/local/lib", "usr/local/lib/nvim"] {
             run(Command::new("mmd").arg("-i").arg(fs_image).arg(format!("::{dir}")))?;
         }
         for (from, to) in [(&neovim_runtime, "usr/local/share/nvim/runtime"), (&neovim_parsers, "usr/local/lib/nvim/parser")] {

@@ -178,7 +178,7 @@ fn read_rtc_epoch_seconds() -> u64 {
 
 /// Days from 1970-01-01 to the given date in the proleptic Gregorian
 /// calendar (the standard "days from civil" algorithm).
-fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+pub fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year / 400;
     let year_of_era = year - era * 400;
@@ -186,6 +186,30 @@ fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
     let day_of_year = (153 * month_index + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+/// The year, month and day that is `days` days after 1970-01-01: the other
+/// way from `days_from_civil`.
+pub fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let mut year = 1970 + days / 366; // never past the right one
+    while days_from_civil(year + 1, 1, 1) <= days {
+        year += 1;
+    }
+    let mut month = 12;
+    while days_from_civil(year, month, 1) > days {
+        month -= 1;
+    }
+    (year, month, days - days_from_civil(year, month, 1) + 1)
+}
+
+#[test_case]
+fn test_civil_from_days() {
+    for days in (0..60_000).step_by(17).chain([59, 60, 364, 365, 789, 790, 11_016, 11_017]) {
+        let (year, month, day) = civil_from_days(days);
+        assert_eq!(days_from_civil(year, month, day), days);
+        assert!((1..=12).contains(&month) && (1..=31).contains(&day));
+    }
+    assert_eq!(civil_from_days(11_016), (2000, 2, 29));
 }
 
 #[test_case]

@@ -1,0 +1,4 @@
+#!/busybox sh
+# less as a file, for programs that run it by name (git does); in the shell,
+# BusyBox runs its own at once.
+exec /busybox less "$@"

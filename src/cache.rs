@@ -43,7 +43,7 @@
 // waiting for an inode's lock: an inode's lock can be held across disk
 // I/O, and its holder may need the table. Eviction only ever `try_lock`s
 // other inodes, skipping busy ones. Every lock is taken by yielding until
-// it's free, as `fs::lock_fs` does: the holder can be preempted, and with
+// it's free, as `fs::lock_volume` does: the holder can be preempted, and with
 // interrupts on, spinning would just waste its turn.
 //
 // Like src/file.rs, everything here runs with the kernel's page table
@@ -64,7 +64,7 @@ pub const PAGE_SIZE: usize = 4096;
 
 /// How many pages one cache miss reads from the disk: the missed page and
 /// the ones after it, which a program reading the file in order will want
-/// next. Each disk read mounts the volume and finds the file again, so
+/// next. Each disk read finds the file again, so
 /// reading 64 KiB at once is much cheaper than 16 separate pages.
 const READ_AHEAD: u64 = 16;
 
@@ -90,6 +90,11 @@ struct State {
     backed: u64,
     /// How long the file is on the disk.
     on_disk: u64,
+    /// When its contents last changed, in seconds since 1970, rounded as FAT
+    /// keeps it (`fs::round_time`).
+    modified: u64,
+    /// `modified` has changed, maybe alone, and isn't on the disk yet.
+    restamped: bool,
     /// Cached pages, by page number within the file.
     pages: BTreeMap<u64, Page>,
     /// Being read in whole by `unlink`: none of its pages may be evicted,
@@ -196,6 +201,12 @@ impl Drop for State {
 }
 
 impl State {
+    /// Its contents change now.
+    fn touch(&mut self) {
+        self.modified = fs::round_time(crate::time::now().0);
+        self.restamped = true;
+    }
+
     /// A frame for a new page of this file, zeroed. Makes room first if
     /// the cache is full; `None` if memory has run out even after that.
     fn new_frame(&mut self) -> Option<PhysFrame> {
@@ -256,6 +267,10 @@ impl State {
     /// Write every dirty page back, and make the file on the disk exactly
     /// `size` bytes long.
     fn write_back(&mut self) -> Result<(), i64> {
+        // Whether a shared mapping was written to can't be seen: say it was.
+        if self.path.is_some() && self.pages.values().any(|p| p.shared_writable) {
+            self.touch();
+        }
         let Some(path) = &self.path else { return Ok(()) };
         let size = self.size;
         let mut pieces: Vec<(u64, &[u8])> = Vec::new();
@@ -269,10 +284,10 @@ impl State {
             let bytes: &[u8; PAGE_SIZE] = unsafe { frame_bytes(page.frame) };
             pieces.push((offset, &bytes[..length]));
         }
-        if pieces.is_empty() && self.backed == size && self.on_disk == size {
+        if pieces.is_empty() && self.backed == size && self.on_disk == size && !self.restamped {
             return Ok(()); // already matches the disk
         }
-        fs::write_back(path, self.backed, &pieces, size).ok_or(crate::file::EIO)?;
+        fs::write_back(path, self.backed, &pieces, size, self.modified).ok_or(crate::file::EIO)?;
         drop(pieces);
         for page in self.pages.values_mut() {
             page.dirty = false;
@@ -283,6 +298,7 @@ impl State {
         }
         self.backed = size;
         self.on_disk = size;
+        self.restamped = false;
         Ok(())
     }
 
@@ -338,9 +354,10 @@ fn prune() {
     });
 }
 
-/// The inode for the file at canonical path `path` (already known to be a
-/// file on the disk, of `size` bytes), from the table if it's there.
-pub fn open(path: &str, size: u64) -> Arc<Inode> {
+/// The inode for the file on the disk that `meta` describes, from the
+/// table if it's there.
+pub fn open(meta: &fs::Metadata) -> Arc<Inode> {
+    let (path, size) = (meta.canonical.as_str(), meta.size);
     let mut table = lock(&INODES);
     table
         .entry(key(path))
@@ -351,6 +368,8 @@ pub fn open(path: &str, size: u64) -> Arc<Inode> {
                     size,
                     backed: size,
                     on_disk: size,
+                    modified: meta.modified,
+                    restamped: false,
                     pages: BTreeMap::new(),
                     pinned: false,
                 }),
@@ -364,17 +383,20 @@ fn find(path: &str) -> Option<Arc<Inode>> {
     lock(&INODES).get(&key(path)).cloned()
 }
 
-/// The length of the file at canonical path `path` as the cache sees it (which can be
-/// ahead of the disk), if it's cached.
-pub fn size_of(path: &str) -> Option<u64> {
-    Some(lock(&find(path)?.state).size)
+/// The length of the file at canonical path `path`, and when it last
+/// changed, as the cache sees them (which can be ahead of the disk), if
+/// it's cached.
+pub fn size_and_time(path: &str) -> Option<(u64, u64)> {
+    let inode = find(path)?;
+    let state = lock(&inode.state);
+    Some((state.size, state.modified))
 }
 
 /// The whole file at `path` (any spelling), through the cache. For
 /// `execve`.
 pub fn read_whole(path: &str) -> Option<Vec<u8>> {
     let meta = fs::metadata(path).filter(|m| !m.is_dir)?;
-    let inode = open(&meta.canonical, meta.size);
+    let inode = open(&meta);
     let mut data = alloc::vec![0u8; inode.size() as usize];
     let count = inode.read(0, &mut data).ok()?;
     data.truncate(count);
@@ -384,6 +406,21 @@ pub fn read_whole(path: &str) -> Option<Vec<u8>> {
 impl Inode {
     pub fn size(&self) -> u64 {
         lock(&self.state).size
+    }
+
+    /// When its contents last changed, in seconds since 1970.
+    pub fn modified(&self) -> u64 {
+        lock(&self.state).modified
+    }
+
+    /// Say it last changed at `seconds` since 1970 (`utimensat`), on the
+    /// disk too.
+    pub fn set_modified(&self, seconds: u64) -> Result<(), i64> {
+        let mut state = lock(&self.state);
+        state.write_back()?; // first: that can set the time itself
+        state.modified = fs::round_time(seconds);
+        state.restamped = true;
+        state.write_back()
     }
 
     /// Read from `offset` into `buf`, as far as the end of the file.
@@ -411,6 +448,9 @@ impl Inode {
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), i64> {
         let mut state = lock(&self.state);
         let end = offset.checked_add(data.len() as u64).ok_or(crate::file::EFBIG)?;
+        if !data.is_empty() {
+            state.touch();
+        }
         let mut position = offset;
         while position < end {
             let index = position / PAGE_SIZE as u64;
@@ -453,6 +493,7 @@ impl Inode {
             state.backed = state.backed.min(length);
         }
         state.size = length;
+        state.touch();
         Ok(())
     }
 
@@ -516,12 +557,13 @@ pub fn sync_frames(frames: &[PhysFrame]) {
     }
 }
 
-/// Write back every cached file: `sync`.
+/// Write back every cached file, and settle the disk: `sync`.
 pub fn sync_all() {
     let inodes: Vec<Arc<Inode>> = lock(&INODES).values().cloned().collect();
     for inode in inodes {
         let _ = inode.flush();
     }
+    fs::sync();
 }
 
 /// What `unlink` took out of the cache, for `relink` to put back if the

@@ -962,6 +962,46 @@ fn kernel_has_table(addr: u64, level: u8, offset: VirtAddr) -> bool {
     true
 }
 
+/// Move `start` past everything in use, up to `limit`, until `length` bytes
+/// from it are free, in one pass over the page tables under `frame`
+/// (`base` and `level` as in `walk_range_level`). True once they are. Every
+/// `mmap` runs this over all the pages mapped below the answer, tens of
+/// thousands in a big program, so it's kept simpler than `walk_range`.
+unsafe fn skip_to_gap(
+    frame: PhysFrame,
+    level: u8,
+    base: u64,
+    start: &mut u64,
+    limit: u64,
+    length: u64,
+    offset: VirtAddr,
+) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    let table = unsafe { table_at(frame, offset) };
+    let span = 1u64 << (12 + 9 * (level as u32 - 1));
+    let first = (start.saturating_sub(base) / span) as usize;
+    let mut addr = base + first as u64 * span;
+    for entry in table.iter().skip(first) {
+        if addr >= limit {
+            break;
+        }
+        if !entry.is_unused() {
+            if addr > *start && addr - *start >= length {
+                return true;
+            }
+            if level == 1 || entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                *start = addr + span;
+            } else if let Ok(child) = entry.frame()
+                && unsafe { skip_to_gap(child, level - 1, addr, start, limit, length, offset) }
+            {
+                return true;
+            }
+        }
+        addr += span;
+    }
+    false
+}
+
 /// The lowest page-aligned address in `[base, limit)` where `length`
 /// bytes fit with nothing in use in the address space rooted at
 /// `l4_frame` (no page of the program's, no `PAST_END` marker, nothing of
@@ -981,26 +1021,18 @@ pub fn find_free_range(
 ) -> Option<u64> {
     let mut start = base;
     loop {
+        unsafe { skip_to_gap(l4_frame, 4, 0, &mut start, limit, length, offset) };
         let end = start.checked_add(length).filter(|&end| end <= limit)?;
-        let mut used = None;
-        walk_range(l4_frame, start, end, offset, &mut |addr, _| {
-            used = Some(addr);
-            false
-        });
         // The kernel's own regions (its heap above all, which a program's
         // table maps only where its threads' kernel stacks are), in the
         // 2 MiB granules `kernel_uses_region` refuses.
         let mut kernel = None;
-        if used.is_none() {
-            let (from, to) = (start & !0x1F_FFFF, (end + 0x1F_FFFF) & !0x1F_FFFF);
-            walk_range(kernel_l4_frame(), from, to.min(crate::elf::USER_LIMIT), offset, &mut |addr, _| {
-                kernel = Some((addr & !0x1F_FFFF) + 0x20_0000);
-                false
-            });
-        }
-        if let Some(addr) = used {
-            start = addr + 4096;
-        } else if let Some(next) = kernel {
+        let (from, to) = (start & !0x1F_FFFF, (end + 0x1F_FFFF) & !0x1F_FFFF);
+        walk_range(kernel_l4_frame(), from, to.min(crate::elf::USER_LIMIT), offset, &mut |addr, _| {
+            kernel = Some((addr & !0x1F_FFFF) + 0x20_0000);
+            false
+        });
+        if let Some(next) = kernel {
             start = next;
         } else if let Some(claimed_end) = busy(start, end) {
             start = (claimed_end + 4095) & !4095;
