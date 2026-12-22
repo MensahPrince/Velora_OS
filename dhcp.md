@@ -45,7 +45,5 @@ A non-blocking `connect` on the loopback could finish before the call returned, 
 
 ## Where it differs from Linux
 
-- No netlink, so BusyBox's `ip` doesn't work. Use `ifconfig` and `route`.
-- One address per interface, no aliases (`eth0:1`), no reject routes, and the hardware address can't be changed.
+- No aliases (`eth0:1`), and the hardware address can't be changed.
 - Packet sockets have no filters, no SOL_PACKET options and no SOCK_PACKET type, so `udhcpc -a` (checking by ARP that the address is free) doesn't work.
-- There's no `/proc/net/tcp` or `/proc/net/udp`, so no `netstat`.

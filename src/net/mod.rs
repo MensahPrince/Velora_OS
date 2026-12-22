@@ -17,6 +17,7 @@
 
 pub mod iface;
 pub mod inet;
+pub mod netlink;
 pub mod packet;
 pub mod tcp;
 pub mod virtio_net;
@@ -281,7 +282,9 @@ pub struct Route {
     pub src: Ip,
     pub local: bool,
     pub broadcast: bool,
-    next_hop: Ip,
+    /// The interface it goes through, and who on it takes the packet.
+    pub device: u32,
+    pub next_hop: Ip,
     pub mtu: usize,
 }
 
@@ -301,7 +304,8 @@ pub fn is_broadcast(ip: Ip) -> bool {
 /// `ip_route_output_key_hash_rcu` finds it. 0.0.0.0 is the socket's own
 /// address, or else 127.0.0.1. A local address goes to the loopback, with
 /// itself as the source; anything else needs an entry in the routing
-/// table (ENETUNREACH without one), but for a socket bound to an interface
+/// table (ENETUNREACH without one, or the error of a route that
+/// refuses), but for a socket bound to an interface
 /// everything is taken to be on its wire.
 pub fn route(dst: Ip, src: Ip, device: u32) -> Result<Route, i64> {
     const ENETUNREACH: i64 = 101;
@@ -311,20 +315,27 @@ pub fn route(dst: Ip, src: Ip, device: u32) -> Result<Route, i64> {
         (dst, _) => dst,
     };
     if is_local(dst) || device == LO {
-        return Ok(Route { dst, src: dst, local: true, broadcast: false, next_hop: dst, mtu: LOOPBACK_MTU });
+        return Ok(Route { dst, src: dst, local: true, broadcast: false, device: LO, next_hop: dst, mtu: LOOPBACK_MTU });
     }
     let broadcast = is_broadcast(dst);
     let direct = broadcast || is_multicast(dst);
-    let (index, gateway) = match iface::lookup(dst, device) {
-        Some(entry) => (entry.device, entry.gateway),
-        None if device != 0 => (device, ANY),
+    let (index, gateway, source) = match iface::lookup(dst, device) {
+        Some(Err(_)) if direct => (ETH0, ANY, ANY),
+        Some(entry) => {
+            let entry = entry?;
+            (entry.device, entry.gateway, entry.source)
+        }
+        None if device != 0 => (device, ANY, ANY),
+        // The end of a network of the card's that has no route.
+        None if broadcast && dst != BROADCAST => (ETH0, ANY, ANY),
         // Everyone on the network the source address is of.
-        None if dst == BROADCAST || is_multicast(dst) => (iface::owner(src).filter(|own| own.index != LO).ok_or(ENETUNREACH)?.index, ANY),
+        None if dst == BROADCAST || is_multicast(dst) => (iface::owner(src).filter(|own| own.index != LO).ok_or(ENETUNREACH)?.index, ANY, ANY),
         None => return Err(ENETUNREACH),
     };
     let own = iface::device(index).filter(|own| own.up).ok_or(ENETUNREACH)?;
     let next_hop = if direct || gateway == ANY { dst } else { gateway };
-    Ok(Route { dst, src: own.ip, local: false, broadcast, next_hop, mtu: own.mtu })
+    let src = if source != ANY { source } else { own.source(next_hop) };
+    Ok(Route { dst, src, local: false, broadcast, device: index, next_hop, mtu: own.mtu })
 }
 
 // ------------------------------------------------------------------
@@ -423,6 +434,8 @@ struct ArpEntry {
     ip: Ip,
     mac: Mac,
     expires: u64,
+    /// Given by a program, to be kept whatever is heard.
+    permanent: bool,
 }
 
 /// Packets for an address not resolved yet, as Linux's neighbour queue.
@@ -440,18 +453,62 @@ struct Arp {
 
 fn arp_lookup(ip: Ip) -> Option<Mac> {
     let now = crate::time::uptime_nanos();
-    ARP.lock().entries.iter().find(|e| e.ip == ip && e.expires > now).map(|e| e.mac)
+    ARP.lock().entries.iter().find(|e| e.ip == ip && (e.permanent || e.expires > now)).map(|e| e.mac)
 }
 
-/// Forget every address (the interface's own changed, or it's down).
-fn arp_flush() {
+/// Forget every address (the interface is down), or (its own changed)
+/// those that aren't permanent.
+fn arp_flush(all: bool) {
     let mut arp = ARP.lock();
-    arp.entries.clear();
+    arp.entries.retain(|e| e.permanent && !all);
     arp.pending.clear();
+}
+
+/// Who's known, or being asked for, on the card's network: the address,
+/// its hardware address, and whether it's permanent.
+fn neighbours() -> Vec<(Ip, Option<Mac>, bool)> {
+    let now = crate::time::uptime_nanos();
+    let arp = ARP.lock();
+    let known = arp.entries.iter().filter(|e| e.permanent || e.expires > now).map(|e| (e.ip, Some(e.mac), e.permanent));
+    let mut out: Vec<_> = known.collect();
+    out.extend(arp.pending.iter().filter(|p| !arp.entries.iter().any(|e| e.ip == p.ip)).map(|p| (p.ip, None, false)));
+    out
+}
+
+/// Forget one address, and what waits for it.
+fn arp_forget(ip: Ip) {
+    let mut arp = ARP.lock();
+    arp.entries.retain(|e| e.ip != ip);
+    arp.pending.retain(|p| p.ip != ip);
+}
+
+/// A program says what `ip`'s hardware address is. What waited for it goes.
+fn arp_learn(ip: Ip, mac: Mac, permanent: bool) {
+    let waiting = {
+        let mut arp = ARP.lock();
+        arp.entries.retain(|e| e.ip != ip);
+        arp.entries.push(ArpEntry { ip, mac, expires: crate::time::uptime_nanos() + ARP_KEEP, permanent });
+        let waiting = arp.pending.iter().position(|p| p.ip == ip);
+        waiting.map(|i| arp.pending.swap_remove(i).packets)
+    };
+    for packet in waiting.into_iter().flatten() {
+        send_frame(mac, ETH_IP, &packet);
+    }
+}
+
+/// The address to ask for `ip` from: the one the packet waiting is from,
+/// if it's the card's own.
+fn arp_source(packet: &[u8], ip: Ip) -> Ip {
+    let from = self::ip(packet, 12);
+    match iface::card() {
+        Some(card) if !card.addresses().any(|own| own.ip == from) => card.source(ip),
+        _ => from,
+    }
 }
 
 /// Hold `packet` until `ip` is resolved, asking for it if nobody has yet.
 fn arp_hold(ip: Ip, packet: Vec<u8>) {
+    let source = arp_source(&packet, ip);
     let ask = {
         let mut arp = ARP.lock();
         match arp.pending.iter_mut().find(|p| p.ip == ip) {
@@ -471,7 +528,7 @@ fn arp_hold(ip: Ip, packet: Vec<u8>) {
         }
     };
     if ask {
-        arp_request(ip);
+        arp_request(ip, source);
     }
 }
 
@@ -489,9 +546,9 @@ fn arp_packet(op: u16, sender_mac: Mac, sender_ip: Ip, target_mac: Mac, target_i
     out
 }
 
-fn arp_request(ip: Ip) {
+fn arp_request(ip: Ip, source: Ip) {
     let Some(iface) = iface::card() else { return };
-    send_frame(BROADCAST_MAC, ETH_ARP, &arp_packet(1, iface.mac, iface.ip, [0; 6], ip));
+    send_frame(BROADCAST_MAC, ETH_ARP, &arp_packet(1, iface.mac, source, [0; 6], ip));
 }
 
 /// An ARP packet, as `arp_process`: learn the sender if it's asking for
@@ -506,7 +563,7 @@ fn arp_input(data: &[u8]) {
     sender_mac.copy_from_slice(&data[8..14]);
     let sender_ip = ip(data, 14);
     let target_ip = ip(data, 24);
-    let for_us = iface.ip != ANY && target_ip == iface.ip;
+    let for_us = iface.addresses().any(|own| own.ip == target_ip);
     if sender_mac[0] & 1 != 0 {
         return; // a multicast sender is bogus
     }
@@ -515,11 +572,12 @@ fn arp_input(data: &[u8]) {
         let expires = crate::time::uptime_nanos() + ARP_KEEP;
         let known = arp.entries.iter().position(|e| e.ip == sender_ip);
         match known {
+            Some(i) if arp.entries[i].permanent => {}
             Some(i) => {
                 arp.entries[i].mac = sender_mac;
                 arp.entries[i].expires = expires;
             }
-            None if for_us => arp.entries.push(ArpEntry { ip: sender_ip, mac: sender_mac, expires }),
+            None if for_us => arp.entries.push(ArpEntry { ip: sender_ip, mac: sender_mac, expires, permanent: false }),
             None => {}
         }
         let waiting = arp.pending.iter().position(|p| p.ip == sender_ip);
@@ -528,7 +586,7 @@ fn arp_input(data: &[u8]) {
         None
     };
     if op == 1 && for_us {
-        send_frame(sender_mac, ETH_ARP, &arp_packet(2, iface.mac, iface.ip, sender_mac, sender_ip));
+        send_frame(sender_mac, ETH_ARP, &arp_packet(2, iface.mac, target_ip, sender_mac, sender_ip));
     }
     for packet in released.into_iter().flatten() {
         send_frame(sender_mac, ETH_IP, &packet);
@@ -542,7 +600,7 @@ fn arp_timers() {
     let mut ask = Vec::new();
     {
         let mut arp = ARP.lock();
-        arp.entries.retain(|e| e.expires > now);
+        arp.entries.retain(|e| e.permanent || e.expires > now);
         arp.pending.retain_mut(|p| {
             if p.next_try > now {
                 return true;
@@ -552,12 +610,14 @@ fn arp_timers() {
             }
             p.tries += 1;
             p.next_try = now + ARP_RETRY;
-            ask.push(p.ip);
+            ask.push((p.ip, p.packets.front().cloned()));
             true
         });
     }
-    for ip in ask {
-        arp_request(ip);
+    for (ip, packet) in ask {
+        if let Some(packet) = packet {
+            arp_request(ip, arp_source(&packet, ip));
+        }
     }
 }
 

@@ -274,7 +274,53 @@ pub struct Core {
     state: Mutex<State>,
 }
 
+/// Every AF_UNIX socket, for /proc/net/unix.
+static SOCKETS: Mutex<Vec<Weak<Core>>> = Mutex::new(Vec::new());
+
+/// /proc/net/unix. The state is Linux's SS_UNCONNECTED (1) or SS_CONNECTED
+/// (3); a listener has the flag __SO_ACCEPTCON.
+pub fn proc_unix() -> String {
+    let mut out = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
+    let sockets: Vec<Arc<Core>> = SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
+    for core in sockets {
+        let state = core.state.lock();
+        let (count, flags, phase) = match &state.conn {
+            Conn::None => (2, 0, 1),
+            Conn::Listening { .. } => (2, 0x10000, 1),
+            Conn::Connected { .. } => (3, 0, 3),
+        };
+        let kind = match core.kind {
+            Kind::Stream => SOCK_STREAM,
+            Kind::Dgram => SOCK_DGRAM,
+            Kind::SeqPacket => SOCK_SEQPACKET,
+        };
+        out.push_str(&alloc::format!("0000000000000000: {count:08X} 00000000 {flags:08X} {kind:04X} {phase:02X} {:5}", 0));
+        let path = match &state.name {
+            None => &[][..],
+            Some(Name::Path { given, .. }) => &given[..],
+            Some(Name::Abstract(bytes)) => &bytes[..],
+        };
+        if !path.is_empty() {
+            out.push(' ');
+            // An abstract name's NULs are shown as @.
+            let shown: Vec<u8> = path.iter().map(|&b| if b == 0 { b'@' } else { b }).collect();
+            out.push_str(&String::from_utf8_lossy(&shown));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 impl Core {
+    /// A new socket, listed with the others.
+    fn register(kind: Kind) -> Arc<Core> {
+        let core = Arc::new(Core::new(kind));
+        let mut sockets = SOCKETS.lock();
+        sockets.retain(|weak| weak.strong_count() > 0);
+        sockets.push(Arc::downgrade(&core));
+        core
+    }
+
     fn new(kind: Kind) -> Core {
         Core {
             kind,
@@ -630,11 +676,14 @@ pub fn socket(family: u64, kind: u64, protocol: u64) -> i64 {
     if family as i32 == crate::net::packet::AF_PACKET as i32 {
         return crate::net::inet::packet_socket(kind, protocol);
     }
+    if family as i32 == crate::net::netlink::AF_NETLINK as i32 {
+        return crate::net::inet::netlink_socket(kind, protocol);
+    }
     let (kind, flags) = match kind_of(family, kind as u32 as u64, protocol) {
         Ok(found) => found,
         Err(errno) => return -errno,
     };
-    kernel(|| install(Arc::new(Core::new(kind)), flags).map(|fd| fd as i64))
+    kernel(|| install(Core::register(kind), flags).map(|fd| fd as i64))
 }
 
 /// socketpair(family, type, protocol, sv): two sockets connected to each
@@ -651,8 +700,8 @@ pub fn socketpair(family: u64, kind: u64, protocol: u64, sv: u64) -> i64 {
         return -EFAULT;
     }
     let fds = kernel(|| {
-        let a = Arc::new(Core::new(kind));
-        let b = Arc::new(Core::new(kind));
+        let a = Core::register(kind);
+        let b = Core::register(kind);
         let cred = Cred::current();
         for (one, other) in [(&a, &b), (&b, &a)] {
             let mut state = one.state.lock();
@@ -892,7 +941,7 @@ fn try_connect(client: &Arc<Core>, listener: &Arc<Core>) -> Result<Option<()>, i
     };
     // The server's end, made now, as on Linux. Nobody else can see it
     // yet, so locking it under the listener's lock is safe.
-    let server = Arc::new(Core::new(client.kind));
+    let server = Core::register(client.kind);
     {
         let mut state = listener.state.lock();
         if !listening(&state) {

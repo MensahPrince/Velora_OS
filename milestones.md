@@ -13,10 +13,11 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Networking, second round: UDP sockets, DNS and `/etc/hosts`. `nslookup`, and names in `ping`, work (see `udp.md`).
 - Networking, third round: TCP, our own. BusyBox's `wget`, `nc` and `httpd` work (see `tcp.md`).
 - Networking, fourth round: DHCP with BusyBox's `udhcpc`, `ifconfig` and `route`, packet sockets (see `dhcp.md`).
+- Networking, fifth round: netlink, so `ip` works, several addresses on an interface, and `/proc/net/tcp` and the like for `netstat` (see `netlink.md`).
 
 ## Where we are
 
-DHCP was done on 2026-12-21 (branch `feat/dhcp`). Velora gets its address at boot, on QEMU's network or another. Next is networking step 2 below: netlink.
+Netlink was done on 2026-12-21 (branch `feat/netlink`). Next is HTTPS, networking step 4 below: a TLS library and `curl`.
 
 ## Known bugs
 
@@ -25,7 +26,7 @@ DHCP was done on 2026-12-21 (branch `feat/dhcp`). Velora gets its address at boo
 ## Networking
 
 1. **More TCP**, when something needs it: SACK and timestamps (faster recovery from losses), urgent data, buffers that grow, SYN cookies. See the end of `tcp.md`.
-2. **Netlink** (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` and the requests that change them), so `ip addr` and `ip route` work. Also `/proc/net/tcp` and `/proc/net/udp`, for `netstat`.
+2. **More netlink**, when something needs it: address lifetimes, other routing tables and rules, route metrics. See the end of `netlink.md`. Also, on the loopback, `connect` returning only once the listener has the connection, as on Linux.
 3. **IP details:** fragmentation and reassembly, the error queue (IP_RECVERR, MSG_ERRQUEUE), control messages (IP_RECVTTL, IP_PKTINFO, SO_TIMESTAMP), rate limiting of ICMP errors, and multicast.
 4. **TLS programs:** `curl` and `git` over HTTPS, built statically with a TLS library (BearSSL or mbedTLS). They need TCP (done), DNS (done), the time (done), `getrandom` (done) and certificates in `/etc/ssl`.
 5. **IPv6**, perhaps: neighbour discovery, ICMPv6 and SLAAC.
