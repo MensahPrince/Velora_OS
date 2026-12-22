@@ -24,6 +24,7 @@ use crate::memory;
 use crate::scheduler::{self, with_kernel_page_table, UserMemory, WaitResult, FORK_FRAME_WORDS};
 use crate::signal::{self, SigAction, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
 use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use alloc::string::String;
 use alloc::vec::Vec;
 use x86_64::registers::rflags::RFlags;
 
@@ -332,7 +333,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     });
     // The lists are on the kernel heap: free them under its page table.
     with_kernel_page_table(move || drop((path, argv, envp)));
-    let (((new_table, entry, stack_top, brk_start), credentials), identity) = match loaded {
+    let (((new_table, entry, stack_top, brk_start), credentials, exe), identity) = match loaded {
         Ok(loaded) => loaded,
         Err(errno) => return -errno,
     };
@@ -367,6 +368,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     let memory = UserMemory { brk_start, brk: brk_start, mmap_base: MMAP_BASE };
     let old_table = scheduler::replace_current_image(new_table, memory);
     scheduler::set_current_identity(identity);
+    with_kernel_page_table(move || scheduler::set_exe_of(scheduler::current_pid(), exe));
     scheduler::set_current_credentials(credentials);
     // A program running as someone else isn't its starter's to look into.
     scheduler::set_dumpable(!credentials.gained());
@@ -398,9 +400,9 @@ const SCRIPT_LINE: usize = 256;
 /// read a page at a time as it's loaded, never whole: see
 /// `elf::ElfFile`): ENOENT if it isn't there, EACCES if it isn't a file or
 /// can't be run by this user, as Linux's `do_open_execat`.
-fn open_executable(path: &str) -> Result<(crate::elf::ElfFile<'static>, crate::ext2::Inode), i64> {
-    let (file, inode) = file::open_program(path)?;
-    Ok((crate::elf::ElfFile::new(crate::elf::Source::File(file)), inode))
+fn open_executable(path: &str) -> Result<(crate::elf::ElfFile<'static>, crate::ext2::Inode, String), i64> {
+    let (file, inode, path) = file::open_program(path)?;
+    Ok((crate::elf::ElfFile::new(crate::elf::Source::File(file)), inode, path))
 }
 
 /// A script's `#!` line, as Linux's `load_script` reads it from the
@@ -450,15 +452,15 @@ fn parse_shebang(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), i64> {
 /// with the script's path added to the arguments, and so on if the
 /// interpreter is a script too, MAX_SCRIPT_DEPTH times at most (then
 /// ELOOP). Returns the new page table, entry point, initial stack pointer
-/// and heap start, and who the program runs as.
+/// and heap start, who the program runs as, and which file it is.
 #[allow(clippy::type_complexity)]
 fn load_program(
     path: &str,
     argv: &mut Vec<Vec<u8>>,
     envp: &[Vec<u8>],
-) -> Result<((x86_64::structures::paging::PhysFrame, u64, u64, u64), cred::Credentials), i64> {
+) -> Result<((x86_64::structures::paging::PhysFrame, u64, u64, u64), cred::Credentials, String), i64> {
     const ELOOP: i64 = 40;
-    let (mut elf, mut inode) = open_executable(path)?;
+    let (mut elf, mut inode, mut exe) = open_executable(path)?;
     let mut depth = 0;
     while elf.starts_with(b"#!") {
         if depth == MAX_SCRIPT_DEPTH {
@@ -480,7 +482,7 @@ fn load_program(
         *argv = new_argv;
         // A script's own set-user-ID bit means nothing: the interpreter's
         // is what counts.
-        (elf, inode) = open_executable(interpreter)?;
+        (elf, inode, exe) = open_executable(interpreter)?;
     }
 
     // A dynamically linked program names its interpreter (musl's dynamic
@@ -509,7 +511,7 @@ fn load_program(
         };
         return Err(ENOMEM);
     }
-    Ok(((loaded.page_table, loaded.entry.as_u64(), loaded.stack_top.as_u64(), loaded.brk_start), credentials))
+    Ok(((loaded.page_table, loaded.entry.as_u64(), loaded.stack_top.as_u64(), loaded.brk_start), credentials, exe))
 }
 
 /// exit(code) / exit_group(code).

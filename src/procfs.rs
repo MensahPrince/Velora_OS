@@ -5,6 +5,7 @@
 // `uptime` read.
 //
 //   /proc/<pid>/   stat, status, statm, cmdline, comm   one per process
+//   /proc/<pid>/exe, cwd   links to its program and its directory
 //   /proc/self/    the same, for whoever is asking
 //   /proc/meminfo, stat, uptime, loadavg, mounts, cpuinfo, version,
 //   filesystems
@@ -73,13 +74,24 @@ fn lookup_pty(rest: &str) -> Option<Node> {
     crate::pty::find(index).map(Node::Terminal)
 }
 
-/// Where the link at `path` leads, if it's one: a descriptor of a process
-/// that's the caller's, or anyone's to root.
+/// Where the link at `path` leads, if it's one: a descriptor of a process, its
+/// program or its directory. The caller's own processes', or anyone's to root.
 pub fn link(path: &str) -> Option<String> {
     let mut parts = path.strip_prefix("/proc/")?.split('/');
-    let (process, "fd", descriptor, None) = (parts.next()?, parts.next()?, parts.next()?, parts.next()) else { return None };
+    let (process, what, descriptor, None) = (parts.next()?, parts.next()?, parts.next(), parts.next()) else { return None };
+    if !matches!((what, descriptor), ("fd", Some(_)) | ("exe" | "cwd", None)) {
+        return None;
+    }
     let pid = parse_pid(process).filter(|&pid| may_look_into(pid))?;
-    scheduler::descriptor_name(pid, descriptor.parse().ok()?)
+    if let Some(descriptor) = descriptor {
+        return scheduler::descriptor_name(pid, descriptor.parse().ok()?);
+    }
+    let process = scheduler::processes().into_iter().find(|p| p.pid == pid && p.page_table.is_some())?;
+    match what {
+        "exe" => Some(process.exe).filter(|exe| !exe.is_empty()),
+        _ if process.cwd.is_empty() => Some(String::from("/")),
+        _ => Some(process.cwd),
+    }
 }
 
 /// Whether the caller may see what process `pid` has open.
@@ -117,12 +129,12 @@ pub fn lookup(path: &str) -> Option<Node> {
     if let Some(pid) = parse_pid(first) {
         let process = scheduler::processes().into_iter().find(|p| p.pid == pid)?;
         return match second {
-            None => Some(Node::Dir(PROCESS_FILES.iter().map(|name| file_entry(name)).chain([dir_entry("fd")]).collect())),
+            None => Some(Node::Dir(PROCESS_FILES.iter().map(|name| file_entry(name)).chain([dir_entry("fd"), link_entry("exe"), link_entry("cwd")]).collect())),
             Some("fd") if third.is_some() => link(path).map(Node::Link),
+            Some("exe" | "cwd") => link(path).map(Node::Link),
             Some("fd") => {
                 let descriptors = if may_look_into(pid) { scheduler::descriptors(pid) } else { Vec::new() };
-                let entry = |fd: u64| DirEntry { name: fd.to_string(), inode: 0, kind: crate::ext2::S_IFLNK };
-                Some(Node::Dir(descriptors.into_iter().map(entry).collect()))
+                Some(Node::Dir(descriptors.into_iter().map(|fd| link_entry(&fd.to_string())).collect()))
             }
             Some(name) => process_file(&process, name).map(Node::File),
         };
@@ -184,6 +196,10 @@ fn file_entry(name: &str) -> DirEntry {
 
 fn dir_entry(name: &str) -> DirEntry {
     DirEntry { name: name.to_string(), inode: 0, kind: crate::ext2::S_IFDIR }
+}
+
+fn link_entry(name: &str) -> DirEntry {
+    DirEntry { name: name.to_string(), inode: 0, kind: crate::ext2::S_IFLNK }
 }
 
 fn root_listing() -> Vec<DirEntry> {

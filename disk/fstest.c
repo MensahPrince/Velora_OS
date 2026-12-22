@@ -4,7 +4,7 @@
 // getdents64's d_off (telldir/seekdir) and the `.` and `..` entries;
 // rename's errno for a missing or non-directory parent; and the small
 // ones: unlinkat's flags, O_CREAT on a directory, fstat of /dev/null, and
-// a trailing slash on a file. Then flock. Works in a directory `fstest.d` it makes
+// a trailing slash on a file. Then flock and sendfile. Works in a directory `fstest.d` it makes
 // and removes. Prints one line per check and "fstest: OK" if every one
 // passed; `fstest NAME` runs one part.
 #define _GNU_SOURCE
@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -312,10 +315,38 @@ static void flock_part(void) {
     unlink("lock"), unlink("other");
 }
 
+// sendfile, from a file and from what isn't one. A pipe with nothing in it yet
+// once gave 1, as if a byte had been copied, and tar lost its place.
+static void sendfile_part(void) {
+    int from = open("from", O_RDWR | O_CREAT | O_TRUNC, 0644), to = open("to", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int p[2], s[2];
+    char back[16] = "";
+    check(write(from, "0123456789", 10) == 10 && lseek(from, 0, SEEK_SET) == 0 && pipe(p) == 0
+        && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0, "sendfile: files, a pipe and sockets");
+    check(sendfile(to, from, NULL, 4) == 4 && lseek(from, 0, SEEK_CUR) == 4, "from a file, which moves on");
+    off_t at = 6;
+    check(sendfile(to, from, &at, 100) == 4 && at == 10 && lseek(from, 0, SEEK_CUR) == 4, "...or not, with an offset");
+    check(pread(to, back, 16, 0) == 8 && memcmp(back, "01236789", 8) == 0, "...and it's all there");
+    check(sendfile(p[1], from, NULL, 100) == 6 && read(p[0], back, 16) == 6 && memcmp(back, "456789", 6) == 0, "to a pipe");
+    check(sendfile(to, from, NULL, 100) == 0, "at the end of the file: 0");
+    check(err_of(sendfile(to, p[0], NULL, 10)) == EINVAL, "from an empty pipe: EINVAL");
+    check(write(p[1], "hello", 5) == 5 && err_of(sendfile(to, p[0], NULL, 10)) == EINVAL, "...and from one with data");
+    check(read(p[0], back, 16) == 5 && memcmp(back, "hello", 5) == 0, "...which keeps it");
+    at = 0;
+    check(err_of(sendfile(to, p[0], &at, 10)) == ESPIPE, "...and ESPIPE with an offset");
+    check(err_of(sendfile(to, s[0], NULL, 10)) == EINVAL, "from a socket: EINVAL");
+    int dir = open(".", O_RDONLY), event = eventfd(0, EFD_NONBLOCK);
+    check(err_of(sendfile(to, dir, NULL, 10)) == EINVAL && err_of(sendfile(to, event, NULL, 10)) == EINVAL, "from a directory or eventfd: EINVAL");
+    check(err_of(sendfile(to, p[1], NULL, 10)) == EBADF && err_of(sendfile(to, 99, NULL, 10)) == EBADF, "not open for reading: EBADF");
+    check(lseek(to, 0, SEEK_CUR) == 8, "none of which wrote anything");
+    close(from), close(to), close(p[0]), close(p[1]), close(s[0]), close(s[1]), close(dir), close(event);
+    unlink("from"), unlink("to");
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         {"rename", rename_part}, {"dots", dots_part}, {"dirents", dirents_part},
-        {"errors", errors_part}, {"small", small_part}, {"flock", flock_part},
+        {"errors", errors_part}, {"small", small_part}, {"flock", flock_part}, {"sendfile", sendfile_part},
     };
     mkdir("fstest.d", 0755);
     if (chdir("fstest.d") != 0) {

@@ -293,8 +293,11 @@ struct Thread {
     open_files: Option<SharedFiles>,
     /// Current working directory, as an absolute path; empty means the
     /// root. Relative paths start from it (`fs::walk`).
+
     cwd: String,
-    /// Where its paths start (`chroot`), as a path from the real root;
+    /// The file its program came from (/proc/<pid>/exe): empty if none.
+    exe: String,
+/// Where its paths start (`chroot`), as a path from the real root;
     /// empty for the real root itself. The current directory is kept as a
     /// path from the real root too.
     root: String,
@@ -582,6 +585,7 @@ impl Thread {
             mmap_claim: None,
             open_files: None,
             cwd: String::new(),
+            exe: String::new(),
             root: String::new(),
             dumpable: true,
             umask: 0o022,
@@ -930,7 +934,7 @@ fn sync_group(state: &mut SchedulerState, from: ThreadId, heap: bool) {
     let (memory, actions, parent, pgid, sid, identity, umask) =
         (source.user_memory, source.signals.actions, source.parent, source.pgid, source.sid, source.identity, source.umask);
     // The descriptor table is shared already: only the directory is copied.
-    let (cwd, dumpable) = (heap.then(|| (source.cwd.clone(), source.root.clone())), source.dumpable);
+    let (paths, dumpable) = (heap.then(|| (source.cwd.clone(), source.root.clone(), source.exe.clone())), source.dumpable);
     for slot in 0..state.top {
         if !is_sibling(state, slot, tgid, from) {
             continue;
@@ -944,7 +948,8 @@ fn sync_group(state: &mut SchedulerState, from: ThreadId, heap: bool) {
         thread.identity = identity;
         thread.umask = umask;
         thread.dumpable = dumpable;
-        if let Some((cwd, root)) = &cwd {
+        if let Some((cwd, root, exe)) = &paths {
+            thread.exe = exe.clone();
             thread.cwd = cwd.clone();
             thread.root = root.clone();
         }
@@ -3469,14 +3474,15 @@ pub fn fork_current(
         let current = state.current;
         let (child_slot, _) = unpack_pid(child);
         let credentials = state.threads[current].as_ref().expect("current thread missing").credentials;
-        let (files, (cwd, root, dumpable), umask, user_memory, pgid, sid, signals, identity, grandparent, own_exit_signal) = {
+        let (files, (cwd, root, exe, dumpable), umask, user_memory, pgid, sid, signals, identity, grandparent, own_exit_signal) = {
             let me = state.threads[current].as_mut().expect("current thread missing");
             let files = files_of(me).lock().copy();
-            (Some(Arc::new(spin::Mutex::new(files))), (me.cwd.clone(), me.root.clone(), me.dumpable), me.umask, me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity, me.parent, me.exit_signal)
+            (Some(Arc::new(spin::Mutex::new(files))), (me.cwd.clone(), me.root.clone(), me.exe.clone(), me.dumpable), me.umask, me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity, me.parent, me.exit_signal)
         };
         let thread = state.threads[child_slot].as_mut().expect("fork child missing");
         thread.open_files = files; // the console defaults it was given are dropped here
         thread.cwd = cwd;
+        thread.exe = exe;
         thread.root = root;
         thread.dumpable = dumpable;
         thread.umask = umask;
@@ -3567,12 +3573,13 @@ pub fn spawn_thread(
         let me = state.threads[current].as_mut().expect("current thread missing");
         let files = Some(files_of(me).clone()); // the same table
         let credentials = me.credentials;
-        let (files, (cwd, root, dumpable), umask, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
-            (files, (me.cwd.clone(), me.root.clone(), me.dumpable), me.umask, me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
+        let (files, (cwd, root, exe, dumpable), umask, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
+            (files, (me.cwd.clone(), me.root.clone(), me.exe.clone(), me.dumpable), me.umask, me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
         let signals = me.signals.for_thread();
         let thread = state.threads[child_slot].as_mut().expect("new thread missing");
         thread.open_files = files;
         thread.cwd = cwd;
+        thread.exe = exe;
         thread.root = root;
         thread.dumpable = dumpable;
         thread.umask = umask;
@@ -3643,6 +3650,18 @@ pub fn set_identity_of(pid: Pid, identity: Identity) {
     });
 }
 
+/// Say which file process `pid`'s program came from. Under the kernel's page
+/// table.
+pub fn set_exe_of(pid: Pid, path: String) {
+    let old = interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let thread = state.threads[slot_of(state, pid)?].as_mut()?;
+        Some(core::mem::replace(&mut thread.exe, path))
+    });
+    drop(old);
+}
+
 /// Rename the running process (`prctl(PR_SET_NAME)`).
 pub fn set_current_name(name: &[u8]) {
     with_process(|thread| thread.identity.set_name(name));
@@ -3669,6 +3688,7 @@ pub struct ProcessInfo {
     pub page_table: Option<PhysFrame>,
     pub user_memory: UserMemory,
     pub cwd: String,
+    pub exe: String,
     /// How many threads it has.
     pub threads: usize,
 }
@@ -3721,6 +3741,7 @@ pub fn processes() -> Vec<ProcessInfo> {
                 page_table: thread.page_table,
                 user_memory: thread.user_memory,
                 cwd: thread.cwd.clone(),
+                exe: thread.exe.clone(),
             });
         }
         out
