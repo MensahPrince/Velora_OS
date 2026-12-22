@@ -88,6 +88,12 @@ const SCRIPTS: &[&str] = &["shutdown"];
 const NEOVIM: &str = "disk/nvim";
 const NEOVIM_RUNTIME: &str = "disk/nvim-runtime";
 const NEOVIM_PARSERS: &str = "disk/nvim-parser";
+/// A prebuilt static curl with TLS, copied onto `fs.img` as `/bin/curl` if
+/// it's there, and the certificates it trusts, as
+/// `/etc/ssl/certs/ca-certificates.crt`; `scripts/build-curl.sh` puts both
+/// here.
+const CURL: &str = "disk/curl";
+const CERTIFICATES: &str = "disk/cacert.pem";
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -125,6 +131,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", link_script.display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(BUSYBOX).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(NEOVIM).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(CURL).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(CERTIFICATES).display());
     for script in SCRIPTS {
         println!("cargo:rerun-if-changed={}", manifest_dir.join("disk").join(script).display());
     }
@@ -274,10 +282,22 @@ fn build_fs_image(
         run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&busybox).arg("::bin/sh"))?;
     }
 
-    if with_neovim {
-        if !busybox.exists() {
-            run(Command::new("mmd").arg("-i").arg(fs_image).arg("::bin"))?; // BusyBox's block makes it otherwise
+    let curl = manifest_dir.join(CURL);
+    if !busybox.exists() && (with_neovim || curl.exists()) {
+        run(Command::new("mmd").arg("-i").arg(fs_image).arg("::bin"))?; // BusyBox's block makes it otherwise
+    }
+    if curl.exists() {
+        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&curl).arg("::bin/curl"))?;
+    }
+    let certificates = manifest_dir.join(CERTIFICATES);
+    if certificates.exists() {
+        for dir in ["::etc/ssl", "::etc/ssl/certs"] {
+            run(Command::new("mmd").arg("-i").arg(fs_image).arg(dir))?;
         }
+        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&certificates).arg("::etc/ssl/certs/ca-certificates.crt"))?;
+    }
+
+    if with_neovim {
         run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&neovim).arg("::bin/nvim"))?;
         for dir in ["usr/local", "usr/local/share", "usr/local/share/nvim", "usr/local/lib", "usr/local/lib/nvim"] {
             run(Command::new("mmd").arg("-i").arg(fs_image).arg(format!("::{dir}")))?;

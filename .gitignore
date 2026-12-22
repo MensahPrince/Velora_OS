@@ -12,3 +12,7 @@
 /disk/nvim
 /disk/nvim-runtime/
 /disk/nvim-parser/
+
+# Built by scripts/build-curl.sh, copied onto fs.img by build.rs.
+/disk/curl
+/disk/cacert.pem

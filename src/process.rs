@@ -40,6 +40,9 @@ const EFAULT: i64 = 14;
 const CSIGNAL: u64 = 0xff;
 const CLONE_VM: u64 = 0x100;
 const CLONE_SIGHAND: u64 = 0x800;
+const CLONE_VFORK: u64 = 0x4000;
+/// What `vfork` is as a `clone`.
+pub const VFORK: u64 = CLONE_VM | CLONE_VFORK | signal::SIGCHLD as u64;
 const CLONE_PARENT: u64 = 0x8000;
 const CLONE_THREAD: u64 = 0x10000;
 const CLONE_SETTLS: u64 = 0x80000;
@@ -64,11 +67,11 @@ const WNOTHREAD: u64 = 0x2000_0000;
 /// fork(), vfork() and clone(): a new process that's a copy of this one,
 /// returning the child's pid here and 0 in the child.
 ///
-/// `vfork` and `clone(CLONE_VM | CLONE_VFORK)` (what `posix_spawn` uses)
-/// are meant to share memory with the parent until the child calls
-/// `execve`. Here they get a copy instead, which behaves the same for
-/// everything that follows the rules (the child only calls `execve` or
-/// `_exit`). `clone` with CLONE_THREAD makes a thread instead
+/// With CLONE_VM the child runs in the parent's memory itself rather than
+/// a copy, until it calls `execve` or ends; with CLONE_VFORK the parent
+/// waits for that. `vfork`, and what `posix_spawn` uses, is both: the child
+/// may be on the parent's own stack, and tells it things by writing to its
+/// variables. `clone` with CLONE_THREAD makes a thread instead
 /// (`new_thread`).
 ///
 /// clone's flags, as Linux's `copy_process` checks them: CLONE_THREAD
@@ -114,9 +117,14 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64,
         set_child_tid: if flags & CLONE_CHILD_SETTID != 0 { child_tid } else { 0 },
     };
 
-    let child = kernel(|| {
-        let (child_table, mut child_mapper) = memory::fork_address_space(parent_table).ok_or(ENOMEM)?;
+    let shares = flags & CLONE_VM != 0;
+    let make = || kernel(|| {
         let physical_memory_offset = memory::physical_memory_offset();
+        let (child_table, mut child_mapper) = if shares {
+            (parent_table, unsafe { memory::mapper_for(parent_table, physical_memory_offset) })
+        } else {
+            memory::fork_address_space(parent_table).ok_or(ENOMEM)?
+        };
         let mut kernel_mapper = unsafe { memory::mapper_for(scheduler::kernel_page_table(), physical_memory_offset) };
         let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
         match scheduler::fork_current(
@@ -124,11 +132,13 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64,
             child_table,
             tls,
             options,
+            flags & CLONE_VFORK != 0,
             &mut kernel_mapper,
             &mut child_mapper,
             &mut memory::GlobalFrameAllocator,
         ) {
             Some(pid) => Ok(pid as i64),
+            None if shares => Err(EAGAIN),
             None => {
                 unsafe {
                     memory::free_address_space(child_table, physical_memory_offset, 0..0, &mut memory::GlobalFrameAllocator)
@@ -137,11 +147,44 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64,
             }
         }
     });
-    // In the caller's memory only: the child's copy was made before.
-    if child > 0 && flags & CLONE_PARENT_SETTID != 0 && user_range_ok(parent_tid, 4, true) {
-        copy_to_user(parent_tid, &(child as u32).to_le_bytes());
+    let tell = |child: i64| {
+        if child > 0 && flags & CLONE_PARENT_SETTID != 0 && user_range_ok(parent_tid, 4, true) {
+            copy_to_user(parent_tid, &(child as u32).to_le_bytes());
+        }
+        child
+    };
+    let child = if shares {
+        // Written before the child can run and read it.
+        x86_64::instructions::interrupts::without_interrupts(|| tell(make()))
+    } else {
+        // In the caller's memory only: the child's copy was made before.
+        tell(make())
+    };
+    if child > 0 && flags & CLONE_VFORK != 0 {
+        wait_for_vfork(child as u64);
     }
     child
+}
+
+/// Wait until the child `pid` made by `vfork` has called `execve` or ended.
+/// Only a signal that ends this process cuts it short, as Linux's
+/// `wait_for_vfork_done`; others are for after.
+fn wait_for_vfork(pid: scheduler::Pid) {
+    let ending = || {
+        scheduler::current_zapped()
+            || scheduler::with_signals(|signals| {
+                (1..=signal::NSIG as u8).any(|sig| {
+                    let waiting = signals.pending & signal::bit(sig) != 0 && signals.blocked & signal::bit(sig) == 0;
+                    waiting
+                        && signals.actions[sig as usize - 1].handler == SIG_DFL
+                        && signal::default_action(sig) == signal::DefaultAction::Terminate
+                })
+            })
+    };
+    let wait = scheduler::Wait::new(&[scheduler::exit_channel(pid)], None);
+    while scheduler::vfork_child_busy(pid) && !ending() {
+        wait.sleep();
+    }
 }
 
 /// `clone` with CLONE_THREAD (`pthread_create`): a new thread of this
