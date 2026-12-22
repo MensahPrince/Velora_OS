@@ -1,8 +1,8 @@
 // ============================================================
 // fs.rs
-// The kernel's filesystem: an ext2 volume in a partition of the disk Velora
-// started from (as scripts/make-disk.sh makes it), or else all of the
-// second IDE drive (as `cargo run` has it). src/ext2.rs knows the format;
+// The kernel's filesystem: an ext2 volume labelled `velora`, in a partition
+// of a disk (as scripts/make-disk.sh makes it) or all of one (as `cargo run`
+// has it), on IDE or SATA (src/disk.rs). src/ext2.rs knows the format;
 // this file gives it the disk, keeps the one mounted volume behind a lock,
 // and finds what a path names (`walk`), following symbolic links.
 //
@@ -22,29 +22,26 @@
 // ============================================================
 
 use crate::cred::{self, Credentials, CAP_DAC_OVERRIDE};
-use crate::ata::{self, Drive, SECTOR_SIZE};
+use crate::disk::{self, Drive, SECTOR_SIZE};
 use crate::ext2::{self, Device, Time};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::{Mutex, MutexGuard};
 
-/// The number of the drive or partition the volume is on, as Linux would
-/// have it: what `stat` gives as the device files are on.
-pub fn device() -> u64 {
-    crate::file::makedev(3, MINOR.load(Ordering::Relaxed))
-}
-
+/// Which device the volume is on: its number, as Linux would have it, which
+/// `stat` gives as the one files are on. Linux's /dev/hdb until it's mounted.
+static DEVICE: AtomicU64 = AtomicU64::new(crate::file::makedev(3, 64));
 /// Its name in Linux's /dev.
-pub fn device_name() -> String {
-    match MINOR.load(Ordering::Relaxed) {
-        64 => String::from("hdb"),
-        partition => alloc::format!("hda{partition}"),
-    }
+static DEVICE_NAME: Mutex<String> = Mutex::new(String::new());
+
+pub fn device() -> u64 {
+    DEVICE.load(Ordering::Relaxed)
 }
 
-/// 64 for /dev/hdb, 1 to 4 for /dev/hda1 to hda4 (major 3).
-static MINOR: AtomicU64 = AtomicU64::new(64);
+pub fn device_name() -> String {
+    DEVICE_NAME.lock().clone()
+}
 
 /// How much memory the volume's cache of blocks takes, from the heap: 512
 /// blocks of 4 KiB.
@@ -61,8 +58,8 @@ const ELOOP: i64 = 40;
 pub type Volume = ext2::Volume<Disk>;
 
 /// The mounted volume, or `None` before it's first used. The lock
-/// serializes every filesystem operation: the ATA ports are one shared
-/// piece of hardware, and two half-finished updates interleaved on the same
+/// serializes every filesystem operation: the disk does one thing at a
+/// time, and two half-finished updates interleaved on the same
 /// volume would corrupt it. Only touched under the kernel's page table: the
 /// volume's own memory is on the heap.
 static VOLUME: Mutex<Option<Volume>> = Mutex::new(None);
@@ -76,64 +73,80 @@ static UNFLUSHED: AtomicBool = AtomicBool::new(false);
 pub struct Disk {
     drive: Drive,
     /// Its first sector, and how many it has.
-    start: u32,
-    sectors: u32,
-    minor: u64,
+    start: u64,
+    sectors: u64,
+    /// The partition's number, or 0 for the whole drive.
+    partition: u64,
 }
 
 impl Disk {
     /// Where `sector` of it is on the drive, if `bytes` there are all
     /// inside it.
-    fn lba(&self, sector: u64, bytes: usize) -> Result<u32, i64> {
+    fn lba(&self, sector: u64, bytes: usize) -> Result<u64, i64> {
         let end = sector.checked_add((bytes / SECTOR_SIZE) as u64).ok_or(EIO)?;
-        if end <= self.sectors as u64 { Ok(self.start + sector as u32) } else { Err(EIO) }
+        if end <= self.sectors { Ok(self.start + sector) } else { Err(EIO) }
+    }
+
+    /// Whether there's an ext2 (or ext4) volume here, and if so, whether
+    /// it's Velora's own, by its label.
+    fn label(&self) -> Option<bool> {
+        let mut sector = [0u8; SECTOR_SIZE];
+        self.drive.read(self.lba(2, SECTOR_SIZE).ok()?, &mut [&mut sector]).ok()?;
+        (sector[56..58] == [0x53, 0xEF]).then(|| sector[120..136] == *LABEL)
     }
 }
 
-/// Mount the volume, wherever it is: the Linux partitions of the first
-/// drive, then the whole second one. `None` if there's none.
+/// Mount the volume, wherever it is: on each drive in turn, the Linux
+/// partitions, then the whole of it. `None` if there's none.
+///
+/// Only one with Velora's label: a real machine's disk may have others, and
+/// those aren't Velora's to write to.
 fn find() -> Option<Volume> {
     let mut places = Vec::new();
-    if let Some(size) = ata::sectors(Drive::Primary) {
+    for disk::Disk { drive, sectors: size } in disk::all() {
         let mut sector = [0u8; SECTOR_SIZE];
-        ata::read_sector(Drive::Primary, 0, &mut sector);
+        if drive.read(0, &mut [&mut sector]).is_err() {
+            continue;
+        }
         // The partition table: four entries of 16 bytes, each with its kind
         // at 4, its first sector at 8 and its length at 12.
         for (index, entry) in sector[446..510].chunks_exact(16).enumerate() {
-            let number = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap());
+            let number = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap()) as u64;
             let (start, sectors) = (number(8), number(12));
-            let fits = start.checked_add(sectors).is_some_and(|end| end <= size.min(LBA28_END));
-            if entry[4] == LINUX_PARTITION && start != 0 && fits {
-                places.push(Disk { drive: Drive::Primary, start, sectors, minor: index as u64 + 1 });
+            if entry[4] == LINUX_PARTITION && start != 0 && start + sectors <= size {
+                places.push(Disk { drive, start, sectors, partition: index as u64 + 1 });
             }
         }
-    }
-    if let Some(size) = ata::sectors(Drive::Secondary) {
-        places.push(Disk { drive: Drive::Secondary, start: 0, sectors: size.min(LBA28_END), minor: 64 });
+        places.push(Disk { drive, start: 0, sectors: size, partition: 0 });
     }
     places.into_iter().find_map(|disk| {
+        let name = disk.drive.name(disk.partition);
+        if !disk.label()? {
+            crate::serial_println!("[fs]    {}: a volume that isn't labelled `velora`, left alone", name);
+            return None;
+        }
         let volume = Volume::mount(disk, CACHE_BYTES)?;
-        MINOR.store(disk.minor, Ordering::Relaxed);
+        let (major, minor) = disk.drive.number(disk.partition);
+        DEVICE.store(crate::file::makedev(major, minor), Ordering::Relaxed);
+        crate::serial_println!("[fs]    the files are on {}", name);
+        *DEVICE_NAME.lock() = name;
         Some(volume)
     })
 }
 
 /// A partition's kind, when Linux made it.
 const LINUX_PARTITION: u8 = 0x83;
-/// The driver's sector numbers have 28 bits.
-const LBA28_END: u32 = 1 << 28;
+/// The label build.rs gives the volume.
+const LABEL: &[u8; 16] = b"velora\0\0\0\0\0\0\0\0\0\0";
 
 impl Device for Disk {
-    // The ATA driver panics on a hardware error rather than returning one.
     fn read(&mut self, sector: u64, buffers: &mut [&mut [u8]]) -> Result<(), i64> {
-        ata::read(self.drive, self.lba(sector, buffers.iter().map(|b| b.len()).sum())?, buffers);
-        Ok(())
+        self.drive.read(self.lba(sector, buffers.iter().map(|b| b.len()).sum())?, buffers)
     }
 
     fn write(&mut self, sector: u64, buffers: &[&[u8]]) -> Result<(), i64> {
         UNFLUSHED.store(true, Ordering::Relaxed);
-        ata::write(self.drive, self.lba(sector, buffers.iter().map(|b| b.len()).sum())?, buffers);
-        Ok(())
+        self.drive.write(self.lba(sector, buffers.iter().map(|b| b.len()).sum())?, buffers)
     }
 
     fn now(&self) -> Time {
@@ -164,8 +177,7 @@ impl core::ops::DerefMut for Locked {
 /// keyboard would drop keys otherwise. The holder of `VOLUME` can be
 /// preempted, so a caller that finds it taken gives up its turn until it's
 /// free rather than spinning, which with interrupts off would never let the
-/// holder run again. ATA PIO here is pure polling, so it needs no interrupts
-/// itself.
+/// holder run again. The holder may also be asleep, waiting for the disk.
 fn lock_volume() -> MutexGuard<'static, Option<Volume>> {
     loop {
         if let Some(guard) = VOLUME.try_lock() {
@@ -192,11 +204,15 @@ pub fn lock() -> Result<Locked, i64> {
 
 /// Have the drive store what's been written for good. The lock must be
 /// held: the drive does one thing at a time.
-fn flush_drive(_volume: &MutexGuard<'static, Option<Volume>>) {
-    if UNFLUSHED.swap(false, Ordering::Relaxed) {
-        let first = MINOR.load(Ordering::Relaxed) < 64;
-        ata::flush_cache(if first { Drive::Primary } else { Drive::Secondary });
+fn flush_drive(volume: &mut MutexGuard<'static, Option<Volume>>) -> Result<(), i64> {
+    if let Some(volume) = volume.as_mut()
+        && UNFLUSHED.swap(false, Ordering::Relaxed)
+        && let Err(errno) = volume.device().drive.flush()
+    {
+        UNFLUSHED.store(true, Ordering::Relaxed); // still to be done
+        return Err(errno);
     }
+    Ok(())
 }
 
 /// Write everything but files' contents to the disk, and have the drive
@@ -205,8 +221,7 @@ fn flush_drive(_volume: &MutexGuard<'static, Option<Volume>>) {
 pub fn flush(mark_clean: bool) -> Result<(), i64> {
     let mut guard = lock_volume();
     let result = guard.as_mut().map_or(Ok(()), |volume| volume.flush(mark_clean));
-    flush_drive(&guard);
-    result
+    result.and(flush_drive(&mut guard))
 }
 
 /// The thread that writes changes to the disk (Linux's writeback threads).

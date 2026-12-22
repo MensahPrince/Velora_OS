@@ -1802,6 +1802,12 @@ pub fn yield_now() {
     schedule(Switch::Yield);
 }
 
+/// Whether the running thread can sleep: the boot thread never does (see
+/// `schedule`), so it has to keep looking instead.
+pub fn may_sleep() -> bool {
+    interrupts::without_interrupts(|| SCHEDULER.lock().as_ref().is_some_and(|state| state.current != 0))
+}
+
 /// Why `schedule()` was called.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {

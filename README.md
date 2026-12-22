@@ -88,9 +88,11 @@ The project exists to develop a rigorous, from-scratch understanding of the mech
 
 ### Storage I/O and Filesystem
 
+- `disk.rs` lists the machine's disks and passes reads, writes and flushes to the driver each one needs: `ahci.rs` for SATA, or `ata.rs` for IDE.
+- `ahci.rs` drives SATA disks on any controller with the standard AHCI interface, by DMA, up to 256 KiB to a command. The thread that wants the data sleeps until the interrupt, failed commands are tried three times, and an error that stays reaches the program as EIO (see `sata.md`).
 - `ata::read`/`write` (up to 256 sectors at once) and `flush_cache` implement polling-mode Programmed I/O against the legacy primary ATA interface (I/O ports `0x1F0`-`0x1F7`), sufficient to read and write arbitrary LBA28 sectors on either drive on that bus (`ata::Drive::Primary`/`Secondary`, selected via the drive-select bit — no second bus's worth of ports needed).
 - `ext2.rs` is our own ext2 driver, for revision 0 and 1 volumes with blocks of 1 to 4 KiB. It reaches the disk through a small `Device` trait, so `scripts/ext2fuzz.rs` can run it on Linux against a model and `e2fsck`. Bitmaps, inodes and directories go through a write-back cache of blocks.
-- `fs.rs` mounts the volume, in a partition of the boot disk or on the secondary drive, under one lock, and follows paths, symbolic links included. Its `flusher` thread writes changes back every 2 seconds and then marks the volume clean. The volume is built by real host tooling (`mke2fs`, `debugfs`; see `build.rs`). A boot self-check reads a file that `mke2fs` put there, then does a mkdir/write/read/stat/remove round trip. Under QEMU, writes land in `fs.img` on the host.
+- `fs.rs` mounts the volume, in a partition of a disk or on all of one, as long as it's labelled `velora`, under one lock, and follows paths, symbolic links included. Its `flusher` thread writes changes back every 2 seconds and then marks the volume clean. The volume is built by real host tooling (`mke2fs`, `debugfs`; see `build.rs`). A boot self-check reads a file that `mke2fs` put there, then does a mkdir/write/read/stat/remove round trip. Under QEMU, writes land in `fs.img` on the host.
 - `net/card.rs` picks the network card's driver by what `pci.rs` finds: `net/virtio_net.rs` for QEMU's virtio, or `net/e1000.rs` for Intel's 8254x, 82574 and 82583, which QEMU, VirtualBox and VMware imitate (see `cards.md`).
 - `scripts/make-disk.sh` puts the boot loader, the kernel and the files on one disk for a virtual machine, `velora.vdi` unless told otherwise (see `vm.md`).
 - `cache.rs` is the page cache that open files and `execve` read and write through. Each file that's been opened gets one entry, found by its inode number and shared by every descriptor for it, so a write through one is seen at once through the others. Its contents are 4 KiB pages, each a physical frame from the frame allocator (reached through the map of physical memory, so the cache isn't limited by the heap). A miss reads the page and up to 31 uncached pages after it in one disk read. Writes give the file its blocks at once (so ENOSPC comes from the `write`), change pages in memory and mark them dirty; they're written back by the `flusher`, on `fsync`, or when the pages are needed. Entries stay after the last close, so running another BusyBox applet doesn't read 1.2 MB off the disk again: `cat /busybox` went from 0.67 s to 0.02 s. The cache is held to a quarter of physical memory, dropping the least recently used clean pages first, and `/proc/meminfo` reports it as `Cached`. Truncating and growing a file again reads zeros where it was cut.
@@ -127,6 +129,8 @@ velora_os/
 │   ├── time.rs            Wall clock (CMOS RTC) and uptime (TSC)
 │   ├── userspace.rs       Ring-3 demonstration payloads
 │   ├── elf.rs             ELF64 loader
+│   ├── disk.rs            The disks, whichever driver each needs
+│   ├── ahci.rs            SATA (AHCI) disk driver, with DMA
 │   ├── ata.rs             ATA PIO disk driver (primary + secondary drive)
 │   ├── ext2.rs            ext2 driver (also runs on Linux, for fuzzing)
 │   ├── fs.rs              The mounted volume: path lookup, write-back thread
@@ -213,6 +217,7 @@ See `milestones.md` for what is left, in order: the rest of networking, then ino
 - [`x86_64` crate](https://crates.io/crates/x86_64) — safe(r) abstractions over the structures above.
 - [`bootloader` crate](https://crates.io/crates/bootloader) — the BIOS bootloader used to enter long mode.
 - *AT Attachment (ATA/ATAPI) specification* — the legacy PIO command interface implemented in `src/ata.rs`.
+- *Serial ATA Advanced Host Controller Interface (AHCI) 1.3.1* (Intel) — the controller interface implemented in `src/ahci.rs`.
 - *The Second Extended File System* (Dave Poirier) — the on-disk superblock, block groups, inodes and directory entries handled by `src/ext2.rs`.
 - [*Executable and Linkable Format (ELF) specification*](https://refspecs.linuxfoundation.org/elf/elf.pdf) — the binary format implemented, as a subset, in `src/elf.rs`.
 

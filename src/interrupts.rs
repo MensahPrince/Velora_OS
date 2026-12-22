@@ -375,10 +375,30 @@ impl InterruptIndex {
     }
 }
 
-// The PIC lines with no driver of their own: the network card's, which
-// PCI firmware routes to one of them, is checked for on each (it only
-// reads the card's status register and wakes the network thread: no
-// locks, no heap).
+/// Let interrupt line `irq` through the PICs (and the cascade line, for
+/// the second one).
+pub fn unmask_irq(irq: u8) {
+    if irq >= 16 {
+        return;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut pics = PICS.lock();
+        let [mut first, mut second] = unsafe { pics.read_masks() };
+        if irq < 8 {
+            first &= !(1 << irq);
+        } else {
+            second &= !(1 << (irq - 8));
+            first &= !(1 << 2);
+        }
+        unsafe { pics.write_masks(first, second) };
+    });
+}
+
+// The PIC lines with no driver of their own: the network card's and the
+// SATA controller's, which PCI firmware routes to one of them (maybe the
+// same), are checked for on each (that only reads and writes a few of
+// their registers and wakes a thread: no locks but the scheduler's, no
+// heap).
 macro_rules! unhandled_pic_interrupt {
     ($name:ident, $vector:expr) => {
         extern "x86-interrupt" fn $name(_stack_frame: InterruptStackFrame) {
@@ -386,6 +406,7 @@ macro_rules! unhandled_pic_interrupt {
             if crate::net::card::interrupt(irq) {
                 crate::net::wake();
             }
+            crate::ahci::interrupt(irq);
             unsafe {
                 PICS.lock().notify_end_of_interrupt($vector);
             }

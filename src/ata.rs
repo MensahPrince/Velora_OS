@@ -6,15 +6,12 @@
 // (0x1F0-0x1F7) work unchanged from 1990s hardware through today's
 // chipsets running in IDE-compatibility mode, and QEMU emulates them for
 // its `-drive` disks without any extra configuration. The master drive is
-// the very same one this kernel itself boots from, which is what makes
-// this driver's own first real test — reading sector 0 back and checking
-// for the boot signature BIOS itself required to be there — a check
-// against a real, independently-verifiable disk rather than something
-// this driver invented for itself to pass. The slave drive carries no
-// boot code at all; it exists purely to hold the filesystem
-// `src/fs.rs` keeps there (see `Drive::Secondary`).
+// usually the one this kernel booted from; the slave may hold just the
+// filesystem (see `Drive::Secondary`). SATA disks have a driver of their
+// own, src/ahci.rs, and src/disk.rs picks between them.
 // ============================================================
 
+use crate::disk::SECTOR_SIZE;
 use x86_64::instructions::port::Port;
 
 const DATA: u16 = 0x1F0;
@@ -52,8 +49,6 @@ const STATUS_BSY: u8 = 1 << 7;
 /// fraction of a second, so a genuinely broken drive still fails fast.
 const POLL_ATTEMPTS: u32 = 10_000_000;
 
-pub const SECTOR_SIZE: usize = 512;
-
 /// Which of the two drives on the primary IDE bus to address. Both share
 /// the same I/O ports (0x1F0-0x1F7) — only the drive-select bit written to
 /// `DRIVE_HEAD` differs — so supporting a second disk doesn't need a
@@ -62,8 +57,7 @@ pub const SECTOR_SIZE: usize = 512;
 pub enum Drive {
     /// The disk this kernel itself boots from (QEMU's first `-drive`).
     Primary,
-    /// A second disk attached purely for data: the filesystem, unless
-    /// it's in a partition of the first (see `fs::find`).
+    /// A second disk, just for data (see `fs::find`).
     Secondary,
 }
 
@@ -111,14 +105,6 @@ pub fn sectors(drive: Drive) -> Option<u32> {
         }
         None
     }
-}
-
-/// Read one 512-byte sector at LBA `lba` from `drive` into `buf`.
-///
-/// # Panics
-/// As `read`.
-pub fn read_sector(drive: Drive, lba: u32, buf: &mut [u8; SECTOR_SIZE]) {
-    read(drive, lba, &mut [buf]);
 }
 
 /// The most sectors one command moves.

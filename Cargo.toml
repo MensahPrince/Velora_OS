@@ -25,13 +25,15 @@ futures-util = { version = "0.3.4", default-features = false, features = ["alloc
 
 
 [package.metadata.bootimage]
-# The second drive here (primary-bus slave, see src/ata.rs's `Drive`) is
-# the ext2 filesystem build.rs makes — deliberately left off
-# test-args below, so `cargo test` keeps working even before
-# `fs.img` exists (its QEMU boots from the primary drive only). `index=1`
-# pins it to that slave position rather than trusting `-drive` ordering.
+# The second drive here, on a SATA controller (src/ahci.rs), is the ext2
+# filesystem build.rs makes — deliberately left off test-args below, so
+# `cargo test` keeps working even before `fs.img` exists (its QEMU has the
+# boot drive only, which is on IDE). To have it on IDE as well (src/ata.rs,
+# much slower), use "-drive", "format=raw,file=fs.img,if=ide,index=1".
 run-args = [
-    "-drive", "format=raw,file=fs.img,if=ide,index=1",
+    "-device", "ahci,id=sata",
+    "-drive", "format=raw,file=fs.img,if=none,id=files",
+    "-device", "ide-hd,drive=files,bus=sata.0",
     # A network card on QEMU's user-mode network: Velora is 10.0.2.15, and
     # 10.0.2.2 is the gateway (and the host). The host's port 2222, for
     # itself only, leads to Velora's sshd, if that's been started.

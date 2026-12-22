@@ -165,7 +165,7 @@ pub fn init() {
             );
             iface::init(Some(mac));
             *CARD.lock() = Some(card);
-            unmask_irq(irq);
+            crate::interrupts::unmask_irq(irq);
         }
         None => {
             iface::init(None);
@@ -176,25 +176,6 @@ pub fn init() {
         }
     }
     scheduler::spawn(network_thread);
-}
-
-/// Let interrupt line `irq` through the PICs (and the cascade line, for
-/// the second one).
-fn unmask_irq(irq: u8) {
-    if irq >= 16 {
-        return;
-    }
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut pics = crate::interrupts::PICS.lock();
-        let [mut first, mut second] = unsafe { pics.read_masks() };
-        if irq < 8 {
-            first &= !(1 << irq);
-        } else {
-            second &= !(1 << (irq - 8));
-            first &= !(1 << 2);
-        }
-        unsafe { pics.write_masks(first, second) };
-    });
 }
 
 fn network_thread() -> ! {
