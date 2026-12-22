@@ -24,7 +24,7 @@ ext2 replaced FAT on 2026-12-22 (branch `feat/ext2`). Files have permissions and
 
 ## Known bugs
 
-- **signaltest's "SIGSTOP, two threads: runs on after SIGCONT"** fails about one run in five to eight, on main too (seen 2026-12-21, while testing networking). A process stops while a second thread is blocked in `read` on a pipe. After SIGCONT it sometimes doesn't exit in time: the blocked thread seems not to be woken, or misses its byte. A race in how a stop and continue reach a thread sleeping in a syscall.
+None at the moment.
 
 ## Networking
 

@@ -92,3 +92,12 @@ This file covers the other seven, all fixed on branch `fix/processes`. The numbe
 - `setsid` doesn't detach the caller from its controlling terminal, because Velora's terminal has no notion of one. `getsid` still ignores its argument and gives the caller's session.
 - Flags for what Velora doesn't have (namespaces, ptrace, pidfds, CLONE_VFORK's wait) are accepted and do nothing.
 - `fork` and `clone` from a thread that was told to end fail with EAGAIN. Linux restarts the call instead, and the thread ends before it runs again. A program can't see the difference.
+
+## Found later (2026-12-22)
+
+`signaltest`'s "SIGSTOP, two threads" failed now and then. Stopping had nothing to do with it: the test is just one where a thread ends right before the process does. There were two bugs, both older than the ext2 round:
+
+- **Wrong exit status.** A thread ending by itself set the process's status to its own, even if another thread had called `exit_group` meanwhile. If it was the last one out, `wait` reported 0 instead of the real status. Now it leaves the status alone once the process is ending.
+- **Threads never cleaned up.** Only one finished thread at a time can wait to be cleaned up. If two ended close together, the second could overwrite the first, which then kept its memory and one of the 32 thread slots until a restart. Now the place is checked again with interrupts off.
+
+`sched_yield` was also missing (ENOSYS), and is there now. `proctest status` checks all three. It fails on the old kernel and passes on Linux.
