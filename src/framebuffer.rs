@@ -7,8 +7,8 @@
 // asks for one character cell at a time.
 //
 // The mode is set through the "Bochs VBE" interface: two I/O ports that the
-// display cards of QEMU and VirtualBox have. (Under UEFI the firmware sets
-// one, and only `Framebuffer` itself would be needed.) Linux's
+// display cards of QEMU and VirtualBox have. Under UEFI the firmware has set
+// one already, on any display, and the loader says where it is. Linux's
 // drivers/gpu/drm/tiny/bochs.c and its framebuffer console were read as
 // reference only.
 //
@@ -17,6 +17,7 @@
 // lets the processor send pixels many at a time.
 // ============================================================
 
+use crate::handoff::Screen;
 use crate::memory;
 use crate::pci;
 use crate::vga_buffer::{Cell, STYLE_CURSOR, STYLE_UNDERLINE};
@@ -99,6 +100,8 @@ pub struct Framebuffer {
     pitch: usize,
     width: usize,
     height: usize,
+    /// Whether red comes first in memory, rather than blue.
+    red_first: bool,
     font: &'static Font,
 }
 
@@ -120,6 +123,22 @@ fn read_register(register: u16) -> u16 {
 }
 
 impl Framebuffer {
+    /// The screen the firmware set up, which the UEFI loader found.
+    pub fn from_firmware(screen: &Screen) -> Option<Framebuffer> {
+        let (width, height, pitch) = (screen.width as usize, screen.height as usize, screen.stride as usize * 4);
+        // Room for what programs expect of a terminal, at least.
+        if screen.base == 0 || screen.base % 8 != 0 || pitch % 8 != 0 || width < 640 || height < 400 || pitch < width * 4 {
+            return None;
+        }
+        let size = (pitch * height) as u64;
+        let base = memory::device_memory(screen.base, size)?;
+        memory::set_write_combining(screen.base, size);
+        let mut found = Framebuffer::new(base as *mut u8, pitch, width, height);
+        found.red_first = screen.red_first != 0;
+        crate::serial_println!("[fb]    the firmware's: {}x{}, {} columns and {} rows", width, height, found.columns(), found.rows());
+        Some(found)
+    }
+
     /// Find a display with the Bochs interface, and switch it from text to
     /// pixels. `None` leaves it in text mode.
     pub fn probe(devices: &[pci::Device]) -> Option<Framebuffer> {
@@ -165,7 +184,7 @@ impl Framebuffer {
         assert!(base as usize % 8 == 0 && pitch % 8 == 0);
         // Letters stay about the same size on a screen with more pixels.
         let font = if width >= 1600 { &LARGE } else { &SMALL };
-        Framebuffer { base, pitch, width, height, font }
+        Framebuffer { base, pitch, width, height, red_first: false, font }
     }
 
     pub fn columns(&self) -> usize {
@@ -195,6 +214,10 @@ impl Framebuffer {
         let (mut ink, mut paper) = (cell.foreground.pixel(), cell.background.pixel());
         if cell.style & STYLE_CURSOR != 0 {
             core::mem::swap(&mut ink, &mut paper);
+        }
+        if self.red_first {
+            let swap = |pixel: u32| pixel.swap_bytes() >> 8;
+            (ink, paper) = (swap(ink), swap(paper));
         }
         // Pixels go two at a time.
         let pair = |bits: u16| {
@@ -235,6 +258,9 @@ fn test_drawing_cells() {
     cell = Cell { character: ' ', style: STYLE_UNDERLINE, ..cell };
     screen.draw(0, 0, &cell);
     assert_eq!((at(0, 13), at(0, 14), at(7, 14), at(0, 15)), (0x0304FA, 0xC80102, 0xC80102, 0x0304FA));
+    let other = Framebuffer { red_first: true, ..screen };
+    other.draw(0, 0, &cell);
+    assert_eq!((at(0, 13), at(0, 14)), (0xFA0403, 0x0201C8));
 }
 
 #[test_case]

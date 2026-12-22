@@ -1,0 +1,49 @@
+// ============================================================
+// handoff.rs
+// What Velora's UEFI loader (uefi/) tells the kernel besides the `bootloader`
+// crate's `BootInfo`: where the screen's pixels are, as the firmware set
+// them up, and where the ACPI tables start. It's in the same page as the
+// `BootInfo`, further on. The BIOS loader leaves whatever was there, so it
+// counts only if it starts with `MAGIC`.
+//
+// The loader is built from this very file too, so the two always agree.
+// ============================================================
+
+/// How far into the `BootInfo`'s page it is.
+pub const OFFSET: usize = 3072;
+pub const MAGIC: [u8; 16] = *b"VELORA UEFI v001";
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Handoff {
+    pub magic: [u8; 16],
+    pub screen: Screen,
+    /// The physical address of ACPI's root pointer, or 0.
+    pub acpi: u64,
+}
+
+/// A screen made of pixels, 32 bits each.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Screen {
+    /// The physical address of the first pixel, or 0 if there's no screen.
+    pub base: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Pixels from the start of one line to the start of the next.
+    pub stride: u32,
+    /// Whether red comes first in memory, rather than blue: 0 or 1.
+    pub red_first: u32,
+}
+
+impl Handoff {
+    /// The one after the `BootInfo` at `info`, if the UEFI loader made it.
+    ///
+    /// # Safety
+    /// `info` must be the start of the `BootInfo`'s own page.
+    #[allow(dead_code)] // the loader has no use for it
+    pub unsafe fn after(info: *const u8) -> Option<Handoff> {
+        let handoff = unsafe { (info.add(OFFSET) as *const Handoff).read_unaligned() };
+        (handoff.magic == MAGIC).then_some(handoff)
+    }
+}

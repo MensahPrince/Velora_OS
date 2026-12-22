@@ -29,6 +29,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - A whole Neovim setup with 38 plugins, a faster kernel allocator, `git submodule` and `/proc/self/exe` (see `bastion.md`).
 - Go and Rust programs, and Go's own compiler; memory given only when it's touched, and given back with `madvise` (see `go.md`).
 - inotify: programs are told when files change (see `inotify.md`).
+- Starting from UEFI as well as a BIOS, from the same disk, and powering off as the ACPI tables say (see `uefi.md`).
 
 ## Where we are
 
@@ -62,6 +63,7 @@ None at the moment.
 - **More of the filesystem:** a journal (ext3) or `fsck` on Velora itself, mounting a second disk, indexed directories.
 - **Loading programs by mapping their page-cache pages** instead of copying them.
 - **Address space randomisation** for PIE programs, the stack and `mmap`.
-- **Power:** ACPI for real machines (shutting down without QEMU's port), and an RTC alarm.
+- **A filesystem in memory,** loaded with the kernel, for a real PC started from a USB stick: the next step to one (see `cards.md`).
+- **Power:** the power button, sleep, and an RTC alarm.
 - **More of the disks,** when something needs it: several commands at once (NCQ), disks plugged in while running, 4096-byte sectors, NVMe, and `/dev/sda` itself. See the end of `sata.md`.
 - **USB** (xHCI): keyboards and storage on real hardware.

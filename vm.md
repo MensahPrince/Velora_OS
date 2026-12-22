@@ -26,7 +26,7 @@ The files are fresh ones, not those in `fs.img`, the disk `cargo run` uses. `--m
 | Type | Other, 64-bit |
 | Memory | 256 MB; 1 GB for Neovim with many plugins (`bastion.md`) |
 | Processors | 1 |
-| EFI | off |
+| EFI | on or off (`uefi.md`); Secure Boot off |
 | Disk | on a **SATA** (AHCI) controller; IDE works too, but is much slower |
 | Network | NAT, with an Intel PRO/1000 card |
 | Graphics | VBoxVGA or VMSVGA in VirtualBox, for the large screen (`framebuffer.md`); elsewhere, any |
@@ -35,7 +35,7 @@ VirtualBox and VMware need the processor's virtualization (Intel VT-x, AMD-V) tu
 
 ## How it works
 
-The disk starts as a boot disk always has. The boot loader's first sector had room for a partition table, which now has one partition, 16 MiB in, holding the ext2 volume. At start-up (`find` in `src/fs.rs`) Velora looks for its files in the Linux partitions of the disk it started from, and then on a second disk, so `cargo run` works as before.
+The disk starts as a boot disk always has. The boot loader's first sector had room for a partition table, which now has two partitions: a small one 8 MiB in, which UEFI firmware starts from (`uefi.md`), and one 16 MiB in, holding the ext2 volume. At start-up (`find` in `src/fs.rs`) Velora looks for its files in the Linux partitions of the disk it started from, and then on a second disk, so `cargo run` works as before.
 
 It asks each drive whether it's there first, so a missing one is no trouble. Since the SATA driver (`sata.md`) it looks on every IDE and SATA disk, and only uses a volume labelled `velora`, as these are.
 
@@ -50,5 +50,4 @@ In VirtualBox 7.2, with the disk on SATA and on IDE: the file test programs, and
 ## Where it falls short
 
 - **No SCSI, NVMe or virtio disks.** Velora starts, says it has no disk, and has no files.
-- **No EFI.**
 - **IDE is slow** once memory is full: a few MB/s in QEMU. SATA is many times faster (see `sata.md`).

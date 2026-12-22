@@ -109,16 +109,24 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // it's then safe to let hardware interrupts — including the timer,
     // which now drives preemptive scheduling — start firing.
     velora_os::task::keyboard::init_queue();
+    velora_os::task::keyboard::init_controller();
     velora_os::scheduler::init();
     velora_os::scheduler::set_current_name(b"kernel");
     velora_os::enable_interrupts();
 
     run_bringup_demo(&mut mapper, &mut frame_allocator);
 
-    // The screen: pixels, if there's a display it knows how to ask for them,
+    // The screen: pixels, if the firmware has set them up, or there's a
+    // display it knows how to ask for them,
     // or else VGA's text mode, as so far. Then keep what scrolls off the
     // top of it, for Shift+PageUp.
-    match velora_os::framebuffer::Framebuffer::probe(&velora_os::pci::scan()) {
+    let handoff = unsafe { velora_os::handoff::Handoff::after(boot_info as *const BootInfo as *const u8) };
+    serial_println!("[boot]  started by {}", if handoff.is_some() { "UEFI" } else { "a BIOS" });
+    velora_os::acpi::init(handoff.map(|handoff| handoff.acpi).filter(|address| *address != 0));
+    let screen = handoff
+        .and_then(|handoff| velora_os::framebuffer::Framebuffer::from_firmware(&handoff.screen))
+        .or_else(|| velora_os::framebuffer::Framebuffer::probe(&velora_os::pci::scan()));
+    match screen {
         #[cfg(not(test))]
         Some(screen) => velora_os::vga_buffer::use_framebuffer(screen),
         _ => serial_println!("[fb]    no display it knows: staying in text mode"),

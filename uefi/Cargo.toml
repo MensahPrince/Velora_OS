@@ -1,0 +1,17 @@
+[package]
+name = "velora_uefi"
+version = "0.1.0"
+edition = "2024"
+
+# The loader is built on its own, for another target than the kernel's:
+# scripts/build-uefi.sh does it.
+[workspace]
+
+[dependencies]
+# Only for the layout of what the kernel is handed (`BootInfo`): the same
+# version the kernel is built with.
+bootloader = { version = "=0.9.34", features = ["map_physical_memory"] }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
