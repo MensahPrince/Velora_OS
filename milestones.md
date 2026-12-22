@@ -22,6 +22,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - `ssh`: OpenSSH's client and server, and `git` over ssh (see `ssh.md`).
 - `tmux`, `flock`, and line drawing on the console (see `tmux.md`).
 - `fcntl` record locks, and 256 threads instead of 32 (see `locks.md`).
+- Intel wired network cards, and a layer that picks the driver for the card it finds (see `cards.md`).
 
 ## Where we are
 
@@ -38,7 +39,7 @@ None at the moment.
 3. **IP details:** fragmentation and reassembly, the error queue (IP_RECVERR, MSG_ERRQUEUE), control messages (IP_RECVTTL, IP_PKTINFO, SO_TIMESTAMP), rate limiting of ICMP errors, and multicast.
 4. **More network programs:** HTTP/2 for `curl`, which needs nghttp2, and RSA and ECDSA keys for `ssh`, which need OpenSSL's libcrypto.
 5. **IPv6**, perhaps: neighbour discovery, ICMPv6 and SLAAC.
-6. **Other cards and real hardware:** virtio's modern interface (MSI-X), then e1000 (QEMU's default, and common real hardware), then perhaps an RTL8139 or Intel's newer cards. Wi-Fi is a separate project of months (firmware, 802.11, WPA), and is a long way off.
+6. **Real hardware:** Velora uses the card it finds, in a virtual machine or on a real one. The steps to a real PC's Wi-Fi, in order, are in `cards.md`. Virtio's modern interface (MSI-X) and VMware's vmxnet3 are for when something needs them.
 
 ## Terminal apps
 
