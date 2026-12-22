@@ -944,25 +944,25 @@ fn drop_set_ids(volume: &mut Locked, who: &Credentials, number: u32) -> Result<(
 /// The regular file at `path`, for the kernel's own use: EACCES if it's
 /// something else, or can't be read.
 pub fn open_inode(path: &str) -> Result<Arc<cache::Inode>, i64> {
-    open_for(path, cred::READ).map(|(cached, _)| cached)
+    open_for(path, cred::READ).map(|(cached, ..)| cached)
 }
 
-/// The program at `path`, for `execve`, and its inode, which may say to run
-/// it as its owner: EACCES if it's no regular file, or not to be run.
-pub fn open_program(path: &str) -> Result<(Arc<cache::Inode>, Inode), i64> {
+/// The program at `path`, for `execve`, its inode, which may say to run it as
+/// its owner, and its path without links: EACCES if it's no regular file, or not to be run.
+pub fn open_program(path: &str) -> Result<(Arc<cache::Inode>, Inode, String), i64> {
     open_for(path, cred::EXECUTE)
 }
 
-fn open_for(path: &str, want: u16) -> Result<(Arc<cache::Inode>, Inode), i64> {
+fn open_for(path: &str, want: u16) -> Result<(Arc<cache::Inode>, Inode, String), i64> {
     let mut volume = fs::lock()?;
     let who = cred::current();
-    let (_, found) = find(&mut volume, &who, path, Last::Follow)?;
+    let (walk, found) = find(&mut volume, &who, path, Last::Follow)?;
     let (number, inode) = found.ok_or(EACCES)?; // nothing in /proc can be run
     if !inode.is_file() {
         return Err(EACCES);
     }
     who.may(&inode, want)?;
-    Ok((cache::open(number, inode.size), inode))
+    Ok((cache::open(number, inode.size), inode, walk.path))
 }
 
 fn handle(fd: u64) -> Result<Handle, i64> {
@@ -1198,6 +1198,17 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
         }
         _ => Err(EBADF),
     }
+}
+
+/// Whether `sendfile` can read from `fd`: files can, and what they come from
+/// in small pieces, as they arrive, can't. EBADF if it's not open to read.
+pub fn can_sendfile(fd: u64) -> Result<bool, i64> {
+    let handle = handle(fd)?;
+    if *handle.flags.lock() & O_ACCMODE == O_WRONLY {
+        return Err(EBADF);
+    }
+    let object = handle.object.lock();
+    Ok(matches!(&*object, Object::File(_)))
 }
 
 /// lseek(fd, offset, whence): SEEK_SET (0), SEEK_CUR (1) or SEEK_END (2).

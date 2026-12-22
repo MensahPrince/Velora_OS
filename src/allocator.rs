@@ -5,33 +5,96 @@ use linked_list_allocator::LockedHeap;
 
 static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
-/// The kernel heap, as the global allocator: `ALLOCATOR` with interrupts
-/// kept off while its lock is held. `scheduler::reap_zombie` frees an
-/// exited thread's kernel stack from inside `schedule()`, which the timer
-/// interrupt calls; if that interrupt landed while the interrupted code was
-/// itself allocating or freeing, the handler would spin on the heap's lock
-/// forever. (Same reasoning as `memory::GlobalFrameAllocator`.)
+/// Small blocks come in these sizes, 32 bytes to 4 KiB, each with a list of
+/// free ones. `ALLOCATOR` looks through every hole there is for one that
+/// fits, and thousands of small ones made that most of what the kernel did.
+const CLASSES: usize = 8;
+const SMALLEST: usize = 32;
+/// How much is taken from `ALLOCATOR` at a time, to cut into small blocks.
+/// It stays theirs, so there's as much of it as was ever in use at once.
+const CHUNK: usize = 64 * 1024;
+
+/// The free blocks of each size: the first one's address, where the next
+/// one's is, and so on. 0 ends it.
+struct SmallBlocks([usize; CLASSES]);
+
+static SMALL: spin::Mutex<SmallBlocks> = spin::Mutex::new(SmallBlocks([0; CLASSES]));
+
+/// Which size does for `layout`; `None` if it's too big. A block is aligned
+/// to its own size.
+fn class_of(layout: &core::alloc::Layout) -> Option<usize> {
+    let size = layout.size().max(layout.align()).max(SMALLEST).next_power_of_two();
+    let class = (size / SMALLEST).trailing_zeros() as usize;
+    (class < CLASSES).then_some(class)
+}
+
+impl SmallBlocks {
+    fn take(&mut self, class: usize) -> *mut u8 {
+        if self.0[class] == 0 {
+            let size = SMALLEST << class;
+            // Just the one, if there's no room for more.
+            for chunk in [CHUNK, size] {
+                let start = allocate(core::alloc::Layout::from_size_align(chunk, size).unwrap()) as usize;
+                if start != 0 {
+                    for block in (start..start + chunk).step_by(size).rev() {
+                        unsafe { self.give(class, block as *mut u8) };
+                    }
+                    break;
+                }
+            }
+        }
+        let block = self.0[class] as *mut usize;
+        if !block.is_null() {
+            self.0[class] = unsafe { block.read() };
+        }
+        block as *mut u8
+    }
+
+    /// Safety: `block` is one of that size, and nobody's.
+    unsafe fn give(&mut self, class: usize, block: *mut u8) {
+        unsafe { (block as *mut usize).write(self.0[class]) };
+        self.0[class] = block as usize;
+    }
+}
+
+/// Memory from `ALLOCATOR`, null if there's none. Interrupts must be off.
+fn allocate(layout: core::alloc::Layout) -> *mut u8 {
+    let mut heap = ALLOCATOR.lock();
+    let mut got = heap.allocate_first_fit(layout);
+    // Before it runs out, not only when it has: the frame allocator
+    // can't be asked for more while it's what is allocating.
+    if got.is_err() || heap.free() < LOW_WATER {
+        grow(&mut heap, layout.size() + layout.align());
+        if got.is_err() {
+            got = heap.allocate_first_fit(layout);
+        }
+    }
+    got.map_or(core::ptr::null_mut(), |block| block.as_ptr())
+}
+
+/// The kernel heap, as the global allocator: `SMALL` and `ALLOCATOR` with
+/// interrupts kept off while their locks are held. `scheduler::reap_zombie`
+/// frees an exited thread's kernel stack from inside `schedule()`, which the
+/// timer interrupt calls; if that interrupt landed while the interrupted
+/// code was itself allocating or freeing, the handler would spin on the
+/// heap's lock forever. (Same reasoning as `memory::GlobalFrameAllocator`.)
 struct InterruptSafeHeap;
 
 unsafe impl core::alloc::GlobalAlloc for InterruptSafeHeap {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            let mut heap = ALLOCATOR.lock();
-            let mut got = heap.allocate_first_fit(layout);
-            // Before it runs out, not only when it has: the frame allocator
-            // can't be asked for more while it's what is allocating.
-            if got.is_err() || heap.free() < LOW_WATER {
-                grow(&mut heap, layout.size() + layout.align());
-                if got.is_err() {
-                    got = heap.allocate_first_fit(layout);
-                }
-            }
-            got.map_or(core::ptr::null_mut(), |block| block.as_ptr())
+        x86_64::instructions::interrupts::without_interrupts(|| match class_of(&layout) {
+            Some(class) => SMALL.lock().take(class),
+            None => allocate(layout),
         })
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
-        x86_64::instructions::interrupts::without_interrupts(|| unsafe { ALLOCATOR.dealloc(ptr, layout) })
+        x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+            match class_of(&layout) {
+                Some(class) => SMALL.lock().give(class, ptr),
+                None => ALLOCATOR.dealloc(ptr, layout),
+            }
+        })
     }
 }
 
@@ -141,4 +204,11 @@ pub fn init_heap(
     KERNEL_TABLE.store(table.start_address().as_u64(), core::sync::atomic::Ordering::Relaxed);
 
     Ok(())
+}
+
+#[test_case]
+fn test_small_block_sizes() {
+    let class = |size, align| class_of(&core::alloc::Layout::from_size_align(size, align).unwrap());
+    assert_eq!((class(1, 1), class(32, 8), class(33, 8)), (Some(0), Some(0), Some(1)));
+    assert_eq!((class(4096, 8), class(8, 4096), class(4097, 8)), (Some(7), Some(7), None));
 }

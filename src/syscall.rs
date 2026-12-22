@@ -523,6 +523,9 @@ pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler
         )?;
         scheduler::init_user_memory(pid, brk_start, crate::linux::MMAP_BASE);
         scheduler::set_identity_of(pid, scheduler::Identity::new(path.as_bytes(), &argv));
+        if let Ok((_, _, exe)) = crate::file::open_program(path) {
+            scheduler::set_exe_of(pid, exe);
+        }
         Some(pid)
     })
 }

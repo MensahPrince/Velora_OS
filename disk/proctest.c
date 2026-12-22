@@ -5,12 +5,13 @@
 // checks, futex's argument checks, bitsets and wakes that race a signal,
 // orphans getting a new parent, clone's flags, exit signal and wait4's
 // __WCLONE, and kill finding a zombie; and vfork, whose child shares its
-// parent's memory while the parent waits (https.md). Prints one line per check and
+// parent's memory while the parent waits (https.md); and /proc/self/exe. Prints one line per check and
 // "proctest: OK" if every one passed; `proctest NAME` runs one part.
 //
 // Run it by its full path (/proctest): it re-executes itself.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <spawn.h>
@@ -20,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -778,7 +780,51 @@ static void full_part(void) {
     check(same, "...and there's as much room again afterwards");
 }
 
+// What /proc/<pid>/`name` leads to.
+static int leads(int pid, const char *name, const char *want) {
+    char path[64], to[4096];
+    if (pid) snprintf(path, sizeof path, "/proc/%d/%s", pid, name);
+    else snprintf(path, sizeof path, "/proc/self/%s", name);
+    ssize_t n = readlink(path, to, sizeof to - 1);
+    if (n < 0) return 0;
+    to[n] = 0;
+    return strcmp(to, want) == 0;
+}
+
+static void *thread_leads(void *want) { return (void *)(long)leads(0, "exe", want); }
+
+// /proc/<pid>/exe and cwd: how a program finds out where it is.
+static void exe_part(void) {
+    char me[4096], was[4096], first[4] = "";
+    struct stat a, b;
+    check(realpath(self, me) != NULL && getcwd(was, sizeof was) != NULL, "exe: who and where this is");
+    check(leads(0, "exe", me) && leads(getpid(), "exe", me), "/proc/self/exe is this program");
+    check(lstat("/proc/self/exe", &a) == 0 && S_ISLNK(a.st_mode), "...a link");
+    check(stat("/proc/self/exe", &a) == 0 && stat(me, &b) == 0 && a.st_ino == b.st_ino, "...that leads to the file");
+    int fd = open("/proc/self/exe", O_RDONLY);
+    check(read(fd, first, 4) == 4 && memcmp(first, "\177ELF", 4) == 0, "...which opens");
+    close(fd);
+    pthread_t thread;
+    void *right = NULL;
+    pthread_create(&thread, NULL, thread_leads, me);
+    pthread_join(thread, &right);
+    check(right != NULL, "the same in a thread");
+    int status, pid = fork();
+    if (pid == 0) _exit(!leads(0, "exe", me));
+    check(waitpid(pid, &status, 0) == pid && status == 0, "...and a fork child");
+    unlink("/tmp/exe.link");
+    check(symlink(me, "/tmp/exe.link") == 0, "a link to this program");
+    if ((pid = fork()) == 0) {
+        execl("/tmp/exe.link", "another name", "--exe", me, NULL);
+        _exit(9);
+    }
+    check(waitpid(pid, &status, 0) == pid && status == 0, "...runs as the file it leads to");
+    unlink("/tmp/exe.link");
+    check(leads(0, "cwd", was) && chdir("/tmp") == 0 && leads(0, "cwd", "/tmp") && chdir(was) == 0, "/proc/self/cwd is where it is");
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--exe") == 0) return !leads(0, "exe", argv[2]);
     if (argc == 3 && strcmp(argv[1], "--sleep") == 0) {
         sleep_ms(atoi(argv[2]));
         return 6;
@@ -795,6 +841,7 @@ int main(int argc, char **argv) {
         {"setsid", setsid_part},   {"futex", futex_part},       {"orphan", orphan_part},
         {"clone", clone_part},     {"zombie", zombie_part},     {"vfork", vfork_part},
         {"status", status_part},     {"many", many_part},         {"full", full_part},
+        {"exe", exe_part},
     };
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         int chosen = 0;

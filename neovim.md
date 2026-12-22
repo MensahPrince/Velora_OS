@@ -12,7 +12,7 @@ New syscalls: `clock_getres` (229) and `getrandom` (318).
 - **Dynamically linked.** Neovim loads its tree-sitter parsers (`:help` needs the vimdoc one) with `dlopen`, which a static musl program can't do. It's linked with `-static-libgcc`, so its only library is libc.
 - **libc.so.** `patchelf` renames the library it needs from `libc.musl-x86_64.so.1` to `libc.so`. musl's loader treats that name as itself. FAT has no links, and a copy of the loader under the other name would be loaded as a second libc.
 - **The files** go to `disk/nvim`, `disk/nvim-runtime/` and `disk/nvim-parser/`, which git ignores.
-- **The image.** When all three are there, `build.rs` makes `fs.img` 128 MiB, not 16, and copies them to `/bin/nvim`, `/usr/local/share/nvim/runtime` and `/usr/local/lib/nvim/parser`. That's where a `/usr/local` build looks for them. musl's loader (`/lib/ld-musl-x86_64.so.1`, from the build machine) was already on the image.
+- **The image.** When all three are there, `build.rs` makes `fs.img` 128 MiB, not 16, and copies them to `/bin/nvim` (`/usr/local/bin/nvim` since `bastion.md`), `/usr/local/share/nvim/runtime` and `/usr/local/lib/nvim/parser`. That's where a `/usr/local` build looks for them. musl's loader (`/lib/ld-musl-x86_64.so.1`, from the build machine) was already on the image.
 
 ## What was fixed
 

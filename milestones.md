@@ -26,6 +26,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - One disk with everything on it, for VirtualBox, VMware and QEMU: `scripts/make-disk.sh` (see `vm.md`).
 - SATA (AHCI) disks, with DMA, and disk errors that reach programs instead of stopping Velora (see `sata.md`).
 - A framebuffer console: 128 columns by 48 rows, any colour, and many more characters (see `framebuffer.md`).
+- A whole Neovim setup with 38 plugins, a faster kernel allocator, `git submodule` and `/proc/self/exe` (see `bastion.md`).
 
 ## Where we are
 
@@ -46,7 +47,7 @@ None at the moment.
 
 ## Terminal apps
 
-- **inotify**, so Neovim and others notice files changing.
+- **inotify**, so Neovim and others notice files changing: its file tree and Bastion's git panel want it.
 - **More of the terminal:** mouse reporting, a clipboard (OSC 52), wide and combining characters, and choosing the screen's size. See the end of `framebuffer.md`.
 - **signalfd and timerfd**, if a libuv-based program wants them.
 - **A bigger disk image**, or a second disk, for more programs.

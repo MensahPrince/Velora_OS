@@ -2,7 +2,7 @@
 # Build Neovim and put it at disk/nvim, with its runtime files (Lua
 # modules, syntax, ftplugin, help, ...) in disk/nvim-runtime and its
 # tree-sitter parsers in disk/nvim-parser, where build.rs copies them onto
-# fs.img: /bin/nvim, /usr/local/share/nvim/runtime and
+# fs.img: /usr/local/bin/nvim, /usr/local/share/nvim/runtime and
 # /usr/local/lib/nvim/parser, where this build looks for them.
 #
 # Neovim and its bundled libraries (LuaJIT, libuv, ...) are built in an

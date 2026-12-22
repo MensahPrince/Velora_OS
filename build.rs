@@ -107,10 +107,11 @@ const NEOVIM_PARSERS: &str = "disk/nvim-parser";
 const CURL: &str = "disk/curl";
 const CERTIFICATES: &str = "disk/cacert.pem";
 /// A prebuilt static git, copied onto `fs.img` as `/bin/git` if it's there,
-/// and the program it runs for http and https, in its own directory;
-/// `scripts/build-git.sh` puts both here.
+/// and the program it runs for http and https, in its own directory, with
+/// what `git submodule` is made of; `scripts/build-git.sh` puts them here.
 const GIT: &str = "disk/git";
 const GIT_REMOTE: &str = "disk/git-remote-https";
+const GIT_SUBMODULE: &str = "disk/git-core";
 /// Where git looks for the programs it's made of. Most are git itself
 /// under other names: links to it.
 const GIT_CORE: &str = "usr/local/libexec/git-core";
@@ -193,6 +194,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", manifest_dir.join(CERTIFICATES).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(GIT).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(GIT_REMOTE).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(GIT_SUBMODULE).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(SSH).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(TMUX).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(TERMINFO).display());
@@ -446,6 +448,9 @@ fn build_fs_image(
         for name in GIT_LINKS {
             tree.link("/bin/git", &format!("{GIT_CORE}/{name}"))?;
         }
+        for entry in std::fs::read_dir(manifest_dir.join(GIT_SUBMODULE)).into_iter().flatten().flatten() {
+            tree.program(&entry.path(), &format!("{GIT_CORE}/{}", entry.file_name().to_string_lossy()))?;
+        }
         // What a git elsewhere runs here, over ssh.
         for name in &GIT_LINKS[1..] {
             tree.link("git", &format!("bin/{name}"))?;
@@ -479,7 +484,8 @@ fn build_fs_image(
         if !Path::new(MUSL_INTERPRETER).exists() {
             println!("cargo:warning=fs.img: Neovim won't run: it needs {MUSL_INTERPRETER}, which isn't there.");
         }
-        tree.program(&neovim, "bin/nvim")?;
+        tree.program(&neovim, "usr/local/bin/nvim")?;
+        tree.link("/usr/local/bin/nvim", "bin/nvim")?;
         tree.copy_dir(&neovim_runtime, "usr/local/share/nvim/runtime")?;
         tree.copy_dir(&neovim_parsers, "usr/local/lib/nvim/parser")?;
     }

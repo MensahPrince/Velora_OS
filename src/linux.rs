@@ -1204,10 +1204,12 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
 /// use it). With a non-NULL `offset`, reads start there and the file's own
 /// position is left alone, as on Linux.
 fn linux_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
-    // Not from the terminal, as on Linux: callers fall back to read(),
-    // which waits for input and applies job control.
-    if with_kernel_page_table(|| file::terminal_of(in_fd).is_ok()) {
-        return -EINVAL;
+    // Only from what has a position. Not from a pipe, a socket or the
+    // terminal, as on Linux: callers fall back to read(), which waits.
+    match with_kernel_page_table(|| file::can_sendfile(in_fd)) {
+        Ok(true) => {}
+        Ok(false) => return if offset_ptr != 0 { -file::ESPIPE } else { -EINVAL },
+        Err(errno) => return -errno,
     }
     let saved_position = if offset_ptr != 0 {
         let mut offset = [0u8; 8];

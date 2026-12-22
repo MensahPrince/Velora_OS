@@ -24,7 +24,7 @@ The files are fresh ones, not those in `fs.img`, the disk `cargo run` uses. `--m
 | Setting | Value |
 |---|---|
 | Type | Other, 64-bit |
-| Memory | 256 MB |
+| Memory | 256 MB; 1 GB for Neovim with many plugins (`bastion.md`) |
 | Processors | 1 |
 | EFI | off |
 | Disk | on a **SATA** (AHCI) controller; IDE works too, but is much slower |

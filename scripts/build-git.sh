@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build a static git, with HTTPS, with musl-gcc, and put it at disk/git
 # and disk/git-remote-https (the program git runs for http and https
-# addresses); build.rs copies them onto fs.img. It uses the libraries
+# addresses), and `git submodule`, a shell script and what it uses, at
+# disk/git-core; build.rs copies them onto fs.img. It uses the libraries
 # scripts/build-curl.sh builds: run that first, with the same build-dir.
 #
 #   scripts/build-git.sh [build-dir]    (default: ../curl-src)
@@ -46,7 +47,11 @@ NO_RUST = 1
 NO_REGEX = 1
 NO_INSTALL_HARDLINKS = 1
 MAK
-make -j"$(nproc)" git git-remote-http >../git.log
+scripts="git-submodule git-sh-setup git-sh-i18n"
+make -j"$(nproc)" git git-remote-http git-sh-i18n--envsubst $scripts >../git.log
 strip -o "$repo/disk/git" git
 strip -o "$repo/disk/git-remote-https" git-remote-http
+mkdir -p "$repo/disk/git-core"
+strip -o "$repo/disk/git-core/git-sh-i18n--envsubst" git-sh-i18n--envsubst
+install -m 755 $scripts "$repo/disk/git-core"
 echo "Built $(stat -c %s "$repo/disk/git") + $(stat -c %s "$repo/disk/git-remote-https") bytes -> disk/git, disk/git-remote-https"
