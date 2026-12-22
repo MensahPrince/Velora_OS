@@ -1253,32 +1253,39 @@ impl<D: Device> Volume<D> {
     }
 
     /// Make a file, directory, device or whatever `mode` says, named `name`
-    /// in directory `dir`. `device` is a device's number. The owner is root,
-    /// and the group too, or the directory's if that has the set-group-ID
-    /// bit, which a new directory then gets as well.
-    pub fn create(&mut self, dir: u32, name: &[u8], mode: u16, device: u64) -> Result<u32> {
-        self.make(dir, name, mode, |inode| inode.set_device(device), &[])
+    /// in directory `dir`. `device` is a device's number, and `owner` the
+    /// user and group it belongs to; but the group is the directory's if
+    /// that has the set-group-ID bit, which a new directory then gets too.
+    pub fn create(&mut self, dir: u32, name: &[u8], mode: u16, device: u64, owner: (u32, u32)) -> Result<u32> {
+        self.make(dir, name, mode, owner, |inode| inode.set_device(device), &[])
     }
 
     /// Make a symbolic link to `target`. A short target is kept in the inode
     /// itself, where the block numbers would be.
-    pub fn symlink(&mut self, dir: u32, name: &[u8], target: &[u8]) -> Result<u32> {
+    pub fn symlink(&mut self, dir: u32, name: &[u8], target: &[u8], owner: (u32, u32)) -> Result<u32> {
         if target.is_empty() {
             return Err(ENOENT);
         }
         if target.len() >= self.block_size {
             return Err(ENAMETOOLONG);
         }
-        self.make(dir, name, S_IFLNK | 0o777, |_| (), target)
+        self.make(dir, name, S_IFLNK | 0o777, owner, |_| (), target)
     }
 
-    fn make(&mut self, dir: u32, name: &[u8], mut mode: u16, set: impl FnOnce(&mut Inode), target: &[u8]) -> Result<u32> {
+    fn make(
+        &mut self,
+        dir: u32,
+        name: &[u8],
+        mut mode: u16,
+        (uid, mut gid): (u32, u32),
+        set: impl FnOnce(&mut Inode),
+        target: &[u8],
+    ) -> Result<u32> {
         let parent = self.check_new(dir, name)?;
         let is_dir = mode & S_IFMT == S_IFDIR;
         if is_dir && parent.links >= LINK_MAX {
             return Err(EMLINK);
         }
-        let mut gid = 0;
         if parent.mode & S_ISGID != 0 {
             gid = parent.gid;
             if is_dir {
@@ -1289,7 +1296,7 @@ impl<D: Device> Volume<D> {
         let now = self.now();
         let mut inode = Inode {
             mode,
-            uid: 0,
+            uid,
             gid,
             size: 0,
             accessed: now,

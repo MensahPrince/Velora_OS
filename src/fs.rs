@@ -20,6 +20,7 @@
 // table of cached files after it.
 // ============================================================
 
+use crate::cred::{self, Credentials, CAP_DAC_OVERRIDE};
 use crate::ata::{self, Drive, SECTOR_SIZE};
 use crate::ext2::{self, Device, Time};
 use alloc::string::String;
@@ -212,8 +213,10 @@ const MAX_LINKS: usize = 40;
 
 /// Find what `path` names, from the running process's current directory if
 /// it isn't absolute. ENOENT or ENOTDIR if a directory on the way isn't
-/// there or isn't one, ELOOP for too many symbolic links.
-pub fn walk(volume: &mut Volume, path: &str, last: Last) -> Result<Walk, i64> {
+/// there or isn't one, ELOOP for too many symbolic links, EACCES if `who`
+/// may not search one. The way to the current directory isn't checked:
+/// being there is enough, as on Linux.
+pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> Result<Walk, i64> {
     let mut slash = path.ends_with('/');
     // The parts still to go, last first.
     let mut parts: Vec<String> = Vec::new();
@@ -221,9 +224,13 @@ pub fn walk(volume: &mut Volume, path: &str, last: Last) -> Result<Walk, i64> {
         parts.extend(path.rsplit('/').filter(|part| !part.is_empty()).map(String::from));
     };
     push(&mut parts, path);
+    let mut unchecked = 0;
     if !path.starts_with('/') {
+        let named = parts.len();
         push(&mut parts, &crate::scheduler::current_cwd());
+        unchecked = parts.len() - named;
     }
+    let searches_all = who.capable(CAP_DAC_OVERRIDE);
     // The way there from the root, so `..` can go back.
     let mut way: Vec<(String, u32)> = Vec::new();
     let mut proc: Vec<String> = Vec::new();
@@ -237,6 +244,12 @@ pub fn walk(volume: &mut Volume, path: &str, last: Last) -> Result<Walk, i64> {
         if path.is_empty() { String::from("/") } else { path }
     };
     while let Some(part) = parts.pop() {
+        let dir = way.last().map_or(ext2::ROOT, |&(_, inode)| inode);
+        if unchecked > 0 {
+            unchecked -= 1;
+        } else if proc.is_empty() && !searches_all {
+            who.may(&volume.inode(dir)?, cred::EXECUTE)?;
+        }
         if part == "." {
             continue;
         }
@@ -248,7 +261,6 @@ pub fn walk(volume: &mut Volume, path: &str, last: Last) -> Result<Walk, i64> {
             proc.push(part);
             continue;
         }
-        let dir = way.last().map_or(ext2::ROOT, |&(_, inode)| inode);
         let Some(number) = volume.lookup(dir, part.as_bytes())? else {
             if !parts.is_empty() {
                 return Err(ENOENT);

@@ -70,7 +70,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/linux.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest")];
 
 /// C programs built the same way but without a C library (`-nostdlib`):
 /// they start at their own `_start` and make raw syscalls. `bare` is what
@@ -270,7 +270,8 @@ impl Tree {
         for inode in 11..=11 + Tree::count(&self.root) {
             commands += &format!("set_inode_field <{inode}> uid 0\nset_inode_field <{inode}> gid 0\n");
         }
-        commands += "cd /dev\n";
+        let (home, uid, gid) = HOME;
+        commands += &format!("set_inode_field /{home} uid {uid}\nset_inode_field /{home} gid {gid}\ncd /dev\n");
         for (name, mode, major, minor) in DEVICES {
             commands += &format!("mknod {name} c {major} {minor}\nset_inode_field {name} mode 0{:o}\n", 0o020000 | mode);
         }
@@ -303,6 +304,7 @@ fn build_fs_image(
         tree.dir(dir)?;
     }
     set_mode(&tree.root.join("tmp"), 0o1777)?;
+    set_mode(&tree.dir(HOME.0)?, 0o700)?;
 
     for (stem, name) in DISK_PROGRAMS {
         let object = out_dir.join(format!("{stem}.o"));
@@ -355,7 +357,9 @@ fn build_fs_image(
 
     let busybox = manifest_dir.join(BUSYBOX);
     if busybox.exists() {
-        tree.program(&busybox, "busybox")?;
+        // Set-user-ID root, for `su`, `passwd` and the like. The commands
+        // that don't need it give it up as they start.
+        tree.copy(&busybox, "busybox", 0o4755)?;
         // Commands that BusyBox doesn't have, as scripts.
         for script in SCRIPTS {
             tree.program(&disk.join(script), &format!("bin/{script}"))?;
@@ -545,12 +549,19 @@ esac
 exit 0
 ";
 
+/// Where the ordinary user in /etc/passwd lives, and its ids.
+const HOME: (&str, u32, u32) = ("home/velora", 1000, 1000);
+
 /// The files in /etc, as (name, contents, permissions).
 const ETC_FILES: &[(&str, &str, u32)] = &[
     ("hosts", "127.0.0.1\tlocalhost velora\n", 0o644),
     ("network", NETWORK_SCRIPT, 0o755),
-    ("passwd", "root:x:0:0:root:/:/bin/sh\n", 0o644),
-    ("group", "root:x:0:\n", 0o644),
+    ("passwd", "root:x:0:0:root:/:/bin/sh\nvelora:x:1000:1000:Velora:/home/velora:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n", 0o644),
+    ("group", "root:x:0:\ntty:x:5:\nvelora:x:1000:\nnogroup:x:65534:\n", 0o644),
+    // No passwords yet: until `passwd` sets one, only root can become
+    // another user, and nobody can become root.
+    ("shadow", "root:!:20000:0:99999:7:::\nvelora:!:20000:0:99999:7:::\nnobody:!:20000:0:99999:7:::\n", 0o600),
+    ("shells", "/bin/sh\n", 0o644),
 ];
 
 /// An empty image: not a volume, but enough for QEMU to attach as a

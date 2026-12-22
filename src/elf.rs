@@ -306,6 +306,8 @@ pub struct StartInfo<'a> {
     pub envp: &'a [&'a [u8]],
     /// The path it was run by, for AT_EXECFN.
     pub execfn: &'a [u8],
+    /// Who it runs as.
+    pub credentials: crate::cred::Credentials,
 }
 
 /// The ELF type (ET_EXEC or ET_DYN) of an x86-64 ELF64 file this loader
@@ -468,11 +470,11 @@ fn load_segments_and_stack(
         (AT_ENTRY, program.entry),
         (AT_BASE, interpreter_base),
         (AT_FLAGS, 0),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
-        (AT_SECURE, 0),
+        (AT_UID, start.credentials.user.real as u64),
+        (AT_EUID, start.credentials.user.effective as u64),
+        (AT_GID, start.credentials.group.real as u64),
+        (AT_EGID, start.credentials.group.effective as u64),
+        (AT_SECURE, start.credentials.gained() as u64),
         // x86's second word of capabilities: ring-3 MWAIT and FSGSBASE,
         // neither of which Velora turns on.
         (AT_HWCAP2, 0),

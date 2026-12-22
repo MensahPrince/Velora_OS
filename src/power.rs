@@ -118,10 +118,10 @@ pub fn set_ctrl_alt_del_restarts(on: bool) {
 pub fn shut_down(action: Action) -> ! {
     println!("\nThe system is going down NOW!");
     let me = scheduler::current_tgid();
-    scheduler::signal_all(signal::SIGTERM, SigInfo::KERNEL, me);
+    scheduler::send_to_all(signal::SIGTERM, SigInfo::KERNEL, me);
     println!("Sent SIGTERM to all processes");
     pause_millis(1000);
-    scheduler::signal_all(signal::SIGKILL, SigInfo::KERNEL, me);
+    scheduler::send_to_all(signal::SIGKILL, SigInfo::KERNEL, me);
     println!("Sent SIGKILL to all processes");
     // Long enough for them to run and exit, closing (and so writing
     // back) their files.

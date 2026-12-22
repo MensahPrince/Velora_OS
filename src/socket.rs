@@ -37,6 +37,7 @@
 // is held, since freeing one locks its peer.
 // ============================================================
 
+use crate::cred;
 use crate::file::{self, EventCounts, Handle, PollStatus};
 use crate::linux::{kernel, ERESTARTSYS};
 use crate::process;
@@ -170,7 +171,8 @@ struct Cred {
 
 impl Cred {
     fn current() -> Cred {
-        Cred { pid: scheduler::current_tgid() as i32, uid: 0, gid: 0 }
+        let who = cred::current();
+        Cred { pid: scheduler::current_tgid() as i32, uid: who.user.effective, gid: who.group.effective }
     }
 
     /// What SO_PEERCRED gives with no peer: pid 0, and the overflow ids.
@@ -629,8 +631,8 @@ pub(crate) fn nonblocking(fd: u64) -> bool {
 /// Raise SIGPIPE on the calling thread, as a write to a closed socket
 /// does unless MSG_NOSIGNAL.
 pub(crate) fn raise_sigpipe() {
-    let info = crate::signal::SigInfo::from_process(crate::signal::SI_USER, scheduler::current_tgid());
-    scheduler::signal_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE, info);
+    let info = crate::signal::SigInfo::from_process(crate::signal::SI_USER, scheduler::current_tgid(), cred::current().user.real);
+    scheduler::send_to_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE, info);
 }
 
 // ------------------------------------------------------------------
@@ -852,11 +854,7 @@ pub fn listen(fd: u64, backlog: u64) -> i64 {
 fn find(name: &Name, kind: Kind) -> Result<Arc<Core>, i64> {
     match name {
         Name::Path { given, .. } => {
-            let stat = file::stat(path_of(given), true)?;
-            if stat.kind() != crate::ext2::S_IFSOCK {
-                return Err(ECONNREFUSED);
-            }
-            let found = lookup(&Key::File(stat.inode as u32)).ok_or(ECONNREFUSED)?;
+            let found = lookup(&Key::File(file::socket_file(path_of(given))?)).ok_or(ECONNREFUSED)?;
             if found.kind != kind {
                 return Err(EPROTOTYPE);
             }
@@ -1516,12 +1514,21 @@ fn parse_control(raw: &[u8]) -> Result<Control, i64> {
                     if data.len() != 12 {
                         return Err(EINVAL);
                     }
-                    // Root may name any credentials.
-                    control.cred = Some(Cred {
+                    let given = Cred {
                         pid: i32::from_le_bytes(data[0..4].try_into().unwrap()),
                         uid: u32::from_le_bytes(data[4..8].try_into().unwrap()),
                         gid: u32::from_le_bytes(data[8..12].try_into().unwrap()),
-                    });
+                    };
+                    // One's own, or whatever root says (`scm_check_creds`).
+                    let who = cred::current();
+                    let has = |ids: cred::Ids, id: u32| [ids.real, ids.effective, ids.saved].contains(&id);
+                    if (given.pid as u64 != scheduler::current_tgid() && !who.capable(cred::CAP_SYS_ADMIN))
+                        || (!has(who.user, given.uid) && !who.capable(cred::CAP_SETUID))
+                        || (!has(who.group, given.gid) && !who.capable(cred::CAP_SETGID))
+                    {
+                        return Err(EPERM);
+                    }
+                    control.cred = Some(given);
                 }
                 _ => return Err(EINVAL),
             }
@@ -1662,7 +1669,11 @@ fn push(from: &Arc<Core>, to: Option<&Arc<Core>>, data: Vec<u8>, control: Contro
         data,
         offset: 0,
         fds: control.fds,
-        cred: control.cred.unwrap_or_else(Cred::current),
+        // Without one given, it's the real ids, as `maybe_add_creds`.
+        cred: control.cred.unwrap_or_else(|| {
+            let who = cred::current();
+            Cred { uid: who.user.real, gid: who.group.real, ..Cred::current() }
+        }),
         from: Arc::downgrade(from),
         from_name,
     };

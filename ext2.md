@@ -51,6 +51,6 @@ Three checks changed because they were about FAT: `crashtest` now finds the larg
 ## Where it falls short
 
 - **No journal.** If Velora stops without shutting down, up to about 2 seconds of changes can be lost, and the disk should be checked with `e2fsck` on the host. Velora says nothing about it itself and has no `fsck`.
-- **Everybody is root,** so permissions are kept, but only the execute bit stops anything.
+- ~~Everybody is root, so permissions are kept, but only the execute bit stops anything.~~ Enforced since `users.md`.
 - **Big directories** are searched from the start; there's no index.
 - **Not supported:** ext3 and ext4 features, extended attributes and ACLs, quotas, and mounting a second disk.

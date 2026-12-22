@@ -92,6 +92,8 @@ pub const BUS_ADRERR: i32 = 2;
 pub struct SigInfo {
     pub code: i32,
     pub pid: u32,
+    /// The sender's (or child's) real user id.
+    pub uid: u32,
     pub status: i32,
     pub addr: u64,
 }
@@ -99,11 +101,12 @@ pub struct SigInfo {
 impl SigInfo {
     /// Sent by the kernel itself (Ctrl+C at the terminal, SIGHUP to an
     /// orphaned group, job control).
-    pub const KERNEL: SigInfo = SigInfo { code: SI_KERNEL, pid: 0, status: 0, addr: 0 };
+    pub const KERNEL: SigInfo = SigInfo { code: SI_KERNEL, pid: 0, uid: 0, status: 0, addr: 0 };
 
-    /// Sent by process `pid` with kill (SI_USER) or tgkill (SI_TKILL).
-    pub fn from_process(code: i32, pid: u64) -> SigInfo {
-        SigInfo { code, pid: pid as u32, ..SigInfo::default() }
+    /// Sent by process `pid`, run by user `uid`, with kill (SI_USER) or
+    /// tgkill (SI_TKILL).
+    pub fn from_process(code: i32, pid: u64, uid: u32) -> SigInfo {
+        SigInfo { code, pid: pid as u32, uid, ..SigInfo::default() }
     }
 
     /// The 128-byte `siginfo_t` a handler gets for signal `sig`.
@@ -114,7 +117,8 @@ impl SigInfo {
         if self.addr != 0 {
             out[16..24].copy_from_slice(&self.addr.to_le_bytes()); // si_addr
         } else {
-            out[16..20].copy_from_slice(&self.pid.to_le_bytes()); // si_pid (si_uid stays 0: root)
+            out[16..20].copy_from_slice(&self.pid.to_le_bytes()); // si_pid
+            out[20..24].copy_from_slice(&self.uid.to_le_bytes()); // si_uid
             out[24..28].copy_from_slice(&self.status.to_le_bytes()); // si_status, for SIGCHLD
         }
         out
@@ -173,7 +177,7 @@ impl SignalState {
             blocked: 0,
             pending: 0,
             saved_mask: None,
-            info: [SigInfo { code: 0, pid: 0, status: 0, addr: 0 }; NSIG],
+            info: [SigInfo { code: 0, pid: 0, uid: 0, status: 0, addr: 0 }; NSIG],
             alt_stack: AltStack { base: 0, size: 0 },
         }
     }

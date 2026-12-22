@@ -19,6 +19,7 @@
 // Not there: aliases for the ioctls (eth0:1), and other routing tables.
 // ============================================================
 
+use crate::cred;
 use super::{Ip, Mac, ANY};
 use crate::scheduler::with_kernel_page_table;
 use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
@@ -767,7 +768,7 @@ fn read<const N: usize>(ptr: u64) -> Result<[u8; N], i64> {
 
 fn run(request: u64, arg: u64, inet: bool) -> Result<(), i64> {
     match request {
-        SIOCADDRT | SIOCDELRT if inet => return route_ioctl(request, arg),
+        SIOCADDRT | SIOCDELRT if inet => return cred::require(cred::CAP_NET_ADMIN).and_then(|()| route_ioctl(request, arg)),
         SIOCGIFCONF => return list(arg),
         SIOCGIFADDR | SIOCSIFADDR | SIOCGIFDSTADDR | SIOCGIFBRDADDR | SIOCSIFBRDADDR | SIOCGIFNETMASK | SIOCSIFNETMASK if inet => {}
         SIOCGIFNAME | SIOCGIFFLAGS | SIOCSIFFLAGS | SIOCGIFMETRIC | SIOCGIFMTU | SIOCSIFMTU | SIOCSIFHWADDR | SIOCGIFHWADDR
@@ -775,6 +776,9 @@ fn run(request: u64, arg: u64, inet: bool) -> Result<(), i64> {
         _ => return Err(ENOTTY),
     }
     let mut raw: [u8; IFREQ] = read(arg)?;
+    if matches!(request, SIOCSIFADDR | SIOCSIFBRDADDR | SIOCSIFNETMASK | SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR) {
+        cred::require(cred::CAP_NET_ADMIN)?;
+    }
     let int = i32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
     let address = [raw[20], raw[21], raw[22], raw[23]];
     let answers = with_kernel_page_table(|| {

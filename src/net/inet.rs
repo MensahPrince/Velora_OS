@@ -22,6 +22,7 @@
 // page table, user memory only outside it, through stack buffers.
 // ============================================================
 
+use crate::cred;
 use super::tcp::{self, Tcb};
 use super::{iface, netlink, packet, Ip};
 use crate::file::{self, EventCounts, PollStatus};
@@ -583,6 +584,9 @@ pub fn socket(kind: u64, protocol: u64) -> i64 {
         Err(errno) => return -errno,
     };
     kernel(|| {
+        if kind == Kind::Raw {
+            cred::require(cred::CAP_NET_RAW)?;
+        }
         let sock = Arc::new(Sock::new(kind, protocol));
         register(&sock);
         let handle = file::inet_socket(sock, flags);
@@ -594,6 +598,10 @@ pub fn socket(kind: u64, protocol: u64) -> i64 {
 /// in network byte order, 0 for none until `bind` gives one.
 pub fn packet_socket(kind: u64, protocol: u64) -> i64 {
     let flags = kind as u32 as u64 & !SOCK_TYPE_MASK;
+    let sensible = flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) == 0 && kind & SOCK_TYPE_MASK < SOCK_MAX;
+    if sensible && let Err(errno) = cred::require(cred::CAP_NET_RAW) {
+        return -errno;
+    }
     let cooked = match kind & SOCK_TYPE_MASK {
         _ if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 => return -EINVAL,
         SOCK_DGRAM => true,
@@ -796,6 +804,8 @@ pub fn bind(fd: u64, addr: u64, len: u64) -> Option<i64> {
                 Err(EAFNOSUPPORT)
             } else if !(any || local || special) {
                 Err(EADDRNOTAVAIL)
+            } else if (1..1024).contains(&port) && !cred::current().capable(cred::CAP_NET_BIND_SERVICE) {
+                Err(EACCES) // the well-known ports are root's to serve on
             } else {
                 with_kernel_page_table(|| {
                     let sock = held.sock();
@@ -1048,6 +1058,10 @@ fn bind_to_device(held: &Held, value: u64, len: usize) -> Result<i64, i64> {
         copy_from_user(value, &mut name[..count]);
     }
     let device = if name[0] == 0 { 0 } else { with_kernel_page_table(|| iface::by_name(&name)).ok_or(ENODEV)?.index };
+    // Anybody may choose one, but not change it.
+    if held.with(|state| state.device) != 0 {
+        cred::require(cred::CAP_NET_RAW)?;
+    }
     held.with(|state| state.device = device);
     Ok(0)
 }
