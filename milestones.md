@@ -28,6 +28,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - A framebuffer console: 128 columns by 48 rows, any colour, and many more characters (see `framebuffer.md`).
 - A whole Neovim setup with 38 plugins, a faster kernel allocator, `git submodule` and `/proc/self/exe` (see `bastion.md`).
 - Go and Rust programs, and Go's own compiler; memory given only when it's touched, and given back with `madvise` (see `go.md`).
+- inotify: programs are told when files change (see `inotify.md`).
 
 ## Where we are
 
@@ -48,7 +49,6 @@ None at the moment.
 
 ## Terminal apps
 
-- **inotify**, so Neovim and others notice files changing: its file tree and Bastion's git panel want it.
 - **More of the terminal:** mouse reporting, a clipboard (OSC 52), wide and combining characters, and choosing the screen's size. See the end of `framebuffer.md`.
 - **signalfd and timerfd**, if a libuv-based program wants them.
 - **A bigger disk image**, or a second disk, for more programs.

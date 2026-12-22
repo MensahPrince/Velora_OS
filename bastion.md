@@ -37,7 +37,7 @@ Velora has no C compiler, `make`, `bash` or Node, and its programs use musl. So 
 
 ## Where it falls short
 
-- **No inotify,** so nothing notices files changed by other programs. The file tree and git panel have to be refreshed by hand (`R` and `r`).
+- ~~**No inotify,** so the file tree and git panel have to be refreshed by hand.~~ Velora has it now (`inotify.md`), and the file tree refreshes by itself.
 - **No language servers or formatters,** and highlighting only for the languages Neovim comes with: C, Lua, Markdown, Vim and a few more.
 - **Icons are squares:** the console's font has none.
 - **`mremap` and `statx` are missing.** musl does without, by copying and by `fstatat`.

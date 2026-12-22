@@ -34,6 +34,7 @@ use crate::locks;
 use crate::cred::{self, Credentials};
 use crate::cache;
 use crate::ext2::{self, Inode, Time};
+use crate::inotify;
 use crate::fs::{self, Last, Locked, Walk};
 use crate::procfs;
 use crate::pty;
@@ -98,6 +99,10 @@ pub struct Description {
     /// The inode it was opened by, for `stat` and the calls that change
     /// what that reports; 0 for things that aren't on the disk.
     inode: u32,
+    /// Where that is, and whether it's a directory, for telling inotify
+    /// what's done with it; `None` for things that aren't on the disk.
+    place: Option<Arc<inotify::Place>>,
+    is_dir: bool,
     /// What /proc/<pid>/fd says it is: the path it was opened by, or what
     /// kind of thing it is.
     name: String,
@@ -119,6 +124,8 @@ enum Object {
     /// An epoll instance (src/epoll.rs). Boxed so its address, the
     /// channel its waiters sleep on, stays put.
     Epoll(alloc::boxed::Box<crate::epoll::Epoll>),
+    /// An inotify instance (src/inotify.rs).
+    Inotify(Arc<inotify::Instance>),
     /// An eventfd: a 64-bit counter. Boxed for the same reason.
     EventFd(alloc::boxed::Box<EventFd>),
     /// A Unix-domain socket (src/socket.rs).
@@ -423,16 +430,87 @@ pub fn now() -> Time {
 }
 
 fn new_handle(object: Object, flags: u64, name: String) -> Handle {
-    inode_handle(object, flags, 0, name)
+    Arc::new(Description { object: Mutex::new(object), flags: Mutex::new(flags), inode: 0, place: None, is_dir: false, name })
 }
 
-/// `new_handle`, for something opened by inode `inode`.
-fn inode_handle(object: Object, flags: u64, inode: u32, name: String) -> Handle {
-    Arc::new(Description { object: Mutex::new(object), flags: Mutex::new(flags), inode, name })
+/// `new_handle`, for something opened by inode `inode`, which `walk` found.
+fn inode_handle(object: Object, flags: u64, inode: u32, walk: fs::Walk) -> Handle {
+    let is_dir = matches!(object, Object::Dir(_));
+    let place = Some(inotify::place(walk.parent, &walk.name));
+    let handle = Description { object: Mutex::new(object), flags: Mutex::new(flags), inode, place, is_dir, name: walk.path };
+    handle.tell(inotify::IN_OPEN);
+    Arc::new(handle)
+}
+
+impl Description {
+    /// Tell inotify `event` happened to it.
+    fn tell(&self, event: u32) {
+        if let Some(place) = &self.place {
+            inotify::opened(place, self.inode, event, self.is_dir);
+        }
+    }
+}
+
+/// Tell inotify that a system call did `event` to what `fd` is.
+pub fn tell(fd: u64, event: u32) {
+    if let Some(handle) = scheduler::fd_get(fd) {
+        handle.tell(event);
+    }
+}
+
+/// inotify_init1: a new instance, with O_NONBLOCK from `flags`.
+pub fn inotify(flags: u64) -> Result<Handle, i64> {
+    let instance = inotify::Instance::new(cred::current().user.real)?;
+    Ok(new_handle(Object::Inotify(instance), O_RDONLY | (flags & O_NONBLOCK), String::from("anon_inode:inotify")))
+}
+
+/// The inotify instance `fd` is: EINVAL if it's something else.
+fn inotify_of(fd: u64) -> Result<Arc<inotify::Instance>, i64> {
+    match &*handle(fd)?.object.lock() {
+        Object::Inotify(instance) => Ok(instance.clone()),
+        _ => Err(EINVAL),
+    }
+}
+
+/// Whether `fd` is an inotify instance: EINVAL if not.
+pub fn check_inotify(fd: u64) -> Result<(), i64> {
+    inotify_of(fd).map(drop)
+}
+
+/// inotify_add_watch: watch what's at `path`, which must be readable. (In
+/// /proc nothing ever happens, but it can be asked for.)
+pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
+    let instance = inotify_of(fd)?;
+    let who = cred::current();
+    let mut volume = fs::lock()?;
+    let (walk, found) = find(&mut volume, &who, path, last(mask & inotify::IN_DONT_FOLLOW == 0))?;
+    let (inode, is_dir) = match &found {
+        Some((number, inode)) => (*number as u64, inode.is_dir()),
+        None => {
+            let node = procfs::lookup(&walk.path).ok_or(ENOENT)?;
+            (inode_of(&walk.path) | 1 << 63, matches!(node, procfs::Node::Dir(_)))
+        }
+    };
+    if mask & inotify::IN_ONLYDIR != 0 && !is_dir {
+        return Err(ENOTDIR);
+    }
+    if let Some((_, inode)) = &found
+        && mask & inotify::IN_ALL_EVENTS != 0
+    {
+        who.may(inode, cred::READ)?;
+    }
+    instance.watch(inode, mask).map(|number| number as i64)
+}
+
+/// inotify_rm_watch.
+pub fn remove_watch(fd: u64, number: i32) -> Result<i64, i64> {
+    inotify_of(fd)?.unwatch(number).map(|()| 0)
 }
 
 impl Drop for Description {
     fn drop(&mut self) {
+        let writable = *self.flags.lock() & O_ACCMODE != O_RDONLY;
+        self.tell(if writable { inotify::IN_CLOSE_WRITE } else { inotify::IN_CLOSE_NOWRITE });
         locks::description_closed(self as *const Description as usize);
     }
 }
@@ -793,7 +871,8 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
         let number = create(&mut volume, &who, walk.parent, &walk.name, new_mode(ext2::S_IFREG, mode), 0)?;
         let contents = Contents::Cached(cache::open(number, 0));
         let file = RegularFile { path: String::new(), contents, offset: 0, readable, writable };
-        return Ok(inode_handle(Object::File(file), kept_flags, number, walk.path));
+        inotify::created(walk.parent, &walk.name, false);
+        return Ok(inode_handle(Object::File(file), kept_flags, number, walk));
     };
     if exclusive {
         return Err(EEXIST);
@@ -806,7 +885,7 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
         who.may(&inode, cred::READ)?;
         let entries = fs::list(&mut volume, number)?;
         let directory = Directory { path: walk.path.clone(), entries, next: 0 };
-        return Ok(inode_handle(Object::Dir(directory), kept_flags, number, walk.path));
+        return Ok(inode_handle(Object::Dir(directory), kept_flags, number, walk));
     }
     if flags & O_DIRECTORY != 0 || walk.slash {
         return Err(ENOTDIR);
@@ -847,7 +926,11 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
         }
         _ => return Err(ENXIO), // a socket, or a disk
     };
-    Ok(inode_handle(object, kept_flags, number, walk.path))
+    let handle = inode_handle(object, kept_flags, number, walk);
+    if writable && cut && inode.is_file() {
+        handle.tell(inotify::IN_MODIFY);
+    }
+    Ok(handle)
 }
 
 /// Open pty `terminal`: as `path`, or by TIOCGPTPEER.
@@ -1020,6 +1103,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
         // No read operation: EINVAL, as Linux's `vfs_read`. Sockets are
         // read through src/socket.rs.
         Object::Epoll(_) | Object::Socket(_) | Object::Inet(_) => Err(EINVAL),
+        Object::Inotify(instance) => instance.read(buf)?.ok_or(WOULD_BLOCK),
         // As Linux's `eventfd_read`: 8 bytes, the count (or 1 for a
         // semaphore), taken from it; nothing to take waits.
         Object::EventFd(event) => {
@@ -1226,7 +1310,7 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
         Object::Dir(d) => (&mut d.next, d.entries.len()),
         // Seeking does nothing and gives the position, always 0, as
         // Linux's `noop_llseek`.
-        Object::Epoll(_) | Object::EventFd(_) => return Ok(0),
+        Object::Epoll(_) | Object::EventFd(_) | Object::Inotify(_) => return Ok(0),
         _ => return Err(ESPIPE),
     };
     let base = match whence {
@@ -1318,7 +1402,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             Stat::other(ext2::S_IFIFO | 0o600, Arc::as_ptr(&end.pipe) as u64)
         }
         // Linux's "anonymous inode", the same one for all, with no type.
-        Object::Epoll(_) | Object::EventFd(_) => Stat::other(0o600, 3),
+        Object::Epoll(_) | Object::EventFd(_) | Object::Inotify(_) => Stat::other(0o600, 3),
         Object::Socket(core) => Stat::other(ext2::S_IFSOCK | 0o777, Arc::as_ptr(core) as u64),
         Object::Inet(sock) => Stat::other(ext2::S_IFSOCK | 0o777, Arc::as_ptr(sock.sock()) as u64),
     })
@@ -1414,6 +1498,10 @@ pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
                 ..status
             }
         }
+        Object::Inotify(instance) => {
+            let (readable, events) = instance.status();
+            PollStatus { readable, writable: false, events, ..status }
+        }
         // As Linux's `eventfd_poll`.
         Object::EventFd(event) => PollStatus {
             readable: event.count > 0,
@@ -1463,6 +1551,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
         }),
         Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),
         Object::Inet(sock) => crate::net::inet::bytes_ready(sock.sock()),
+        Object::Inotify(instance) => Ok(instance.bytes_ready()),
         Object::Dir(_) | Object::Epoll(_) | Object::EventFd(_) => Err(ENOTTY),
     }
 }
@@ -1497,6 +1586,7 @@ pub fn channels_of(handle: &Description, push: &mut dyn FnMut(scheduler::Channel
         Object::Slave(pty::Slave(terminal)) | Object::Master(pty::Master(terminal)) => push(terminal.channel()),
         Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => push(end.channel()),
         Object::EventFd(event) => push(event.channel()),
+        Object::Inotify(instance) => push(instance.channel()),
         Object::Epoll(epoll) => epoll.channels(push),
         Object::Socket(core) => crate::socket::channels(core, push),
         Object::Inet(sock) => push(crate::net::inet::channel_of(sock.sock())),
@@ -1542,9 +1632,9 @@ fn find(volume: &mut Locked, who: &Credentials, path: &str, last: Last) -> Resul
 }
 
 /// The inode at `path`, for a call that changes it: EPERM in /proc.
-fn find_inode(volume: &mut Locked, who: &Credentials, path: &str, last: Last) -> Result<(u32, Inode), i64> {
+fn find_inode(volume: &mut Locked, who: &Credentials, path: &str, last: Last) -> Result<(fs::Walk, u32, Inode), i64> {
     match find(volume, who, path, last)? {
-        (_, Some(found)) => Ok(found),
+        (walk, Some((number, inode))) => Ok((walk, number, inode)),
         (walk, None) => {
             procfs::lookup(&walk.path).ok_or(ENOENT)?;
             Err(EPERM)
@@ -1655,7 +1745,9 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
         Object::File(f) if f.writable => match &f.contents {
             Contents::Cached(inode) => {
                 drop_set_ids(&mut fs::lock()?, &cred::current(), inode.number())?;
-                inode.set_size(length)
+                inode.set_size(length)?;
+                handle.tell(inotify::IN_MODIFY);
+                Ok(())
             }
             // Not a regular file: EINVAL, as Linux's `do_ftruncate`.
             Contents::Memory(_) => Ok(()),
@@ -1703,10 +1795,10 @@ pub fn fallocate(fd: u64, mode: u64, offset: u64, length: u64) -> Result<i64, i6
 /// truncate(path, length): `ftruncate` on a file by name.
 pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
     check_length(length)?;
-    let cached = {
+    let (cached, walk) = {
         let mut volume = fs::lock()?;
         let who = cred::current();
-        let (number, inode) = find_inode(&mut volume, &who, path, Last::Follow)?;
+        let (walk, number, inode) = find_inode(&mut volume, &who, path, Last::Follow)?;
         match inode.kind() {
             ext2::S_IFREG => {}
             ext2::S_IFDIR => return Err(EISDIR),
@@ -1714,9 +1806,11 @@ pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
         }
         who.may(&inode, cred::WRITE)?;
         drop_set_ids(&mut volume, &who, number)?;
-        cache::open(number, inode.size)
+        (cache::open(number, inode.size), walk)
     };
-    cached.set_size(length)
+    cached.set_size(length)?;
+    inotify::named(walk.parent, &walk.name, cached.number(), inotify::IN_MODIFY, false);
+    Ok(())
 }
 
 // ------------------------------------------------------------------
@@ -1731,20 +1825,22 @@ pub enum Target<'a> {
     Descriptor(u64),
 }
 
-/// Change `target`'s inode with `f`, if `allowed`, and say it changed now.
+/// Change `target`'s inode with `f`, if `allowed`, and say it changed now;
+/// and tell inotify it was `event`.
 /// Things that aren't on the disk only have to be there: nothing is kept
 /// about them.
 fn change(
     target: Target,
+    event: u32,
     allowed: impl FnOnce(&Credentials, &Inode) -> Result<(), i64>,
     f: impl FnOnce(&Credentials, &mut Inode),
 ) -> Result<(), i64> {
     let who = cred::current();
-    let (mut volume, number) = match target {
+    let (mut volume, number, place) = match target {
         Target::Path(path, follow) => {
             let mut volume = fs::lock()?;
             match find(&mut volume, &who, path, last(follow))? {
-                (_, Some((number, _))) => (volume, number),
+                (walk, Some((number, _))) => (volume, number, inotify::place(walk.parent, &walk.name)),
                 (walk, None) => match procfs::lookup(&walk.path).ok_or(ENOENT)? {
                     procfs::Node::Terminal(terminal) => return change_pty(&terminal, &who, allowed, f),
                     _ => return Err(EPERM),
@@ -1757,11 +1853,15 @@ fn change(
                 let terminal = line_of(&handle.object.lock());
                 return terminal.map_or(Ok(()), |terminal| change_pty(&terminal, &who, allowed, f));
             }
-            (fs::lock()?, handle.inode)
+            let place = handle.place.clone().ok_or(EBADF)?; // it has one, being on the disk
+            (fs::lock()?, handle.inode, place)
         }
     };
-    allowed(&who, &volume.inode(number)?)?;
-    volume.update(number, |inode| f(&who, inode))
+    let inode = volume.inode(number)?;
+    allowed(&who, &inode)?;
+    volume.update(number, |inode| f(&who, inode))?;
+    inotify::opened(&place, number, event, inode.is_dir());
+    Ok(())
 }
 
 /// `change` for /dev/pts/N. (The console, as a process has it from the
@@ -1792,6 +1892,7 @@ pub fn set_mode(target: Target, mode: u64) -> Result<(), i64> {
     }
     change(
         target,
+        inotify::IN_ATTRIB,
         |who, inode| if who.owns(inode) { Ok(()) } else { Err(EPERM) },
         |who, inode| inode.mode = who.changed_mode(inode, mode as u16),
     )
@@ -1805,6 +1906,7 @@ pub fn set_owner(target: Target, uid: u64, gid: u64) -> Result<(), i64> {
     let (uid, gid) = (given(uid), given(gid));
     change(
         target,
+        if uid.or(gid).is_some() { inotify::IN_ATTRIB } else { 0 },
         |who, inode| if who.may_chown(inode, uid, gid) { Ok(()) } else { Err(EPERM) },
         |who, inode| {
             inode.mode = who.without_set_ids(inode);
@@ -1822,8 +1924,15 @@ pub fn set_times(target: Target, accessed: Option<Time>, modified: Option<Time>,
         let volume = fs::lock()?;
         (accessed.map(|time| volume.clamp_time(time)), modified.map(|time| volume.clamp_time(time)))
     };
+    // As if it had been used or written to, when it's only that time.
+    let event = match (accessed, modified) {
+        (Some(_), None) => inotify::IN_ACCESS,
+        (None, Some(_)) => inotify::IN_MODIFY,
+        _ => inotify::IN_ATTRIB,
+    };
     change(
         target,
+        event,
         |who, inode| match who.owns(inode) {
             true => Ok(()),
             false if touched => who.may(inode, cred::WRITE),
@@ -1933,7 +2042,9 @@ pub fn mkdir(path: &str, mode: u64) -> Result<(), i64> {
     let mut volume = fs::lock()?;
     let (parent, name) = new_name(&mut volume, &who, path, true)?;
     let mode = new_mode(ext2::S_IFDIR, mode & 0o1777); // not set-user-ID or set-group-ID, as on Linux
-    create(&mut volume, &who, parent, &name, mode, 0).map(drop)
+    create(&mut volume, &who, parent, &name, mode, 0)?;
+    inotify::created(parent, &name, true);
+    Ok(())
 }
 
 /// mknod(path, mode, device): a file, FIFO, socket or device file, as the
@@ -1953,7 +2064,9 @@ pub fn mknod(path: &str, mode: u64, device: u64) -> Result<u32, i64> {
         return Err(EPERM);
     }
     // The number is 32 bits.
-    create(&mut volume, &who, parent, &name, new_mode(kind, mode), device as u32 as u64)
+    let number = create(&mut volume, &who, parent, &name, new_mode(kind, mode), device as u32 as u64)?;
+    inotify::created(parent, &name, false);
+    Ok(number)
 }
 
 /// symlink(target, path): `path` becomes a link to `target`, whatever that
@@ -1962,7 +2075,9 @@ pub fn symlink(target: &str, path: &str) -> Result<(), i64> {
     let who = cred::current();
     let mut volume = fs::lock()?;
     let (parent, name) = new_name(&mut volume, &who, path, false)?;
-    volume.symlink(parent, name.as_bytes(), target.as_bytes(), (who.user.file, who.group.file)).map(drop)
+    volume.symlink(parent, name.as_bytes(), target.as_bytes(), (who.user.file, who.group.file))?;
+    inotify::created(parent, &name, false);
+    Ok(())
 }
 
 /// link(from, to): another name for the file at `from`. EPERM for a
@@ -1975,14 +2090,22 @@ pub fn link(from: Target, to: &str) -> Result<(), i64> {
             let number = handle(fd)?.inode;
             let mut volume = fs::lock()?;
             let (parent, name) = new_name(&mut volume, &who, to, false)?;
-            return if number == 0 { Err(EXDEV) } else { volume.link(number, parent, name.as_bytes()) };
+            return if number == 0 { Err(EXDEV) } else { link_inode(&mut volume, number, parent, &name) };
         }
         Target::Path(..) => fs::lock()?,
     };
     let Target::Path(from, follow) = from else { unreachable!() };
     let (_, found) = find(&mut volume, &who, from, last(follow))?;
     let (parent, name) = new_name(&mut volume, &who, to, false)?;
-    volume.link(found.ok_or(EXDEV)?.0, parent, name.as_bytes())
+    link_inode(&mut volume, found.ok_or(EXDEV)?.0, parent, &name)
+}
+
+/// Give inode `number` another name, `name` in directory `parent`.
+fn link_inode(volume: &mut Locked, number: u32, parent: u32, name: &str) -> Result<(), i64> {
+    volume.link(number, parent, name.as_bytes())?;
+    inotify::attributes(number);
+    inotify::created(parent, name, false);
+    Ok(())
 }
 
 /// A call removed inode `number`'s last name: it's freed, now or when the
@@ -1997,7 +2120,10 @@ fn removed(mut volume: Locked, number: u32) -> Result<(), i64> {
             drop(cached);
             Ok(())
         }
-        None => volume.release(number),
+        None => {
+            inotify::gone(number);
+            volume.release(number)
+        }
     }
 }
 
@@ -2011,19 +2137,26 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
         procfs::lookup(&walk.path).ok_or(ENOENT)?;
         return Err(if walk.path == "/proc" { EBUSY } else { EPERM });
     }
-    let inode = volume.inode(walk.inode.ok_or(ENOENT)?)?;
+    let number = walk.inode.ok_or(ENOENT)?;
+    let inode = volume.inode(number)?;
     let name = walk.name.as_bytes();
     if walk.slash && !dir && !inode.is_dir() {
         return Err(ENOTDIR);
     }
     who.may_remove(&volume.inode(walk.parent)?, &inode)?;
     if dir {
-        return volume.rmdir(walk.parent, name); // ENOTDIR if it isn't one
+        volume.rmdir(walk.parent, name)?; // ENOTDIR if it isn't one
+        inotify::gone(number);
+        inotify::unlinked(walk.parent, &walk.name);
+        inotify::deleted(walk.parent, &walk.name, true);
+        return Ok(());
     }
-    match volume.unlink(walk.parent, name)? {
-        Some(number) => removed(volume, number),
-        None => Ok(()),
-    }
+    let last_name = volume.unlink(walk.parent, name)?.is_some();
+    inotify::unlinked(walk.parent, &walk.name);
+    inotify::attributes(number);
+    let freed = if last_name { removed(volume, number) } else { Ok(()) };
+    inotify::deleted(walk.parent, &walk.name, false);
+    freed
 }
 
 /// renameat2's flags: fail rather than replace, and swap the two.
@@ -2069,6 +2202,11 @@ pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), i64> {
     {
         return Err(ENOTDIR);
     }
+    let is_dir = volume.inode(number)?.is_dir();
+    let there_is_dir = match target.inode {
+        Some(there) => volume.inode(there)?.is_dir(),
+        None => false,
+    };
     // Two names for one file: nothing to do, so nothing to be allowed.
     if target.inode != Some(number) {
         let (from_dir, to_dir) = (volume.inode(source.parent)?, volume.inode(target.parent)?);
@@ -2087,10 +2225,25 @@ pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), i64> {
         }
     }
     let (from, to) = (source.name.as_bytes(), target.name.as_bytes());
+    let (from_place, to_place) = ((source.parent, source.name.as_str()), (target.parent, target.name.as_str()));
     if exchange {
-        return volume.exchange(source.parent, from, target.parent, to);
+        volume.exchange(source.parent, from, target.parent, to)?;
+        if let Some(there) = target.inode.filter(|there| *there != number) {
+            inotify::renamed(from_place, to_place, true);
+            inotify::moved(number, is_dir, from_place, to_place, None);
+            inotify::moved(there, there_is_dir, to_place, from_place, None);
+        }
+        return Ok(());
     }
-    match volume.rename(source.parent, from, target.parent, to, false)? {
+    let replaced = volume.rename(source.parent, from, target.parent, to, false)?;
+    if target.inode != Some(number) {
+        inotify::renamed(from_place, to_place, false);
+        inotify::moved(number, is_dir, from_place, to_place, target.inode);
+        if there_is_dir {
+            target.inode.into_iter().for_each(inotify::gone); // freed already
+        }
+    }
+    match replaced {
         Some(replaced) => removed(volume, replaced),
         None => Ok(()),
     }

@@ -27,6 +27,7 @@ use crate::ext2::Time;
 use crate::file::{self, EBADF, EINVAL, ENOENT, Target};
 use crate::scheduler::{self, with_kernel_page_table, FORK_FRAME_WORDS};
 use crate::process;
+use crate::inotify::{IN_ACCESS, IN_MODIFY};
 use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
 use core::arch::naked_asm;
 use x86_64::VirtAddr;
@@ -187,6 +188,10 @@ const SYS_EPOLL_CTL: u64 = 233;
 const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_EVENTFD: u64 = 284;
 const SYS_EVENTFD2: u64 = 290;
+const SYS_INOTIFY_INIT: u64 = 253;
+const SYS_INOTIFY_ADD_WATCH: u64 = 254;
+const SYS_INOTIFY_RM_WATCH: u64 = 255;
+const SYS_INOTIFY_INIT1: u64 = 294;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_EPOLL_PWAIT2: u64 = 441;
 const SYS_SOCKET: u64 = 41;
@@ -472,11 +477,11 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
     let (a1, a2, a3, a4) = (frame.rdi, frame.rsi, frame.rdx, frame.r10);
     let result: i64 = match frame.rax {
         // Files and directories.
-        SYS_READ => linux_read(a1, a2, a3),
-        SYS_WRITE => linux_write(a1, a2, a3),
-        SYS_READV => linux_readv(a1, a2, a3),
-        SYS_WRITEV => linux_writev(a1, a2, a3),
-        SYS_SENDFILE => linux_sendfile(a1, a2, a3, a4),
+        SYS_READ => told(IN_ACCESS, a1, linux_read(a1, a2, a3)),
+        SYS_WRITE => told(IN_MODIFY, a1, linux_write(a1, a2, a3)),
+        SYS_READV => told(IN_ACCESS, a1, linux_readv(a1, a2, a3)),
+        SYS_WRITEV => told(IN_MODIFY, a1, linux_writev(a1, a2, a3)),
+        SYS_SENDFILE => told(IN_MODIFY, a1, told(IN_ACCESS, a2, linux_sendfile(a1, a2, a3, a4))),
         SYS_OPEN => with_path(a1, |path| open(path, a2, a3)),
         SYS_OPENAT => with_at_path(a1, a2, |path| open(path, a3, a4)),
         SYS_CREAT => with_path(a1, |path| open(path, file::O_CREAT | file::O_WRONLY | file::O_TRUNC, a2)),
@@ -497,6 +502,10 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_EPOLL_WAIT => linux_epoll_pwait(a1, a2, a3, a4, 0, 0),
         SYS_EPOLL_PWAIT => linux_epoll_pwait(a1, a2, a3, a4, frame.r8, frame.r9),
         SYS_EPOLL_PWAIT2 => linux_epoll_pwait2(a1, a2, a3, a4, frame.r8, frame.r9),
+        SYS_INOTIFY_INIT => linux_inotify_init(0),
+        SYS_INOTIFY_INIT1 => linux_inotify_init(a1),
+        SYS_INOTIFY_ADD_WATCH => linux_inotify_add_watch(a1, a2, a3),
+        SYS_INOTIFY_RM_WATCH => kernel(|| file::remove_watch(a1, a2 as i32)),
         SYS_EVENTFD => crate::epoll::eventfd(a1, 0),
         SYS_EVENTFD2 => crate::epoll::eventfd(a1, a2),
         SYS_GETITIMER => linux_getitimer(a1, a2),
@@ -518,8 +527,8 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_GETPEERNAME => crate::socket::name(a1, a2, a3, true),
         SYS_SETSOCKOPT => crate::socket::setsockopt(a1, a2, a3, a4, frame.r8),
         SYS_GETSOCKOPT => crate::socket::getsockopt(a1, a2, a3, a4, frame.r8),
-        SYS_PREAD64 => linux_pread(a1, a2, a3, a4),
-        SYS_PWRITE64 => linux_pwrite(a1, a2, a3, a4),
+        SYS_PREAD64 => told(IN_ACCESS, a1, linux_pread(a1, a2, a3, a4)),
+        SYS_PWRITE64 => told(IN_MODIFY, a1, linux_pwrite(a1, a2, a3, a4)),
         SYS_LSEEK => kernel(|| file::lseek(a1, a2 as i64, a3).map(|p| p as i64)),
         SYS_FLOCK => linux_flock(a1, a2),
         SYS_FSYNC | SYS_FDATASYNC => kernel(|| file::sync(a1).map(|_| 0)),
@@ -535,7 +544,7 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
             crate::cache::sync_all();
             Ok(0)
         }),
-        SYS_GETDENTS64 => linux_getdents64(a1, a2, a3),
+        SYS_GETDENTS64 => told(IN_ACCESS, a1, linux_getdents64(a1, a2, a3)),
         SYS_STAT => with_path(a1, |path| stat_path(path, true, a2)),
         SYS_LSTAT => with_path(a1, |path| stat_path(path, false, a2)),
         SYS_FSTAT => linux_fstat(a1, a2),
@@ -858,6 +867,45 @@ pub(crate) fn with_path(ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
         Ok("") | Err(_) => -ENOENT,
         Ok(path) => f(path),
     }
+}
+
+/// Tell inotify what a call that read or wrote `fd` did, once for the whole
+/// call, if it did anything. Gives back its `result`.
+fn told(event: u32, fd: u64, result: i64) -> i64 {
+    if result > 0 && crate::inotify::watched() {
+        with_kernel_page_table(|| file::tell(fd, event));
+    }
+    result
+}
+
+/// inotify_init1(flags): IN_CLOEXEC and IN_NONBLOCK, which are O_CLOEXEC
+/// and O_NONBLOCK.
+fn linux_inotify_init(flags: u64) -> i64 {
+    let flags = flags as u32 as u64;
+    if flags & !(file::O_CLOEXEC | file::O_NONBLOCK) != 0 {
+        return -EINVAL;
+    }
+    kernel(|| file::install(file::inotify(flags)?, flags).map(|fd| fd as i64))
+}
+
+/// inotify_add_watch(fd, path, mask), with its checks in Linux's order.
+fn linux_inotify_add_watch(fd: u64, path: u64, mask: u64) -> i64 {
+    use crate::inotify::{ALL_BITS, IN_MASK_ADD, IN_MASK_CREATE};
+    let mask = mask as u32;
+    if mask == 0 || mask & !ALL_BITS != 0 {
+        return -EINVAL;
+    }
+    let checked = kernel(|| {
+        file::get_flags(fd)?; // EBADF
+        if mask & (IN_MASK_ADD | IN_MASK_CREATE) == IN_MASK_ADD | IN_MASK_CREATE {
+            return Err(EINVAL);
+        }
+        file::check_inotify(fd).map(|()| 0)
+    });
+    if checked != 0 {
+        return checked;
+    }
+    with_path(path, |path| kernel(|| file::add_watch(fd, path, mask)))
 }
 
 /// `with_path` for the `*at` syscalls: a relative path is looked up from
