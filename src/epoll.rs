@@ -38,10 +38,10 @@
 // ============================================================
 
 use crate::file::{self, Description, EventCounts};
-use crate::linux::kernel;
+use crate::personality::linux::kernel;
 use crate::process;
 use crate::scheduler::{self, with_kernel_page_table};
-use crate::syscall::{copy_to_user, user_range_ok};
+use crate::user_copy::{copy_to_user, user_range_ok};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -412,7 +412,7 @@ pub fn ctl(epfd: u64, op: u64, fd: u64, event_ptr: u64) -> i64 {
             return -EFAULT;
         }
         let mut raw = [0u8; EVENT_SIZE];
-        crate::syscall::copy_from_user(event_ptr, &mut raw);
+        crate::user_copy::copy_from_user(event_ptr, &mut raw);
         event = (u32::from_le_bytes(raw[0..4].try_into().unwrap()), u64::from_le_bytes(raw[4..12].try_into().unwrap()));
     }
     let (epfd, fd) = (epfd as i32, fd as i32);

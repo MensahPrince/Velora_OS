@@ -22,7 +22,7 @@
 use crate::cred;
 use super::{Ip, Mac, ANY};
 use crate::scheduler::with_kernel_page_table;
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

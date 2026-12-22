@@ -18,7 +18,7 @@ use super::iface::{self, LO};
 use super::inet::{self, Held, Kind, Name, Sock};
 use crate::scheduler::{self, with_kernel_page_table};
 use crate::socket::Buffers;
-use crate::syscall::{copy_from_user, user_range_ok};
+use crate::user_copy::{copy_from_user, user_range_ok};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 

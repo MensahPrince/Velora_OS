@@ -341,6 +341,16 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
         .map_err(|e| format!("failed to set the mode of {}: {e}", path.display()))
 }
 
+/// Say in an ELF file that it's a Velora program, not a Linux one, as
+/// src/personality/velora.rs looks for: a 'V' for the system it's for.
+fn mark_as_velora(elf: &Path) -> Result<(), String> {
+    const EI_OSABI: usize = 7;
+    let failed = |e| format!("failed to mark {}: {e}", elf.display());
+    let mut bytes = std::fs::read(elf).map_err(failed)?;
+    bytes[EI_OSABI] = b'V';
+    std::fs::write(elf, bytes).map_err(failed)
+}
+
 fn build_fs_image(
     manifest_dir: &Path,
     link_script: &Path,
@@ -372,6 +382,7 @@ fn build_fs_image(
             .arg("-o")
             .arg(&elf)
             .arg(&object))?;
+        mark_as_velora(&elf)?;
         tree.program(&elf, name)?;
     }
 

@@ -259,7 +259,7 @@ struct Thread {
     kernel_stack_top: u64,
     /// The FS segment base (IA32_FS_BASE), which a Linux program's C
     /// library points at its thread-local storage via `arch_prctl`
-    /// (src/linux.rs). Each thread has its own, so `schedule()` saves the
+    /// (src/personality/linux.rs). Each thread has its own, so `schedule()` saves the
     /// outgoing thread's and loads the incoming one's on every switch. The
     /// kernel itself never uses FS.
     fs_base: u64,
@@ -271,8 +271,10 @@ struct Thread {
     /// and corrupt, another's. Kept inline rather than boxed: a switch can
     /// happen under a process's page table, which doesn't map the heap.
     fpu_state: FpuState,
+    /// Which system its program is for (src/personality/mod.rs).
+    personality: &'static Personality,
     /// A Linux program's heap and anonymous-memory bookkeeping (see
-    /// `UserMemory` and src/linux.rs). All zero for anything else.
+    /// `UserMemory` and src/personality/linux.rs). All zero for anything else.
     user_memory: UserMemory,
     /// The addresses an `mmap` this thread is in the middle of has
     /// claimed (`claim_mmap`), as `[start, end)`.
@@ -411,6 +413,7 @@ struct Thread {
 
 /// What an open descriptor refers to: see src/file.rs.
 use crate::cred::Credentials;
+use crate::personality::{self, Personality};
 use crate::file::Handle;
 use crate::signal::{SigInfo, SignalState};
 
@@ -507,7 +510,7 @@ fn with_files<R>(f: impl FnOnce(&mut Files) -> R) -> R {
     with_current_thread(|thread| f(&mut files_of(thread).lock()))
 }
 
-/// How many registers a fork child's saved frame holds (src/linux.rs's
+/// How many registers a fork child's saved frame holds (src/personality/linux.rs's
 /// `SyscallFrame`).
 pub const FORK_FRAME_WORDS: usize = 16;
 
@@ -581,6 +584,7 @@ impl Thread {
             kernel_stack_top: if stack_base.is_null() { 0 } else { stack_base as u64 + stack_size as u64 },
             fs_base: 0,
             fpu_state: FpuState::new(),
+            personality: &personality::velora::PERSONALITY,
             user_memory: UserMemory::EMPTY,
             mmap_claim: None,
             open_files: None,
@@ -1334,6 +1338,11 @@ pub fn set_current_root(path: String) {
     with_process(|thread| thread.root = if path == "/" { String::new() } else { path });
 }
 
+/// Which system the running program is for.
+pub fn current_personality() -> &'static Personality {
+    with_current_thread(|thread| thread.personality)
+}
+
 /// PR_GET_DUMPABLE.
 pub fn dumpable() -> bool {
     with_current_thread(|thread| thread.dumpable)
@@ -1489,7 +1498,7 @@ pub fn spawn_isolated(
     isolated_mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Pid {
-    spawn_isolated_inner(entry, None, page_table, kernel_mapper, isolated_mapper, frame_allocator)
+    spawn_isolated_inner(entry, None, page_table, &personality::velora::PERSONALITY, kernel_mapper, isolated_mapper, frame_allocator)
         .expect("thread table full (MAX_THREADS exceeded)")
 }
 
@@ -1510,6 +1519,7 @@ pub fn spawn_user(
     args_ptr: VirtAddr,
     args_len: u64,
     page_table: PhysFrame,
+    personality: &'static Personality,
     kernel_mapper: &mut OffsetPageTable,
     isolated_mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
@@ -1518,6 +1528,7 @@ pub fn spawn_user(
         ring3_trampoline,
         Some((user_entry, user_stack_top, args_ptr, args_len)),
         page_table,
+        personality,
         kernel_mapper,
         isolated_mapper,
         frame_allocator,
@@ -1531,6 +1542,7 @@ fn spawn_isolated_inner(
     entry: fn() -> !,
     user_entry: Option<(VirtAddr, VirtAddr, VirtAddr, u64)>,
     page_table: PhysFrame,
+    personality: &'static Personality,
     kernel_mapper: &mut OffsetPageTable,
     isolated_mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
@@ -1589,6 +1601,7 @@ fn spawn_isolated_inner(
         let generation = state.slot_generations[id];
 
         let mut thread = Thread::new(stack_pointer, stack_base, STACK_SIZE, Some(entry), Some(page_table), user_entry);
+        thread.personality = personality;
         if user_entry.is_some() || entry as *const () == fork_trampoline as *const () {
             // A user process: descriptors 0, 1 and 2 are the console. (A
             // fork child's are replaced with copies of its parent's.)
@@ -2184,7 +2197,7 @@ fn running_tgid(state: &SchedulerState) -> Pid {
 /// Terminate the calling thread involuntarily — a fault, not a clean
 /// `exit()` — logging `reason` first so the kill is actually visible in
 /// the boot log rather than looking identical to a normal exit. Reached
-/// from `syscall::copy_from_user`/`copy_to_user` (src/syscall.rs) when a
+/// from `user_copy::copy_from_user`/`copy_to_user` (src/personality/velora.rs) when a
 /// ring-3 program hands a syscall a pointer that isn't safely its own to
 /// touch: before this existed, that same situation page-faulted straight
 /// into a kernel panic (see `interrupts::page_fault_handler`) — one
@@ -2218,7 +2231,7 @@ pub fn kill_current_thread(reason: impl core::fmt::Display) -> ! {
 /// rotation, switch to another ready thread, and (once it's safe — see
 /// `reap_zombie`) free its kernel stack and reuse its slot in the thread
 /// table. Callable directly by kernel-mode thread bodies, reached from
-/// ring 3 via the syscall ABI (`syscall::SYS_EXIT` — see src/syscall.rs),
+/// ring 3 via the syscall ABI (`syscall::SYS_EXIT` — see src/personality/velora.rs),
 /// or involuntarily via `kill_current_thread` above; either way this is
 /// the only place that actually implements it.
 ///
@@ -3366,7 +3379,7 @@ pub fn map_current_kernel_stack(
 /// so its tid becomes the pid, as Linux's `de_thread` swaps them. Its
 /// `clear_child_tid` is forgotten: the address meant something only to the
 /// old program.
-pub fn replace_current_image(page_table: PhysFrame, memory: UserMemory) -> Option<PhysFrame> {
+pub fn replace_current_image(page_table: PhysFrame, personality: &'static Personality, memory: UserMemory) -> Option<PhysFrame> {
     interrupts::without_interrupts(|| {
         take_leader_slot();
         let stack = current_kernel_stack();
@@ -3374,6 +3387,7 @@ pub fn replace_current_image(page_table: PhysFrame, memory: UserMemory) -> Optio
             let old = thread.page_table.replace(page_table);
             thread.fs_base = 0;
             thread.fpu_state = FpuState::new();
+            thread.personality = personality;
             thread.user_memory = memory;
             thread.signals = thread.signals.for_exec();
             thread.clear_child_tid = 0;
@@ -3464,7 +3478,7 @@ pub fn fork_current(
             return None; // the process is ending: no new children for it
         }
         let options = child;
-        let child = spawn_isolated_inner(fork_trampoline, None, page_table, kernel_mapper, child_mapper, frame_allocator)?;
+        let child = spawn_isolated_inner(fork_trampoline, None, page_table, current_personality(), kernel_mapper, child_mapper, frame_allocator)?;
         let parent = current_tgid();
         let fs_base = tls.unwrap_or_else(|| FsBase::read().as_u64());
         let (caller_page_table, flags) = Cr3::read();
@@ -3536,10 +3550,10 @@ fn fork_trampoline() -> ! {
         let frame = thread.fork_frame.take().expect("fork_trampoline entered for a thread with no fork frame");
         (frame, core::mem::take(&mut thread.set_child_tid), pid)
     });
-    if set_child_tid != 0 && crate::syscall::user_range_ok(set_child_tid, 4, true) {
-        crate::syscall::copy_to_user(set_child_tid, &(pid as u32).to_le_bytes());
+    if set_child_tid != 0 && crate::user_copy::user_range_ok(set_child_tid, 4, true) {
+        crate::user_copy::copy_to_user(set_child_tid, &(pid as u32).to_le_bytes());
     }
-    crate::linux::return_to_user(&frame)
+    crate::entry::return_to_user(&frame)
 }
 
 /// Start a new thread of the running process (`clone` with CLONE_THREAD):
@@ -3562,7 +3576,7 @@ pub fn spawn_thread(
             return None; // the process is ending, or another thread is in execve
         }
         let page_table = current_page_table();
-        let child = spawn_isolated_inner(fork_trampoline, None, page_table, kernel_mapper, mapper, frame_allocator)?;
+        let child = spawn_isolated_inner(fork_trampoline, None, page_table, current_personality(), kernel_mapper, mapper, frame_allocator)?;
         let fs_base = tls.unwrap_or_else(|| FsBase::read().as_u64());
         let (caller_page_table, flags) = Cr3::read();
         let mut guard = SCHEDULER.lock();

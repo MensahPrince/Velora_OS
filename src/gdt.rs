@@ -25,7 +25,7 @@ static mut TSS: TaskStateSegment = TaskStateSegment::new();
 
 lazy_static! {
     // The order matters: the `syscall`/`sysret` instructions (the Linux
-    // syscall path, src/linux.rs) don't read descriptors, they derive
+    // syscall path, src/personality/linux.rs) don't read descriptors, they derive
     // segment selectors from the STAR MSR by fixed offsets. `syscall`
     // loads CS = kernel code and SS = kernel code + 8, so kernel data must
     // come right after kernel code; `sysret` loads SS = base + 8 and
@@ -121,7 +121,7 @@ pub fn syscall_selectors() -> (SegmentSelector, SegmentSelector, SegmentSelector
     )
 }
 
-/// The current thread's RSP0, mirrored for `linux::syscall_entry`. The CPU
+/// The current thread's RSP0, mirrored for `entry::syscall_entry`. The CPU
 /// switches to RSP0 by itself on an interrupt from ring 3, but `syscall`
 /// doesn't switch stacks at all, so the entry stub loads this by hand.
 /// Read only from that stub, with interrupts off.

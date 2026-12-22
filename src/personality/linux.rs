@@ -1,5 +1,5 @@
 // ============================================================
-// linux.rs
+// personality/linux.rs
 // The Linux x86-64 system-call interface: the `syscall` instruction, Linux's
 // syscall numbers, and Linux's register convention (RAX = number, then
 // RDI, RSI, RDX, R10, R8, R9; result in RAX, negative errno on failure;
@@ -7,10 +7,8 @@
 // statically linked Linux program, and the C library inside it, uses, so
 // this is what lets such programs run here unmodified.
 //
-// It sits alongside Velora's own interface (`int 0x80`, src/syscall.rs)
-// rather than replacing it: the two are told apart by the instruction a
-// program uses, so the shell and the other disk/*.s programs keep working
-// exactly as before.
+// It's one personality of several (see mod.rs), beside Velora's own
+// (velora.rs). How the instruction gets here is in src/entry.rs.
 //
 // Only what C library startup and simple programs need so far. Anything
 // else returns -ENOSYS and is logged to serial, which is how to find out
@@ -25,15 +23,15 @@ use crate::locks;
 use crate::cred;
 use crate::ext2::Time;
 use crate::file::{self, EBADF, EINVAL, ENOENT, Target};
-use crate::scheduler::{self, with_kernel_page_table, FORK_FRAME_WORDS};
+use crate::entry::SyscallFrame;
+use crate::memory::{MMAP_BASE, MMAP_LIMIT};
+use crate::scheduler::{self, with_kernel_page_table};
+use super::Personality;
 use crate::process;
 use crate::inotify::{IN_ACCESS, IN_MODIFY};
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
-use core::arch::naked_asm;
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use x86_64::VirtAddr;
 use x86_64::structures::paging::{FrameDeallocator, PageTableFlags};
-use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
-use x86_64::registers::rflags::RFlags;
 
 // Syscall numbers (arch/x86/entry/syscalls/syscall_64.tbl).
 const SYS_READ: u64 = 0;
@@ -263,217 +261,26 @@ const EOPNOTSUPP: i64 = 95;
 const MAP_ANONYMOUS: u64 = 0x20;
 
 const PAGE_SIZE: u64 = 4096;
-/// Where each process's anonymous `mmap` memory starts: well above any
-/// program and its heap, well below its stack (see src/elf.rs's layout).
-pub const MMAP_BASE: u64 = 0x0000_6000_0000_0000;
-const MMAP_LIMIT: u64 = 0x0000_7000_0000_0000;
 /// How far the heap may grow past the program: plenty, and it keeps the
 /// heap well clear of the `mmap` region.
 const BRK_MAX: u64 = 1 << 30;
 
-/// Turn on the `syscall` instruction and point it at `syscall_entry`.
-/// Called once from `crate::init`, after the GDT is loaded.
-pub fn init() {
-    let (user_code, user_data, kernel_code, kernel_data) = crate::gdt::syscall_selectors();
-    Star::write(user_code, user_data, kernel_code, kernel_data)
-        .expect("GDT layout doesn't satisfy syscall/sysret's ordering (see gdt.rs)");
-    LStar::write(VirtAddr::new(syscall_entry as *const () as u64));
-    // Flags cleared on entry. Interrupts above all: the entry stub runs on
-    // the user's stack for its first instructions (see below), and an
-    // interrupt there would be handled on it.
-    SFMask::write(
-        RFlags::INTERRUPT_FLAG
-            | RFlags::TRAP_FLAG
-            | RFlags::DIRECTION_FLAG
-            | RFlags::ALIGNMENT_CHECK
-            | RFlags::NESTED_TASK,
-    );
-    unsafe { Efer::update(|flags| flags.insert(EferFlags::SYSTEM_CALL_EXTENSIONS)) };
+pub static PERSONALITY: Personality = Personality { name: "linux", recognizes, syscall, interrupt };
+
+/// Any ELF program that isn't another system's: few say they're Linux's.
+fn recognizes(header: &[u8]) -> bool {
+    super::is_elf(header)
 }
 
-/// The user's RSP, parked for the two instructions between `syscall` (which
-/// leaves RSP pointing at the user's stack) and the stub pushing it onto
-/// the kernel stack. One slot is enough: single CPU, interrupts off.
-static mut USER_RSP_SCRATCH: u64 = 0;
-
-/// Every register the entry stub saves, in memory order (the stub pushes
-/// them in reverse). `linux_dispatch` gets a pointer to this.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SyscallFrame {
-    pub r15: u64,
-    pub r14: u64,
-    pub r13: u64,
-    pub r12: u64,
-    pub rbx: u64,
-    pub rbp: u64,
-    pub r9: u64,
-    pub r8: u64,
-    pub r10: u64,
-    pub rdx: u64,
-    pub rsi: u64,
-    pub rdi: u64,
-    pub rax: u64,
-    pub r11: u64, // user RFLAGS, saved there by `syscall`
-    pub rcx: u64, // user RIP to return to, saved there by `syscall`
-    pub user_rsp: u64,
+/// On Linux `int 0x80` makes the calls of 32-bit programs, which aren't
+/// supported.
+fn interrupt(number: u64, _arguments: [u64; 4]) -> u64 {
+    crate::serial_println!("[linux] unimplemented 32-bit syscall {}", number);
+    -ENOSYS as u64
 }
 
-impl SyscallFrame {
-    // Positions in `to_words`' array.
-    pub const RAX: usize = 12;
-    pub const R11: usize = 13;
-    pub const USER_RSP: usize = 15;
-
-    /// The registers as an array, in memory order (`fork` keeps a copy).
-    pub fn to_words(&self) -> [u64; FORK_FRAME_WORDS] {
-        // SAFETY: SyscallFrame is repr(C) and exactly 16 u64s.
-        unsafe { core::mem::transmute(*self) }
-    }
-
-    pub fn from_words(words: [u64; FORK_FRAME_WORDS]) -> SyscallFrame {
-        unsafe { core::mem::transmute(words) }
-    }
-}
-
-/// Return to ring 3 with `registers` (a `SyscallFrame`'s words) loaded, as
-/// the end of `syscall_entry` does: where a `fork` child starts.
-pub fn return_to_user(registers: &[u64; FORK_FRAME_WORDS]) -> ! {
-    x86_64::instructions::interrupts::disable();
-    let frame = *registers; // onto this thread's own kernel stack
-    unsafe {
-        core::arch::asm!(
-            "mov rsp, {frame}",
-            "pop r15",
-            "pop r14",
-            "pop r13",
-            "pop r12",
-            "pop rbx",
-            "pop rbp",
-            "pop r9",
-            "pop r8",
-            "pop r10",
-            "pop rdx",
-            "pop rsi",
-            "pop rdi",
-            "pop rax",
-            "pop r11",
-            "pop rcx",
-            "pop rsp",
-            "sysretq",
-            frame = in(reg) frame.as_ptr(),
-            options(noreturn),
-        );
-    }
-}
-
-/// Return to ring 3 with every register as in `context` (fifteen
-/// general-purpose registers in `SyscallFrame` order, then RIP, RSP and
-/// RFLAGS), by `iretq`, which unlike `sysretq` restores RCX and R11 too:
-/// how `rt_sigreturn` goes back to code a signal interrupted anywhere. The
-/// caller has checked RIP and RSP are user addresses and RFLAGS is safe.
-/// Leaves whatever kernel stack frames led here behind: the next entry
-/// into the kernel starts again from the top of this thread's stack.
-pub fn return_to_user_context(context: &[u64; 18]) -> ! {
-    x86_64::instructions::interrupts::disable();
-    let (user_code, user_data, _, _) = crate::gdt::syscall_selectors();
-    // What `iretq` pops, after the registers: RIP, CS, RFLAGS, RSP, SS.
-    let mut frame = [0u64; 20];
-    frame[..15].copy_from_slice(&context[..15]);
-    frame[15] = context[15];
-    frame[16] = user_code.0 as u64;
-    frame[17] = context[17];
-    frame[18] = context[16];
-    frame[19] = user_data.0 as u64;
-    unsafe {
-        core::arch::asm!(
-            "mov rsp, {frame}",
-            "pop r15",
-            "pop r14",
-            "pop r13",
-            "pop r12",
-            "pop rbx",
-            "pop rbp",
-            "pop r9",
-            "pop r8",
-            "pop r10",
-            "pop rdx",
-            "pop rsi",
-            "pop rdi",
-            "pop rax",
-            "pop r11",
-            "pop rcx",
-            "iretq",
-            frame = in(reg) frame.as_ptr(),
-            options(noreturn),
-        );
-    }
-}
-
-/// Where `syscall` lands (LSTAR). `syscall` switches CS/SS and puts the
-/// return address in RCX and RFLAGS in R11, but doesn't touch RSP, so the
-/// first job is getting onto this thread's kernel stack (the same RSP0 the
-/// CPU itself uses for interrupts from ring 3; see `gdt::set_rsp0`). Then
-/// it saves every register (Linux preserves all but RAX/RCX/R11, so a C
-/// library keeps values in RDI etc. across a syscall), calls
-/// `linux_dispatch` with a pointer to them, restores them, and returns to
-/// ring 3 with `sysretq`.
-#[unsafe(naked)]
-unsafe extern "C" fn syscall_entry() {
-    naked_asm!(
-        "mov qword ptr [rip + {scratch}], rsp",
-        "mov rsp, qword ptr [rip + {kernel_rsp}]",
-        "push qword ptr [rip + {scratch}]",
-        "push rcx",
-        "push r11",
-        "push rax",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "push r10",
-        "push r8",
-        "push r9",
-        "push rbp",
-        "push rbx",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        // 16 pushes onto a 16-aligned stack top: still 16-aligned here, as
-        // the call below requires.
-        "mov rdi, rsp",
-        // On the kernel stack now: let interrupts in for the syscall
-        // itself, as Linux does. With them off, a long one (execve reading
-        // a 1 MB program off the disk) made the keyboard drop keys.
-        "sti",
-        "call {dispatch}",
-        // Off again before the pops: the last one puts RSP back on the
-        // user's stack, where no interrupt may land in ring 0.
-        "cli",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbx",
-        "pop rbp",
-        "pop r9",
-        "pop r8",
-        "pop r10",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "add rsp, 8", // the saved RAX: the result in RAX replaces it
-        "pop r11",
-        "pop rcx",
-        "pop rsp", // back on the user's stack, interrupts still off...
-        "sysretq", // ...until here, which restores RFLAGS from R11
-        scratch = sym USER_RSP_SCRATCH,
-        kernel_rsp = sym crate::gdt::SYSCALL_KERNEL_RSP,
-        dispatch = sym linux_dispatch,
-    );
-}
-
-extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
+/// What the `syscall` instruction means to a Linux program.
+fn syscall(frame: &mut SyscallFrame) -> u64 {
     let (a1, a2, a3, a4) = (frame.rdi, frame.rsi, frame.rdx, frame.r10);
     let result: i64 = match frame.rax {
         // Files and directories.
@@ -693,17 +500,6 @@ extern "C" fn linux_dispatch(frame: &mut SyscallFrame) -> u64 {
             -ENOSYS
         }
     };
-
-    // `sysret` to a non-canonical RIP faults in ring 0 on Intel CPUs, with
-    // the user's RSP already loaded. RCX holds the address after the
-    // `syscall` instruction, so this only happens if that instruction was
-    // the very last one before the canonical hole; refuse rather than risk
-    // it.
-    if VirtAddr::try_new(frame.rcx).is_err() {
-        scheduler::kill_current_thread("syscall returning to a non-canonical address");
-    }
-    // Interrupts must come back on in ring 3, whatever was in R11.
-    frame.r11 |= RFlags::INTERRUPT_FLAG.bits();
 
     // Last stop before ring 3: any signal that arrived meanwhile.
     process::deliver_signals(frame, result as u64)

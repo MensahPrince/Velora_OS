@@ -39,10 +39,10 @@
 
 use crate::cred;
 use crate::file::{self, EventCounts, Handle, PollStatus};
-use crate::linux::{kernel, ERESTARTSYS};
+use crate::personality::linux::{kernel, ERESTARTSYS};
 use crate::process;
 use crate::scheduler::{self, with_kernel_page_table, Channel};
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};

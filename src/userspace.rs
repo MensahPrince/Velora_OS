@@ -4,7 +4,7 @@
 //
 // - `run_demo`: proves ring 3 (user-mode) execution works at all — a
 //   hand-written shellcode page invoked via IRETQ, calling back into the
-//   kernel through a software interrupt (int 0x80, src/syscall.rs). Still
+//   kernel through a software interrupt (int 0x80, src/personality/velora.rs). Still
 //   shares the kernel's own page tables, just at a lower privilege level
 //   (CPL 3 instead of CPL 0) — no actual isolation.
 // - `run_isolated_demo`: the same shellcode, but running in its own
@@ -19,7 +19,8 @@
 // loop through the real syscall ABI, not just a fixed debug print.
 // ============================================================
 
-use crate::{elf, gdt, memory, scheduler, syscall};
+use crate::personality::velora;
+use crate::{elf, gdt, memory, scheduler};
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -112,7 +113,7 @@ fn build_echo_shellcode(page_addr: u64) -> Vec<u8> {
     let mut code = Vec::new();
     let read_loop = code.len();
 
-    mov_imm64(&mut code, RAX, syscall::SYS_READ);
+    mov_imm64(&mut code, RAX, velora::SYS_READ);
     mov_imm64(&mut code, RDI, 0); // fd = stdin
     let read_buf_patch_at = code.len() + 2; // +2 skips the REX+opcode bytes mov_imm64 is about to push
     mov_imm64(&mut code, RSI, 0); // buf_addr, patched in below
@@ -123,7 +124,7 @@ fn build_echo_shellcode(page_addr: u64) -> Vec<u8> {
     code.extend_from_slice(&[0x74, 0x00]); // jz read_loop (patched below)
     code[jz_opcode_at + 1] = rel8(read_loop, code.len());
 
-    mov_imm64(&mut code, RAX, syscall::SYS_WRITE);
+    mov_imm64(&mut code, RAX, velora::SYS_WRITE);
     mov_imm64(&mut code, RDI, 1); // fd = stdout
     let write_buf_patch_at = code.len() + 2;
     mov_imm64(&mut code, RSI, 0); // buf_addr, patched in below
@@ -326,27 +327,27 @@ const OPEN_READ_DEMO_READ_LEN: u64 = 64;
 fn build_open_read_shellcode(page_addr: u64) -> Vec<u8> {
     let mut code = Vec::new();
 
-    mov_imm64(&mut code, RAX, syscall::SYS_OPEN);
+    mov_imm64(&mut code, RAX, velora::SYS_OPEN);
     let path_ptr_patch_at = code.len() + 2;
     mov_imm64(&mut code, RDI, 0); // path_addr, patched in below
     mov_imm64(&mut code, RSI, OPEN_READ_DEMO_PATH.len() as u64);
     code.extend_from_slice(&[0xcd, 0x80]); // int 0x80
     mov_r64_r64(&mut code, RDI, RAX); // fd -> rdi
 
-    mov_imm64(&mut code, RAX, syscall::SYS_READ);
+    mov_imm64(&mut code, RAX, velora::SYS_READ);
     let read_buf_patch_at = code.len() + 2;
     mov_imm64(&mut code, RSI, 0); // buf_addr, patched in below
     mov_imm64(&mut code, RDX, OPEN_READ_DEMO_READ_LEN);
     code.extend_from_slice(&[0xcd, 0x80]); // int 0x80
     mov_r64_r64(&mut code, RDX, RAX); // bytes read -> rdx (len for write)
 
-    mov_imm64(&mut code, RAX, syscall::SYS_WRITE);
+    mov_imm64(&mut code, RAX, velora::SYS_WRITE);
     mov_imm64(&mut code, RDI, 1); // fd = stdout
     let write_buf_patch_at = code.len() + 2;
     mov_imm64(&mut code, RSI, 0); // buf_addr, patched in below
     code.extend_from_slice(&[0xcd, 0x80]); // int 0x80
 
-    mov_imm64(&mut code, RAX, syscall::SYS_EXIT);
+    mov_imm64(&mut code, RAX, velora::SYS_EXIT);
     code.extend_from_slice(&[0xcd, 0x80]); // int 0x80, never returns
 
     // The path string and scratch read buffer immediately follow the code
@@ -368,7 +369,7 @@ fn build_open_read_shellcode(page_addr: u64) -> Vec<u8> {
 /// into it, and — if `run` — spawn a thread that drops into it, returning
 /// its `Pid` (or `None` if `run` was false — nothing spawned, nothing to
 /// wait on). Same shape as `spawn_isolated_demo`, but proving a different,
-/// newer part of the syscall ABI (`syscall::SYS_OPEN`/`SYS_CLOSE`, and
+/// newer part of the syscall ABI (`velora::SYS_OPEN`/`SYS_CLOSE`, and
 /// `SYS_READ` reading a real file instead of stdin) rather than the
 /// original read/write-from-stdin loop. Unlike that demo, this one is safe
 /// to leave permanently enabled (`run: true`, called that way from
@@ -439,7 +440,7 @@ const BAD_POINTER: u64 = 0xdead_beef;
 ///
 /// That's the whole thing — deliberately not a shellcode that checks its
 /// own result and reports on it the way `build_open_read_shellcode` does.
-/// `syscall::copy_from_user` kills the calling thread outright on a bad
+/// `user_copy::copy_from_user` kills the calling thread outright on a bad
 /// pointer (`scheduler::kill_current_thread`) rather than handing back an
 /// error for the caller to notice, so there's no return value here worth
 /// checking — this `int 0x80` simply never comes back to whatever would
@@ -451,7 +452,7 @@ const BAD_POINTER: u64 = 0xdead_beef;
 fn build_bad_pointer_shellcode() -> Vec<u8> {
     let mut code = Vec::new();
 
-    mov_imm64(&mut code, RAX, syscall::SYS_WRITE);
+    mov_imm64(&mut code, RAX, velora::SYS_WRITE);
     mov_imm64(&mut code, RDI, 1); // fd = stdout
     mov_imm64(&mut code, RSI, BAD_POINTER);
     mov_imm64(&mut code, RDX, 10);
@@ -547,8 +548,8 @@ const SPAWN_WAIT_DONE_MSG: &[u8] = b"spawn/wait demo: child finished, parent res
 ///
 /// The whole point of this demo: prove a *running ring-3 program* — not
 /// just kernel boot code — can load and launch another one by path
-/// (`syscall::SYS_SPAWN`) and block until it finishes
-/// (`syscall::SYS_WAIT`), the piece a real shell needs that no earlier
+/// (`velora::SYS_SPAWN`) and block until it finishes
+/// (`velora::SYS_WAIT`), the piece a real shell needs that no earlier
 /// demo in this module exercises. No branching on `sys_spawn`'s result:
 /// if it fails (returns `u64::MAX`), the `sys_wait` right after gets
 /// handed that same `u64::MAX` as a "pid", which `scheduler::thread_alive`
@@ -558,12 +559,12 @@ const SPAWN_WAIT_DONE_MSG: &[u8] = b"spawn/wait demo: child finished, parent res
 fn build_spawn_wait_shellcode(page_addr: u64) -> Vec<u8> {
     let mut code = Vec::new();
 
-    mov_imm64(&mut code, RAX, syscall::SYS_SPAWN);
+    mov_imm64(&mut code, RAX, velora::SYS_SPAWN);
     let path_ptr_patch_at = code.len() + 2;
     mov_imm64(&mut code, RDI, 0); // path_addr, patched in below
     mov_imm64(&mut code, RSI, SPAWN_WAIT_CHILD_PATH.len() as u64);
     // args_ptr/args_len: this demo passes no arguments, but SYS_SPAWN's
-    // dispatch reads RDX/RCX regardless (see src/syscall.rs) — leaving
+    // dispatch reads RDX/RCX regardless (see src/personality/velora.rs) — leaving
     // them at whatever the compiler happened to put there instead of
     // explicitly zeroing them the way every other argument here is set
     // would make args_len an unpredictable, possibly-huge value, not a
@@ -574,17 +575,17 @@ fn build_spawn_wait_shellcode(page_addr: u64) -> Vec<u8> {
     code.extend_from_slice(&[0xcd, 0x80]); // int 0x80
     mov_r64_r64(&mut code, RDI, RAX); // pid -> rdi
 
-    mov_imm64(&mut code, RAX, syscall::SYS_WAIT);
+    mov_imm64(&mut code, RAX, velora::SYS_WAIT);
     code.extend_from_slice(&[0xcd, 0x80]); // int 0x80
 
-    mov_imm64(&mut code, RAX, syscall::SYS_WRITE);
+    mov_imm64(&mut code, RAX, velora::SYS_WRITE);
     mov_imm64(&mut code, RDI, 1); // fd = stdout
     let done_msg_patch_at = code.len() + 2;
     mov_imm64(&mut code, RSI, 0); // done_msg_addr, patched in below
     mov_imm64(&mut code, RDX, SPAWN_WAIT_DONE_MSG.len() as u64);
     code.extend_from_slice(&[0xcd, 0x80]); // int 0x80
 
-    mov_imm64(&mut code, RAX, syscall::SYS_EXIT);
+    mov_imm64(&mut code, RAX, velora::SYS_EXIT);
     code.extend_from_slice(&[0xcd, 0x80]); // int 0x80, never returns
 
     // The path string and done-message immediately follow the code — now
@@ -765,7 +766,7 @@ fn spawn_loaded_elf_demo(
     run: bool,
 ) {
     // Trusted input either way (a binary this kernel built itself, or the
-    // one build.rs put on fs.img) — unlike `syscall::sys_spawn`, which
+    // one build.rs put on fs.img) — unlike `velora::sys_spawn`, which
     // hands `elf::load` an arbitrary ring-3-named path and has to handle
     // `None` for real.
     let (mut isolated_mapper, loaded) =

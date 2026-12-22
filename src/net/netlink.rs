@@ -25,7 +25,7 @@ use super::inet::{self, Held, Kind, Name, Sock, State};
 use super::{Ip, ANY};
 use crate::scheduler::{self, with_kernel_page_table};
 use crate::socket::Buffers;
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 

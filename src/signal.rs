@@ -3,7 +3,7 @@
 // Signals: the numbers, each process's handlers / blocked mask / pending
 // set, and what happens to a signal nobody handles. Sending them is in the
 // scheduler (`scheduler::signal_pid`, `signal_group`), which owns the
-// processes; delivering one to a program's own handler is in src/linux.rs,
+// processes; delivering one to a program's own handler is in src/personality/linux.rs,
 // on the way back to ring 3 from a syscall.
 //
 // The numbers and the default actions are Linux's (signal(7)).

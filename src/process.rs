@@ -3,7 +3,7 @@
 // The Linux syscalls that create, replace, wait for and signal processes
 // (fork/vfork/clone, execve, wait4, kill, sigaction, sigprocmask,
 // sigreturn, process groups), plus the descriptor plumbing a shell needs
-// to connect them (pipe, dup, poll). src/linux.rs dispatches to these.
+// to connect them (pipe, dup, poll). src/personality/linux.rs dispatches to these.
 //
 // The model, briefly: a process is one or more scheduler threads sharing
 // an address space (memory.rs), descriptor table (file.rs) and signal
@@ -19,11 +19,14 @@
 use crate::cred::{self, EPERM};
 use crate::file::{self, EAGAIN, EBADF, EINVAL};
 use crate::interrupts::TrapFrame;
-use crate::linux::{kernel, SyscallFrame, MMAP_BASE};
+use crate::entry::SyscallFrame;
+use crate::memory::MMAP_BASE;
+use crate::personality::{self, Personality};
+use crate::personality::linux::kernel;
 use crate::memory;
 use crate::scheduler::{self, with_kernel_page_table, UserMemory, WaitResult, FORK_FRAME_WORDS};
 use crate::signal::{self, SigAction, SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIG_DFL, SIG_IGN};
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::string::String;
 use alloc::vec::Vec;
 use x86_64::registers::rflags::RFlags;
@@ -333,7 +336,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     });
     // The lists are on the kernel heap: free them under its page table.
     with_kernel_page_table(move || drop((path, argv, envp)));
-    let (((new_table, entry, stack_top, brk_start), credentials, exe), identity) = match loaded {
+    let (((new_table, entry, stack_top, brk_start), personality, credentials, exe), identity) = match loaded {
         Ok(loaded) => loaded,
         Err(errno) => return -errno,
     };
@@ -366,7 +369,7 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     // Past the point of no return: the old program is gone from here on.
     with_kernel_page_table(|| file::closed(&scheduler::fd_take_cloexec()));
     let memory = UserMemory { brk_start, brk: brk_start, mmap_base: MMAP_BASE };
-    let old_table = scheduler::replace_current_image(new_table, memory);
+    let old_table = scheduler::replace_current_image(new_table, personality, memory);
     scheduler::set_current_identity(identity);
     with_kernel_page_table(move || scheduler::set_exe_of(scheduler::current_pid(), exe));
     scheduler::set_current_credentials(credentials);
@@ -452,13 +455,13 @@ fn parse_shebang(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), i64> {
 /// with the script's path added to the arguments, and so on if the
 /// interpreter is a script too, MAX_SCRIPT_DEPTH times at most (then
 /// ELOOP). Returns the new page table, entry point, initial stack pointer
-/// and heap start, who the program runs as, and which file it is.
+/// heap start, which system the program is for, who it runs as, and which file it is.
 #[allow(clippy::type_complexity)]
 fn load_program(
     path: &str,
     argv: &mut Vec<Vec<u8>>,
     envp: &[Vec<u8>],
-) -> Result<((x86_64::structures::paging::PhysFrame, u64, u64, u64), cred::Credentials, String), i64> {
+) -> Result<((x86_64::structures::paging::PhysFrame, u64, u64, u64), &'static Personality, cred::Credentials, String), i64> {
     const ELOOP: i64 = 40;
     let (mut elf, mut inode, mut exe) = open_executable(path)?;
     let mut depth = 0;
@@ -485,6 +488,7 @@ fn load_program(
         (elf, inode, exe) = open_executable(interpreter)?;
     }
 
+    let personality = personality::of(elf.header()).ok_or(ENOEXEC)?;
     // A dynamically linked program names its interpreter (musl's dynamic
     // linker), which is loaded alongside it and runs first.
     let interpreter = match crate::elf::interpreter_path(&elf)? {
@@ -511,7 +515,7 @@ fn load_program(
         };
         return Err(ENOMEM);
     }
-    Ok(((loaded.page_table, loaded.entry.as_u64(), loaded.stack_top.as_u64(), loaded.brk_start), credentials, exe))
+    Ok(((loaded.page_table, loaded.entry.as_u64(), loaded.stack_top.as_u64(), loaded.brk_start), personality, credentials, exe))
 }
 
 /// exit(code) / exit_group(code).
@@ -600,7 +604,7 @@ pub fn wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
             WaitResult::NotYet if options & WNOHANG != 0 => return 0,
             WaitResult::NotYet => {
                 if interrupted() {
-                    return -crate::linux::ERESTARTSYS; // EINTR, or waits again under SA_RESTART
+                    return -crate::personality::linux::ERESTARTSYS; // EINTR, or waits again under SA_RESTART
                 }
                 // Armed, then one more look, then sleep until a child exits.
                 match &wait {
@@ -677,7 +681,7 @@ pub fn sigpending(set: u64, sigsetsize: u64) -> i64 {
     }
     let waiting = scheduler::with_signals(|signals| signals.pending & signals.blocked);
     if !user_range_ok(set, sigsetsize as usize, true) {
-        return -crate::linux::EFAULT;
+        return -crate::personality::linux::EFAULT;
     }
     copy_to_user(set, &waiting.to_le_bytes()[..sigsetsize as usize]);
     0
@@ -698,7 +702,7 @@ pub fn sigaltstack(ss: u64, oss: u64, user_rsp: u64) -> i64 {
     let mut new = None;
     if ss != 0 {
         if !user_range_ok(ss, 24, false) {
-            return -crate::linux::EFAULT;
+            return -crate::personality::linux::EFAULT;
         }
         let mut raw = [0u8; 24];
         copy_from_user(ss, &mut raw);
@@ -706,18 +710,18 @@ pub fn sigaltstack(ss: u64, oss: u64, user_rsp: u64) -> i64 {
         let flags = u32::from_le_bytes(raw[8..12].try_into().unwrap());
         let size = u64::from_le_bytes(raw[16..24].try_into().unwrap());
         if current.contains(user_rsp) {
-            return -crate::linux::EPERM;
+            return -crate::personality::linux::EPERM;
         }
         new = Some(match flags & !SS_AUTODISARM {
             signal::SS_DISABLE => signal::AltStack::default(),
-            0 | signal::SS_ONSTACK if size < MINSIGSTKSZ => return -crate::linux::ENOMEM,
+            0 | signal::SS_ONSTACK if size < MINSIGSTKSZ => return -crate::personality::linux::ENOMEM,
             0 | signal::SS_ONSTACK => signal::AltStack { base, size },
             _ => return -EINVAL,
         });
     }
     if oss != 0 {
         if !user_range_ok(oss, 24, true) {
-            return -crate::linux::EFAULT;
+            return -crate::personality::linux::EFAULT;
         }
         let flags = if current.size == 0 {
             signal::SS_DISABLE
@@ -836,7 +840,7 @@ pub fn sigsuspend(mask_ptr: u64, size: u64) -> i64 {
         return -EINVAL;
     }
     if !user_range_ok(mask_ptr, 8, false) {
-        return -crate::linux::EFAULT;
+        return -crate::personality::linux::EFAULT;
     }
     let mut raw = [0u8; 8];
     copy_from_user(mask_ptr, &mut raw);
@@ -852,7 +856,7 @@ pub fn sigsuspend(mask_ptr: u64, size: u64) -> i64 {
     while !interrupted() {
         wait.sleep();
     }
-    -crate::linux::EINTR
+    -crate::personality::linux::EINTR
 }
 
 ///
@@ -1233,7 +1237,7 @@ pub fn deliver_signals(frame: &mut SyscallFrame, result: u64) -> u64 {
     // A blocking syscall a signal interrupted, which may start over
     // (Linux's ERESTARTSYS): whether it does depends on the handler
     // (SA_RESTART). Its number is still in RAX.
-    let restart = (result as i64 == -crate::linux::ERESTARTSYS).then_some(frame.rax);
+    let restart = (result as i64 == -crate::personality::linux::ERESTARTSYS).then_some(frame.rax);
     let result = if restart.is_some() { (-EINTR) as u64 } else { result };
     let mut context = UserContext::from_syscall(frame, result);
     if !deliver_pending(&mut context, restart) {
@@ -1323,7 +1327,7 @@ pub fn sigreturn(frame: &mut SyscallFrame) -> ! {
     }
     wait_while_stopped();
     deliver_pending(&mut context, None);
-    crate::linux::return_to_user_context(&context.to_words())
+    crate::entry::return_to_user_context(&context.to_words())
 }
 
 // ------------------------------------------------------------------
@@ -1378,7 +1382,7 @@ pub fn terminal_access(fd: u64, kind: TerminalUse) -> Result<(), i64> {
         // EINTR, or the call starts over under SA_RESTART, as Linux's
         // terminal job control does.
         if interrupted() {
-            return Err(crate::linux::ERESTARTSYS);
+            return Err(crate::personality::linux::ERESTARTSYS);
         }
     }
 }
@@ -1741,7 +1745,7 @@ pub fn begin_wait_mask(mask_ptr: u64, size: u64) -> Result<bool, i64> {
         return Err(EINVAL);
     }
     if !user_range_ok(mask_ptr, 8, false) {
-        return Err(crate::linux::EFAULT);
+        return Err(crate::personality::linux::EFAULT);
     }
     let mut raw = [0u8; 8];
     copy_from_user(mask_ptr, &mut raw);

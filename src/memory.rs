@@ -555,6 +555,12 @@ impl FrameDeallocator<Size4KiB> for GlobalFrameAllocator {
     }
 }
 
+/// Where each process's memory of no particular address (`mmap`) starts:
+/// well above any program and its heap, well below its stack (see
+/// src/elf.rs's layout).
+pub const MMAP_BASE: u64 = 0x0000_6000_0000_0000;
+pub const MMAP_LIMIT: u64 = 0x0000_7000_0000_0000;
+
 /// The offset the bootloader maps all of physical memory at — set once
 /// during boot (`set_physical_memory_offset`) alongside `memory::init`, and
 /// read back later by `scheduler::reap_zombie`, which needs it to walk (and
@@ -794,7 +800,7 @@ pub fn kernel_uses_region(addr: u64, physical_memory_offset: VirtAddr) -> bool {
 /// Map `count` fresh, zeroed, user-writable pages starting at page-aligned
 /// `start` into the address space rooted at `l4_frame` — for growing a
 /// process's heap (`brk`) or handing it anonymous memory (`mmap`), see
-/// src/linux.rs. All or nothing: if any page can't be mapped (already
+/// src/personality/linux.rs. All or nothing: if any page can't be mapped (already
 /// mapped, in a region the kernel uses, out of memory), the ones already
 /// mapped are undone and this returns false.
 ///

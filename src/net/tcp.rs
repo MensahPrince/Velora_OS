@@ -29,7 +29,7 @@ use super::Ip;
 use crate::file::PollStatus;
 use crate::scheduler::{self, with_kernel_page_table};
 use crate::socket::{nonblocking, Buffers};
-use crate::syscall::{copy_from_user, copy_to_user, user_range_ok};
+use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};

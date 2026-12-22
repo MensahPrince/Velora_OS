@@ -272,7 +272,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     }
 
     // The syscall surface, expanded past read/write/exit: `SYS_OPEN`/
-    // `SYS_CLOSE` (src/syscall.rs), backed by a real per-thread file-
+    // `SYS_CLOSE` (src/personality/velora.rs), backed by a real per-thread file-
     // descriptor table (src/scheduler.rs) and `fs::read_file` underneath —
     // a ring-3 program opening a file *by path*, through the syscall ABI,
     // rather than only the kernel's own boot-time code calling
@@ -287,8 +287,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         wait_for_demo(pid);
     }
 
-    // Validated syscall arguments (`syscall::copy_from_user`/
-    // `copy_to_user`, src/syscall.rs): before this, every syscall handler
+    // Validated syscall arguments (`user_copy::copy_from_user`/
+    // `copy_to_user`, src/personality/velora.rs): before this, every syscall handler
     // trusted a ring-3-supplied pointer outright, so a bad one would
     // page-fault straight into a kernel panic — one misbehaving process
     // taking the whole kernel down with it. This ring-3 demo deliberately
@@ -308,7 +308,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     }
 
     // A running program launching another one (`syscall::SYS_SPAWN`/
-    // `SYS_WAIT`, src/syscall.rs): the piece a real interactive shell
+    // `SYS_WAIT`, src/personality/velora.rs): the piece a real interactive shell
     // needs that nothing above provides — every process up to this point
     // was spawned directly by this very kernel boot code
     // (`elf::load`/`scheduler::spawn_isolated`), never by another running
@@ -691,10 +691,10 @@ fn init_loop() -> ! {
     // The network is set up beside the shell: with no DHCP server about,
     // asking takes a while. (Before the shell, which takes the terminal.)
     if velora_os::net::has_card() {
-        velora_os::syscall::spawn_from_path("/busybox", "sh", b"/etc/network");
+        velora_os::spawn::spawn_from_path("/busybox", "sh", b"/etc/network");
     }
     loop {
-        match velora_os::syscall::spawn_program("/busybox", "sh", b"") {
+        match velora_os::spawn::spawn_program("/busybox", "sh", b"") {
             Some(pid) => {
                 let wait = scheduler::Wait::new(&power::init_channels(pid), None);
                 while scheduler::thread_alive(pid) && !power::request_pending() {

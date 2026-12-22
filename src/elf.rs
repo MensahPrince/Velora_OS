@@ -63,7 +63,7 @@ const STACK_INITIAL: u64 = 32 * PAGE_SIZE;
 pub const STACK_LIMIT: u64 = 8 << 20;
 pub const STACK_END: u64 = 0x0000_7FFF_FFFF_0000;
 /// Lowest address a program's segments may reach: everything from here up
-/// to the stack is left for its heap and `mmap` regions (src/linux.rs).
+/// to the stack is left for its heap and `mmap` regions (src/personality/linux.rs).
 const PROGRAM_LIMIT: u64 = 0x0000_7F80_0000_0000;
 /// One past the highest address a program can map anything at: the top of
 /// the user half (the stack and argument page included).
@@ -72,7 +72,7 @@ pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
 /// Where a position-independent program (ET_DYN: static-PIE, or PIE with
 /// an interpreter) is loaded, as Linux's 0x5555_5555_4000 without its
 /// randomisation: well above the kernel heap, below the `mmap` region
-/// (src/linux.rs), with room for its heap to grow between.
+/// (src/personality/linux.rs), with room for its heap to grow between.
 const PIE_BASE: u64 = 0x0000_5555_5555_0000;
 /// Where a dynamic program's interpreter (PT_INTERP, musl's
 /// `ld-musl-x86_64.so.1`) is loaded: above the `mmap` region, below the
@@ -151,7 +151,7 @@ pub struct LoadedElf {
     pub args_ptr: VirtAddr,
     pub args_len: u64,
     /// Where the program's heap starts: the first page boundary above its
-    /// highest segment. `brk` (src/linux.rs) grows the heap up from here.
+    /// highest segment. `brk` (src/personality/linux.rs) grows the heap up from here.
     pub brk_start: u64,
 }
 
@@ -256,6 +256,11 @@ impl<'a> ElfFile<'a> {
         Some(out)
     }
 
+    /// The file's first 64 bytes, or fewer if it's shorter.
+    pub fn header(&self) -> &[u8] {
+        &self.header
+    }
+
     /// Whether the file starts with `prefix` (`#!`, for a script).
     pub fn starts_with(&self, prefix: &[u8]) -> bool {
         self.header.starts_with(prefix)
@@ -290,7 +295,7 @@ impl<'a> ElfFile<'a> {
 /// by path, and a malformed one panicking the entire kernel over one
 /// process's bad choice of file is exactly the class of bug this kernel
 /// spent real effort closing elsewhere (see `fs::read_file`,
-/// `syscall::copy_from_user`) — this loader needed the same treatment.
+/// `user_copy::copy_from_user`) — this loader needed the same treatment.
 ///
 /// On failure, whatever `memory::new_address_space` (and any segment
 /// already mapped before the failure) allocated is freed back

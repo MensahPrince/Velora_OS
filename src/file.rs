@@ -2,8 +2,8 @@
 // file.rs
 // Open files, as a process sees them: what a file descriptor refers to,
 // and the operations on it (read, write, seek, list, stat, close). Both
-// syscall interfaces use this — Velora's own (src/syscall.rs) and Linux's
-// (src/linux.rs).
+// syscall interfaces use this — Velora's own (src/personality/velora.rs) and Linux's
+// (src/personality/linux.rs).
 //
 // As on Linux there are two layers. A *descriptor* is a small number in a
 // process's own table (kept in its scheduler entry: `scheduler::fd_get`

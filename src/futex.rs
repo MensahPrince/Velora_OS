@@ -26,7 +26,7 @@
 
 use crate::process;
 use crate::scheduler::{self, Channel};
-use crate::syscall::{copy_from_user, user_range_ok};
+use crate::user_copy::{copy_from_user, user_range_ok};
 use x86_64::VirtAddr;
 
 const FUTEX_WAIT: u64 = 0;
@@ -193,7 +193,7 @@ fn wait(addr: u64, expected: u32, timeout: u64, kind: Deadline, bitset: u32) -> 
     // Interrupted: a wait with no timeout can start over under SA_RESTART
     // (Linux's ERESTARTSYS); one with a timeout is EINTR, as Linux gives
     // a handler there unless it restarts the wait with its time left.
-    let interrupted = if deadline.is_none() { -crate::linux::ERESTARTSYS } else { -EINTR };
+    let interrupted = if deadline.is_none() { -crate::personality::linux::ERESTARTSYS } else { -EINTR };
     if !scheduler::futex_woken() && process::interrupted() {
         return interrupted;
     }

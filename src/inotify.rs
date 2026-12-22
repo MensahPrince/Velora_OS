@@ -12,7 +12,7 @@
 //   something with a place in a directory, which that directory's watches
 //   hear about with its name, and then its own; `itself` for only its own.
 //   What reads and writes report is said once per system call, by
-//   src/linux.rs.
+//   src/personality/linux.rs.
 // - A `Place` is where an open file was found: its directory and name. An
 //   open file is reported by the name it has now, so there's a table of the
 //   places of open files, and `rename` moves them, as Linux's dentries do.
