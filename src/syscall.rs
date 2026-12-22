@@ -457,9 +457,13 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> u64 
 /// `name` is the program's argv[0] (`sh` for `/busybox`, so it's a shell
 /// by name to `ps` and `pidof`, as on Linux).
 pub fn spawn_program(path: &str, name: &str, args: &[u8]) -> Option<scheduler::Pid> {
-    let pid = x86_64::instructions::interrupts::without_interrupts(|| spawn_from_path(path, name, args))?;
-    crate::tty::give_to_session(pid);
-    Some(pid)
+    // The terminal before it can run: a shell that finds it has none goes on
+    // without job control.
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let pid = spawn_from_path(path, name, args)?;
+        crate::tty::give_to_session(pid);
+        Some(pid)
+    })
 }
 
 /// The environment a program started by Velora's own `spawn` gets: where
@@ -467,6 +471,21 @@ pub fn spawn_program(path: &str, name: &str, args: &[u8]) -> Option<scheduler::P
 /// is (one that understands the Linux console's escape sequences: see
 /// src/vga_buffer.rs), showing UTF-8.
 pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/", b"HOME=/", b"TERM=linux", b"LANG=C.UTF-8", b"PWD=/"];
+
+/// That, and COLORTERM on a screen that shows any colour: how Neovim, tmux
+/// and others know they can use them.
+fn default_environment() -> &'static [&'static [u8]] {
+    const WITH_COLOURS: [&[u8]; DEFAULT_ENVIRONMENT.len() + 1] = {
+        let mut all: [&[u8]; DEFAULT_ENVIRONMENT.len() + 1] = [b"COLORTERM=truecolor"; DEFAULT_ENVIRONMENT.len() + 1];
+        let mut i = 0;
+        while i < DEFAULT_ENVIRONMENT.len() {
+            all[i] = DEFAULT_ENVIRONMENT[i];
+            i += 1;
+        }
+        all
+    };
+    if crate::vga_buffer::true_colour() { &WITH_COLOURS } else { DEFAULT_ENVIRONMENT }
+}
 
 pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler::Pid> {
     // It has to be a program the caller may run, not only read. Unlike
@@ -478,7 +497,7 @@ pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler
     let argv: Vec<&[u8]> = core::iter::once(argv0.as_bytes())
         .chain(args.split(|&b| b == b' ').filter(|w| !w.is_empty()))
         .collect();
-    let start = elf::StartInfo { argv: &argv, envp: DEFAULT_ENVIRONMENT, execfn: path.as_bytes(), credentials: crate::cred::current() };
+    let start = elf::StartInfo { argv: &argv, envp: default_environment(), execfn: path.as_bytes(), credentials: crate::cred::current() };
     let (mut isolated_mapper, loaded) =
         elf::load(&elf::ElfFile::new(elf::Source::Bytes(&data)), None, physical_memory_offset, &mut memory::GlobalFrameAllocator, args, &start).ok()?;
 

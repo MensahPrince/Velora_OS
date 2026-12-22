@@ -103,8 +103,6 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("init_heap failed");
     // fork's copy-on-write share counts.
     memory::init_shares();
-    // Keep what scrolls off the top of the screen, for Shift+PageUp.
-    velora_os::vga_buffer::enable_scrollback(phys_mem_offset, &mut frame_allocator);
 
     // The heap exists now, so the (heap-allocated) scancode queue and the
     // scheduler's (also heap-backed) ready queue can both be created, and
@@ -116,6 +114,16 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     velora_os::enable_interrupts();
 
     run_bringup_demo(&mut mapper, &mut frame_allocator);
+
+    // The screen: pixels, if there's a display it knows how to ask for them,
+    // or else VGA's text mode, as so far. Then keep what scrolls off the
+    // top of it, for Shift+PageUp.
+    match velora_os::framebuffer::Framebuffer::probe(&velora_os::pci::scan()) {
+        #[cfg(not(test))]
+        Some(screen) => velora_os::vga_buffer::use_framebuffer(screen),
+        _ => serial_println!("[fb]    no display it knows: staying in text mode"),
+    }
+    velora_os::vga_buffer::enable_scrollback();
 
     // The disks (src/disk.rs): find them, and read the first sector of each
     // back. One of them is the disk this kernel itself just booted from,
@@ -399,6 +407,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     {
         // What programs write reaches the disk through this thread.
         velora_os::scheduler::spawn(velora_os::fs::flusher);
+        // What they print too fast to draw at once, through this one.
+        velora_os::scheduler::spawn(velora_os::vga_buffer::refresher);
         if velora_os::file::open_program("/busybox").is_ok() {
             velora_os::scheduler::spawn(init_loop);
         } else {
@@ -634,11 +644,17 @@ fn demo_thread_b() -> ! {
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    println!("{}", info);
-    velora_os::serial_println!("PANIC: {}", info);
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static PANICKED: AtomicBool = AtomicBool::new(false);
     // Disable interrupts so the timer/keyboard handlers can't keep printing
     // and scroll the panic message off screen while we're halted.
     x86_64::instructions::interrupts::disable();
+    velora_os::serial_println!("PANIC: {}", info);
+    // Showing it may be what panicked: then the serial port has to do.
+    if !PANICKED.swap(true, Ordering::Relaxed) {
+        velora_os::vga_buffer::unlock_for_panic();
+        println!("{}", info);
+    }
     velora_os::hlt_loop();
 }
 

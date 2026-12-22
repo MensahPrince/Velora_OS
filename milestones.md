@@ -25,6 +25,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Intel wired network cards, and a layer that picks the driver for the card it finds (see `cards.md`).
 - One disk with everything on it, for VirtualBox, VMware and QEMU: `scripts/make-disk.sh` (see `vm.md`).
 - SATA (AHCI) disks, with DMA, and disk errors that reach programs instead of stopping Velora (see `sata.md`).
+- A framebuffer console: 128 columns by 48 rows, any colour, and many more characters (see `framebuffer.md`).
 
 ## Where we are
 
@@ -46,7 +47,7 @@ None at the moment.
 ## Terminal apps
 
 - **inotify**, so Neovim and others notice files changing.
-- **More of the terminal:** 256 colours and true colour (a framebuffer console instead of VGA text), underline, mouse reporting, and a clipboard (OSC 52).
+- **More of the terminal:** mouse reporting, a clipboard (OSC 52), wide and combining characters, and choosing the screen's size. See the end of `framebuffer.md`.
 - **signalfd and timerfd**, if a libuv-based program wants them.
 - **A bigger disk image**, or a second disk, for more programs.
 

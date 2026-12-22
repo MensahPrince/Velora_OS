@@ -80,7 +80,7 @@ Test programs follow the earlier rounds: one line per check, run on Linux first,
 - `clock_getres` gives 1 ns for the coarse clocks too, where Linux gives a tick (4 ms at 250 Hz). Velora's coarse clocks read the TSC like the others, so that's their real resolution.
 - `getrandom` never blocks, since the pool is seeded before the first read. Linux can block early in boot.
 - Writing to `/dev/random` mixes the bytes in but credits no entropy, as on Linux. `RNDADDTOENTCNT` and the other root-only ioctls are accepted and change nothing.
-- Only the 16 VGA colours exist, so truecolour is approximate, as it is on Linux's console. The default foreground is bright yellow, so Neovim's bold text (bright white on Linux) looks almost the same as plain text.
+- Only the 16 VGA colours existed when this was written, so truecolour was approximate, as it is on Linux's console. (Not since `framebuffer.md`.) The default foreground is bright yellow, so Neovim's bold text (bright white on Linux) looks almost the same as plain text.
 - `/bin/sh` is a 1.2 MB second copy of BusyBox, where Linux would use a link.
 
 ## Still missing

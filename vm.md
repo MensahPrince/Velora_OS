@@ -29,6 +29,7 @@ The files are fresh ones, not those in `fs.img`, the disk `cargo run` uses. `--m
 | EFI | off |
 | Disk | on a **SATA** (AHCI) controller; IDE works too, but is much slower |
 | Network | NAT, with an Intel PRO/1000 card |
+| Graphics | VBoxVGA or VMSVGA in VirtualBox, for the large screen (`framebuffer.md`); elsewhere, any |
 
 VirtualBox and VMware need the processor's virtualization (Intel VT-x, AMD-V) turned on in the PC's firmware settings.
 

@@ -50,5 +50,5 @@ $ ssh -t -p 2222 velora@localhost tmux new -A -s work
 ## Where it falls short
 
 - **About 240 panes** at most: Velora runs up to 256 threads in all, its own included. (It was 32 when this was written; see `locks.md`.)
-- **Colours at the console** are brought down to VGA's 16, and there's no mouse there. Over ssh, both are up to your own terminal.
+- **Colours at the console** were brought down to VGA's 16 when this was written; since `framebuffer.md` they aren't. There's no mouse there. Over ssh, both are up to your own terminal.
 - **A terminal it has no description of** is refused ("missing or unsuitable terminal"). Setting `TERM=xterm-256color` gets past that; more can be added to the list in `scripts/build-tmux.sh`.
