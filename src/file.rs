@@ -35,6 +35,7 @@ use crate::cache;
 use crate::ext2::{self, Inode, Time};
 use crate::fs::{self, Last, Locked, Walk};
 use crate::procfs;
+use crate::pty;
 use crate::scheduler;
 use crate::tty;
 use alloc::string::String;
@@ -80,6 +81,8 @@ pub const O_EXCL: u64 = 0o200;
 pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
 pub const O_NONBLOCK: u64 = 0o4000;
+/// Opening a terminal doesn't make it the controlling one.
+pub const O_NOCTTY: u64 = 0o400;
 pub const O_DIRECTORY: u64 = 0o200000;
 pub const O_NOFOLLOW: u64 = 0o400000;
 pub const O_CLOEXEC: u64 = 0o2000000;
@@ -94,12 +97,18 @@ pub struct Description {
     /// The inode it was opened by, for `stat` and the calls that change
     /// what that reports; 0 for things that aren't on the disk.
     inode: u32,
+    /// What /proc/<pid>/fd says it is: the path it was opened by, or what
+    /// kind of thing it is.
+    name: String,
 }
 
 pub type Handle = Arc<Description>;
 
 enum Object {
     Console,
+    /// A pty (src/pty.rs): the terminal itself, and its other end.
+    Slave(pty::Slave),
+    Master(pty::Master),
     File(RegularFile),
     Dir(Directory),
     PipeRead(PipeEnd),
@@ -183,9 +192,12 @@ pub const fn makedev(major: u64, minor: u64) -> u64 {
     ((major & 0xfffff000) << 32) | ((major & 0xfff) << 8) | ((minor & 0xffffff00) << 12) | (minor & 0xff)
 }
 
-/// The device files of the terminal: /dev/tty, /dev/console, and the first
-/// two virtual consoles, which are all the one there is.
-const TERMINALS: [u64; 4] = [makedev(5, 0), makedev(5, 1), makedev(4, 0), makedev(4, 1)];
+/// The device files of the console: /dev/console, and the first two virtual
+/// consoles, which are all the one there is.
+const TERMINALS: [u64; 3] = [makedev(5, 1), makedev(4, 0), CONSOLE_DEVICE];
+const CONSOLE_DEVICE: u64 = makedev(4, 1);
+/// /dev/tty: the process's own controlling terminal, whichever that is.
+const DEV_TTY: u64 = makedev(5, 0);
 
 /// What device `device` gives when it's opened, if it's one there is.
 fn memory_device(device: u64) -> Option<Contents> {
@@ -352,7 +364,7 @@ impl Stat {
     /// For something in /proc, made up when it's looked at. Sizes are 0, as
     /// on Linux.
     fn proc(path: &str, is_dir: bool) -> Stat {
-        let mode = if is_dir { ext2::S_IFDIR | 0o555 } else { ext2::S_IFREG | 0o444 };
+        let mode = if path == procfs::PTS { ext2::S_IFDIR | 0o755 } else if is_dir { ext2::S_IFDIR | 0o555 } else { ext2::S_IFREG | 0o444 };
         let now = now();
         let links = if is_dir { 2 } else { 1 };
         let (uid, gid) = procfs::owner(path);
@@ -377,6 +389,22 @@ impl Stat {
         }
     }
 
+    /// /dev/pts/N.
+    fn pty(pty: &pty::Pty) -> Stat {
+        Stat { device: PTS_DEVICE, ..Stat::of(procfs::pty_inode(pty.index), &pty.node(), 1024) }
+    }
+
+    /// What `node` in /proc or /dev/pts, at `path`, is.
+    fn node(path: &str, node: &procfs::Node) -> Stat {
+        match node {
+            procfs::Node::Terminal(terminal) if let Some(pty) = terminal.pty() => Stat::pty(pty),
+            procfs::Node::Link(target) => {
+                Stat { mode: ext2::S_IFLNK | 0o777, size: target.len() as u64, ..Stat::proc(path, false) }
+            }
+            node => Stat::proc(path, matches!(node, procfs::Node::Dir(_))),
+        }
+    }
+
     /// Its type, without the permissions.
     pub fn kind(&self) -> u16 {
         self.mode & ext2::S_IFMT
@@ -385,25 +413,34 @@ impl Stat {
 
 /// What `stat` says /proc is on: no real device, so a major number of 0.
 const PROC_DEVICE: u64 = makedev(0, 5);
+/// And /dev/pts.
+const PTS_DEVICE: u64 = makedev(0, 6);
 
-fn now() -> Time {
+pub fn now() -> Time {
     let (seconds, nanos) = crate::time::now();
     Time { seconds: seconds as i64, nanos: nanos as u32 }
 }
 
-fn new_handle(object: Object, flags: u64) -> Handle {
-    inode_handle(object, flags, 0)
+fn new_handle(object: Object, flags: u64, name: String) -> Handle {
+    inode_handle(object, flags, 0, name)
 }
 
 /// `new_handle`, for something opened by inode `inode`.
-fn inode_handle(object: Object, flags: u64, inode: u32) -> Handle {
-    Arc::new(Description { object: Mutex::new(object), flags: Mutex::new(flags), inode })
+fn inode_handle(object: Object, flags: u64, inode: u32, name: String) -> Handle {
+    Arc::new(Description { object: Mutex::new(object), flags: Mutex::new(flags), inode, name })
+}
+
+impl Description {
+    /// See `name`.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// A description for the console, open for reading and writing: what a
 /// new process gets as descriptors 0, 1 and 2.
 pub fn console() -> Handle {
-    new_handle(Object::Console, O_RDWR)
+    new_handle(Object::Console, O_RDWR, String::from("/dev/tty1"))
 }
 
 /// A pipe with no ends yet.
@@ -425,7 +462,11 @@ pub fn pipe(flags: u64) -> (Handle, Handle) {
     let pipe = new_pipe();
     let status = flags & O_NONBLOCK;
     let (reader, writer) = (PipeEnd::new(&pipe, true), PipeEnd::new(&pipe, false));
-    (new_handle(Object::PipeRead(reader), O_RDONLY | status), new_handle(Object::PipeWrite(writer), O_WRONLY | status))
+    let name = alloc::format!("pipe:[{}]", Arc::as_ptr(&pipe) as u64);
+    (
+        new_handle(Object::PipeRead(reader), O_RDONLY | status, name.clone()),
+        new_handle(Object::PipeWrite(writer), O_WRONLY | status, name),
+    )
 }
 
 /// The pipes behind the FIFOs that are open, by inode number.
@@ -477,25 +518,27 @@ pub fn must_wait(handle: &Handle) -> Option<scheduler::Channel> {
 /// A new epoll instance (`epoll_create1`), open for reading and writing as
 /// on Linux, though neither works on it.
 pub fn epoll() -> Handle {
-    new_handle(Object::Epoll(alloc::boxed::Box::new(crate::epoll::Epoll::new())), O_RDWR)
+    new_handle(Object::Epoll(alloc::boxed::Box::new(crate::epoll::Epoll::new())), O_RDWR, String::from("anon_inode:[eventpoll]"))
 }
 
 /// A new eventfd holding `count`, with O_NONBLOCK from `flags` and
 /// EFD_SEMAPHORE if `semaphore`.
 pub fn eventfd(count: u64, flags: u64, semaphore: bool) -> Handle {
     let state = EventFd { count, semaphore, events: EventCounts::default() };
-    new_handle(Object::EventFd(alloc::boxed::Box::new(state)), O_RDWR | (flags & O_NONBLOCK))
+    new_handle(Object::EventFd(alloc::boxed::Box::new(state)), O_RDWR | (flags & O_NONBLOCK), String::from("anon_inode:[eventfd]"))
 }
 
 /// A description for a socket, open for reading and writing, with
 /// O_NONBLOCK from `flags`.
 pub fn socket(core: Arc<crate::socket::Core>, flags: u64) -> Handle {
-    new_handle(Object::Socket(core), O_RDWR | (flags & O_NONBLOCK))
+    let name = alloc::format!("socket:[{}]", Arc::as_ptr(&core) as u64);
+    new_handle(Object::Socket(core), O_RDWR | (flags & O_NONBLOCK), name)
 }
 
 /// A description for an IPv4 socket, open for reading and writing.
 pub fn inet_socket(sock: Arc<crate::net::inet::Sock>, flags: u64) -> Handle {
-    new_handle(Object::Inet(Arc::new(crate::net::inet::SockFile::new(sock))), O_RDWR | (flags & O_NONBLOCK))
+    let name = alloc::format!("socket:[{}]", Arc::as_ptr(&sock) as u64);
+    new_handle(Object::Inet(Arc::new(crate::net::inet::SockFile::new(sock))), O_RDWR | (flags & O_NONBLOCK), name)
 }
 
 /// Whether `fd` is a Unix-domain socket.
@@ -544,6 +587,7 @@ pub fn read_only(data: Vec<u8>) -> Handle {
             writable: false,
         }),
         O_RDONLY,
+        String::new(),
     )
 }
 
@@ -620,7 +664,7 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
         let number = create(&mut volume, &who, walk.parent, &walk.name, new_mode(ext2::S_IFREG, mode), 0)?;
         let contents = Contents::Cached(cache::open(number, 0));
         let file = RegularFile { path: String::new(), contents, offset: 0, readable, writable };
-        return Ok(inode_handle(Object::File(file), kept_flags, number));
+        return Ok(inode_handle(Object::File(file), kept_flags, number, walk.path));
     };
     if exclusive {
         return Err(EEXIST);
@@ -632,7 +676,8 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
         }
         who.may(&inode, cred::READ)?;
         let entries = fs::list(&mut volume, number)?;
-        return Ok(inode_handle(Object::Dir(Directory { path: walk.path, entries, next: 0 }), kept_flags, number));
+        let directory = Directory { path: walk.path.clone(), entries, next: 0 };
+        return Ok(inode_handle(Object::Dir(directory), kept_flags, number, walk.path));
     }
     if flags & O_DIRECTORY != 0 || walk.slash {
         return Err(ENOTDIR);
@@ -655,35 +700,84 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
             Object::File(RegularFile { path: String::new(), contents: Contents::Cached(cached), offset: 0, readable, writable })
         }
         ext2::S_IFIFO => open_fifo(number, flags)?,
-        ext2::S_IFCHR if TERMINALS.contains(&inode.device()) => Object::Console,
+        ext2::S_IFCHR if TERMINALS.contains(&inode.device()) => {
+            if inode.device() == CONSOLE_DEVICE && readable && flags & O_NOCTTY == 0 {
+                tty::CONSOLE.opened();
+            }
+            Object::Console
+        }
+        ext2::S_IFCHR if inode.device() == DEV_TTY => match tty::controlling(scheduler::current_sid()) {
+            Some(tty::Line::Console) => Object::Console,
+            Some(tty::Line::Pty(terminal)) => Object::Slave(pty::Slave::open(terminal)?),
+            None => return Err(ENXIO),
+        },
+        ext2::S_IFCHR if inode.device() == pty::PTMX => Object::Master(pty::Master::new(who.user.file)?),
         ext2::S_IFCHR => {
             let contents = memory_device(inode.device()).ok_or(ENXIO)?;
             Object::File(RegularFile { path: String::new(), contents, offset: 0, readable, writable })
         }
         _ => return Err(ENXIO), // a socket, or a disk
     };
-    Ok(inode_handle(object, kept_flags, number))
+    Ok(inode_handle(object, kept_flags, number, walk.path))
 }
 
-/// `open_handle` for what's at `path` in /proc.
+/// Open pty `terminal`: as `path`, or by TIOCGPTPEER.
+fn open_slave(terminal: Arc<tty::Terminal>, flags: u64) -> Result<Handle, i64> {
+    let slave = pty::Slave::open(terminal)?;
+    if flags & O_ACCMODE != O_WRONLY && flags & O_NOCTTY == 0 {
+        slave.0.opened();
+    }
+    let name = procfs::pty_path(&slave.0);
+    Ok(new_handle(Object::Slave(slave), flags & (O_ACCMODE | O_APPEND | O_NONBLOCK), name))
+}
+
+/// TIOCGPTPEER: open the terminal whose master `fd` is, without a path.
+pub fn open_peer(fd: u64, flags: u64) -> Result<u64, i64> {
+    let terminal = match &*handle(fd)?.object.lock() {
+        Object::Master(master) => master.0.clone(),
+        _ => return Err(ENOTTY),
+    };
+    install(open_slave(terminal, flags)?, flags)
+}
+
+/// `open_handle` for what's at `path` in /proc or /dev/pts.
 fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, i64> {
+    let node = procfs::lookup(&path).ok_or(ENOENT)?;
+    if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+        return Err(EEXIST);
+    }
+    if let procfs::Node::Terminal(terminal) = node {
+        if flags & O_DIRECTORY != 0 {
+            return Err(ENOTDIR);
+        }
+        let access = flags & O_ACCMODE;
+        let want = if access != O_WRONLY { cred::READ } else { 0 } | if access != O_RDONLY { cred::WRITE } else { 0 };
+        cred::current().may(&terminal.pty().ok_or(ENOENT)?.node(), want)?;
+        return open_slave(terminal, flags);
+    }
     if flags & O_ACCMODE != O_RDONLY {
         return Err(EACCES);
     }
-    Ok(match procfs::lookup(&path).ok_or(ENOENT)? {
+    let name = path.clone();
+    Ok(match node {
+        // Followed already, unless O_NOFOLLOW said not to.
+        procfs::Node::Link(_) | procfs::Node::Terminal(_) => return Err(ELOOP),
         procfs::Node::Dir(entries) => {
             let dot = |name: &str, path: &str| fs::DirEntry { name: String::from(name), inode: inode_of(path), kind: ext2::S_IFDIR };
             let mut all = alloc::vec![dot(".", &path), dot("..", &path[..path.rfind('/').unwrap_or(0)])];
             all.extend(entries.into_iter().map(|entry| {
-                let inode = inode_of(&alloc::format!("{path}/{}", entry.name));
+                let inode = match entry.inode {
+                    0 => inode_of(&alloc::format!("{path}/{}", entry.name)),
+                    known => known,
+                };
                 fs::DirEntry { inode, ..entry }
             }));
-            new_handle(Object::Dir(Directory { path, entries: all, next: 0 }), kept_flags)
+            new_handle(Object::Dir(Directory { path, entries: all, next: 0 }), kept_flags, name)
         }
         procfs::Node::File(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
         procfs::Node::File(data) => {
             let contents = Contents::Memory(data);
-            new_handle(Object::File(RegularFile { path, contents, offset: 0, readable: true, writable: false }), kept_flags)
+            new_handle(Object::File(RegularFile { path, contents, offset: 0, readable: true, writable: false }), kept_flags, name)
         }
     })
 }
@@ -761,10 +855,14 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
         _ if access == O_WRONLY => Err(EBADF),
         // Just what's ready: `read` itself goes to the terminal directly,
         // to apply VTIME's timer from when it began.
-        Object::Console => match tty::read(buf, crate::time::uptime_nanos(), false) {
-            tty::Read::Done(count) => Ok(count),
-            tty::Read::Wait(_) => Err(WOULD_BLOCK),
-        },
+        Object::Console | Object::Slave(_) => {
+            let terminal = line_of(&object).ok_or(ENOTTY)?;
+            match terminal.read(buf, crate::time::uptime_nanos(), false) {
+                tty::Read::Done(count) => Ok(count),
+                tty::Read::Wait(_) => Err(WOULD_BLOCK),
+            }
+        }
+        Object::Master(master) => master.read(buf),
         Object::File(f) if f.readable => {
             let count = match &f.contents {
                 Contents::Cached(inode) => inode.read(f.offset as u64, buf)?,
@@ -837,11 +935,56 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
     }
 }
 
-/// What `write` did with the bytes for the console: the caller prints them
-/// (printing from under a description's lock isn't wanted).
+/// What `write` did.
 pub enum Written {
     Count(usize),
-    ToConsole,
+    /// Nothing: it's a terminal. The caller sees to job control, which may
+    /// stop it, and then uses `write_terminal`.
+    ToTerminal,
+}
+
+/// Write to the terminal `fd` is. `None` for the console: the caller prints
+/// it (printing from under a description's lock isn't wanted).
+/// `WOULD_BLOCK` while Ctrl+S holds output back.
+pub fn write_terminal(fd: u64, data: &[u8]) -> Result<Option<usize>, i64> {
+    let terminal = terminal_of(fd)?;
+    if terminal.stopped() && !terminal.hung_up() {
+        return Err(WOULD_BLOCK);
+    }
+    let Some(pty) = terminal.pty() else { return Ok(None) };
+    let count = pty.show(&terminal.termios(), data)?;
+    scheduler::wake(terminal.channel());
+    Ok(Some(count))
+}
+
+/// Read from the terminal `fd` is: see `tty::Terminal::read`.
+pub fn read_terminal(fd: u64, buf: &mut [u8], started: u64, nonblocking: bool) -> Result<tty::Read, i64> {
+    Ok(terminal_of(fd)?.read(buf, started, nonblocking))
+}
+
+fn line_of(object: &Object) -> Option<tty::Line> {
+    match object {
+        Object::Console => Some(tty::Line::Console),
+        Object::Slave(slave) => Some(tty::Line::Pty(slave.0.clone())),
+        _ => None,
+    }
+}
+
+/// The terminal `fd` is: EBADF if it's not open, ENOTTY if it's no
+/// terminal. A pty's master isn't one here.
+pub fn terminal_of(fd: u64) -> Result<tty::Line, i64> {
+    line_of(&handle(fd)?.object.lock()).ok_or(ENOTTY)
+}
+
+/// The terminal `fd` is about, for `ioctl`, and whether it's the master:
+/// most of what's asked of that is about the terminal.
+pub fn terminal_behind(fd: u64) -> Result<(tty::Line, bool), i64> {
+    let handle = handle(fd)?;
+    let object = handle.object.lock();
+    match &*object {
+        Object::Master(master) => Ok((tty::Line::Pty(master.0.clone()), true)),
+        other => line_of(other).map(|line| (line, false)).ok_or(ENOTTY),
+    }
 }
 
 /// write(fd, data): writes at the current position (or the end, for a file
@@ -857,7 +1000,8 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
     }
     let mut object = handle.object.lock();
     match &mut *object {
-        Object::Console => Ok(Written::ToConsole),
+        Object::Console | Object::Slave(_) => Ok(Written::ToTerminal),
+        Object::Master(master) => master.write(data).map(Written::Count),
         Object::File(f) if f.writable => {
             let Contents::Cached(inode) = &f.contents else {
                 if let Contents::Random { .. } = f.contents {
@@ -1019,12 +1163,15 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         let inode = volume.inode(handle.inode)?;
         return Ok(Stat::of(handle.inode, &inode, volume.block_size()));
     }
+    if matches!(&*handle.object.lock(), Object::Console) {
+        return stat("/dev/tty1", true); // what a process has from the start
+    }
     let object = handle.object.lock();
     Ok(match &*object {
         Object::File(f) => Stat::proc(&f.path, false),
         Object::Dir(d) => Stat::proc(&d.path, true),
-        // The terminal, as every process has it from the start.
-        Object::Console => Stat { device: 5, represents: makedev(4, 1), ..Stat::other(ext2::S_IFCHR | 0o620, 2) },
+        Object::Slave(slave) => slave.0.pty().map(Stat::pty).ok_or(EIO)?,
+        Object::Console | Object::Master(_) => return Err(EIO), // dealt with above
         Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => {
             Stat::other(ext2::S_IFIFO | 0o600, Arc::as_ptr(&end.pipe) as u64)
         }
@@ -1071,11 +1218,33 @@ pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
     let status = PollStatus::default();
     match &mut *object {
         Object::Console => PollStatus {
-            readable: tty::readable(),
-            writable: true,
-            events: EventCounts { input: tty::input_events(), output: 0 },
+            readable: tty::CONSOLE.readable(),
+            writable: !tty::CONSOLE.stopped(),
+            events: EventCounts { input: tty::CONSOLE.input_events(), output: 0 },
             ..status
         },
+        Object::Slave(slave) => {
+            let (terminal, pty) = (&slave.0, slave.0.pty());
+            let events = EventCounts { input: terminal.input_events(), output: pty.map_or(0, |pty| pty.output_drained()) };
+            match terminal.hung_up() {
+                // Everything, as Linux's `hung_up_tty_poll`.
+                true => PollStatus {
+                    readable: true,
+                    writable: true,
+                    hung_up: true,
+                    error: true,
+                    events: EventCounts { input: events.input + 1, output: events.output + 1 },
+                    ..status
+                },
+                false => PollStatus {
+                    readable: terminal.readable(),
+                    writable: !terminal.stopped() && pty.is_some_and(|pty| pty.has_room()),
+                    events,
+                    ..status
+                },
+            }
+        }
+        Object::Master(master) => master.poll_status(),
         // /dev/random polls readable once the generator is ready (it
         // always is) and never writable; everything else has no poll of
         // its own, and is both.
@@ -1136,7 +1305,10 @@ pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     match &*object {
-        Object::Console => Ok(tty::bytes_ready()),
+        Object::Console => Ok(tty::CONSOLE.bytes_ready()),
+        Object::Slave(slave) if slave.0.hung_up() => Err(EIO),
+        Object::Slave(slave) => Ok(slave.0.bytes_ready()),
+        Object::Master(master) => Ok(master.bytes_ready()),
         Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => Ok(end.pipe.buffer.lock().bytes.len()),
         Object::File(f) => Ok(match &f.contents {
             Contents::Cached(inode) => (inode.size() as usize).saturating_sub(f.offset),
@@ -1180,6 +1352,7 @@ pub fn wait_channels(fd: u64, push: &mut dyn FnMut(scheduler::Channel)) {
 pub fn channels_of(handle: &Description, push: &mut dyn FnMut(scheduler::Channel)) {
     match &*handle.object.lock() {
         Object::Console => push(scheduler::tty_channel()),
+        Object::Slave(pty::Slave(terminal)) | Object::Master(pty::Master(terminal)) => push(terminal.channel()),
         Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => push(end.channel()),
         Object::EventFd(event) => push(event.channel()),
         Object::Epoll(epoll) => epoll.channels(push),
@@ -1208,13 +1381,6 @@ pub fn is_random_device(fd: u64) -> Result<bool, i64> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     Ok(matches!(&*object, Object::File(RegularFile { contents: Contents::Random { .. }, .. })))
-}
-
-/// Whether `fd` is the console (for `isatty`, i.e. the terminal ioctls).
-pub fn is_console(fd: u64) -> Result<bool, i64> {
-    let handle = handle(fd)?;
-    let object = handle.object.lock();
-    Ok(matches!(&*object, Object::Console))
 }
 
 /// What's at `path` on the disk: ENOENT if nothing is, ENOTDIR if it's no
@@ -1257,11 +1423,11 @@ pub fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
         (_, Some((number, inode))) => Ok(Stat::of(number, &inode, volume.block_size())),
         (walk, None) => {
             drop(volume);
-            let is_dir = matches!(procfs::lookup(&walk.path).ok_or(ENOENT)?, procfs::Node::Dir(_));
-            if walk.slash && !is_dir {
+            let node = procfs::lookup(&walk.path).ok_or(ENOENT)?;
+            if walk.slash && !matches!(node, procfs::Node::Dir(_)) {
                 return Err(ENOTDIR);
             }
-            Ok(Stat::proc(&walk.path, is_dir))
+            Ok(Stat::node(&walk.path, &node))
         }
     }
 }
@@ -1279,8 +1445,12 @@ pub fn access(path: &str, mode: u64, follow: bool, effective: bool) -> Result<()
         (_, Some((_, inode))) => who.may(&inode, mode as u16),
         (walk, None) => {
             drop(volume);
-            let is_dir = matches!(procfs::lookup(&walk.path).ok_or(ENOENT)?, procfs::Node::Dir(_));
+            let node = procfs::lookup(&walk.path).ok_or(ENOENT)?;
             let mode = mode as u16;
+            if let procfs::Node::Terminal(terminal) = &node {
+                return who.may(&terminal.pty().ok_or(ENOENT)?.node(), mode);
+            }
+            let is_dir = matches!(node, procfs::Node::Dir(_));
             let refused = (mode & cred::WRITE != 0 && !who.capable(cred::CAP_DAC_OVERRIDE)) || (mode & cred::EXECUTE != 0 && !is_dir);
             if refused { Err(EACCES) } else { Ok(()) }
         }
@@ -1299,10 +1469,12 @@ pub fn socket_file(path: &str) -> Result<u32, i64> {
     if inode.kind() == ext2::S_IFSOCK { Ok(number) } else { Err(ECONNREFUSED) }
 }
 
-/// Whether `path` is in /proc, for `statfs`.
-pub fn is_proc(path: &str) -> Result<bool, i64> {
+/// If `path` isn't on the disk but in /proc or /dev/pts, where, for
+/// `statfs`.
+pub fn made_up_path(path: &str) -> Result<Option<String>, i64> {
     let mut volume = fs::lock()?;
-    Ok(find(&mut volume, &cred::current(), path, Last::Follow)?.0.proc)
+    let walk = find(&mut volume, &cred::current(), path, Last::Follow)?.0;
+    Ok(walk.proc.then_some(walk.path))
 }
 
 /// Where the symbolic link at `path` points: EINVAL if it isn't one.
@@ -1311,8 +1483,10 @@ pub fn read_link(path: &str) -> Result<Vec<u8>, i64> {
     match find(&mut volume, &cred::current(), path, Last::Keep)? {
         (_, Some((number, _))) => volume.read_link(number),
         (walk, None) => {
-            procfs::lookup(&walk.path).ok_or(ENOENT)?;
-            Err(EINVAL)
+            match procfs::lookup(&walk.path).ok_or(ENOENT)? {
+                procfs::Node::Link(target) => Ok(target.into_bytes()),
+                _ => Err(EINVAL),
+            }
         }
     }
 }
@@ -1393,16 +1567,42 @@ fn change(
     let (mut volume, number) = match target {
         Target::Path(path, follow) => {
             let mut volume = fs::lock()?;
-            let number = find_inode(&mut volume, &who, path, last(follow))?.0;
-            (volume, number)
+            match find(&mut volume, &who, path, last(follow))? {
+                (_, Some((number, _))) => (volume, number),
+                (walk, None) => match procfs::lookup(&walk.path).ok_or(ENOENT)? {
+                    procfs::Node::Terminal(terminal) => return change_pty(&terminal, &who, allowed, f),
+                    _ => return Err(EPERM),
+                },
+            }
         }
-        Target::Descriptor(fd) => match handle(fd)?.inode {
-            0 => return Ok(()),
-            number => (fs::lock()?, number),
-        },
+        Target::Descriptor(fd) => {
+            let handle = handle(fd)?;
+            if handle.inode == 0 {
+                let terminal = line_of(&handle.object.lock());
+                return terminal.map_or(Ok(()), |terminal| change_pty(&terminal, &who, allowed, f));
+            }
+            (fs::lock()?, handle.inode)
+        }
     };
     allowed(&who, &volume.inode(number)?)?;
     volume.update(number, |inode| f(&who, inode))
+}
+
+/// `change` for /dev/pts/N. (The console, as a process has it from the
+/// start, wasn't opened by an inode: nothing to change.)
+fn change_pty(
+    terminal: &tty::Terminal,
+    who: &Credentials,
+    allowed: impl FnOnce(&Credentials, &Inode) -> Result<(), i64>,
+    f: impl FnOnce(&Credentials, &mut Inode),
+) -> Result<(), i64> {
+    let Some(pty) = terminal.pty() else { return Ok(()) };
+    let mut node = pty.node();
+    allowed(who, &node)?;
+    f(who, &mut node);
+    node.changed = now();
+    pty.set_node(node);
+    Ok(())
 }
 
 /// chmod: the twelve permission bits, for the owner to change. (Linux

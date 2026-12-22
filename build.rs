@@ -50,6 +50,7 @@ const DEVICES: &[(&str, u32, u32, u32)] = &[
     ("tty0", 0o620, 4, 0),
     ("tty1", 0o620, 4, 1),
     ("tty", 0o666, 5, 0),
+    ("ptmx", 0o666, 5, 2),
     ("console", 0o600, 5, 1),
 ];
 
@@ -70,7 +71,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/linux.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest"), ("ptytest", "ptytest")];
 
 /// C programs built the same way but without a C library (`-nostdlib`):
 /// they start at their own `_start` and make raw syscalls. `bare` is what
@@ -305,6 +306,7 @@ fn build_fs_image(
     }
     set_mode(&tree.root.join("tmp"), 0o1777)?;
     set_mode(&tree.dir(HOME.0)?, 0o700)?;
+    tree.dir("dev/pts")?; // the kernel fills it in (src/pty.rs)
 
     for (stem, name) in DISK_PROGRAMS {
         let object = out_dir.join(format!("{stem}.o"));

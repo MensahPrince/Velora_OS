@@ -210,7 +210,6 @@ pub(crate) const EFAULT: i64 = 14;
 /// (`process::deliver_signals`). Linux's own internal value.
 pub(crate) const ERESTARTSYS: i64 = 512;
 const ENOTTY: i64 = 25;
-const ESRCH: i64 = 3;
 const ENAMETOOLONG: i64 = 36;
 const ENOSYS: i64 = 38;
 pub(crate) const ENOMEM: i64 = 12;
@@ -934,12 +933,12 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
     let total = count;
     let mut staged = [0u8; 4096];
     let count = (count as usize).min(staged.len());
-    if with_kernel_page_table(|| file::is_console(fd)) == Ok(true) {
+    if with_kernel_page_table(|| file::terminal_of(fd).is_ok()) {
         // A background job reading the terminal stops (SIGTTIN) until `fg`.
-        if let Err(errno) = process::terminal_access(process::TerminalUse::Read) {
+        if let Err(errno) = process::terminal_access(fd, process::TerminalUse::Read) {
             return -errno;
         }
-        return read_console(fd, buf, &mut staged[..count]);
+        return read_terminal(fd, buf, &mut staged[..count]);
     }
     let mut wait = None;
     loop {
@@ -970,7 +969,7 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
 
 /// `read` from the terminal: waits as its VMIN and VTIME say (see
 /// `tty::read`), with VTIME's timer running from now.
-fn read_console(fd: u64, buf: u64, staged: &mut [u8]) -> i64 {
+fn read_terminal(fd: u64, buf: u64, staged: &mut [u8]) -> i64 {
     let flags = match with_kernel_page_table(|| file::get_flags(fd)) {
         Ok(flags) => flags,
         Err(errno) => return -errno,
@@ -984,12 +983,20 @@ fn read_console(fd: u64, buf: u64, staged: &mut [u8]) -> i64 {
     // moves as bytes arrive.
     let mut wait: Option<(scheduler::Wait, Option<u64>)> = None;
     loop {
-        match crate::tty::read(staged, started, nonblocking) {
-            crate::tty::Read::Done(read) => {
+        match with_kernel_page_table(|| file::read_terminal(fd, staged, started, nonblocking)) {
+            Err(errno) => return -errno,
+            // Hung up while this waited (a read that starts after that gets
+            // end of file), as on Linux.
+            Ok(crate::tty::Read::Done(0))
+                if wait.is_some() && with_kernel_page_table(|| file::terminal_of(fd).is_ok_and(|t| t.hung_up())) =>
+            {
+                return -file::EIO;
+            }
+            Ok(crate::tty::Read::Done(read)) => {
                 copy_to_user(buf, &staged[..read]);
                 return read as i64;
             }
-            crate::tty::Read::Wait(deadline) => {
+            Ok(crate::tty::Read::Wait(deadline)) => {
                 if nonblocking {
                     return -file::EAGAIN;
                 }
@@ -1000,7 +1007,10 @@ fn read_console(fd: u64, buf: u64, staged: &mut [u8]) -> i64 {
                     Some((armed, armed_deadline)) if *armed_deadline == deadline => armed.sleep(),
                     // Arm it, then look again: input that came before it
                     // was armed would otherwise be missed.
-                    _ => wait = Some((scheduler::Wait::new(&[scheduler::tty_channel()], deadline), deadline)),
+                    _ => {
+                        let channel = with_kernel_page_table(|| file::wait_channel(fd));
+                        wait = Some((scheduler::Wait::new(channel.as_slice(), deadline), deadline));
+                    }
                 }
             }
         }
@@ -1145,16 +1155,19 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
     let mut done = 0;
     let mut wait = None;
     while done < bytes.len() {
-        match with_kernel_page_table(|| file::write(fd, &bytes[done..])) {
-            Ok(file::Written::ToConsole) => {
-                // With TOSTOP set, a background job writing stops (SIGTTOU).
-                if let Err(errno) = process::terminal_access(process::TerminalUse::Write) {
-                    return if done > 0 { Ok(done) } else { Err(errno) };
-                }
+        let written = match with_kernel_page_table(|| file::write(fd, &bytes[done..])) {
+            Ok(file::Written::Count(count)) => Ok(Some(count)),
+            // With TOSTOP set, a background job writing stops (SIGTTOU).
+            Ok(file::Written::ToTerminal) => process::terminal_access(fd, process::TerminalUse::Write)
+                .and_then(|()| with_kernel_page_table(|| file::write_terminal(fd, &bytes[done..]))),
+            Err(errno) => Err(errno),
+        };
+        match written {
+            Ok(Some(count)) => done += count,
+            Ok(None) => {
                 print_bytes(&bytes[done..]);
                 done = bytes.len();
             }
-            Ok(file::Written::Count(count)) => done += count,
             Err(file::WOULD_BLOCK) => {
                 if done > 0 {
                     return Ok(done);
@@ -1186,7 +1199,7 @@ fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, i64> {
 fn linux_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
     // Not from the terminal, as on Linux: callers fall back to read(),
     // which waits for input and applies job control.
-    if with_kernel_page_table(|| file::is_console(in_fd)) == Ok(true) {
+    if with_kernel_page_table(|| file::terminal_of(in_fd).is_ok()) {
         return -EINVAL;
     }
     let saved_position = if offset_ptr != 0 {
@@ -1503,29 +1516,31 @@ fn stat_path(path: &str, follow: bool, buf: u64) -> i64 {
 fn linux_statfs(path: Option<&str>, buf: u64) -> i64 {
     const EXT2_SUPER_MAGIC: u64 = 0xef53;
     const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+    const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
     if !user_range_ok(buf, 120, true) {
         return -EFAULT;
     }
     let found = with_kernel_page_table(|| -> Result<_, i64> {
         if let Some(path) = path
-            && file::is_proc(path)?
+            && let Some(path) = file::made_up_path(path)?
         {
-            return Ok(None);
+            let pts = path.starts_with(crate::procfs::PTS);
+            return Ok(Err(if pts { DEVPTS_SUPER_MAGIC } else { PROC_SUPER_MAGIC }));
         }
-        Ok(Some(crate::fs::lock()?.usage()?))
+        Ok(Ok(crate::fs::lock()?.usage()?))
     });
     // struct statfs: type, bsize, blocks, bfree, bavail, files, ffree,
     // fsid (two ints), namelen, frsize, flags, 4 spare: 15 words.
     let mut words = [0u64; 15];
     match found {
         Err(errno) => return -errno,
-        Ok(None) => {
-            words[0] = PROC_SUPER_MAGIC;
+        Ok(Err(magic)) => {
+            words[0] = magic;
             words[1] = 4096;
             words[8] = 255;
             words[9] = 4096;
         }
-        Ok(Some(usage)) => {
+        Ok(Ok(usage)) => {
             words[0] = EXT2_SUPER_MAGIC;
             words[1] = usage.block_size;
             words[2] = usage.blocks;
@@ -1631,16 +1646,6 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
 /// fails with ENOTTY, which is how `isatty` tells a terminal from a file
 /// or pipe.
 fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
-    const TCGETS: u64 = 0x5401;
-    const TCSETS: u64 = 0x5402;
-    const TCSETSW: u64 = 0x5403;
-    const TCSETSF: u64 = 0x5404;
-    const TCFLSH: u64 = 0x540B;
-    const TIOCSCTTY: u64 = 0x540E;
-    const TIOCGPGRP: u64 = 0x540F;
-    const TIOCSPGRP: u64 = 0x5410;
-    const TIOCSWINSZ: u64 = 0x5414;
-    const TIOCNOTTY: u64 = 0x5422;
     const FIONREAD: u64 = 0x541B;
     const FIONBIO: u64 = 0x5421;
     const FIONCLEX: u64 = 0x5450;
@@ -1707,109 +1712,206 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if with_kernel_page_table(|| file::is_random_device(fd)) == Ok(true) {
         return random_ioctl(request, arg);
     }
-    match with_kernel_page_table(|| file::is_console(fd)) {
-        Err(errno) => return -errno,
-        Ok(false) => return -ENOTTY,
-        Ok(true) => {}
+    terminal_ioctl(fd, request, arg)
+}
+
+/// The terminal requests, on a terminal or a pty's master, which for most
+/// of them stands for the terminal, as on Linux.
+fn terminal_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
+    use crate::tty::{Terminal, Termios, TERMIOS_SIZE};
+    const TCGETS: u64 = 0x5401;
+    const TCSETS: u64 = 0x5402;
+    const TCSETSW: u64 = 0x5403;
+    const TCSETSF: u64 = 0x5404;
+    const TCSBRK: u64 = 0x5409;
+    const TCXONC: u64 = 0x540A;
+    const TCFLSH: u64 = 0x540B;
+    const TIOCSCTTY: u64 = 0x540E;
+    const TIOCGPGRP: u64 = 0x540F;
+    const TIOCSPGRP: u64 = 0x5410;
+    const TIOCOUTQ: u64 = 0x5411;
+    const TIOCSWINSZ: u64 = 0x5414;
+    const TIOCNOTTY: u64 = 0x5422;
+    const TIOCGETD: u64 = 0x5424;
+    const TIOCGSID: u64 = 0x5429;
+    const TIOCGPTN: u64 = 0x8004_5430;
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+    const TIOCSIG: u64 = 0x4004_5436;
+    const TIOCGPTLCK: u64 = 0x8004_5439;
+    const TIOCGPTPEER: u64 = 0x5441;
+
+    // The terminal is on the kernel's heap: `on` runs something on it.
+    fn on<R>(fd: u64, f: impl FnOnce(&Terminal, bool) -> Result<R, i64>) -> Result<R, i64> {
+        with_kernel_page_table(|| {
+            let (terminal, master) = file::terminal_behind(fd)?;
+            f(&terminal, master)
+        })
     }
-    let size = match request {
-        TCGETS | TCSETS | TCSETSW | TCSETSF => crate::tty::TERMIOS_SIZE,
-        TIOCGWINSZ | TIOCSWINSZ => 8,
-        TIOCGPGRP | TIOCSPGRP => 4,
-        _ => 0,
+    let master = match on(fd, |terminal, master| Ok((master, terminal.hung_up()))) {
+        Err(errno) => return -errno,
+        // As Linux's `hung_up_tty_ioctl`.
+        Ok((false, true)) => return if request == TIOCSPGRP { -ENOTTY } else { -file::EIO },
+        Ok((master, _)) => master,
     };
-    let writes = matches!(request, TCGETS | TIOCGWINSZ | TIOCGPGRP);
+    let (size, writes) = match request {
+        TCGETS => (TERMIOS_SIZE, true),
+        TCSETS | TCSETSW | TCSETSF => (TERMIOS_SIZE, false),
+        TIOCGWINSZ => (8, true),
+        TIOCSWINSZ => (8, false),
+        TIOCGPGRP | TIOCGSID | TIOCOUTQ | TIOCGETD => (4, true),
+        TIOCSPGRP => (4, false),
+        TIOCGPTN | TIOCGPTLCK if master => (4, true),
+        TIOCSPTLCK if master => (4, false),
+        _ => (0, false),
+    };
     if size > 0 && !user_range_ok(arg, size, writes) {
         return -EFAULT;
     }
+    let mut raw = [0u8; TERMIOS_SIZE];
+    if !writes {
+        copy_from_user(arg, &mut raw[..size]);
+    }
+    let int = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let give = |value: u32| {
+        copy_to_user(arg, &value.to_le_bytes());
+        0
+    };
+
     // A background job changing the terminal's settings stops (SIGTTOU).
-    if matches!(request, TCSETS | TCSETSW | TCSETSF | TCFLSH | TIOCSPGRP) {
-        if let Err(errno) = process::terminal_access(process::TerminalUse::Configure) {
+    if matches!(request, TCSETS | TCSETSW | TCSETSF | TCSBRK | TCXONC | TCFLSH | TIOCSPGRP) {
+        if let Err(errno) = process::terminal_access(fd, process::TerminalUse::Configure) {
             // Linux's tiocspgrp turns the orphaned group's EIO into ENOTTY.
             return if request == TIOCSPGRP && errno == file::EIO { -ENOTTY } else { -errno };
         }
     }
-    match request {
-        TCGETS => {
-            copy_to_user(arg, &crate::tty::get_termios().to_bytes());
+    let result = match request {
+        TCGETS => on(fd, |terminal, _| Ok(terminal.termios())).map(|termios| {
+            copy_to_user(arg, &termios.to_bytes());
             0
-        }
-        TCSETS | TCSETSW | TCSETSF => {
-            let mut raw = [0u8; crate::tty::TERMIOS_SIZE];
-            copy_from_user(arg, &mut raw);
+        }),
+        TCSETS | TCSETSW | TCSETSF => on(fd, |terminal, _| {
             if request == TCSETSF {
-                crate::tty::flush_input();
+                terminal.flush_input();
             }
-            crate::tty::set_termios(crate::tty::Termios::from_bytes(&raw));
-            0
-        }
-        TCFLSH => {
-            if arg != 1 {
-                crate::tty::flush_input(); // TCIFLUSH or TCIOFLUSH
+            terminal.set_termios(Termios::from_bytes(&raw));
+            Ok(0)
+        }),
+        // Output is always as good as sent, and there's no line to break.
+        TCSBRK => Ok(0),
+        TCXONC => on(fd, |terminal, _| {
+            match arg {
+                0 | 1 => terminal.set_stopped(arg == 0),
+                2 | 3 => {} // would send Ctrl+S or Ctrl+Q to a real line
+                _ => return Err(EINVAL),
             }
-            0
-        }
-        TIOCGWINSZ => {
+            Ok(0)
+        }),
+        TCFLSH => on(fd, |terminal, master| {
+            // Each end's input is the other's output.
+            let (typed, shown) = match (arg, master) {
+                (0, false) | (1, true) => (true, false),
+                (1, false) | (0, true) => (false, true),
+                (2, _) => (true, true),
+                _ => return Err(EINVAL),
+            };
+            if typed {
+                terminal.flush_input();
+            }
+            if shown && let Some(pty) = terminal.pty() {
+                pty.flush_output();
+                scheduler::wake(terminal.channel());
+            }
+            Ok(0)
+        }),
+        TIOCOUTQ | TIOCGETD => Ok(give(0)),
+        TIOCGWINSZ => on(fd, |terminal, _| Ok(terminal.window())).map(|window| {
             // struct winsize { rows, cols, xpixel, ypixel }, all u16.
-            let mut winsize = [0u8; 8];
-            winsize[0..2].copy_from_slice(&25u16.to_le_bytes());
-            winsize[2..4].copy_from_slice(&80u16.to_le_bytes());
-            copy_to_user(arg, &winsize);
+            for (at, value) in (0..).step_by(2).zip(window) {
+                copy_to_user(arg + at, &value.to_le_bytes());
+            }
             0
-        }
-        TIOCSWINSZ | TIOCNOTTY => 0,
-        TIOCSCTTY => {
+        }),
+        TIOCSWINSZ => on(fd, |terminal, _| {
+            // The console's is what it is.
+            if terminal.pty().is_some() {
+                terminal.set_window([0, 2, 4, 6].map(|at| u16::from_le_bytes([raw[at], raw[at + 1]])));
+            }
+            Ok(0)
+        }),
+        TIOCSCTTY => on(fd, |terminal, master| {
             // Make this the caller's controlling terminal, as Linux's
-            // tiocsctty: only a session leader may, and not while it's
-            // another session's, unless `arg` is 1 and it's root.
+            // tiocsctty: only for a session leader that has none, and not
+            // while it's another session's, unless `arg` is 1 and it's root.
             let me = scheduler::current_tgid();
-            let session = crate::tty::session();
-            if scheduler::current_sid() != me {
-                return -EPERM;
+            let leader = scheduler::current_sid() == me;
+            if leader && terminal.session() == me {
+                return Ok(0);
             }
-            if session == me {
-                return 0;
+            let root = cred::current().capable(cred::CAP_SYS_ADMIN);
+            if master || !leader || crate::tty::controlling(me).is_some() || (terminal.taken() && !(arg == 1 && root)) {
+                return Err(EPERM);
             }
-            if session != 0 && scheduler::session_exists(session) && !(arg == 1 && cred::current().capable(cred::CAP_SYS_ADMIN)) {
-                return -EPERM;
+            terminal.control(me, scheduler::pgid_of(0).unwrap_or(me));
+            Ok(0)
+        }),
+        TIOCNOTTY => on(fd, |terminal, master| {
+            if master || terminal.session() != scheduler::current_sid() {
+                return Err(ENOTTY);
             }
-            crate::tty::give_to_session(me);
-            0
-        }
-        TIOCGPGRP => {
-            // No foreground group chosen yet: report the caller's own, so a
-            // shell checking "am I in the foreground?" gets yes.
-            let mut group = crate::tty::foreground_group();
-            if group == 0 {
-                group = scheduler::pgid_of(0).unwrap_or(0);
+            crate::tty::leave(false);
+            Ok(0)
+        }),
+        TIOCGPGRP | TIOCGSID => on(fd, |terminal, master| {
+            let state = terminal.job_control();
+            if !master && state.session != scheduler::current_sid() {
+                return Err(ENOTTY);
             }
-            copy_to_user(arg, &(group as u32).to_le_bytes());
-            0
-        }
-        TIOCSPGRP => {
-            // As Linux's tiocspgrp: a group that exists, in the caller's
-            // session, which must be the terminal's.
-            let mut raw = [0u8; 4];
-            copy_from_user(arg, &mut raw);
-            let group = i32::from_le_bytes(raw);
-            if group < 0 {
-                return -EINVAL;
+            match request {
+                TIOCGSID if state.session == 0 => Err(ENOTTY),
+                TIOCGSID => Ok(state.session as u32),
+                _ => Ok(state.foreground as u32),
             }
+        })
+        .map(give),
+        // As Linux's tiocspgrp: a group that exists, in the caller's
+        // session, which must be the terminal's.
+        TIOCSPGRP => on(fd, |terminal, _| {
+            const ESRCH: i64 = 3;
             let session = scheduler::current_sid();
-            if crate::tty::session() != session {
-                return -ENOTTY;
+            if terminal.session() != session {
+                return Err(ENOTTY);
             }
-            match scheduler::group_session(group as u64) {
-                None => -ESRCH,
-                Some(other) if other != session => -EPERM,
+            if int < 0 {
+                return Err(EINVAL);
+            }
+            match scheduler::group_session(int as u64) {
+                None => Err(ESRCH),
+                Some(other) if other != session => Err(EPERM),
                 Some(_) => {
-                    crate::tty::set_foreground_group(group as u64);
-                    0
+                    terminal.set_foreground_group(int as u64);
+                    Ok(0)
                 }
             }
-        }
-        _ => -ENOTTY,
-    }
+        }),
+        TIOCGPTN | TIOCGPTLCK if master => on(fd, |terminal, _| {
+            let pty = terminal.pty().ok_or(ENOTTY)?;
+            Ok(if request == TIOCGPTN { pty.index } else { pty.locked() as u32 })
+        })
+        .map(give),
+        TIOCSPTLCK if master => on(fd, |terminal, _| {
+            terminal.pty().ok_or(ENOTTY)?.lock(int != 0);
+            Ok(0)
+        }),
+        TIOCSIG if master => on(fd, |terminal, _| {
+            use crate::signal::{SIGINT, SIGQUIT, SIGTSTP};
+            let signal = [SIGINT, SIGQUIT, SIGTSTP].into_iter().find(|&signal| signal as u64 == arg).ok_or(EINVAL)?;
+            crate::signal::send_to_group(terminal.foreground_group(), signal);
+            Ok(0)
+        }),
+        TIOCGPTPEER if master => return kernel(|| file::open_peer(fd, arg).map(|fd| fd as i64)),
+        _ => Err(ENOTTY),
+    };
+    result.unwrap_or_else(|errno| -errno)
 }
 
 /// prctl(option, arg): the process name (PR_SET_NAME / PR_GET_NAME), which

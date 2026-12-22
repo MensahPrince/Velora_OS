@@ -133,6 +133,28 @@ impl Inode {
         self.mode & S_IFMT
     }
 
+    /// One that isn't on any volume, for something that's a file only in
+    /// name (a terminal in /dev/pts).
+    pub fn made_up(mode: u16, owner: (u32, u32), device: u64, now: Time) -> Inode {
+        let mut inode = Inode {
+            mode,
+            uid: owner.0,
+            gid: owner.1,
+            size: 0,
+            accessed: now,
+            changed: now,
+            modified: now,
+            deleted: 0,
+            links: 1,
+            sectors: 0,
+            flags: 0,
+            block: [0; 15],
+            attributes: 0,
+        };
+        inode.set_device(device);
+        inode
+    }
+
     pub fn is_dir(&self) -> bool {
         self.kind() == S_IFDIR
     }

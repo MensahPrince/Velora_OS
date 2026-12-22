@@ -89,7 +89,7 @@ This file covers the other seven, all fixed on branch `fix/processes`. The numbe
 ## Not covered
 
 - An exec'ing thread whose first thread ended long before, and whose slot has been reused since, keeps its own tid (see 4).
-- `setsid` doesn't detach the caller from its controlling terminal, because Velora's terminal has no notion of one. `getsid` still ignores its argument and gives the caller's session.
+- ~~`setsid` doesn't detach the caller from its controlling terminal, because Velora's terminal has no notion of one.~~ It does since `pty.md`. `getsid` still ignores its argument and gives the caller's session.
 - Flags for what Velora doesn't have (namespaces, ptrace, pidfds, CLONE_VFORK's wait) are accepted and do nothing.
 - `fork` and `clone` from a thread that was told to end fail with EAGAIN. Linux restarts the call instead, and the thread ends before it runs again. A program can't see the difference.
 

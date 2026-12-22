@@ -8,7 +8,11 @@
 //   /proc/self/    the same, for whoever is asking
 //   /proc/meminfo, stat, uptime, loadavg, mounts, cpuinfo, version,
 //   filesystems
+//   /proc/<pid>/fd/   a link per descriptor, to what it was opened as
 //   /proc/net/     dev, route (src/net/iface.rs)
+//
+// And /dev/pts, which has a terminal for each pty (src/pty.rs): it's looked
+// up the same way.
 //
 // The formats are the ones documented in proc(5), so programs written for
 // Linux parse them unchanged. Times are in clock ticks of 1/100 s (what
@@ -18,24 +22,74 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::fs::DirEntry;
 use crate::scheduler::{self, Pid, ProcessInfo};
+use crate::tty::{self, Terminal};
 
 /// Clock ticks per second, as Linux reports to programs.
 const USER_HZ: u64 = 100;
 const NANOS_PER_TICK: u64 = 1_000_000_000 / USER_HZ;
 
-/// The terminal's device number (major 4, minor 1: tty1), for
-/// `/proc/<pid>/stat`'s `tty_nr`.
-const CONSOLE_DEVICE: u64 = (4 << 8) | 1;
-
 /// What a path under /proc is.
 pub enum Node {
     Dir(Vec<DirEntry>),
     File(Vec<u8>),
+    /// A symbolic link, to this.
+    Link(String),
+    /// /dev/pts/N.
+    Terminal(Arc<Terminal>),
+}
+
+/// Where the ptys are.
+pub const PTS: &str = "/dev/pts";
+
+/// Pty number `index`'s inode number in /dev/pts, numbered as Linux does.
+pub fn pty_inode(index: u32) -> u32 {
+    index + 3
+}
+
+pub fn pty_path(terminal: &Terminal) -> String {
+    format!("{PTS}/{}", terminal.pty().map_or(0, |pty| pty.index))
+}
+
+/// Look up `rest` in /dev/pts.
+fn lookup_pty(rest: &str) -> Option<Node> {
+    let name = rest.trim_matches('/');
+    if name.is_empty() {
+        let entry = |terminal: Arc<Terminal>| {
+            let index = terminal.pty()?.index;
+            Some(DirEntry { name: index.to_string(), inode: pty_inode(index) as u64, kind: crate::ext2::S_IFCHR })
+        };
+        return Some(Node::Dir(crate::pty::all().into_iter().filter_map(entry).collect()));
+    }
+    let index: u32 = name.parse().ok()?;
+    if index.to_string() != name {
+        return None; // 007
+    }
+    crate::pty::find(index).map(Node::Terminal)
+}
+
+/// Where the link at `path` leads, if it's one: a descriptor of a process
+/// that's the caller's, or anyone's to root.
+pub fn link(path: &str) -> Option<String> {
+    let mut parts = path.strip_prefix("/proc/")?.split('/');
+    let (process, "fd", descriptor, None) = (parts.next()?, parts.next()?, parts.next()?, parts.next()) else { return None };
+    let pid = parse_pid(process).filter(|&pid| may_look_into(pid))?;
+    scheduler::descriptor_name(pid, descriptor.parse().ok()?)
+}
+
+/// Whether the caller may see what process `pid` has open.
+fn may_look_into(pid: Pid) -> bool {
+    let who = crate::cred::current();
+    pid == scheduler::current_tgid()
+        || who.capable(crate::cred::CAP_SYS_PTRACE)
+        || scheduler::credentials_of(pid).is_some_and(|other| {
+            [other.user.real, other.user.effective, other.user.saved].iter().all(|&id| id == who.user.file)
+        })
 }
 
 const SYSTEM_FILES: [&str; 8] = ["meminfo", "stat", "uptime", "loadavg", "mounts", "cpuinfo", "version", "filesystems"];
@@ -48,18 +102,28 @@ const PROCESS_FILES: [&str; 5] = ["stat", "status", "statm", "cmdline", "comm"];
 /// or contents. `None` if it doesn't exist. Allocates: call under the
 /// kernel's page table.
 pub fn lookup(path: &str) -> Option<Node> {
+    if let Some(rest) = path.strip_prefix(PTS) {
+        return lookup_pty(rest);
+    }
     let rest = path.strip_prefix("/proc").unwrap_or("").trim_start_matches('/');
     let mut parts = rest.split('/').filter(|p| !p.is_empty());
     let Some(first) = parts.next() else { return Some(Node::Dir(root_listing())) };
     let second = parts.next();
-    if parts.next().is_some() {
+    let third = parts.next();
+    if parts.next().is_some() || (third.is_some() && second != Some("fd")) {
         return None;
     }
 
     if let Some(pid) = parse_pid(first) {
         let process = scheduler::processes().into_iter().find(|p| p.pid == pid)?;
         return match second {
-            None => Some(Node::Dir(PROCESS_FILES.iter().map(|name| file_entry(name)).collect())),
+            None => Some(Node::Dir(PROCESS_FILES.iter().map(|name| file_entry(name)).chain([dir_entry("fd")]).collect())),
+            Some("fd") if third.is_some() => link(path).map(Node::Link),
+            Some("fd") => {
+                let descriptors = if may_look_into(pid) { scheduler::descriptors(pid) } else { Vec::new() };
+                let entry = |fd: u64| DirEntry { name: fd.to_string(), inode: 0, kind: crate::ext2::S_IFLNK };
+                Some(Node::Dir(descriptors.into_iter().map(entry).collect()))
+            }
             Some(name) => process_file(&process, name).map(Node::File),
         };
     }
@@ -85,10 +149,10 @@ pub fn lookup(path: &str) -> Option<Node> {
         "stat" => system_stat(),
         "uptime" => uptime(),
         "loadavg" => loadavg(),
-        "mounts" => String::from("/dev/hdb / ext2 rw,noatime 0 0\nproc /proc proc rw 0 0\n"),
+        "mounts" => String::from("/dev/hdb / ext2 rw,noatime 0 0\nproc /proc proc rw 0 0\ndevpts /dev/pts devpts rw,gid=5,mode=620 0 0\n"),
         "cpuinfo" => cpuinfo(),
         "version" => format!("Velora OS version {} (rustc, no_std)\n", env!("CARGO_PKG_VERSION")),
-        "filesystems" => String::from("\text2\nnodev\tproc\n"),
+        "filesystems" => String::from("\text2\nnodev\tproc\nnodev\tdevpts\n"),
         _ => return None,
     };
     Some(Node::File(text.into_bytes()))
@@ -168,7 +232,11 @@ fn process_file(process: &ProcessInfo, name: &str) -> Option<Vec<u8>> {
 fn process_stat(p: &ProcessInfo) -> String {
     let pages = pages_of(p);
     let user = p.page_table.is_some();
-    let (tty, tpgid) = if user { (CONSOLE_DEVICE, crate::tty::foreground_group()) } else { (0, 0) };
+    // Its controlling terminal and the group in its foreground, or 0, -1.
+    let (tty, tpgid) = match tty::controlling(p.sid) {
+        Some(terminal) if user => (terminal.device(), terminal.foreground_group() as i64),
+        _ => (0, -1),
+    };
     let flags: u64 = if user { 0 } else { 0x0020_0000 }; // PF_KTHREAD
     let utime = p.cpu_nanos / NANOS_PER_TICK;
     let start = p.started_nanos / NANOS_PER_TICK;

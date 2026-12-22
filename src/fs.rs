@@ -201,7 +201,7 @@ pub struct Walk {
     /// The directory it's in, and its name there ("" for the root).
     pub parent: u32,
     pub name: String,
-    /// It's /proc, or inside it: `path` is what to look up there
+    /// It's /proc or /dev/pts, or inside: `path` is what to look up there
     /// (`procfs::lookup`), and the rest means nothing.
     pub proc: bool,
     /// The path ends in a slash, so it can only be a directory.
@@ -257,8 +257,25 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
             if proc.is_empty() { way.pop().map(drop) } else { proc.pop().map(drop) };
             continue;
         }
-        if !proc.is_empty() || (way.is_empty() && part == "proc") {
+        let in_dev = way.len() == 1 && way[0].0 == "dev";
+        if !proc.is_empty() || (way.is_empty() && part == "proc") || (in_dev && part == "pts") {
             proc.push(part);
+            let more = !parts.is_empty();
+            if (more || last == Last::Follow || (last == Last::Keep && slash))
+                && let Some(target) = crate::procfs::link(&joined(&mut way.iter().map(|(name, _)| name).chain(proc.iter())))
+            {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(ELOOP);
+                }
+                // One to something with no path, like a pipe, leads nowhere.
+                if !target.starts_with('/') {
+                    return Err(ENOENT);
+                }
+                way.clear();
+                proc.clear();
+                push(&mut parts, &target);
+            }
             continue;
         }
         let Some(number) = volume.lookup(dir, part.as_bytes())? else {
@@ -292,7 +309,7 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
         way.push((part, number));
     }
     if !proc.is_empty() {
-        let path = joined(&mut proc.iter());
+        let path = joined(&mut way.iter().map(|(name, _)| name).chain(proc.iter()));
         return Ok(Walk { path, inode: None, parent: ext2::ROOT, name: String::new(), proc: true, slash });
     }
     let path = joined(&mut way.iter().map(|(name, _)| name));

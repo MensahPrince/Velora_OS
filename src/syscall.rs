@@ -268,7 +268,7 @@ pub(crate) fn sys_read_stdin(ptr: u64, len: usize) -> u64 {
     // Never waits: nothing typed yet reads as 0 bytes. The terminal's
     // state is a static, reachable under any page table.
     let mut staged = [0u8; 256];
-    let read_count = match crate::tty::read(&mut staged[..len], crate::time::uptime_nanos(), true) {
+    let read_count = match crate::tty::CONSOLE.read(&mut staged[..len], crate::time::uptime_nanos(), true) {
         crate::tty::Read::Done(count) => count,
         crate::tty::Read::Wait(_) => 0,
     };

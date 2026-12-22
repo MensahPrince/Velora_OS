@@ -1,8 +1,10 @@
 // ============================================================
 // tty.rs
-// The console as a terminal: what sits between the keyboard and a
-// program's `read` from it. Keys arrive here as bytes (from the keyboard
-// task, src/task/keyboard.rs) and are handled the way Linux's terminal
+// Terminals: what sits between the keyboard and a program's `read` from
+// it. There's the console, whose keys come from the keyboard task
+// (src/task/keyboard.rs) and which shows on the screen, and any number of
+// ptys (src/pty.rs), which have a program at the other end instead. Keys
+// arrive here as bytes and are handled the way Linux's terminal
 // "line discipline" handles them, steered by the same termios settings
 // programs read and change with `tcgetattr`/`tcsetattr`:
 //
@@ -21,13 +23,23 @@
 // - ISIG: Ctrl+C, Ctrl+\ and Ctrl+Z send SIGINT, SIGQUIT and SIGTSTP to
 //   the foreground process group (the one `tcsetpgrp` chose), throwing
 //   away any input not yet read.
+// - IXON: Ctrl+S holds a program's output back until Ctrl+Q.
+//
+// A terminal can be the *controlling terminal* of one session: what
+// /dev/tty is to its processes, whose foreground group its keys signal and
+// is the only one that may read it. The terminal knows its session, not
+// the other way round.
 //
 // The behaviour follows Linux's terminal line discipline (as documented
 // in termios(3), and as Linux's drivers/tty/n_tty.c behaves; this is
-// Velora's own implementation of it, not a port). There's one console, so
-// one global terminal state.
+// Velora's own implementation of it, not a port).
 // ============================================================
 
+use crate::pty::Pty;
+use crate::scheduler;
+use crate::signal::{self, SIGCONT, SIGHUP};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
@@ -36,8 +48,17 @@ pub const INLCR: u32 = 0o100;
 pub const IGNCR: u32 = 0o200;
 pub const ICRNL: u32 = 0o400;
 pub const IXON: u32 = 0o2000;
+pub const IXANY: u32 = 0o4000;
+/// Input is UTF-8: erasing takes whole characters.
+pub const IUTF8: u32 = 0o40000;
 pub const OPOST: u32 = 0o1;
+pub const OLCUC: u32 = 0o2;
 pub const ONLCR: u32 = 0o4;
+pub const OCRNL: u32 = 0o10;
+pub const ONOCR: u32 = 0o20;
+pub const ONLRET: u32 = 0o40;
+/// Tabs go out as spaces (TAB3).
+pub const XTABS: u32 = 0o14000;
 pub const B38400: u32 = 0o17;
 pub const CS8: u32 = 0o60;
 pub const CREAD: u32 = 0o200;
@@ -133,7 +154,8 @@ impl Termios {
     }
 }
 
-const LINE_CAPACITY: usize = 256;
+/// The longest line that can be typed, as on Linux.
+const LINE_CAPACITY: usize = 4096;
 /// Input a reader hasn't taken yet: 4096 entries, as Linux's
 /// N_TTY_BUF_SIZE.
 const READY_CAPACITY: usize = 4096;
@@ -144,8 +166,8 @@ const READY_CAPACITY: usize = 4096;
 /// its own.
 const EOF_MARK: u16 = 0x100;
 
-struct Tty {
-    termios: Termios,
+pub struct Tty {
+    pub termios: Termios,
     /// The line being typed, in canonical mode: not readable until Enter.
     line: [u8; LINE_CAPACITY],
     line_len: usize,
@@ -167,6 +189,14 @@ struct Tty {
     /// The session this is the controlling terminal of; 0 for none. Only
     /// its processes may choose the foreground group.
     session: u64,
+    /// Ctrl+S (or `tcflow`) is holding the output back.
+    stopped: bool,
+    /// Rows, columns, and the size in pixels, as TIOCGWINSZ has them.
+    window: [u16; 4],
+    /// How many times input has been made ready to read, ever: for
+    /// edge-triggered epoll, which reports the terminal again only once
+    /// more has arrived.
+    input_events: u64,
 }
 
 impl Tty {
@@ -181,7 +211,7 @@ impl Tty {
         self.ready[index] = entry;
         self.ready_len += 1;
         self.last_input = crate::time::uptime_nanos();
-        INPUT_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.input_events += 1;
     }
 
     fn pop_ready(&mut self) -> Option<u16> {
@@ -256,28 +286,31 @@ impl Tty {
             last_input: 0,
             foreground: 0,
             session: 0,
+            stopped: false,
+            window: [25, 80, 0, 0],
+            input_events: 0,
+        }
+    }
+
+    /// Whether a pty's master can type more. If not it waits for the
+    /// reader, rather than lose anything. (A line too long to fit is cut
+    /// instead: nobody can read it to make room before it ends.)
+    pub fn has_room(&self) -> bool {
+        match self.termios.lflag & ICANON != 0 {
+            true => self.ready_len == 0 || self.ready_len + self.line_len + 1 < READY_CAPACITY,
+            false => self.ready_len < READY_CAPACITY,
         }
     }
 }
 
-static TTY: Mutex<Tty> = Mutex::new(Tty::new());
-
-/// Bytes to print, collected under the lock and printed after it's
-/// released (printing takes the screen's own lock). Big enough to erase or
-/// reprint a whole line.
-struct Echo {
-    bytes: [u8; 4 * LINE_CAPACITY],
-    len: usize,
+/// Where what's typed is echoed to.
+pub struct Echo<'a> {
+    pub out: &'a mut dyn FnMut(&[u8]),
 }
 
-impl Echo {
+impl Echo<'_> {
     fn push(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            if self.len < self.bytes.len() {
-                self.bytes[self.len] = byte;
-                self.len += 1;
-            }
-        }
+        (self.out)(bytes);
     }
 
     /// Echo one input byte the way a terminal shows it: with ECHOCTL,
@@ -292,8 +325,13 @@ impl Echo {
     }
 }
 
-fn is_control(byte: u8) -> bool {
+pub fn is_control(byte: u8) -> bool {
     byte < 0x20 || byte == 0x7F
+}
+
+/// Whether `byte` continues a UTF-8 character.
+pub fn is_continuation(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
 }
 
 /// How many screen columns `byte` takes when echoed at `column`.
@@ -302,6 +340,8 @@ fn echo_width(termios: &Termios, byte: u8, column: usize) -> usize {
         8 - column % 8
     } else if is_control(byte) && termios.lflag & ECHOCTL != 0 {
         2
+    } else if termios.iflag & IUTF8 != 0 && is_continuation(byte) {
+        0
     } else {
         1
     }
@@ -309,7 +349,7 @@ fn echo_width(termios: &Termios, byte: u8, column: usize) -> usize {
 
 /// What a key press set off besides echo: a signal for the foreground
 /// process group.
-enum Action {
+pub enum Action {
     None,
     Signal(u64, u8),
 }
@@ -323,8 +363,13 @@ impl Tty {
 
     /// Erase the last character of the line, on screen too if echoing.
     fn erase_last(&mut self, echo: &mut Echo) {
-        let Some(last) = self.line_len.checked_sub(1) else { return };
+        let Some(mut last) = self.line_len.checked_sub(1) else { return };
         let t = self.termios;
+        if t.iflag & IUTF8 != 0 {
+            while last > 0 && is_continuation(self.line[last]) {
+                last -= 1;
+            }
+        }
         if t.lflag & ECHO != 0 {
             if t.lflag & ECHOE == 0 {
                 echo.char(&t, t.cc[VERASE]); // show the erase character instead
@@ -410,7 +455,7 @@ impl Tty {
     }
 
     /// Handle one byte of input.
-    fn receive(&mut self, byte: u8, column: usize, echo: &mut Echo) -> Action {
+    pub fn receive(&mut self, byte: u8, column: usize, echo: &mut Echo) -> Action {
         let t = self.termios;
         let Some(byte) = self.translate(byte) else { return Action::None };
         let echoing = t.lflag & ECHO != 0;
@@ -422,6 +467,18 @@ impl Tty {
                 echo.push(b"\x08"); // the ^ shown for Ctrl+V goes
             }
             return self.add(byte, column, echo);
+        }
+
+        if t.iflag & IXON != 0 {
+            if byte == t.cc[VSTART] || byte == t.cc[VSTOP] {
+                self.stopped = byte != t.cc[VSTART];
+                return Action::None;
+            }
+            // Any key, or one that sends a signal, starts it again.
+            let signals = [VINTR, VQUIT, VSUSP].iter().any(|&key| byte == t.cc[key]) && t.lflag & ISIG != 0;
+            if signals || t.iflag & IXANY != 0 {
+                self.stopped = false;
+            }
         }
 
         if t.lflag & ISIG != 0 {
@@ -508,24 +565,31 @@ impl Tty {
     }
 }
 
-/// One byte of keyboard input. Called by the keyboard task as keys are
-/// pressed.
-pub fn input(byte: u8) {
-    let column = crate::vga_buffer::cursor_column();
-    let mut echo = Echo { bytes: [0; 4 * LINE_CAPACITY], len: 0 };
-    let action = without_interrupts(|| TTY.lock().receive(byte, column, &mut echo));
-    crate::scheduler::wake(crate::scheduler::tty_channel());
-    if echo.len > 0 {
-        print_raw(&echo.bytes[..echo.len]);
-    }
-    if let Action::Signal(group, signal) = action {
-        crate::signal::send_to_group(group, signal);
-    }
+/// A terminal.
+pub struct Terminal {
+    state: Mutex<Tty>,
+    /// Its connection to the master, if it's a pty; else it's the console.
+    pty: Option<Pty>,
 }
 
-fn print_raw(bytes: &[u8]) {
-    for chunk in bytes.utf8_chunks() {
-        crate::print!("{}", chunk.valid());
+/// The console.
+pub static CONSOLE: Terminal = Terminal { state: Mutex::new(Tty::new()), pty: None };
+
+/// One of the terminals.
+#[derive(Clone)]
+pub enum Line {
+    Console,
+    Pty(Arc<Terminal>),
+}
+
+impl core::ops::Deref for Line {
+    type Target = Terminal;
+
+    fn deref(&self) -> &Terminal {
+        match self {
+            Line::Console => &CONSOLE,
+            Line::Pty(terminal) => terminal,
+        }
     }
 }
 
@@ -539,93 +603,262 @@ pub enum Read {
     Wait(Option<u64>),
 }
 
-/// Read from the terminal into `buf`, without waiting, for a `read` that
-/// began at `started` (nanoseconds since boot). As Linux's terminal:
-///
-/// - Canonical mode: one line, up to its newline or Ctrl+D (as much as
-///   fits); 0 at a Ctrl+D on an empty line.
-/// - Raw mode, VMIN and VTIME (in tenths of a second) as termios(3) has
-///   them: with VMIN 0, whatever is ready, waiting up to VTIME from the
-///   start for a byte; otherwise at least VMIN bytes (or as many as fit),
-///   waiting for ever for the first and, with VTIME, at most VTIME for
-///   each after it, returning what has arrived when it runs out.
-///
-/// `nonblocking` (O_NONBLOCK): return what's ready rather than wait for
-/// more; `Wait` then means there's nothing at all, which is EAGAIN.
-pub fn read(buf: &mut [u8], started: u64, nonblocking: bool) -> Read {
-    if buf.is_empty() {
-        return Read::Done(0);
+/// What job control goes by: see `process::terminal_access`.
+#[derive(Clone, Copy)]
+pub struct JobControl {
+    pub session: u64,
+    pub foreground: u64,
+    /// TOSTOP is on.
+    pub stops_writers: bool,
+}
+
+impl Terminal {
+    /// A new pty's terminal, with the settings a terminal starts with.
+    pub fn new_pty(pty: Pty) -> Arc<Terminal> {
+        // Made where it stays: it's too big to go by way of the stack.
+        let mut new = Arc::<Terminal>::new_uninit();
+        let place = Arc::get_mut(&mut new).expect("a new Arc is shared").as_mut_ptr();
+        // All zeros is a `Tty` with nothing in it, and an unlocked lock.
+        // `pty` isn't valid as zeros, so it's written before anything can
+        // look at it.
+        let new = unsafe {
+            place.write_bytes(0, 1);
+            (&raw mut (*place).pty).write(Some(pty));
+            new.assume_init()
+        };
+        new.with(|tty| tty.termios = Termios::DEFAULT);
+        new
     }
-    without_interrupts(|| {
-        let mut tty = TTY.lock();
-        let t = tty.termios;
-        if t.lflag & ICANON != 0 {
-            return if tty.ready_len == 0 { Read::Wait(None) } else { Read::Done(tty.take_line(buf)) };
+
+    /// Run `f` on its state. No signals or wakeups from in there.
+    pub fn with<R>(&self, f: impl FnOnce(&mut Tty) -> R) -> R {
+        without_interrupts(|| f(&mut self.state.lock()))
+    }
+
+    pub fn pty(&self) -> Option<&Pty> {
+        self.pty.as_ref()
+    }
+
+    /// Its device number.
+    pub fn device(&self) -> u64 {
+        self.pty.as_ref().map_or(crate::file::makedev(4, 1), Pty::device)
+    }
+
+    /// A pty whose master is gone.
+    pub fn hung_up(&self) -> bool {
+        self.pty.as_ref().is_some_and(Pty::hung_up)
+    }
+
+    /// What everyone waiting for it (either end, for a pty) sleeps on.
+    pub fn channel(&self) -> scheduler::Channel {
+        match self.pty {
+            None => scheduler::tty_channel(),
+            Some(_) => self as *const Terminal as scheduler::Channel,
         }
-        let available = tty.ready_len;
+    }
+
+    /// Read from the terminal into `buf`, without waiting, for a `read` that
+    /// began at `started` (nanoseconds since boot). As Linux's terminal:
+    ///
+    /// - Canonical mode: one line, up to its newline or Ctrl+D (as much as
+    ///   fits); 0 at a Ctrl+D on an empty line.
+    /// - Raw mode, VMIN and VTIME (in tenths of a second) as termios(3) has
+    ///   them: with VMIN 0, whatever is ready, waiting up to VTIME from the
+    ///   start for a byte; otherwise at least VMIN bytes (or as many as fit),
+    ///   waiting for ever for the first and, with VTIME, at most VTIME for
+    ///   each after it, returning what has arrived when it runs out.
+    ///
+    /// `nonblocking` (O_NONBLOCK): return what's ready rather than wait for
+    /// more; `Wait` then means there's nothing at all, which is EAGAIN.
+    pub fn read(&self, buf: &mut [u8], started: u64, nonblocking: bool) -> Read {
+        if buf.is_empty() || self.hung_up() {
+            return Read::Done(0);
+        }
+        let found = self.with(|tty| tty.read(buf, started, nonblocking));
+        if let (Read::Done(1..), Some(pty)) = (&found, &self.pty) {
+            pty.input_taken();
+            scheduler::wake(self.channel()); // room for the master
+        }
+        found
+    }
+
+    /// Whether Ctrl+S is holding output back.
+    pub fn stopped(&self) -> bool {
+        self.with(|tty| tty.stopped)
+    }
+
+    /// `tcflow`: hold output back, or let it go.
+    pub fn set_stopped(&self, stopped: bool) {
+        self.with(|tty| tty.stopped = stopped);
+        scheduler::wake(self.channel());
+    }
+
+    /// Whether a `read` would return something right now (in raw mode, it
+    /// may still wait for VMIN bytes).
+    pub fn readable(&self) -> bool {
+        self.with(|tty| tty.ready_len > 0)
+    }
+
+    pub fn input_events(&self) -> u64 {
+        self.with(|tty| tty.input_events)
+    }
+
+    /// FIONREAD: how many bytes are ready to read.
+    pub fn bytes_ready(&self) -> usize {
+        self.with(|tty| tty.bytes_ready())
+    }
+
+    pub fn termios(&self) -> Termios {
+        self.with(|tty| tty.termios)
+    }
+
+    /// `tcsetattr`. Leaving canonical mode hands over whatever was typed of
+    /// the current line, as Linux does.
+    pub fn set_termios(&self, termios: Termios) {
+        self.with(|tty| {
+            let was_canonical = tty.termios.lflag & ICANON != 0;
+            if tty.termios.iflag & IXON != 0 && termios.iflag & IXON == 0 {
+                tty.stopped = false; // there'd be no key to start it with
+            }
+            tty.termios = termios;
+            if was_canonical && termios.lflag & ICANON == 0 {
+                tty.drop_eof_marks();
+                let len = tty.line_len;
+                for i in 0..len {
+                    let b = tty.line[i];
+                    tty.push_ready(b as u16);
+                }
+                tty.line_len = 0;
+            }
+        });
+        // Leaving canonical mode can make a half-typed line, or VMIN, ready.
+        scheduler::wake(self.channel());
+    }
+
+    /// Throw away anything typed but not yet read (`tcflush`).
+    pub fn flush_input(&self) {
+        self.with(|tty| {
+            tty.ready_len = 0;
+            tty.line_len = 0;
+        });
+        scheduler::wake(self.channel()); // room for a pty's master
+    }
+
+    pub fn window(&self) -> [u16; 4] {
+        self.with(|tty| tty.window)
+    }
+
+    /// TIOCSWINSZ: if it's a change, the foreground group gets SIGWINCH.
+    pub fn set_window(&self, window: [u16; 4]) {
+        let group = self.with(|tty| if core::mem::replace(&mut tty.window, window) != window { tty.foreground } else { 0 });
+        signal::send_to_group(group, signal::SIGWINCH);
+    }
+
+    pub fn job_control(&self) -> JobControl {
+        self.with(|tty| JobControl {
+            session: tty.session,
+            foreground: tty.foreground,
+            stops_writers: tty.termios.lflag & TOSTOP != 0,
+        })
+    }
+
+    /// The foreground process group (`tcgetpgrp`); 0 if none has been set.
+    pub fn foreground_group(&self) -> u64 {
+        self.with(|tty| tty.foreground)
+    }
+
+    /// `tcsetpgrp`: Ctrl+C goes to this group from now on.
+    pub fn set_foreground_group(&self, group: u64) {
+        self.with(|tty| tty.foreground = group)
+    }
+
+    /// The session this is the controlling terminal of (0 for none).
+    pub fn session(&self) -> u64 {
+        self.with(|tty| tty.session)
+    }
+
+    /// Make this the controlling terminal of session `session`, with
+    /// `group` in the foreground.
+    pub fn control(&self, session: u64, group: u64) {
+        self.with(|tty| {
+            tty.session = session;
+            tty.foreground = group;
+        })
+    }
+
+    /// It's nobody's controlling terminal any more. Returns the session
+    /// and foreground group it had.
+    pub fn release(&self) -> (u64, u64) {
+        self.with(|tty| (core::mem::take(&mut tty.session), core::mem::take(&mut tty.foreground)))
+    }
+
+    /// The running process opened it without O_NOCTTY: if it leads a
+    /// session that has no terminal, and this one has no session, they're
+    /// each other's now.
+    pub fn opened(&self) {
+        let me = scheduler::current_tgid();
+        if scheduler::current_sid() == me && controlling(me).is_none() && !self.taken() {
+            self.control(me, scheduler::pgid_of(0).unwrap_or(me));
+        }
+    }
+
+    /// Whether a session that still exists has it.
+    pub fn taken(&self) -> bool {
+        let session = self.session();
+        session != 0 && scheduler::session_exists(session)
+    }
+}
+
+impl Tty {
+    /// See `Terminal::read`.
+    fn read(&mut self, buf: &mut [u8], started: u64, nonblocking: bool) -> Read {
+        let t = self.termios;
+        if t.lflag & ICANON != 0 {
+            return if self.ready_len == 0 { Read::Wait(None) } else { Read::Done(self.take_line(buf)) };
+        }
+        let available = self.ready_len;
         let vmin = t.cc[VMIN] as usize;
         let vtime = t.cc[VTIME] as u64 * 100_000_000;
         let deadline = if vmin == 0 {
             if available > 0 || vtime == 0 {
-                return Read::Done(tty.take_bytes(buf));
+                return Read::Done(self.take_bytes(buf));
             }
             Some(started + vtime)
         } else {
             if available >= vmin.min(buf.len()) {
-                return Read::Done(tty.take_bytes(buf));
+                return Read::Done(self.take_bytes(buf));
             }
-            (available > 0 && vtime > 0).then(|| started.max(tty.last_input) + vtime)
+            (available > 0 && vtime > 0).then(|| started.max(self.last_input) + vtime)
         };
         if deadline.is_some_and(|d| crate::time::uptime_nanos() >= d) || (nonblocking && available > 0) {
-            return Read::Done(tty.take_bytes(buf));
+            return Read::Done(self.take_bytes(buf));
         }
         Read::Wait(deadline)
-    })
+    }
 }
 
-/// Whether a `read` would return something right now (in raw mode, it
-/// may still wait for VMIN bytes).
-pub fn readable() -> bool {
-    without_interrupts(|| TTY.lock().ready_len > 0)
-}
-
-/// How many times input has been made ready to read, ever: for
-/// edge-triggered epoll, which reports the terminal again only once more
-/// has arrived.
-pub fn input_events() -> u64 {
-    INPUT_EVENTS.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-static INPUT_EVENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// FIONREAD: how many bytes are ready to read.
-pub fn bytes_ready() -> usize {
-    without_interrupts(|| TTY.lock().bytes_ready())
-}
-
-pub fn get_termios() -> Termios {
-    without_interrupts(|| TTY.lock().termios)
-}
-
-/// `tcsetattr`. Leaving canonical mode hands over whatever was typed of
-/// the current line, as Linux does.
-pub fn set_termios(termios: Termios) {
-    without_interrupts(|| {
-        let mut tty = TTY.lock();
-        let was_canonical = tty.termios.lflag & ICANON != 0;
-        tty.termios = termios;
-        if was_canonical && termios.lflag & ICANON == 0 {
-            tty.drop_eof_marks();
-            let len = tty.line_len;
-            for i in 0..len {
-                let b = tty.line[i];
-                tty.push_ready(b as u16);
-            }
-            tty.line_len = 0;
-        }
+/// One byte of keyboard input, on the console. Called by the keyboard task
+/// as keys are pressed.
+pub fn input(byte: u8) {
+    let column = crate::vga_buffer::cursor_column();
+    // Printed once the lock is released: printing takes the screen's own.
+    let action = scheduler::with_kernel_page_table(|| {
+        let mut echo = Vec::new();
+        let mut collect = |bytes: &[u8]| echo.extend_from_slice(bytes);
+        let action = CONSOLE.with(|tty| tty.receive(byte, column, &mut Echo { out: &mut collect }));
+        print_raw(&echo);
+        action
     });
-    // Leaving canonical mode can make a half-typed line, or VMIN, ready.
-    crate::scheduler::wake(crate::scheduler::tty_channel());
+    scheduler::wake(scheduler::tty_channel());
+    if let Action::Signal(group, signal) = action {
+        signal::send_to_group(group, signal);
+    }
+}
+
+fn print_raw(bytes: &[u8]) {
+    for chunk in bytes.utf8_chunks() {
+        crate::print!("{}", chunk.valid());
+    }
 }
 
 /// Velora's own `set_echo` syscall, for its shell (disk/shell.s): off means
@@ -636,44 +869,66 @@ pub fn set_velora_echo(enabled: bool) {
     if !enabled {
         termios.lflag &= !(ICANON | ECHO | ISIG);
     }
-    set_termios(termios);
+    CONSOLE.set_termios(termios);
 }
 
-/// The foreground process group (`tcgetpgrp`); 0 if none has been set.
-pub fn foreground_group() -> u64 {
-    without_interrupts(|| TTY.lock().foreground)
-}
-
-/// `tcsetpgrp`: Ctrl+C goes to this group from now on.
-pub fn set_foreground_group(group: u64) {
-    without_interrupts(|| TTY.lock().foreground = group)
-}
-
-/// The session this is the controlling terminal of (0 for none).
-pub fn session() -> u64 {
-    without_interrupts(|| TTY.lock().session)
-}
-
-/// Make this the controlling terminal of session leader `leader` (whose
-/// process group and session are named after it), with its group in the
-/// foreground: what a session leader opening a terminal gets on Linux,
-/// and TIOCSCTTY. Velora's own `spawn` does it for the programs it
-/// starts, the shell among them.
+/// Make the console the controlling terminal of session leader `leader`
+/// (whose process group and session are named after it), with its group in
+/// the foreground: what a session leader opening a terminal gets. Velora's
+/// own `spawn` does it for the programs it starts, the shell among them.
 pub fn give_to_session(leader: u64) {
+    CONSOLE.control(leader, leader)
+}
+
+/// The controlling terminal of session `session`, if it has one: what
+/// /dev/tty is to its processes. Needs the kernel's page table.
+pub fn controlling(session: u64) -> Option<Line> {
+    if session == 0 {
+        return None;
+    }
+    if CONSOLE.session() == session {
+        return Some(Line::Console);
+    }
+    crate::pty::all().into_iter().find(|terminal| terminal.session() == session).map(Line::Pty)
+}
+
+/// Sessions whose terminal was hung up, and what its foreground group was.
+static HUNG_UP: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Session `session`'s terminal was hung up with `group` in the
+/// foreground, which is told when the session's leader ends.
+pub fn remember_group(session: u64, group: u64) {
     without_interrupts(|| {
-        let mut tty = TTY.lock();
-        tty.session = leader;
-        tty.foreground = leader;
+        let mut hung_up = HUNG_UP.lock();
+        hung_up.retain(|&(session, _)| scheduler::session_exists(session));
+        hung_up.push((session, group));
     })
 }
 
-/// Throw away anything typed but not yet read (`tcflush`).
-pub fn flush_input() {
-    without_interrupts(|| {
-        let mut tty = TTY.lock();
-        tty.ready_len = 0;
-        tty.line_len = 0;
-    })
+/// The running process, if it leads a session, gives up its controlling
+/// terminal: it's `exiting`, or asked to (TIOCNOTTY). As Linux's
+/// `disassociate_ctty`, the foreground group gets SIGHUP. Needs the
+/// kernel's page table.
+pub fn leave(exiting: bool) {
+    let session = scheduler::current_sid();
+    if session != scheduler::current_tgid() {
+        return;
+    }
+    let forgotten = without_interrupts(|| {
+        let mut hung_up = HUNG_UP.lock();
+        let at = hung_up.iter().position(|&(of, _)| of == session)?;
+        Some(hung_up.swap_remove(at).1)
+    });
+    if let Some(terminal) = controlling(session) {
+        let (_, group) = terminal.release();
+        signal::send_to_group(group, SIGHUP);
+        if !exiting {
+            signal::send_to_group(group, SIGCONT);
+        }
+    } else if let Some(group) = forgotten {
+        signal::send_to_group(group, SIGHUP);
+        signal::send_to_group(group, SIGCONT);
+    }
 }
 
 #[cfg(test)]
@@ -684,15 +939,25 @@ mod tests {
 
     /// Feed `input` to `tty` (with its line starting at `column`),
     /// returning everything echoed.
-    fn feed(tty: &mut Tty, input: &[u8], column: usize) -> Echo {
-        let mut echo = Echo { bytes: [0; 4 * LINE_CAPACITY], len: 0 };
+    fn feed(tty: &mut Tty, input: &[u8], column: usize) -> Echoed {
+        let mut echoed = Echoed { bytes: [0; 512], len: 0 };
         for &byte in input {
-            tty.receive(byte, column, &mut echo);
+            tty.receive(byte, column, &mut Echo { out: &mut |bytes| echoed.push(bytes) });
         }
-        echo
+        echoed
     }
 
-    impl Echo {
+    struct Echoed {
+        bytes: [u8; 512],
+        len: usize,
+    }
+
+    impl Echoed {
+        fn push(&mut self, bytes: &[u8]) {
+            self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        }
+
         fn as_slice(&self) -> &[u8] {
             &self.bytes[..self.len]
         }
@@ -752,8 +1017,8 @@ mod tests {
         tty.foreground = 42;
         feed(&mut tty, b"ready\r", 0);
         feed(&mut tty, b"half", 0);
-        let mut echo = Echo { bytes: [0; 4 * LINE_CAPACITY], len: 0 };
-        let action = tty.receive(0x03, 0, &mut echo);
+        let mut echo = Echoed { bytes: [0; 512], len: 0 };
+        let action = tty.receive(0x03, 0, &mut Echo { out: &mut |bytes| echo.push(bytes) });
         assert!(matches!(action, Action::Signal(42, crate::signal::SIGINT)));
         assert_eq!(&echo.bytes[..echo.len], b"^C");
         assert_eq!(tty.line_len, 0);
@@ -847,5 +1112,26 @@ mod tests {
         assert!(tty.ready_len < minimum);
         feed(&mut tty, b"y", 0);
         assert!(tty.ready_len >= minimum);
+    }
+
+    #[test_case]
+    fn ctrl_s_holds_output_until_ctrl_q_or_ctrl_c() {
+        let mut tty = Tty::new();
+        feed(&mut tty, b"\x13a", 0);
+        assert!(tty.stopped);
+        feed(&mut tty, b"\x11", 0);
+        assert!(!tty.stopped);
+        feed(&mut tty, b"\x13\x03", 0);
+        assert!(!tty.stopped);
+        assert_eq!(tty.line_len, 0); // neither key is input
+    }
+
+    #[test_case]
+    fn erasing_takes_a_whole_utf8_character() {
+        let mut tty = Tty::new();
+        tty.termios.iflag |= IUTF8;
+        let echo = feed(&mut tty, "aé\x7f".as_bytes(), 0);
+        assert_eq!(&tty.line[..tty.line_len], b"a");
+        assert_eq!(echo.as_slice(), "aé\x08 \x08".as_bytes());
     }
 }

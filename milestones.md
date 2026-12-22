@@ -18,10 +18,11 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - `git` over HTTPS, and files' modification times (see `git.md`).
 - ext2 as the root filesystem, with our own driver: permissions, owners, links, device files, FIFOs, and write-back every 2 seconds (see `ext2.md`).
 - Users and permissions: an ordinary user, `su`, `login` and `passwd`, set-user-ID programs and capabilities (see `users.md`).
+- ptys: `/dev/ptmx` and `/dev/pts`, so Neovim's `:terminal`, `script` and `telnetd` work (see `pty.md`).
 
 ## Where we are
 
-Users and permissions came on 2026-12-22 (branch `feat/users`), right after ext2. Velora still starts in a root shell. The networking parts left, below, are for when something needs them.
+Users and permissions came on 2026-12-22 (branch `feat/users`), right after ext2. Velora still starts in a root shell. ptys followed the same day (branch `feat/ptys`). The networking parts left, below, are for when something needs them.
 
 ## Known bugs
 
@@ -38,7 +39,7 @@ None at the moment.
 
 ## Terminal apps
 
-- **ptys:** `/dev/ptmx` and `/dev/pts`, for Neovim's `:terminal`, `script`, and a terminal multiplexer.
+- **A terminal multiplexer** (`tmux`): the ptys it needs are there.
 - **inotify**, so Neovim and others notice files changing.
 - **flock and fcntl locks**, which some programs (and Neovim's swap files, partly) use.
 - **More of the terminal:** 256 colours and true colour (a framebuffer console instead of VGA text), underline, mouse reporting, and a clipboard (OSC 52).
