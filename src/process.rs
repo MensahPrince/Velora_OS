@@ -1347,16 +1347,17 @@ pub enum TerminalUse {
 /// is ignored or blocked, while a write or change just goes ahead if
 /// SIGTTOU is; and in an orphaned group, where nobody could continue it,
 /// it's EIO.
-pub fn terminal_access(kind: TerminalUse) -> Result<(), i64> {
+pub fn terminal_access(fd: u64, kind: TerminalUse) -> Result<(), i64> {
     loop {
-        let foreground = crate::tty::foreground_group();
+        let terminal = scheduler::with_kernel_page_table(|| crate::file::terminal_behind(fd).map(|(terminal, _)| terminal.job_control()))?;
+        let foreground = terminal.foreground;
         let group = scheduler::pgid_of(0).unwrap_or(0);
-        if foreground == 0 || group == foreground {
+        if terminal.session != scheduler::current_sid() || foreground == 0 || group == foreground {
             return Ok(());
         }
         let sig = match kind {
             TerminalUse::Read => signal::SIGTTIN,
-            TerminalUse::Write if crate::tty::get_termios().lflag & crate::tty::TOSTOP == 0 => return Ok(()),
+            TerminalUse::Write if !terminal.stops_writers => return Ok(()),
             TerminalUse::Write | TerminalUse::Configure => signal::SIGTTOU,
         };
         let refused = scheduler::with_signals(|signals| {

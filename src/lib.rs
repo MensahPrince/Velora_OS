@@ -42,6 +42,7 @@ pub mod cache;
 pub mod file;
 pub mod linux;
 pub mod process;
+pub mod pty;
 pub mod futex;
 pub mod time;
 pub mod tty;

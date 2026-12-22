@@ -1087,6 +1087,31 @@ pub fn fd_get(fd: u64) -> Option<Handle> {
     })
 }
 
+/// Run `f` on process `pid`'s descriptors. Needs the kernel's page table.
+fn with_files_of<R>(pid: Pid, f: impl FnOnce(&Files) -> R) -> Option<R> {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut()?;
+        let slot = process_slot(state, pid)?;
+        let files = state.threads[slot].as_ref()?.open_files.as_ref()?;
+        Some(f(&files.lock()))
+    })
+}
+
+/// The descriptors process `pid` has open, for /proc/<pid>/fd.
+pub fn descriptors(pid: Pid) -> Vec<u64> {
+    with_files_of(pid, |files| (0..).zip(&files.slots).filter(|(_, slot)| slot.is_some()).map(|(fd, _)| fd).collect())
+        .unwrap_or_default()
+}
+
+/// What process `pid`'s descriptor `fd` was opened as.
+pub fn descriptor_name(pid: Pid, fd: u64) -> Option<alloc::string::String> {
+    with_files_of(pid, |files| {
+        let entry = files.slots.get(usize::try_from(fd).ok()?)?.as_ref()?;
+        Some(alloc::string::String::from(entry.handle.name()))
+    })?
+}
+
 /// Give `handle` the lowest free descriptor at or above `min`, as `open`,
 /// `dup` and `F_DUPFD` do: below the soft RLIMIT_NOFILE. `None` if every
 /// slot from there up to the limit is taken (EMFILE); the handle is
@@ -2566,7 +2591,10 @@ pub fn exit_with_status(status: u32) -> ! {
     if !zap_siblings(Some(status), false) {
         exit_thread(None);
     }
-    with_kernel_page_table(crate::file::close_all);
+    with_kernel_page_table(|| {
+        crate::file::close_all();
+        crate::tty::leave(true);
+    });
     exit_current_thread()
 }
 
