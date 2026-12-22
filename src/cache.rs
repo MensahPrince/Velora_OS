@@ -190,6 +190,7 @@ impl Drop for Inode {
         if *self.unnamed.get_mut()
             && let Ok(mut volume) = fs::lock()
         {
+            crate::inotify::gone(self.number);
             let _ = volume.release(self.number);
         }
     }

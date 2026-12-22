@@ -54,6 +54,7 @@ pub mod procfs;
 pub mod signal;
 pub mod power;
 pub mod epoll;
+pub mod inotify;
 pub mod socket;
 pub mod random;
 pub mod pci;
