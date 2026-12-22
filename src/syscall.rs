@@ -306,7 +306,7 @@ pub(crate) fn sys_read_file(fd: u64, ptr: u64, len: usize) -> u64 {
 }
 
 /// open(path_ptr, path_len) -> fd, or u64::MAX if the path isn't valid
-/// UTF-8, isn't representable as an 8.3 name, doesn't exist on the FAT16
+/// UTF-8, doesn't exist on the
 /// disk (`fs::read_file`), or the calling process has no descriptor free
 /// below its RLIMIT_NOFILE. Reads the *entire* file
 /// into a kernel-owned buffer immediately — `fs::read_file` has no
@@ -373,7 +373,7 @@ pub(crate) fn sys_close(fd: u64) -> u64 {
 /// path isn't valid UTF-8, doesn't name a file `fs::read_file` can find,
 /// that file doesn't parse as a well-formed ELF64 executable (`elf::load`),
 /// or `args_len` is too long to fit the fixed staging buffer below. Looks
-/// `path` up on the FAT16 disk, loads it into a brand-new isolated address
+/// `path` up on the disk, loads it into a brand-new isolated address
 /// space, and spawns a new ring-3 thread running it (`scheduler::
 /// spawn_user`) — this is what actually lets a running program launch
 /// another one, the piece a shell needs that no other syscall here

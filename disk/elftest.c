@@ -73,8 +73,7 @@ static int run(const char *path, char *const argv[], char *const envp[]) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 256 + WTERMSIG(status);
 }
 
-// Write a file, executable (0755) or not (0644). Velora has no chmod and
-// goes by the name, so its result isn't checked.
+// Write a file, executable (0755) or not (0644).
 static void put_file(const char *path, const void *data, size_t len, int executable) {
     unlink(path);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, executable ? 0755 : 0644);

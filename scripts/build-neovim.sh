@@ -11,9 +11,8 @@
 # a static musl program can't load any (`:help` needs the vimdoc one).
 # libgcc goes in statically, so musl (/lib/ld-musl-x86_64.so.1, which
 # build.rs puts on the disk) is all it needs. Alpine names musl's libc
-# libc.musl-x86_64.so.1, a symlink to the loader; FAT has no symlinks,
-# and a copy would be loaded as a second libc, so that name is changed to
-# libc.so, which musl's loader takes as itself.
+# libc.musl-x86_64.so.1, a symlink to the loader; that name is changed
+# to libc.so, which musl's loader takes as itself.
 #
 # Needs podman or docker and curl; the container fetches its own
 # compilers and Neovim's dependencies.

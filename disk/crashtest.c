@@ -157,11 +157,19 @@ static void cache_full_write(void) {
 static void file_sizes(void) {
     int fd = open("/ctsize", O_CREAT | O_RDWR | O_TRUNC, 0644);
     check(ftruncate(fd, -1) == -1 && errno == EINVAL, "ftruncate(-1): EINVAL");
-    check(ftruncate(fd, 5LL << 30) == -1 && errno == EFBIG, "ftruncate(5 GiB): EFBIG");
-    check(pwrite(fd, "x", 1, 5LL << 30) == -1 && errno == EFBIG, "write at 5 GiB: EFBIG");
+    // The most a file can hold depends on the filesystem: find it.
+    long long most = 0;
+    for (long long step = 1LL << 62; step; step >>= 1)
+        if (ftruncate(fd, most + step) == 0) most += step;
+    check(most >= 0xFFFFFFFFLL, "a file can be 4 GiB - 1 at least");
+    check(ftruncate(fd, 0) == 0, "ftruncate back to 0");
+    if (most < INT64_MAX) {
+        check(ftruncate(fd, most + 1) == -1 && errno == EFBIG, "ftruncate past the most: EFBIG");
+        check(pwrite(fd, "x", 1, most) == -1 && errno == EFBIG, "write at the most: EFBIG");
+        check(pwrite(fd, "0123456789abcdef", 16, most - 6) == 6, "write across the most is cut short");
+    }
     lseek(fd, INT64_MAX, SEEK_SET);
     check(write(fd, "xy", 2) == -1 && errno == EFBIG, "write at INT64_MAX: EFBIG");
-    check(pwrite(fd, "0123456789abcdef", 16, 0xFFFFFFFFLL - 6) == 6, "write across 4 GiB - 1 is cut short");
     check(ftruncate(fd, 0) == 0, "ftruncate back to 0");
     close(fd);
     struct stat st;

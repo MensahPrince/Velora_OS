@@ -392,18 +392,10 @@ const SCRIPT_LINE: usize = 256;
 
 /// Open the file `path` names for `execve`, through the page cache (it's
 /// read a page at a time as it's loaded, never whole: see
-/// `elf::ElfFile`): ENOENT if it isn't there, EACCES if it's a directory
-/// or not executable (`file::looks_executable`, which `stat` reports as
-/// the mode), as Linux's `do_open_execat`.
+/// `elf::ElfFile`): ENOENT if it isn't there, EACCES if it isn't a file or
+/// has no execute permission, as Linux's `do_open_execat`.
 fn open_executable(path: &str) -> Result<crate::elf::ElfFile<'static>, i64> {
-    const EACCES: i64 = 13;
-    let resolved = file::resolve(path);
-    let meta = crate::fs::metadata(&resolved).ok_or(ENOENT)?;
-    if meta.is_dir || !file::looks_executable(&resolved) {
-        return Err(EACCES);
-    }
-    let inode = crate::cache::open(&meta);
-    Ok(crate::elf::ElfFile::new(crate::elf::Source::File(inode)))
+    Ok(crate::elf::ElfFile::new(crate::elf::Source::File(file::open_program(path)?)))
 }
 
 /// A script's `#!` line, as Linux's `load_script` reads it from the

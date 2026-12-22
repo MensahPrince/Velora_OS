@@ -1,51 +1,60 @@
 // ============================================================
 // build.rs
-// Builds the second virtual disk (`fs.img`) that src/fs.rs's FAT16 driver
-// reads from: assembles and links every program in disk/ (see
-// DISK_PROGRAMS below) into real, freestanding ELF64 executables with the
-// host toolchain (`as`/`ld` — cross-compiling *for the host*, not this
-// kernel's own custom target, since this code never runs inside the
-// kernel itself), then packs them onto a freshly formatted FAT16 image
-// using `mkfs.fat` and `mtools` — real, independent tools building the
-// filesystem's on-disk bytes, the same "check against something that
-// isn't this kernel's own code" reasoning src/ata.rs's own top-of-file
-// comment already lays out for the boot disk itself.
+// Builds the second virtual disk (`fs.img`), the ext2 volume src/fs.rs
+// mounts: compiles every program in disk/ (see DISK_PROGRAMS and
+// C_PROGRAMS below) with the host toolchain (cross-compiling *for the
+// host*, not this kernel's own custom target, since this code never runs
+// inside the kernel itself), lays them out in a directory along with the
+// rest of what belongs on the disk, and has `mke2fs` make a filesystem of
+// that. `debugfs` then makes it all root's and adds the device files, which
+// takes no privileges this way. These are real, independent tools, so the
+// kernel's own code is checked against something else's idea of ext2.
 //
 // `fs.img` is written straight into the crate root (not `OUT_DIR`)
 // because `Cargo.toml`'s `[package.metadata.bootimage] run-args` needs a
 // stable, fixed path to hand QEMU as a second `-drive` — an `OUT_DIR`
 // path changes with the build hash. It's a generated artifact, not
-// source, so it's `.gitignore`d and rebuilt here on every build (assuming
-// disk/echo.s or disk/link.ld changed) rather than being checked in.
+// source, so it's `.gitignore`d and rebuilt here whenever something that
+// goes on it changes, rather than being checked in.
 //
 // This step is deliberately non-fatal if the host is missing `as`/`ld`
 // (essentially never, since they ship with any Rust toolchain's linker)
-// or `mkfs.fat`/`mtools` (plausible — they're not a normal Rust
-// dependency): `cargo test`'s QEMU invocation never attaches the second
-// drive at all (see Cargo.toml's `test-args` vs `run-args`), so tests
-// must keep working with no `fs.img` present. `cargo run` does attach it
-// unconditionally, so a placeholder (unformatted, all-zero) image is
-// still written even when the real toolchain is missing — QEMU needs
-// *a* file to exist there regardless, and src/fs.rs already treats an
-// unrecognized boot sector as "no filesystem found" rather than panicking
-// (see `BiosParameterBlock::parse`).
+// or `mke2fs`/`debugfs` (e2fsprogs): `cargo test`'s QEMU invocation never
+// attaches the second drive at all (see Cargo.toml's `test-args` vs
+// `run-args`), so tests must keep working with no `fs.img` present.
+// `cargo run` does attach it unconditionally, so a placeholder
+// (unformatted, all-zero) image is still written even when the real
+// toolchain is missing — QEMU needs *a* file to exist there regardless,
+// and src/fs.rs treats a drive without an ext2 superblock as having no
+// files rather than panicking.
 // ============================================================
 
 use std::env;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// 16 MiB: comfortably large enough for `mkfs.fat -F16` to accept without
-/// falling back to FAT12 (which has a much smaller volume-size ceiling),
-/// while staying small enough that formatting and copying a single small
-/// test binary onto it is effectively instant on every build.
-const FS_IMAGE_SIZE_BYTES: u64 = 16 * 1024 * 1024;
-/// With git, or with Neovim on it (8 MiB of program and 28 MiB of runtime files in
-/// some 2200 files, most smaller than a cluster), the image is bigger.
-const FS_IMAGE_SIZE_LARGE: u64 = 128 * 1024 * 1024;
+/// How big the volume is. The image is a sparse file: it takes only as much
+/// room on this machine as what's on it.
+const FS_IMAGE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
+/// How many files it can hold: a big source tree's worth.
+const FS_INODES: u32 = 32768;
+
+/// The device files in /dev: name, permissions, major and minor number, as
+/// Linux numbers them. The four `tty`s and `console` are all the terminal.
+const DEVICES: &[(&str, u32, u32, u32)] = &[
+    ("null", 0o666, 1, 3),
+    ("zero", 0o666, 1, 5),
+    ("random", 0o666, 1, 8),
+    ("urandom", 0o666, 1, 9),
+    ("tty0", 0o620, 4, 0),
+    ("tty1", 0o620, 4, 1),
+    ("tty", 0o666, 5, 0),
+    ("console", 0o600, 5, 1),
+];
 
 /// Every disk-resident assembly program this kernel ships, as (source file
-/// stem, 8.3 name to give it on `fs.img`) — all built the same way (`as`,
+/// stem, name to give it on `fs.img`) — all built the same way (`as`,
 /// then `ld` against the shared `disk/link.ld`), just for different actual
 /// programs, so `build_fs_image` just loops over this rather than
 /// hand-duplicating the same six lines once per program.
@@ -61,7 +70,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/linux.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest")];
 
 /// C programs built the same way but without a C library (`-nostdlib`):
 /// they start at their own `_start` and make raw syscalls. `bare` is what
@@ -79,7 +88,7 @@ const MUSL_INTERPRETER: &str = "/lib/ld-musl-x86_64.so.1";
 /// compiling); `scripts/build-busybox.sh` builds it and puts it here.
 const BUSYBOX: &str = "disk/busybox";
 /// Shell scripts in `disk/` that go in `/bin` on `fs.img`, with BusyBox.
-const SCRIPTS: &[&str] = &["shutdown", "less", "vi"];
+const SCRIPTS: &[&str] = &["shutdown"];
 /// A prebuilt Neovim, its runtime files and its tree-sitter parsers,
 /// copied onto `fs.img` as `/bin/nvim`, `/usr/local/share/nvim/runtime`
 /// and `/usr/local/lib/nvim/parser` (where it looks for them) if they're
@@ -100,14 +109,9 @@ const CERTIFICATES: &str = "disk/cacert.pem";
 const GIT: &str = "disk/git";
 const GIT_REMOTE: &str = "disk/git-remote-https";
 /// Where git looks for the programs it's made of. Most are git itself
-/// under other names; FAT has no links, so those are scripts.
+/// under other names: links to it.
 const GIT_CORE: &str = "usr/local/libexec/git-core";
-const GIT_SCRIPTS: &[(&str, &str)] = &[
-    ("git-remote-http", "#!/bin/sh\nexec /usr/local/libexec/git-core/git-remote-https \"$@\"\n"),
-    ("git-upload-pack", "#!/bin/sh\nexec git upload-pack \"$@\"\n"),
-    ("git-receive-pack", "#!/bin/sh\nexec git receive-pack \"$@\"\n"),
-    ("git-upload-archive", "#!/bin/sh\nexec git upload-archive \"$@\"\n"),
-];
+const GIT_LINKS: &[&str] = &["git", "git-upload-pack", "git-receive-pack", "git-upload-archive"];
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -117,7 +121,7 @@ fn main() {
     let fs_image = manifest_dir.join("fs.img");
 
     // Deliberately NOT watching `fs.img` itself here (only the real
-    // inputs): `mkfs.fat` gives the volume a fresh random serial number on
+    // inputs): `mke2fs` gives the volume a fresh random UUID on
     // every run, so its mtime changes every time this script writes it —
     // watching it would make Cargo see its own output as "changed" after
     // every single build and rerun this script (and recompile the kernel
@@ -156,13 +160,129 @@ fn main() {
 
     if let Err(reason) = build_fs_image(&manifest_dir, &link_script, &out_dir, &fs_image) {
         println!(
-            "cargo:warning=fs.img: skipping FAT16 disk image build ({reason}); \
+            "cargo:warning=fs.img: skipping the disk image build ({reason}); \
              writing a blank placeholder instead. Install `as`/`ld` (binutils) \
-             and `mkfs.fat`/`mcopy`/`mmd` (dosfstools + mtools) and rebuild to get a \
+             and `mke2fs`/`debugfs` (e2fsprogs) and rebuild to get a \
              real filesystem `cargo run` can load from (see src/fs.rs)."
         );
         write_placeholder_image(&fs_image);
     }
+}
+
+/// What goes on the disk, laid out in a directory on this machine.
+struct Tree {
+    root: PathBuf,
+}
+
+impl Tree {
+    /// An empty one at `root`, replacing what an earlier build left there.
+    fn new(root: PathBuf) -> Result<Tree, String> {
+        if root.exists() {
+            std::fs::remove_dir_all(&root).map_err(|e| format!("failed to clear {}: {e}", root.display()))?;
+        }
+        let tree = Tree { root };
+        tree.dir("")?;
+        Ok(tree)
+    }
+
+    /// Directory `path`, made along with those above it.
+    fn dir(&self, path: &str) -> Result<PathBuf, String> {
+        let full = self.root.join(path);
+        std::fs::create_dir_all(&full).map_err(|e| format!("failed to make {}: {e}", full.display()))?;
+        let mut above = full.as_path();
+        while above.starts_with(&self.root) {
+            set_mode(above, 0o755)?;
+            above = above.parent().unwrap();
+        }
+        Ok(full)
+    }
+
+    /// Where file `path` goes, its directory made.
+    fn place(&self, path: &str) -> Result<PathBuf, String> {
+        if let Some((dir, _)) = path.rsplit_once('/') {
+            self.dir(dir)?;
+        }
+        Ok(self.root.join(path))
+    }
+
+    /// A copy of the program (or library) at `from`.
+    fn program(&self, from: &Path, path: &str) -> Result<(), String> {
+        self.copy(from, path, 0o755)
+    }
+
+    fn copy(&self, from: &Path, path: &str, mode: u32) -> Result<(), String> {
+        let to = self.place(path)?;
+        std::fs::copy(from, &to).map_err(|e| format!("failed to copy {}: {e}", from.display()))?;
+        set_mode(&to, mode)
+    }
+
+    fn write(&self, path: &str, contents: &[u8], mode: u32) -> Result<(), String> {
+        let to = self.place(path)?;
+        std::fs::write(&to, contents).map_err(|e| format!("failed to write {}: {e}", to.display()))?;
+        set_mode(&to, mode)
+    }
+
+    /// A symbolic link at `path` to `target`.
+    fn link(&self, target: &str, path: &str) -> Result<(), String> {
+        let at = self.place(path)?;
+        std::os::unix::fs::symlink(target, &at).map_err(|e| format!("failed to link {}: {e}", at.display()))
+    }
+
+    /// A copy of the directory `from` and everything in it.
+    fn copy_dir(&self, from: &Path, path: &str) -> Result<(), String> {
+        self.dir(path)?;
+        let failed = |e: std::io::Error| format!("failed to read {}: {e}", from.display());
+        for entry in std::fs::read_dir(from).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name().into_string().map_err(|name| format!("{name:?} isn't UTF-8"))?;
+            let to = format!("{path}/{name}");
+            let meta = std::fs::metadata(entry.path()).map_err(failed)?;
+            if meta.is_dir() {
+                self.copy_dir(&entry.path(), &to)?;
+            } else {
+                let run = meta.permissions().mode() & 0o100 != 0;
+                self.copy(&entry.path(), &to, if run { 0o755 } else { 0o644 })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many files, directories and links there are.
+    fn count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().fold(0, |count, entry| {
+            count + 1 + if entry.file_type().is_ok_and(|t| t.is_dir()) { Tree::count(&entry.path()) } else { 0 }
+        })
+    }
+
+    /// Make a volume of it in `image`.
+    fn make_volume(&self, image: &Path, out_dir: &Path) -> Result<(), String> {
+        write_image(image);
+        run(Command::new("mke2fs")
+            .args(["-q", "-F", "-t", "ext2", "-L", "velora", "-b", "4096", "-I", "256", "-m", "0"])
+            .args(["-O", "none,filetype,sparse_super,large_file", "-E", "root_owner=0:0", "-N"])
+            .arg(FS_INODES.to_string())
+            .arg("-d")
+            .arg(&self.root)
+            .arg(image))?;
+        // Everything belongs to whoever ran the build: make it root's. A
+        // new volume's inodes are given out in order, from 11.
+        let mut commands = String::new();
+        for inode in 11..=11 + Tree::count(&self.root) {
+            commands += &format!("set_inode_field <{inode}> uid 0\nset_inode_field <{inode}> gid 0\n");
+        }
+        commands += "cd /dev\n";
+        for (name, mode, major, minor) in DEVICES {
+            commands += &format!("mknod {name} c {major} {minor}\nset_inode_field {name} mode 0{:o}\n", 0o020000 | mode);
+        }
+        let script = out_dir.join("debugfs.commands");
+        std::fs::write(&script, commands).map_err(|e| format!("failed to write {}: {e}", script.display()))?;
+        run(Command::new("debugfs").arg("-w").arg("-f").arg(&script).arg(image))
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("failed to set the mode of {}: {e}", path.display()))
 }
 
 fn build_fs_image(
@@ -171,42 +291,30 @@ fn build_fs_image(
     out_dir: &Path,
     fs_image: &Path,
 ) -> Result<(), String> {
-    for tool in ["as", "ld", "mkfs.fat", "mcopy", "mmd"] {
+    for tool in ["as", "ld", "mke2fs", "debugfs"] {
         which(tool).ok_or_else(|| format!("`{tool}` not found on PATH"))?;
     }
+    let tree = Tree::new(out_dir.join("root"))?;
+    let disk = manifest_dir.join("disk");
 
-    let neovim = manifest_dir.join(NEOVIM);
-    let neovim_runtime = manifest_dir.join(NEOVIM_RUNTIME);
-    let neovim_parsers = manifest_dir.join(NEOVIM_PARSERS);
-    let with_neovim = neovim.exists() && neovim_runtime.is_dir() && neovim_parsers.is_dir();
-    if neovim.exists() && !Path::new(MUSL_INTERPRETER).exists() {
-        println!("cargo:warning=fs.img: Neovim won't run: it needs {MUSL_INTERPRETER}, which isn't there.");
+    // /proc is the kernel's; the directory is where it appears. The device
+    // files are added to /dev at the end.
+    for dir in ["dev", "proc", "tmp", "bin", "etc"] {
+        tree.dir(dir)?;
     }
-    let git = manifest_dir.join(GIT);
-    let git_remote = manifest_dir.join(GIT_REMOTE);
-    let with_git = git.exists() && git_remote.exists();
-    write_image(fs_image, if with_neovim || with_git { FS_IMAGE_SIZE_LARGE } else { FS_IMAGE_SIZE_BYTES });
-    run(Command::new("mkfs.fat")
-        .args(["-F", "16", "-n", "VELORAFS"])
-        .arg(fs_image))?;
+    set_mode(&tree.root.join("tmp"), 0o1777)?;
 
-    for (stem, fat_name) in DISK_PROGRAMS {
-        let asm_src = manifest_dir.join("disk").join(format!("{stem}.s"));
+    for (stem, name) in DISK_PROGRAMS {
         let object = out_dir.join(format!("{stem}.o"));
         let elf = out_dir.join(format!("{stem}.elf"));
-
-        run(Command::new("as").args(["--64", "-o"]).arg(&object).arg(&asm_src))?;
+        run(Command::new("as").args(["--64", "-o"]).arg(&object).arg(disk.join(format!("{stem}.s"))))?;
         run(Command::new("ld")
             .args(["-static", "-nostdlib", "-T"])
             .arg(link_script)
             .arg("-o")
             .arg(&elf)
             .arg(&object))?;
-        run(Command::new("mcopy")
-            .arg("-i")
-            .arg(fs_image)
-            .arg(&elf)
-            .arg(format!("::{fat_name}")))?;
+        tree.program(&elf, name)?;
     }
 
     // A plain-text file — for `userspace::spawn_open_read_demo`
@@ -217,63 +325,26 @@ fn build_fs_image(
     // it's handed), but its bytes are machine code, not valid UTF-8 —
     // sys_write would just report "invalid utf-8" instead of anything a
     // human can actually read as confirmation.
-    let hello_txt = out_dir.join("hello.txt");
-    std::fs::write(&hello_txt, HELLO_TXT_CONTENTS)
-        .map_err(|e| format!("failed to write {}: {e}", hello_txt.display()))?;
-    run(Command::new("mcopy")
-        .arg("-i")
-        .arg(fs_image)
-        .arg(&hello_txt)
-        .arg("::HELLO.TXT"))?;
-
-    // A subdirectory holding a file with a long (non-8.3) name, both made
-    // by mtools rather than the kernel: the boot self-check in main.rs
-    // reads it back to prove src/fs.rs handles subdirectories and long
-    // filenames on a volume an independent FAT implementation wrote.
-    run(Command::new("mmd").arg("-i").arg(fs_image).arg("::docs"))?;
-    let long_name_txt = out_dir.join("long-name.txt");
-    std::fs::write(&long_name_txt, LONG_NAME_TXT_CONTENTS)
-        .map_err(|e| format!("failed to write {}: {e}", long_name_txt.display()))?;
-    run(Command::new("mcopy")
-        .arg("-i")
-        .arg(fs_image)
-        .arg(&long_name_txt)
-        .arg(format!("::docs/{LONG_NAME_TXT_NAME}")))?;
+    tree.write("HELLO.TXT", HELLO_TXT_CONTENTS, 0o644)?;
+    // The boot self-check in main.rs reads this back.
+    tree.write(&format!("docs/{LONG_NAME_TXT_NAME}"), LONG_NAME_TXT_CONTENTS, 0o644)?;
 
     // Velora's own names, and the scripts that set the network up by DHCP
     // (which write /etc/resolv.conf).
-    run(Command::new("mmd").arg("-i").arg(fs_image).arg("::etc"))?;
-    for (name, contents) in ETC_FILES {
-        let file = out_dir.join(format!("etc-{name}"));
-        std::fs::write(&file, contents).map_err(|e| format!("failed to write {}: {e}", file.display()))?;
-        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&file).arg(format!("::etc/{name}")))?;
+    for (name, contents, mode) in ETC_FILES {
+        tree.write(&format!("etc/{name}"), contents.as_bytes(), *mode)?;
     }
-    for dir in ["::usr", "::usr/share", "::usr/share/udhcpc"] {
-        run(Command::new("mmd").arg("-i").arg(fs_image).arg(dir))?;
-    }
-    let script = out_dir.join("udhcpc.script");
-    std::fs::write(&script, UDHCPC_SCRIPT).map_err(|e| format!("failed to write {}: {e}", script.display()))?;
-    run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&script).arg("::usr/share/udhcpc/default.script"))?;
+    tree.write("usr/share/udhcpc/default.script", UDHCPC_SCRIPT.as_bytes(), 0o755)?;
 
     match which("musl-gcc") {
         Some(_) => {
-            for (stem, disk_name) in C_PROGRAMS {
-                let elf = build_c_program(manifest_dir, out_dir, stem)?;
-                run(Command::new("mcopy")
-                    .arg("-i")
-                    .arg(fs_image)
-                    .arg(&elf)
-                    .arg(format!("::{disk_name}")))?;
+            for (stem, name) in C_PROGRAMS {
+                tree.program(&build_c_program(manifest_dir, out_dir, stem)?, name)?;
             }
-            for (stem, disk_name) in BARE_PROGRAMS {
-                let elf = build_bare_program(manifest_dir, out_dir, stem)?;
-                run(Command::new("mcopy")
-                    .arg("-i")
-                    .arg(fs_image)
-                    .arg(&elf)
-                    .arg(format!("::{disk_name}")))?;
+            for (stem, name) in BARE_PROGRAMS {
+                tree.program(&build_bare_program(manifest_dir, out_dir, stem)?, name)?;
             }
-            build_pie_and_dynamic(manifest_dir, out_dir, fs_image)?;
+            build_pie_and_dynamic(manifest_dir, out_dir, &tree)?;
         }
         None => println!(
             "cargo:warning=fs.img: skipping the C programs (`musl-gcc` not found). \
@@ -284,67 +355,66 @@ fn build_fs_image(
 
     let busybox = manifest_dir.join(BUSYBOX);
     if busybox.exists() {
-        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&busybox).arg("::busybox"))?;
-        // Commands that are scripts rather than BusyBox applets, in /bin
-        // (on the shell's PATH): `shutdown`, which BusyBox doesn't have.
-        run(Command::new("mmd").arg("-i").arg(fs_image).arg("::bin"))?;
+        tree.program(&busybox, "busybox")?;
+        // Commands that BusyBox doesn't have, as scripts.
         for script in SCRIPTS {
-            run(Command::new("mcopy")
-                .arg("-i")
-                .arg(fs_image)
-                .arg(manifest_dir.join("disk").join(script))
-                .arg(format!("::bin/{script}")))?;
+            tree.program(&disk.join(script), &format!("bin/{script}"))?;
         }
-        // And /bin/sh, which programs run commands with (`system`,
-        // `popen`, Neovim's `:!`): BusyBox again, as `sh` (its name picks
-        // the applet). FAT has no links, so it's a second copy.
-        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&busybox).arg("::bin/sh"))?;
+        // And every command it does have, as a link to it: it goes by the
+        // name it's run under. The shell knows them all by itself, but other
+        // programs look for files (/bin/sh above all).
+        for applet in busybox_applets(&busybox)? {
+            if applet != "busybox" && !SCRIPTS.contains(&applet.as_str()) {
+                tree.link("/busybox", &format!("bin/{applet}"))?;
+            }
+        }
     }
 
     let curl = manifest_dir.join(CURL);
-    if !busybox.exists() && (with_neovim || curl.exists() || with_git) {
-        run(Command::new("mmd").arg("-i").arg(fs_image).arg("::bin"))?; // BusyBox's block makes it otherwise
-    }
     if curl.exists() {
-        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&curl).arg("::bin/curl"))?;
+        tree.program(&curl, "bin/curl")?;
     }
     let certificates = manifest_dir.join(CERTIFICATES);
     if certificates.exists() {
-        for dir in ["::etc/ssl", "::etc/ssl/certs"] {
-            run(Command::new("mmd").arg("-i").arg(fs_image).arg(dir))?;
-        }
-        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&certificates).arg("::etc/ssl/certs/ca-certificates.crt"))?;
+        tree.copy(&certificates, "etc/ssl/certs/ca-certificates.crt", 0o644)?;
     }
 
-    if with_neovim || with_git {
-        run(Command::new("mmd").arg("-i").arg(fs_image).arg("::usr/local"))?;
-        run(Command::new("mmd").arg("-i").arg(fs_image).arg("::usr/local/share"))?;
-    }
-    if with_git {
-        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&git).arg("::bin/git"))?;
+    let git = manifest_dir.join(GIT);
+    let git_remote = manifest_dir.join(GIT_REMOTE);
+    if git.exists() && git_remote.exists() {
+        tree.program(&git, "bin/git")?;
+        tree.program(&git_remote, &format!("{GIT_CORE}/git-remote-https"))?;
+        tree.link("git-remote-https", &format!("{GIT_CORE}/git-remote-http"))?;
+        for name in GIT_LINKS {
+            tree.link("/bin/git", &format!("{GIT_CORE}/{name}"))?;
+        }
         // It warns if there are no templates; an empty directory will do.
-        for dir in ["usr/local/libexec", GIT_CORE, "usr/local/share/git-core", "usr/local/share/git-core/templates"] {
-            run(Command::new("mmd").arg("-i").arg(fs_image).arg(format!("::{dir}")))?;
-        }
-        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&git_remote).arg(format!("::{GIT_CORE}/git-remote-https")))?;
-        for (name, contents) in GIT_SCRIPTS {
-            let file = out_dir.join(name);
-            std::fs::write(&file, contents).map_err(|e| format!("failed to write {}: {e}", file.display()))?;
-            run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&file).arg(format!("::{GIT_CORE}/{name}")))?;
-        }
+        tree.dir("usr/local/share/git-core/templates")?;
     }
 
-    if with_neovim {
-        run(Command::new("mcopy").arg("-i").arg(fs_image).arg(&neovim).arg("::bin/nvim"))?;
-        for dir in ["usr/local/share/nvim", "usr/local/lib", "usr/local/lib/nvim"] {
-            run(Command::new("mmd").arg("-i").arg(fs_image).arg(format!("::{dir}")))?;
+    let neovim = manifest_dir.join(NEOVIM);
+    let neovim_runtime = manifest_dir.join(NEOVIM_RUNTIME);
+    let neovim_parsers = manifest_dir.join(NEOVIM_PARSERS);
+    if neovim.exists() && neovim_runtime.is_dir() && neovim_parsers.is_dir() {
+        if !Path::new(MUSL_INTERPRETER).exists() {
+            println!("cargo:warning=fs.img: Neovim won't run: it needs {MUSL_INTERPRETER}, which isn't there.");
         }
-        for (from, to) in [(&neovim_runtime, "usr/local/share/nvim/runtime"), (&neovim_parsers, "usr/local/lib/nvim/parser")] {
-            run(Command::new("mcopy").arg("-i").arg(fs_image).arg("-s").arg(from).arg(format!("::{to}")))?;
-        }
+        tree.program(&neovim, "bin/nvim")?;
+        tree.copy_dir(&neovim_runtime, "usr/local/share/nvim/runtime")?;
+        tree.copy_dir(&neovim_parsers, "usr/local/lib/nvim/parser")?;
     }
 
-    Ok(())
+    tree.make_volume(fs_image, out_dir)
+}
+
+/// The commands the BusyBox at `busybox` has, by its own account: it's a
+/// static Linux program, so it runs on this machine too.
+fn busybox_applets(busybox: &Path) -> Result<Vec<String>, String> {
+    let output = Command::new(busybox).arg("--list").output().map_err(|e| format!("failed to run {}: {e}", busybox.display()))?;
+    if !output.status.success() {
+        return Err(format!("{} --list failed", busybox.display()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).lines().map(String::from).collect())
 }
 
 /// `disk/dyntest.c` three ways, to check the kernel's loading of
@@ -353,10 +423,9 @@ fn build_fs_image(
 /// linker is installed, `dyntest` (dynamic, fixed address) and `dynpie`
 /// (dynamic PIE), linked against `libvt.so`, with `libvt2.so` for them to
 /// `dlopen`, and the dynamic linker itself, all in `/lib`.
-fn build_pie_and_dynamic(manifest_dir: &Path, out_dir: &Path, fs_image: &Path) -> Result<(), String> {
+fn build_pie_and_dynamic(manifest_dir: &Path, out_dir: &Path, tree: &Tree) -> Result<(), String> {
     let disk = manifest_dir.join("disk");
     let source = disk.join("dyntest.c");
-    let copy = |from: &Path, to: &str| run(Command::new("mcopy").arg("-i").arg(fs_image).arg(from).arg(format!("::{to}")));
 
     let piestatic = out_dir.join("piestatic");
     run(Command::new("musl-gcc")
@@ -364,22 +433,21 @@ fn build_pie_and_dynamic(manifest_dir: &Path, out_dir: &Path, fs_image: &Path) -
         .arg(&piestatic)
         .arg(&source)
         .arg(disk.join("vt.c")))?;
-    copy(&piestatic, "piestatic")?;
+    tree.program(&piestatic, "piestatic")?;
 
     let interpreter = Path::new(MUSL_INTERPRETER);
     if !interpreter.exists() {
         println!("cargo:warning=fs.img: skipping the dynamic test programs ({MUSL_INTERPRETER} not found).");
         return Ok(());
     }
-    run(Command::new("mmd").arg("-i").arg(fs_image).arg("::lib"))?;
-    copy(interpreter, "lib/ld-musl-x86_64.so.1")?;
+    tree.program(interpreter, "lib/ld-musl-x86_64.so.1")?;
     for lib in ["vt", "vt2"] {
         let so = out_dir.join(format!("lib{lib}.so"));
         run(Command::new("musl-gcc")
             .args(["-shared", "-fPIC", "-O2", "-Wall", "-s", "-o"])
             .arg(&so)
             .arg(disk.join(format!("{lib}.c"))))?;
-        copy(&so, &format!("lib/lib{lib}.so"))?;
+        tree.program(&so, &format!("lib/lib{lib}.so"))?;
     }
     for (name, pie) in [("dyntest", false), ("dynpie", true)] {
         let elf = out_dir.join(name);
@@ -391,7 +459,7 @@ fn build_pie_and_dynamic(manifest_dir: &Path, out_dir: &Path, fs_image: &Path) -
         }
         command.arg("-o").arg(&elf).arg(&source).arg("-L").arg(out_dir).arg("-lvt");
         run(&mut command)?;
-        copy(&elf, name)?;
+        tree.program(&elf, name)?;
     }
     Ok(())
 }
@@ -433,7 +501,6 @@ const HELLO_TXT_CONTENTS: &[u8] = b"hello from the on-disk filesystem, opened vi
 const LONG_NAME_TXT_NAME: &str = "a long file name.txt";
 const LONG_NAME_TXT_CONTENTS: &[u8] = b"read from a subdirectory, by its long name\n";
 
-/// The files in /etc, as (name, contents).
 /// What init runs at boot if there's a network card: `udhcpc` asks for an
 /// address by DHCP, and keeps asking in the background if nobody answers.
 const NETWORK_SCRIPT: &str = "\
@@ -478,24 +545,25 @@ esac
 exit 0
 ";
 
-const ETC_FILES: &[(&str, &str)] = &[
-    ("hosts", "127.0.0.1\tlocalhost velora\n"),
-    ("network", NETWORK_SCRIPT),
+/// The files in /etc, as (name, contents, permissions).
+const ETC_FILES: &[(&str, &str, u32)] = &[
+    ("hosts", "127.0.0.1\tlocalhost velora\n", 0o644),
+    ("network", NETWORK_SCRIPT, 0o755),
+    ("passwd", "root:x:0:0:root:/:/bin/sh\n", 0o644),
+    ("group", "root:x:0:\n", 0o644),
 ];
 
-/// A fixed-size, all-zero file — not a valid FAT16 volume (its "boot
-/// sector" reads back as `bytes_per_sector == 0`), but enough for QEMU to
-/// attach as a `-drive` without erroring, and the starting point
-/// `mkfs.fat` itself formats in place.
+/// An empty image: not a volume, but enough for QEMU to attach as a
+/// `-drive` without erroring.
 fn write_placeholder_image(path: &Path) {
-    write_image(path, FS_IMAGE_SIZE_BYTES);
+    write_image(path);
 }
 
-/// A fixed-size, all-zero file of `size` bytes, for `mkfs.fat` to format.
-fn write_image(path: &Path, size: u64) {
+/// A fixed-size, all-zero file, for `mke2fs` to make a volume in.
+fn write_image(path: &Path) {
     let file = std::fs::File::create(path)
         .unwrap_or_else(|e| panic!("fs.img: failed to create {}: {e}", path.display()));
-    file.set_len(size)
+    file.set_len(FS_IMAGE_SIZE_BYTES)
         .unwrap_or_else(|e| panic!("fs.img: failed to size {}: {e}", path.display()));
 }
 

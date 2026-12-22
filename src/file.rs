@@ -18,7 +18,7 @@
 // A regular file on the disk is read and written through the page cache
 // (src/cache.rs), which every description of the same file shares, so a
 // write through one descriptor is seen at once through any other. Changes
-// reach the disk when the file is fsync'ed or a descriptor for it closes.
+// reach the disk within a couple of seconds, or at once with fsync.
 // /proc files and Velora's own read-only opens hold their contents in
 // memory instead.
 //
@@ -31,7 +31,8 @@
 // ============================================================
 
 use crate::cache;
-use crate::fs;
+use crate::ext2::{self, Inode, Time};
+use crate::fs::{self, Last, Locked, Walk};
 use crate::procfs;
 use crate::scheduler;
 use crate::tty;
@@ -41,6 +42,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 // errno values (negated when returned to Linux programs).
+pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
 pub const ENXIO: i64 = 6;
@@ -59,6 +61,8 @@ pub const ESPIPE: i64 = 29;
 pub const EPIPE: i64 = 32;
 pub const ENOTEMPTY: i64 = 39;
 pub const EFBIG: i64 = 27;
+pub const EXDEV: i64 = 18;
+pub const ELOOP: i64 = 40;
 pub const ENOTTY: i64 = 25;
 
 /// Not an errno: "nothing yet, wait and retry". Callers turn it into
@@ -76,6 +80,7 @@ pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
 pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_DIRECTORY: u64 = 0o200000;
+pub const O_NOFOLLOW: u64 = 0o400000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 
 /// An open file description: one open file, directory, pipe end or the
@@ -85,6 +90,9 @@ pub struct Description {
     /// The flags `fcntl(F_GETFL)` reports: access mode, O_APPEND,
     /// O_NONBLOCK. Only O_APPEND and O_NONBLOCK can change (F_SETFL).
     flags: Mutex<u64>,
+    /// The inode it was opened by, for `stat` and the calls that change
+    /// what that reports; 0 for things that aren't on the disk.
+    inode: u32,
 }
 
 pub type Handle = Arc<Description>;
@@ -95,6 +103,8 @@ enum Object {
     Dir(Directory),
     PipeRead(PipeEnd),
     PipeWrite(PipeEnd),
+    /// A FIFO opened for both: its read end and its write end.
+    PipeBoth(PipeEnd, PipeEnd),
     /// An epoll instance (src/epoll.rs). Boxed so its address, the
     /// channel its waiters sleep on, stays put.
     Epoll(alloc::boxed::Box<crate::epoll::Epoll>),
@@ -132,8 +142,8 @@ pub struct EventCounts {
 }
 
 struct RegularFile {
-    /// Absolute path, for `stat`'s inode number and executable bit. Empty
-    /// for a file opened through Velora's own read-only `open`.
+    /// For a file in /proc, its path, which `stat`'s inode number is made
+    /// from; empty for others.
     path: String,
     contents: Contents,
     offset: usize,
@@ -172,13 +182,17 @@ pub const fn makedev(major: u64, minor: u64) -> u64 {
     ((major & 0xfffff000) << 32) | ((major & 0xfff) << 8) | ((minor & 0xffffff00) << 12) | (minor & 0xff)
 }
 
-/// The device a memory-device path names: its contents and number.
-fn memory_device(path: &str) -> Option<(Contents, u64)> {
-    Some(match path {
-        "/dev/null" => (Contents::Null, DEV_NULL),
-        "/dev/zero" => (Contents::Zero, DEV_ZERO),
-        "/dev/random" => (Contents::Random { blocking: true }, DEV_RANDOM),
-        "/dev/urandom" => (Contents::Random { blocking: false }, DEV_URANDOM),
+/// The device files of the terminal: /dev/tty, /dev/console, and the first
+/// two virtual consoles, which are all the one there is.
+const TERMINALS: [u64; 4] = [makedev(5, 0), makedev(5, 1), makedev(4, 0), makedev(4, 1)];
+
+/// What device `device` gives when it's opened, if it's one there is.
+fn memory_device(device: u64) -> Option<Contents> {
+    Some(match device {
+        DEV_NULL => Contents::Null,
+        DEV_ZERO => Contents::Zero,
+        DEV_RANDOM => Contents::Random { blocking: true },
+        DEV_URANDOM => Contents::Random { blocking: false },
         _ => return None,
     })
 }
@@ -196,22 +210,7 @@ impl Contents {
     }
 }
 
-impl Drop for RegularFile {
-    /// The description is gone (its last descriptor closed, or its process
-    /// exited): changes reach the disk now.
-    fn drop(&mut self) {
-        let _ = self.flush();
-    }
-}
-
 impl RegularFile {
-    fn flush(&self) -> Result<(), i64> {
-        match &self.contents {
-            Contents::Cached(inode) if self.writable => inode.flush(),
-            _ => Ok(()),
-        }
-    }
-
     fn size(&self) -> usize {
         match &self.contents {
             Contents::Cached(inode) => inode.size() as usize,
@@ -223,6 +222,7 @@ impl RegularFile {
 
 struct Directory {
     path: String,
+    /// What was in it when it was opened, or last rewound.
     entries: Vec<fs::DirEntry>,
     /// Index of the next entry `getdents` hands out.
     next: usize,
@@ -249,6 +249,10 @@ struct PipeBuffer {
     /// How many read ends and write ends are still open.
     readers: usize,
     writers: usize,
+    /// How many times each kind of end has been opened, for a FIFO: opening
+    /// one waits until the other kind has been, even if it's gone again.
+    reader_opens: u64,
+    writer_opens: u64,
     events: EventCounts,
 }
 
@@ -257,9 +261,39 @@ struct PipeBuffer {
 struct PipeEnd {
     pipe: Arc<Pipe>,
     reader: bool,
+    /// How many times the other kind of end had been opened before this one
+    /// was.
+    others_before: u64,
 }
 
 impl PipeEnd {
+    /// Another end of `pipe`.
+    fn new(pipe: &Arc<Pipe>, reader: bool) -> PipeEnd {
+        let others_before = {
+            let mut buffer = pipe.buffer.lock();
+            if reader {
+                buffer.readers += 1;
+                buffer.reader_opens += 1;
+                buffer.writer_opens
+            } else {
+                buffer.writers += 1;
+                buffer.writer_opens += 1;
+                buffer.reader_opens
+            }
+        };
+        PipeEnd { pipe: pipe.clone(), reader, others_before }
+    }
+
+    /// Whether nobody has ever opened the other kind of end while this one
+    /// was open.
+    fn alone(&self) -> bool {
+        let buffer = self.pipe.buffer.lock();
+        match self.reader {
+            true => buffer.writers == 0 && buffer.writer_opens == self.others_before,
+            false => buffer.readers == 0 && buffer.reader_opens == self.others_before,
+        }
+    }
+
     /// What a process waiting on this pipe (either end) sleeps on.
     fn channel(&self) -> scheduler::Channel {
         Arc::as_ptr(&self.pipe) as scheduler::Channel
@@ -286,52 +320,88 @@ impl Drop for PipeEnd {
 }
 
 /// What `stat` and friends report.
+#[derive(Clone, Copy, Default)]
 pub struct Stat {
-    pub kind: Kind,
-    pub size: u64,
-    /// A stable number per path (FAT has no inode numbers of its own).
+    /// The device it's on.
+    pub device: u64,
     pub inode: u64,
-    /// Whether to report it as executable. FAT has no permission bits, so
-    /// this goes by name: see `looks_executable`.
-    pub executable: bool,
-    /// When it last changed, in seconds since 1970; 0 if that isn't kept.
-    pub modified: u64,
+    /// How many names it has.
+    pub links: u64,
+    /// Its type (`ext2::S_IFREG` and so on) and permissions.
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    /// For a device file, which device it is.
+    pub represents: u64,
+    pub size: u64,
+    pub block_size: u64,
+    /// How much room it takes on the disk, in 512-byte units.
+    pub sectors: u64,
+    pub accessed: Time,
+    pub modified: Time,
+    pub changed: Time,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    File,
-    Dir,
-    Console,
-    Pipe,
-    /// An epoll instance or an eventfd: Linux's "anonymous inode", with
-    /// no file type in its mode.
-    Anonymous,
-    /// A socket, or the file a socket is bound to.
-    Socket,
-    /// A character device other than the terminal (/dev/null, /dev/zero,
-    /// /dev/random, /dev/urandom), and its device number.
-    Device(u64),
-}
+impl Stat {
+    /// For something that isn't on the disk.
+    fn other(mode: u16, inode: u64) -> Stat {
+        Stat { device: 1, inode, links: 1, mode, block_size: 4096, ..Stat::default() }
+    }
 
-/// FAT keeps no permission bits, so a file counts as executable if its
-/// name looks like a program's: no extension (`busybox`, `hello`), `.elf`,
-/// `.sh` or `.script` (udhcpc's `default.script`), or a shared object's (`libvt.so`, `ld-musl-x86_64.so.1`),
-/// which Linux installs executable too. Everything else (`.txt` and so on)
-/// is plain data. `execve` goes by it, as Linux goes by the mode.
-pub fn looks_executable(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let shared_object = name.ends_with(".so") || name.contains(".so.");
-    match name.rsplit_once('.') {
-        None => true,
-        Some((_, extension)) => {
-            shared_object || ["elf", "sh", "script"].iter().any(|known| extension.eq_ignore_ascii_case(known))
+    /// For something in /proc, made up when it's looked at. Sizes are 0, as
+    /// on Linux.
+    fn proc(path: &str, is_dir: bool) -> Stat {
+        let mode = if is_dir { ext2::S_IFDIR | 0o555 } else { ext2::S_IFREG | 0o444 };
+        let now = now();
+        let links = if is_dir { 2 } else { 1 };
+        Stat { device: PROC_DEVICE, links, block_size: 1024, accessed: now, modified: now, changed: now, ..Stat::other(mode, inode_of(path)) }
+    }
+
+    fn of(number: u32, inode: &Inode, block_size: usize) -> Stat {
+        Stat {
+            device: fs::DEVICE,
+            inode: number as u64,
+            links: inode.links as u64,
+            mode: inode.mode,
+            uid: inode.uid,
+            gid: inode.gid,
+            represents: inode.device(),
+            size: inode.size,
+            block_size: block_size as u64,
+            sectors: inode.sectors as u64,
+            accessed: inode.accessed,
+            modified: inode.modified,
+            changed: inode.changed,
         }
+    }
+
+    /// Its type, without the permissions.
+    pub fn kind(&self) -> u16 {
+        self.mode & ext2::S_IFMT
     }
 }
 
+/// What `stat` says /proc is on: no real device, so a major number of 0.
+const PROC_DEVICE: u64 = makedev(0, 5);
+
+fn now() -> Time {
+    let (seconds, nanos) = crate::time::now();
+    Time { seconds: seconds as i64, nanos: nanos as u32 }
+}
+
+/// Whether a file with this mode can be run: root needs any one of its
+/// three execute bits, as on Linux.
+fn executable(mode: u16) -> bool {
+    mode & 0o111 != 0
+}
+
 fn new_handle(object: Object, flags: u64) -> Handle {
-    Arc::new(Description { object: Mutex::new(object), flags: Mutex::new(flags) })
+    inode_handle(object, flags, 0)
+}
+
+/// `new_handle`, for something opened by inode `inode`.
+fn inode_handle(object: Object, flags: u64, inode: u32) -> Handle {
+    Arc::new(Description { object: Mutex::new(object), flags: Mutex::new(flags), inode })
 }
 
 /// A description for the console, open for reading and writing: what a
@@ -340,21 +410,72 @@ pub fn console() -> Handle {
     new_handle(Object::Console, O_RDWR)
 }
 
-/// A new pipe: (read end, write end).
-pub fn pipe(flags: u64) -> (Handle, Handle) {
-    let pipe = Arc::new(Pipe {
+/// A pipe with no ends yet.
+fn new_pipe() -> Arc<Pipe> {
+    Arc::new(Pipe {
         buffer: Mutex::new(PipeBuffer {
             bytes: alloc::collections::VecDeque::new(),
-            readers: 1,
-            writers: 1,
+            readers: 0,
+            writers: 0,
+            reader_opens: 0,
+            writer_opens: 0,
             events: EventCounts::default(),
         }),
-    });
+    })
+}
+
+/// A new pipe: (read end, write end).
+pub fn pipe(flags: u64) -> (Handle, Handle) {
+    let pipe = new_pipe();
     let status = flags & O_NONBLOCK;
-    (
-        new_handle(Object::PipeRead(PipeEnd { pipe: pipe.clone(), reader: true }), O_RDONLY | status),
-        new_handle(Object::PipeWrite(PipeEnd { pipe, reader: false }), O_WRONLY | status),
-    )
+    let (reader, writer) = (PipeEnd::new(&pipe, true), PipeEnd::new(&pipe, false));
+    (new_handle(Object::PipeRead(reader), O_RDONLY | status), new_handle(Object::PipeWrite(writer), O_WRONLY | status))
+}
+
+/// The pipes behind the FIFOs that are open, by inode number.
+static FIFOS: Mutex<Vec<(u32, alloc::sync::Weak<Pipe>)>> = Mutex::new(Vec::new());
+
+/// Open the FIFO that is inode `number`, as Linux's `fifo_open`: everyone
+/// who has it open shares one pipe. ENXIO for writing without waiting
+/// (O_NONBLOCK) when nobody reads it; other opens for reading or writing
+/// only may have to wait (`must_wait`).
+fn open_fifo(number: u32, flags: u64) -> Result<Object, i64> {
+    let pipe = {
+        let mut fifos = FIFOS.lock();
+        fifos.retain(|(_, pipe)| pipe.strong_count() > 0);
+        match fifos.iter().find(|(inode, _)| *inode == number).and_then(|(_, pipe)| pipe.upgrade()) {
+            Some(pipe) => pipe,
+            None => {
+                let pipe = new_pipe();
+                fifos.push((number, Arc::downgrade(&pipe)));
+                pipe
+            }
+        }
+    };
+    let object = match flags & O_ACCMODE {
+        O_RDONLY => Object::PipeRead(PipeEnd::new(&pipe, true)),
+        O_WRONLY => {
+            if flags & O_NONBLOCK != 0 && pipe.buffer.lock().readers == 0 {
+                return Err(ENXIO);
+            }
+            Object::PipeWrite(PipeEnd::new(&pipe, false))
+        }
+        _ => Object::PipeBoth(PipeEnd::new(&pipe, true), PipeEnd::new(&pipe, false)),
+    };
+    scheduler::wake(Arc::as_ptr(&pipe) as scheduler::Channel); // whoever waits for this end
+    Ok(object)
+}
+
+/// A FIFO that was just opened, and whose `open` has to wait: nobody has
+/// opened its other end yet, and O_NONBLOCK wasn't given. What to wait on.
+pub fn must_wait(handle: &Handle) -> Option<scheduler::Channel> {
+    if handle.inode == 0 || *handle.flags.lock() & O_NONBLOCK != 0 {
+        return None;
+    }
+    match &*handle.object.lock() {
+        Object::PipeRead(end) | Object::PipeWrite(end) if end.alone() => Some(end.channel()),
+        _ => None,
+    }
 }
 
 /// A new epoll instance (`epoll_create1`), open for reading and writing as
@@ -407,12 +528,6 @@ pub fn socket_of(fd: u64) -> Result<Arc<crate::socket::Core>, i64> {
     }
 }
 
-/// The canonical path (each part's 8.3 name) of what's at `path`, as the
-/// page cache keys files: FAT names ignore case.
-pub fn canonical(path: &str) -> Option<String> {
-    fs::metadata(&resolve(path)).map(|meta| meta.canonical)
-}
-
 /// Run `f` on the epoll instance `handle` is, under its lock. `None` if
 /// it isn't one.
 pub fn with_epoll<R>(handle: &Description, f: impl FnOnce(&mut crate::epoll::Epoll) -> R) -> Option<R> {
@@ -436,37 +551,9 @@ pub fn read_only(data: Vec<u8>) -> Handle {
     )
 }
 
-/// Turn `path` into an absolute path with no `.` or `..` parts, relative
-/// to the running process's current directory if it isn't absolute
-/// already. Going above the root stays at the root, as on Linux.
-pub fn resolve(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    let cwd = if path.starts_with('/') { String::new() } else { scheduler::current_cwd() };
-    for part in cwd.split('/').chain(path.split('/')) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            name => parts.push(name),
-        }
-    }
-    let mut resolved = String::from("/");
-    resolved.push_str(&parts.join("/"));
-    resolved
-}
-
-/// The last part of `path` as written, before `resolve` drops `.` and
-/// `..`: "" for the root.
+/// The last part of `path` as written: "" for the root.
 fn last_part(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
-}
-
-/// Whether `path`, as written, can only name a directory: it ends in a
-/// slash, `.` or `..`. On a file that's ENOTDIR, as on Linux, and a file
-/// can't be created by such a name.
-fn names_dir(path: &str) -> bool {
-    path.ends_with('/') || matches!(last_part(path), "." | "..")
 }
 
 /// For a call that adds, removes or renames the entry `path` names: EBUSY
@@ -487,115 +574,142 @@ fn check_entry_name(path: &str, rmdir: Option<bool>) -> Result<(), i64> {
     Err(errno)
 }
 
-/// The directory resolved path `path` would be in: ENOENT if it isn't
-/// there, ENOTDIR if it's a file.
-fn check_parent(path: &str) -> Result<(), i64> {
-    let parent = &path[..path.rfind('/').unwrap_or(0)];
-    match fs::metadata(if parent.is_empty() { "/" } else { parent }) {
-        Some(meta) if meta.is_dir => Ok(()),
-        Some(_) => Err(ENOTDIR),
-        None => Err(ENOENT),
-    }
-}
-
-/// `entries` with `.` and `..` in front, as every Linux directory lists.
-fn with_dots(entries: Vec<fs::DirEntry>) -> Vec<fs::DirEntry> {
-    let dot = |name: &str| fs::DirEntry { name: String::from(name), is_dir: true, size: 0 };
-    let mut all = alloc::vec![dot("."), dot("..")];
-    all.extend(entries);
-    all
-}
-
-/// A path's inode number: an FNV-1a hash of its lower-cased absolute path
-/// (FAT is case-insensitive), never 0.
+/// An inode number for `path` in /proc: an FNV-1a hash, never 0.
 fn inode_of(path: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in path.bytes() {
-        hash ^= byte.to_ascii_lowercase() as u64;
+        hash ^= byte as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash.max(1)
 }
 
-/// The few paths that aren't on the disk.
-fn is_console_path(path: &str) -> bool {
-    matches!(path, "/dev/tty" | "/dev/console" | "/dev/tty0" | "/dev/tty1")
+/// A new file's mode: `mode`'s permission bits, less what the process's
+/// umask takes away.
+fn new_mode(kind: u16, mode: u64) -> u16 {
+    kind | (mode as u16 & 0o7777 & !scheduler::current_umask())
 }
 
-/// open(path, flags): returns the new descriptor.
-pub fn open(path: &str, flags: u64) -> Result<u64, i64> {
-    let handle = open_handle(path, flags)?;
+/// Give `handle` a descriptor.
+pub fn install(handle: Handle, flags: u64) -> Result<u64, i64> {
     scheduler::fd_install(handle, flags & O_CLOEXEC != 0, 0).ok_or(EMFILE)
 }
 
-/// Open `path` as a description, without giving it a descriptor yet.
-pub fn open_handle(path: &str, flags: u64) -> Result<Handle, i64> {
-    let written = path;
-    let path = resolve(path);
+/// Open `path` as a description, without giving it a descriptor yet. If it
+/// makes a file, that gets `mode`'s permissions, less the umask. A FIFO's
+/// may have to wait before it counts as open (`must_wait`).
+pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, i64> {
     let access = flags & O_ACCMODE;
     let writable = access == O_WRONLY || access == O_RDWR;
+    let readable = access != O_WRONLY;
     let kept_flags = access | (flags & (O_APPEND | O_NONBLOCK));
+    let creating = flags & O_CREAT != 0;
+    let exclusive = creating && flags & O_EXCL != 0;
 
-    if is_console_path(&path) {
-        return Ok(new_handle(Object::Console, kept_flags));
+    let mut volume = fs::lock()?;
+    let last = if exclusive || flags & O_NOFOLLOW != 0 { Last::Keep } else { Last::Follow };
+    let walk = fs::walk(&mut volume, path, last)?;
+    if walk.proc {
+        drop(volume); // /proc is made up from the rest of the kernel
+        return open_proc(walk.path, flags, kept_flags);
     }
-    if procfs::is_proc_path(&path) {
-        if writable {
-            return Err(EACCES);
+    let Some(number) = walk.inode else {
+        if !creating {
+            return Err(ENOENT);
         }
-        return match procfs::lookup(&path).ok_or(ENOENT)? {
-            procfs::Node::Dir(entries) => {
-                Ok(new_handle(Object::Dir(Directory { path, entries: with_dots(entries), next: 0 }), kept_flags))
-            }
-            procfs::Node::File(_) if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
-            procfs::Node::File(data) => Ok(new_handle(
-                Object::File(RegularFile { path, contents: Contents::Memory(data), offset: 0, readable: true, writable: false }),
-                kept_flags,
-            )),
-        };
-    }
-    if let Some((contents, _)) = memory_device(&path) {
-        // /dev/null is an empty file nobody saves: reads see end-of-file,
-        // writes vanish.
-        let device = RegularFile { path: String::new(), contents, offset: 0, readable: true, writable };
-        return Ok(new_handle(Object::File(device), kept_flags));
-    }
-
-    let object = match fs::metadata(&path) {
-        Some(meta) if meta.is_dir => {
-            if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
-                return Err(EEXIST);
-            }
-            if writable || flags & O_CREAT != 0 {
-                return Err(EISDIR);
-            }
-            let mut entries = fs::list_dir(&path).ok_or(EIO)?;
-            if path == "/" {
-                entries.push(fs::DirEntry { name: String::from("proc"), is_dir: true, size: 0 });
-            }
-            Object::Dir(Directory { path, entries: with_dots(entries), next: 0 })
+        if walk.slash {
+            return Err(EISDIR);
         }
-        Some(_) if flags & O_DIRECTORY != 0 || names_dir(written) => return Err(ENOTDIR),
-        Some(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(EEXIST),
-        Some(meta) => {
-            let inode = cache::open(&meta);
-            if writable && flags & O_TRUNC != 0 {
-                inode.set_size(0)?;
-            }
-            Object::File(RegularFile { path, contents: Contents::Cached(inode), offset: 0, readable: access != O_WRONLY, writable })
-        }
-        None if flags & O_CREAT != 0 && names_dir(written) => return Err(EISDIR),
-        None if flags & O_CREAT != 0 => {
-            // Create it now, so it exists (and shows up in listings) even
-            // before the first write-back.
-            fs::write_file(&path, &[]).ok_or(ENOENT)?;
-            let meta = fs::metadata(&path).ok_or(EIO)?;
-            let inode = cache::open(&meta);
-            Object::File(RegularFile { path, contents: Contents::Cached(inode), offset: 0, readable: access != O_WRONLY, writable })
-        }
-        None => return Err(ENOENT),
+        let number = volume.create(walk.parent, walk.name.as_bytes(), new_mode(ext2::S_IFREG, mode), 0)?;
+        let contents = Contents::Cached(cache::open(number, 0));
+        let file = RegularFile { path: String::new(), contents, offset: 0, readable, writable };
+        return Ok(inode_handle(Object::File(file), kept_flags, number));
     };
-    Ok(new_handle(object, kept_flags))
+    if exclusive {
+        return Err(EEXIST);
+    }
+    let inode = volume.inode(number)?;
+    if inode.is_dir() {
+        if writable || creating {
+            return Err(EISDIR);
+        }
+        let entries = fs::list(&mut volume, number)?;
+        return Ok(inode_handle(Object::Dir(Directory { path: walk.path, entries, next: 0 }), kept_flags, number));
+    }
+    if flags & O_DIRECTORY != 0 || walk.slash {
+        return Err(ENOTDIR);
+    }
+    let object = match inode.kind() {
+        ext2::S_IFREG => {
+            let cached = cache::open(number, inode.size);
+            drop(volume); // the file's own lock comes first
+            if writable && flags & O_TRUNC != 0 {
+                cached.set_size(0)?;
+            }
+            Object::File(RegularFile { path: String::new(), contents: Contents::Cached(cached), offset: 0, readable, writable })
+        }
+        ext2::S_IFLNK => return Err(ELOOP), // O_NOFOLLOW
+        ext2::S_IFIFO => open_fifo(number, flags)?,
+        ext2::S_IFCHR if TERMINALS.contains(&inode.device()) => Object::Console,
+        ext2::S_IFCHR => {
+            let contents = memory_device(inode.device()).ok_or(ENXIO)?;
+            Object::File(RegularFile { path: String::new(), contents, offset: 0, readable, writable })
+        }
+        _ => return Err(ENXIO), // a socket, or a disk
+    };
+    Ok(inode_handle(object, kept_flags, number))
+}
+
+/// `open_handle` for what's at `path` in /proc.
+fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, i64> {
+    if flags & O_ACCMODE != O_RDONLY {
+        return Err(EACCES);
+    }
+    Ok(match procfs::lookup(&path).ok_or(ENOENT)? {
+        procfs::Node::Dir(entries) => {
+            let dot = |name: &str, path: &str| fs::DirEntry { name: String::from(name), inode: inode_of(path), kind: ext2::S_IFDIR };
+            let mut all = alloc::vec![dot(".", &path), dot("..", &path[..path.rfind('/').unwrap_or(0)])];
+            all.extend(entries.into_iter().map(|entry| {
+                let inode = inode_of(&alloc::format!("{path}/{}", entry.name));
+                fs::DirEntry { inode, ..entry }
+            }));
+            new_handle(Object::Dir(Directory { path, entries: all, next: 0 }), kept_flags)
+        }
+        procfs::Node::File(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
+        procfs::Node::File(data) => {
+            let contents = Contents::Memory(data);
+            new_handle(Object::File(RegularFile { path, contents, offset: 0, readable: true, writable: false }), kept_flags)
+        }
+    })
+}
+
+/// The regular file at `path`, for the kernel's own use: EACCES if it's
+/// something else.
+pub fn open_inode(path: &str) -> Result<Arc<cache::Inode>, i64> {
+    open_if(path, |_| true)
+}
+
+/// The program at `path`, for `execve`: EACCES if it's no regular file, or
+/// has no execute permission.
+pub fn open_program(path: &str) -> Result<Arc<cache::Inode>, i64> {
+    open_if(path, executable)
+}
+
+fn open_if(path: &str, allowed: impl Fn(u16) -> bool) -> Result<Arc<cache::Inode>, i64> {
+    let mut volume = fs::lock()?;
+    let walk = fs::walk(&mut volume, path, Last::Follow)?;
+    if walk.proc {
+        return Err(EACCES);
+    }
+    let number = walk.inode.ok_or(ENOENT)?;
+    let inode = volume.inode(number)?;
+    if !inode.is_dir() && walk.slash {
+        return Err(ENOTDIR);
+    }
+    if !inode.is_file() || !allowed(inode.mode) {
+        return Err(EACCES);
+    }
+    Ok(cache::open(number, inode.size))
 }
 
 fn handle(fd: u64) -> Result<Handle, i64> {
@@ -665,7 +779,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, i64> {
             scheduler::wake(event.channel()); // room for a waiting writer
             Ok(8)
         }
-        Object::PipeRead(end) => {
+        Object::PipeRead(end) | Object::PipeBoth(end, _) => {
             let count = {
                 let mut pipe = end.pipe.buffer.lock();
                 if pipe.bytes.is_empty() {
@@ -724,19 +838,19 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, i64> {
             if flags & O_APPEND != 0 {
                 f.offset = inode.size() as usize;
             }
-            // FAT holds files of up to 4 GiB - 1: a write that would go
-            // past that writes what fits, and one starting there is EFBIG,
-            // as Linux does at a filesystem's size limit.
+            // A write that would go past the longest a file can be writes
+            // what fits, and one starting there is EFBIG.
             let offset = f.offset as u64;
-            if offset >= MAX_FILE_SIZE && !data.is_empty() {
+            let limit = fs::lock()?.max_file_size();
+            if offset >= limit && !data.is_empty() {
                 return Err(EFBIG);
             }
-            let data = &data[..data.len().min((MAX_FILE_SIZE - offset.min(MAX_FILE_SIZE)) as usize)];
-            inode.write(offset, data)?;
-            f.offset += data.len();
-            Ok(Written::Count(data.len()))
+            let data = &data[..data.len().min((limit - offset.min(limit)) as usize)];
+            let count = inode.write(offset, data)?;
+            f.offset += count;
+            Ok(Written::Count(count))
         }
-        Object::PipeWrite(end) => {
+        Object::PipeWrite(end) | Object::PipeBoth(_, end) => {
             let mut pipe = end.pipe.buffer.lock();
             if pipe.readers == 0 {
                 return Err(EPIPE);
@@ -805,14 +919,28 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
     };
     let target = base.checked_add(offset).filter(|t| *t >= 0).ok_or(EINVAL)?;
     *position = target as usize;
+    // Rewinding a directory looks at it afresh.
+    if let Object::Dir(d) = &mut *object
+        && target == 0
+        && let Ok(entries) = list_again(&d.path, handle.inode)
+    {
+        d.entries = entries;
+    }
     Ok(target as u64)
+}
+
+/// What's in the directory at `path` now, if it's still inode `inode`.
+fn list_again(path: &str, inode: u32) -> Result<Vec<fs::DirEntry>, i64> {
+    let mut volume = fs::lock()?;
+    match fs::walk(&mut volume, path, Last::Name)?.inode {
+        Some(number) if number == inode => fs::list(&mut volume, number),
+        _ => Err(ENOENT),
+    }
 }
 
 /// One directory entry, as `getdents` hands it out.
 pub struct DirEntryOut {
-    pub name: String,
-    pub is_dir: bool,
-    pub inode: u64,
+    pub entry: fs::DirEntry,
     /// Where the entry after it is (its index), for `d_off`: what `lseek`
     /// takes to go on from there.
     pub next: u64,
@@ -830,20 +958,12 @@ pub fn read_dir(fd: u64, mut fits: impl FnMut(&str) -> bool) -> Result<Vec<DirEn
         if !fits(&entry.name) {
             break;
         }
-        let mut full = d.path.clone();
-        if !full.ends_with('/') {
-            full.push('/');
-        }
-        full.push_str(&entry.name);
         d.next += 1;
-        // `resolve` makes `.` and `..` the paths they name.
-        let inode = inode_of(&resolve(&full));
-        out.push(DirEntryOut { name: entry.name.clone(), is_dir: entry.is_dir, inode, next: d.next as u64 });
+        out.push(DirEntryOut { entry: entry.clone(), next: d.next as u64 });
     }
     Ok(out)
 }
 
-/// stat for an open descriptor.
 /// The absolute path of the directory open as `fd`, for the `*at` calls
 /// and `fchdir`. ENOTDIR for any other kind of descriptor. It's the path
 /// the directory was opened by: renaming the directory while it's open
@@ -857,38 +977,27 @@ pub fn directory_path(fd: u64) -> Result<String, i64> {
     }
 }
 
+/// stat for an open descriptor.
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
     let handle = handle(fd)?;
+    if handle.inode != 0 {
+        let mut volume = fs::lock()?;
+        let inode = volume.inode(handle.inode)?;
+        return Ok(Stat::of(handle.inode, &inode, volume.block_size()));
+    }
     let object = handle.object.lock();
     Ok(match &*object {
-        // As `stat` reports them: devices, not files.
-        Object::File(RegularFile { contents, .. }) if contents.device().is_some() => {
-            let device = contents.device().unwrap_or(0);
-            Stat { kind: Kind::Device(device), size: 0, inode: device, executable: false, modified: 0 }
+        Object::File(f) => Stat::proc(&f.path, false),
+        Object::Dir(d) => Stat::proc(&d.path, true),
+        // The terminal, as every process has it from the start.
+        Object::Console => Stat { device: 5, represents: makedev(4, 1), ..Stat::other(ext2::S_IFCHR | 0o620, 2) },
+        Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => {
+            Stat::other(ext2::S_IFIFO | 0o600, Arc::as_ptr(&end.pipe) as u64)
         }
-        Object::File(f) => Stat {
-            kind: Kind::File,
-            size: f.size() as u64,
-            inode: inode_of(&f.path),
-            executable: looks_executable(&f.path),
-            modified: match &f.contents {
-                Contents::Cached(inode) => inode.modified(),
-                _ => crate::time::now().0, // /proc: made when read
-            },
-        },
-        Object::Dir(d) => Stat { kind: Kind::Dir, size: 0, inode: inode_of(&d.path), executable: true, modified: fs::metadata(&d.path).map_or(0, |m| m.modified) },
-        Object::Console => Stat { kind: Kind::Console, size: 0, inode: 2, executable: false, modified: 0 },
-        Object::PipeRead(end) | Object::PipeWrite(end) => Stat {
-            kind: Kind::Pipe,
-            size: 0,
-            inode: Arc::as_ptr(&end.pipe) as u64,
-            executable: false,
-            modified: 0,
-        },
-        // Every anonymous inode is the same one on Linux.
-        Object::Epoll(_) | Object::EventFd(_) => Stat { kind: Kind::Anonymous, size: 0, inode: 3, executable: false, modified: 0 },
-        Object::Socket(core) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(core) as u64, executable: false, modified: 0 },
-        Object::Inet(sock) => Stat { kind: Kind::Socket, size: 0, inode: Arc::as_ptr(sock.sock()) as u64, executable: false, modified: 0 },
+        // Linux's "anonymous inode", the same one for all, with no type.
+        Object::Epoll(_) | Object::EventFd(_) => Stat::other(0o600, 3),
+        Object::Socket(core) => Stat::other(ext2::S_IFSOCK | 0o777, Arc::as_ptr(core) as u64),
+        Object::Inet(sock) => Stat::other(ext2::S_IFSOCK | 0o777, Arc::as_ptr(sock.sock()) as u64),
     })
 }
 
@@ -942,7 +1051,14 @@ pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
         Object::File(_) | Object::Dir(_) => PollStatus { readable: true, writable: true, ..status },
         Object::PipeRead(end) => {
             let pipe = end.pipe.buffer.lock();
-            PollStatus { readable: !pipe.bytes.is_empty(), hung_up: pipe.writers == 0, events: pipe.events, ..status }
+            // A FIFO nobody has written to yet isn't hung up, just empty.
+            let hung_up = pipe.writers == 0 && pipe.writer_opens != end.others_before;
+            PollStatus { readable: !pipe.bytes.is_empty(), hung_up, events: pipe.events, ..status }
+        }
+        Object::PipeBoth(end, _) => {
+            let pipe = end.pipe.buffer.lock();
+            let (readable, writable) = (!pipe.bytes.is_empty(), pipe.bytes.len() < PIPE_CAPACITY);
+            PollStatus { readable, writable, events: pipe.events, ..status }
         }
         Object::PipeWrite(end) => {
             let pipe = end.pipe.buffer.lock();
@@ -987,7 +1103,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, i64> {
     let object = handle.object.lock();
     match &*object {
         Object::Console => Ok(tty::bytes_ready()),
-        Object::PipeRead(end) | Object::PipeWrite(end) => Ok(end.pipe.buffer.lock().bytes.len()),
+        Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => Ok(end.pipe.buffer.lock().bytes.len()),
         Object::File(f) => Ok(match &f.contents {
             Contents::Cached(inode) => (inode.size() as usize).saturating_sub(f.offset),
             Contents::Memory(data) => data.len().saturating_sub(f.offset),
@@ -1013,7 +1129,7 @@ pub fn bytes_unsent(fd: u64) -> Option<Result<usize, i64>> {
 pub fn is_pipe(fd: u64) -> Result<bool, i64> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
-    Ok(matches!(&*object, Object::PipeRead(_) | Object::PipeWrite(_)))
+    Ok(matches!(&*object, Object::PipeRead(_) | Object::PipeWrite(_) | Object::PipeBoth(..)))
 }
 
 /// What a process waiting to read or write `fd` sleeps on: the terminal's
@@ -1030,7 +1146,7 @@ pub fn wait_channels(fd: u64, push: &mut dyn FnMut(scheduler::Channel)) {
 pub fn channels_of(handle: &Description, push: &mut dyn FnMut(scheduler::Channel)) {
     match &*handle.object.lock() {
         Object::Console => push(scheduler::tty_channel()),
-        Object::PipeRead(end) | Object::PipeWrite(end) => push(end.channel()),
+        Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => push(end.channel()),
         Object::EventFd(event) => push(event.channel()),
         Object::Epoll(epoll) => epoll.channels(push),
         Object::Socket(core) => crate::socket::channels(core, push),
@@ -1067,50 +1183,93 @@ pub fn is_console(fd: u64) -> Result<bool, i64> {
     Ok(matches!(&*object, Object::Console))
 }
 
-/// stat for a path.
-pub fn stat(path: &str) -> Result<Stat, i64> {
-    let written = path;
-    let path = resolve(path);
-    if is_console_path(&path) {
-        return Ok(Stat { kind: Kind::Console, size: 0, inode: inode_of(&path), executable: false, modified: 0 });
+/// What's at `path` on the disk: ENOENT if nothing is, ENOTDIR if it's no
+/// directory but the path ends in a slash. `None` if it's in /proc, with
+/// its path there.
+fn find(volume: &mut Locked, path: &str, last: Last) -> Result<(Walk, Option<(u32, Inode)>), i64> {
+    let walk = fs::walk(volume, path, last)?;
+    if walk.proc {
+        return Ok((walk, None));
     }
-    if let Some((_, device)) = memory_device(&path) {
-        return Ok(Stat { kind: Kind::Device(device), size: 0, inode: device, executable: false, modified: 0 });
-    }
-    if procfs::is_proc_path(&path) {
-        // Sizes are 0, as on Linux: the contents are made when read.
-        let is_dir = matches!(procfs::lookup(&path).ok_or(ENOENT)?, procfs::Node::Dir(_));
-        return Ok(Stat { kind: if is_dir { Kind::Dir } else { Kind::File }, size: 0, inode: inode_of(&path), executable: is_dir, modified: crate::time::now().0 });
-    }
-    let meta = fs::metadata(&path).ok_or(ENOENT)?;
-    if !meta.is_dir && names_dir(written) {
+    let number = walk.inode.ok_or(ENOENT)?;
+    let inode = volume.inode(number)?;
+    if walk.slash && !inode.is_dir() {
         return Err(ENOTDIR);
     }
-    let (size, modified) = match meta.is_dir {
-        true => (0, meta.modified),
-        false => cache::size_and_time(&meta.canonical).unwrap_or((meta.size, meta.modified)),
-    };
-    if !meta.is_dir && crate::socket::is_socket_path(&meta.canonical) {
-        return Ok(Stat { kind: Kind::Socket, size: 0, inode: inode_of(&path), executable: false, modified: 0 });
-    }
-    Ok(Stat {
-        kind: if meta.is_dir { Kind::Dir } else { Kind::File },
-        size,
-        inode: inode_of(&path),
-        executable: looks_executable(&path),
-        modified,
-    })
+    Ok((walk, Some((number, inode))))
 }
 
-/// The largest file FAT can hold: its size field is 32 bits.
-pub const MAX_FILE_SIZE: u64 = 0xFFFF_FFFF;
+/// The inode at `path`, for a call that changes it: EPERM in /proc.
+fn find_inode(volume: &mut Locked, path: &str, last: Last) -> Result<(u32, Inode), i64> {
+    match find(volume, path, last)? {
+        (_, Some(found)) => Ok(found),
+        (walk, None) => {
+            procfs::lookup(&walk.path).ok_or(ENOENT)?;
+            Err(EPERM)
+        }
+    }
+}
+
+/// `follow` as `Last`: whether a call sees through a symbolic link.
+fn last(follow: bool) -> Last {
+    if follow { Last::Follow } else { Last::Keep }
+}
+
+/// stat for a path; for the link itself if it's a symbolic link and not
+/// `follow` (lstat).
+pub fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
+    let mut volume = fs::lock()?;
+    match find(&mut volume, path, last(follow))? {
+        (_, Some((number, inode))) => Ok(Stat::of(number, &inode, volume.block_size())),
+        (walk, None) => {
+            drop(volume);
+            let is_dir = matches!(procfs::lookup(&walk.path).ok_or(ENOENT)?, procfs::Node::Dir(_));
+            if walk.slash && !is_dir {
+                return Err(ENOTDIR);
+            }
+            Ok(Stat::proc(&walk.path, is_dir))
+        }
+    }
+}
+
+/// access(path, mode): whether the file can be read (4), written (2) and
+/// run (1), as `mode` asks. Root can read and write anything, but only run
+/// what somebody can.
+pub fn access(path: &str, mode: u64, follow: bool) -> Result<(), i64> {
+    if mode & !7 != 0 {
+        return Err(EINVAL);
+    }
+    let stat = stat(path, follow)?;
+    if mode & 1 != 0 && stat.kind() != ext2::S_IFDIR && !executable(stat.mode) {
+        return Err(EACCES);
+    }
+    Ok(())
+}
+
+/// Whether `path` is in /proc, for `statfs`.
+pub fn is_proc(path: &str) -> Result<bool, i64> {
+    let mut volume = fs::lock()?;
+    Ok(find(&mut volume, path, Last::Follow)?.0.proc)
+}
+
+/// Where the symbolic link at `path` points: EINVAL if it isn't one.
+pub fn read_link(path: &str) -> Result<Vec<u8>, i64> {
+    let mut volume = fs::lock()?;
+    match find(&mut volume, path, Last::Keep)? {
+        (_, Some((number, _))) => volume.read_link(number),
+        (walk, None) => {
+            procfs::lookup(&walk.path).ok_or(ENOENT)?;
+            Err(EINVAL)
+        }
+    }
+}
 
 /// A length for `truncate`/`ftruncate` (an `off_t`, so negative if its top
-/// bit is set): EINVAL if negative, EFBIG past what FAT can hold.
+/// bit is set): EINVAL if negative, EFBIG past what a file can hold.
 fn check_length(length: u64) -> Result<(), i64> {
     if (length as i64) < 0 {
         Err(EINVAL)
-    } else if length > MAX_FILE_SIZE {
+    } else if length > fs::lock()?.max_file_size() {
         Err(EFBIG)
     } else {
         Ok(())
@@ -1138,60 +1297,104 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), i64> {
 /// truncate(path, length): `ftruncate` on a file by name.
 pub fn truncate_path(path: &str, length: u64) -> Result<(), i64> {
     check_length(length)?;
-    let handle = open_handle(path, O_WRONLY)?;
-    let mut object = handle.object.lock();
-    match &mut *object {
-        Object::File(RegularFile { contents: Contents::Cached(inode), .. }) => {
-            inode.set_size(length)?;
-            inode.flush()
+    let cached = {
+        let mut volume = fs::lock()?;
+        let (number, inode) = find_inode(&mut volume, path, Last::Follow)?;
+        match inode.kind() {
+            ext2::S_IFREG => cache::open(number, inode.size),
+            ext2::S_IFDIR => return Err(EISDIR),
+            _ => return Err(EINVAL),
         }
-        Object::File(_) => Ok(()),
-        _ => Err(EISDIR),
-    }
+    };
+    cached.set_size(length)
 }
 
-/// utimensat(path): say the file last changed at `seconds` since 1970.
-/// Other things only have to exist: their times aren't kept.
-pub fn set_modified_path(path: &str, seconds: u64) -> Result<(), i64> {
-    if stat(path)?.kind != Kind::File {
-        return Ok(());
-    }
-    match fs::metadata(&resolve(path)) {
-        Some(meta) => cache::open(&meta).set_modified(seconds),
-        None => Ok(()), // in /proc
-    }
+// ------------------------------------------------------------------
+// Changing what `stat` reports.
+// ------------------------------------------------------------------
+
+/// What a call that changes an inode names it by.
+#[derive(Clone, Copy)]
+pub enum Target<'a> {
+    /// A path, and whether to follow a symbolic link at its end.
+    Path(&'a str, bool),
+    Descriptor(u64),
 }
 
-/// futimens(fd): `set_modified_path` for an open file.
-pub fn set_modified(fd: u64, seconds: u64) -> Result<(), i64> {
+/// Change `target`'s inode with `f`, and say it changed now. Things that
+/// aren't on the disk only have to be there: nothing is kept about them.
+fn change(target: Target, f: impl FnOnce(&mut Inode)) -> Result<(), i64> {
+    let (mut volume, number) = match target {
+        Target::Path(path, follow) => {
+            let mut volume = fs::lock()?;
+            let number = find_inode(&mut volume, path, last(follow))?.0;
+            (volume, number)
+        }
+        Target::Descriptor(fd) => match handle(fd)?.inode {
+            0 => return Ok(()),
+            number => (fs::lock()?, number),
+        },
+    };
+    volume.update(number, f)
+}
+
+/// chmod: the twelve permission bits. (Linux doesn't do it to symbolic
+/// links: EOPNOTSUPP.)
+pub fn set_mode(target: Target, mode: u64) -> Result<(), i64> {
+    const EOPNOTSUPP: i64 = 95;
+    if let Target::Path(path, false) = target
+        && stat(path, false)?.kind() == ext2::S_IFLNK
+    {
+        return Err(EOPNOTSUPP);
+    }
+    change(target, |inode| inode.mode = inode.kind() | (mode as u16 & 0o7777))
+}
+
+/// chown: the owner and group, each left alone if it's -1. Like Linux, it
+/// takes the set-user-ID bit off anything but a directory, and the
+/// set-group-ID bit if the group can run it.
+pub fn set_owner(target: Target, uid: u64, gid: u64) -> Result<(), i64> {
+    const LEAVE: u32 = u32::MAX;
+    let (uid, gid) = (uid as u32, gid as u32);
+    change(target, |inode| {
+        if uid != LEAVE {
+            inode.uid = uid;
+        }
+        if gid != LEAVE {
+            inode.gid = gid;
+        }
+        if !inode.is_dir() {
+            let group_id = if inode.mode & 0o010 != 0 { ext2::S_ISGID } else { 0 };
+            inode.mode &= !(0o4000 | group_id);
+        }
+    })
+}
+
+/// utimensat: when it was last used and last changed, each left alone if
+/// it's `None`.
+pub fn set_times(target: Target, accessed: Option<Time>, modified: Option<Time>) -> Result<(), i64> {
+    let (accessed, modified) = {
+        let volume = fs::lock()?;
+        (accessed.map(|time| volume.clamp_time(time)), modified.map(|time| volume.clamp_time(time)))
+    };
+    change(target, |inode| {
+        inode.accessed = accessed.unwrap_or(inode.accessed);
+        inode.modified = modified.unwrap_or(inode.modified);
+    })
+}
+
+/// fsync(fd): write the file back now, and everything it takes to find it.
+pub fn sync(fd: u64) -> Result<(), i64> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     match &*object {
-        Object::File(RegularFile { contents: Contents::Cached(inode), .. }) => inode.set_modified(seconds),
-        _ => Ok(()),
+        Object::File(RegularFile { contents: Contents::Cached(inode), .. }) => {
+            inode.flush()?;
+            fs::flush(false)
+        }
+        Object::Dir(_) => fs::flush(false),
+        _ => Err(EINVAL), // nothing to write, as on Linux
     }
-}
-
-/// link and symlink, which FAT has neither of: ENOENT without the file to
-/// link to (`from`), EEXIST if there's something at `to`, else EPERM, as
-/// on Linux's FAT.
-pub fn refuse_link(from: Option<&str>, to: &str) -> Result<i64, i64> {
-    if let Some(from) = from {
-        stat(from)?;
-    }
-    check_parent(&resolve(to))?;
-    Err(if stat(to).is_ok() { EEXIST } else { crate::linux::EPERM })
-}
-
-/// fsync(fd): write the file back now.
-pub fn sync(fd: u64) -> Result<(), i64> {
-    let handle = handle(fd)?;
-    let mut object = handle.object.lock();
-    if let Object::File(f) = &mut *object {
-        f.flush()?;
-        fs::flush();
-    }
-    Ok(())
 }
 
 /// F_GETFL.
@@ -1209,7 +1412,7 @@ pub fn set_flags(fd: u64, new: u64) -> Result<(), i64> {
 }
 
 /// close(fd): free the descriptor. If it was the last one for its
-/// description, that closes too (writing a changed file back).
+/// description, that closes too.
 pub fn close(fd: u64) -> Result<(), i64> {
     drop(scheduler::fd_take(fd).ok_or(EBADF)?);
     Ok(())
@@ -1250,191 +1453,178 @@ pub fn mmap_source(fd: u64) -> Result<MmapSource, i64> {
     }
 }
 
-/// mkdir(path).
-pub fn mkdir(path: &str) -> Result<(), i64> {
-    let path = resolve(path);
-    if fs::metadata(&path).is_some() {
+// ------------------------------------------------------------------
+// Making, naming and removing.
+// ------------------------------------------------------------------
+
+/// The directory and name for something new at `path`. EEXIST if there's
+/// something already, a symbolic link to nowhere included. A name that ends
+/// in a slash is only for a directory (`dir`): ENOENT for others.
+fn new_name(volume: &mut Locked, path: &str, dir: bool) -> Result<(u32, String), i64> {
+    let walk = fs::walk(volume, path, Last::Name)?;
+    if walk.inode.is_some() || (walk.proc && procfs::lookup(&walk.path).is_some()) {
         return Err(EEXIST);
     }
-    fs::create_dir(&path).ok_or(ENOENT)
+    if walk.proc || (walk.slash && !dir) {
+        return Err(ENOENT);
+    }
+    Ok((walk.parent, walk.name))
 }
 
-/// unlink(path) (`dir == false`) or rmdir(path) (`dir == true`). A file's
-/// cached pages leave the cache first (`cache::unlink`, keeping them for
-/// whoever has it open) and go back if the disk won't remove it.
+/// mkdir(path, mode).
+pub fn mkdir(path: &str, mode: u64) -> Result<(), i64> {
+    let mut volume = fs::lock()?;
+    let (parent, name) = new_name(&mut volume, path, true)?;
+    let mode = new_mode(ext2::S_IFDIR, mode & 0o1777); // not set-user-ID or set-group-ID, as on Linux
+    volume.create(parent, name.as_bytes(), mode, 0).map(drop)
+}
+
+/// mknod(path, mode, device): a file, FIFO, socket or device file, as the
+/// type in `mode` says; none means a file. EPERM for a directory. Returns
+/// its inode number.
+pub fn mknod(path: &str, mode: u64, device: u64) -> Result<u32, i64> {
+    let kind = match mode as u16 & ext2::S_IFMT {
+        0 => ext2::S_IFREG,
+        ext2::S_IFDIR => return Err(EPERM),
+        kind @ (ext2::S_IFREG | ext2::S_IFIFO | ext2::S_IFSOCK | ext2::S_IFCHR | ext2::S_IFBLK) => kind,
+        _ => return Err(EINVAL),
+    };
+    let mut volume = fs::lock()?;
+    let (parent, name) = new_name(&mut volume, path, false)?;
+    // The number is 32 bits.
+    volume.create(parent, name.as_bytes(), new_mode(kind, mode), device as u32 as u64)
+}
+
+/// symlink(target, path): `path` becomes a link to `target`, whatever that
+/// is.
+pub fn symlink(target: &str, path: &str) -> Result<(), i64> {
+    let mut volume = fs::lock()?;
+    let (parent, name) = new_name(&mut volume, path, false)?;
+    volume.symlink(parent, name.as_bytes(), target.as_bytes()).map(drop)
+}
+
+/// link(from, to): another name for the file at `from`. EPERM for a
+/// directory; EXDEV out of /proc.
+pub fn link(from: Target, to: &str) -> Result<(), i64> {
+    let mut volume = match from {
+        // Looked at before the volume is locked: it needs the descriptor.
+        Target::Descriptor(fd) => {
+            let number = handle(fd)?.inode;
+            let mut volume = fs::lock()?;
+            let (parent, name) = new_name(&mut volume, to, false)?;
+            return if number == 0 { Err(EXDEV) } else { volume.link(number, parent, name.as_bytes()) };
+        }
+        Target::Path(..) => fs::lock()?,
+    };
+    let Target::Path(from, follow) = from else { unreachable!() };
+    let (_, found) = find(&mut volume, from, last(follow))?;
+    let (parent, name) = new_name(&mut volume, to, false)?;
+    volume.link(found.ok_or(EXDEV)?.0, parent, name.as_bytes())
+}
+
+/// A call removed inode `number`'s last name: it's freed, now or when the
+/// last descriptor for it closes. Unlocks the volume.
+fn removed(mut volume: Locked, number: u32) -> Result<(), i64> {
+    // A socket bound there can't be found by it any more, nor a FIFO.
+    crate::socket::forget_file(number);
+    FIFOS.lock().retain(|(inode, _)| *inode != number);
+    match cache::forget(number) {
+        Some(cached) => {
+            drop(volume); // dropping the file may need it
+            drop(cached);
+            Ok(())
+        }
+        None => volume.release(number),
+    }
+}
+
+/// unlink(path) (`dir == false`) or rmdir(path) (`dir == true`).
 pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
     check_entry_name(path, Some(dir))?;
-    let written = path;
-    let path = resolve(path);
-    let meta = fs::metadata(&path).ok_or(ENOENT)?;
-    match (meta.is_dir, dir) {
-        (true, false) => return Err(EISDIR),
-        (false, _) if dir || names_dir(written) => return Err(ENOTDIR),
-        _ => {}
+    let mut volume = fs::lock()?;
+    let walk = fs::walk(&mut volume, path, Last::Name)?;
+    if walk.proc {
+        procfs::lookup(&walk.path).ok_or(ENOENT)?;
+        return Err(if walk.path == "/proc" { EBUSY } else { EPERM });
     }
-    if dir && !fs::list_dir(&path).ok_or(EIO)?.is_empty() {
-        return Err(ENOTEMPTY);
+    let inode = volume.inode(walk.inode.ok_or(ENOENT)?)?;
+    let name = walk.name.as_bytes();
+    if dir {
+        return volume.rmdir(walk.parent, name); // ENOTDIR if it isn't one
     }
-    let unlinked = if dir { cache::Unlinked::NONE } else { cache::unlink(&meta.canonical)? };
-    if fs::remove(&path).is_none() {
-        cache::relink(unlinked);
-        return Err(EIO);
+    if walk.slash && !inode.is_dir() {
+        return Err(ENOTDIR);
     }
-    // A socket bound there can't be found by it any more.
-    crate::socket::forget_path(&meta.canonical);
-    Ok(())
+    match volume.unlink(walk.parent, name)? {
+        Some(number) => removed(volume, number),
+        None => Ok(()),
+    }
 }
 
 /// renameat2's flags: fail rather than replace, and swap the two.
 pub const RENAME_NOREPLACE: u64 = 1;
 pub const RENAME_EXCHANGE: u64 = 2;
 
-/// Rename what's at canonical path `canonical`, named `from`, to `to` on
-/// the disk, keeping the cache in step (`cache::rename`).
-fn move_entry(canonical: &str, from: &str, to: &str) -> Option<()> {
-    cache::rename(canonical, || {
-        fs::rename(from, to)?;
-        fs::metadata(to).map(|meta| meta.canonical)
-    })
-}
-
-/// RENAME_EXCHANGE: swap what `from` and `to` (resolved) name, both of
-/// which must exist; a file and a directory may swap. FAT has no
-/// exchange of its own, so it's three renames through a temporary name
-/// beside `from`, each undone if a later one fails. Neither may be inside
-/// the other (EINVAL).
-fn exchange(from: &str, to: &str, source: &fs::Metadata) -> Result<(), i64> {
-    let target = fs::metadata(to).ok_or(ENOENT)?;
-    if target.canonical == source.canonical {
-        return Ok(());
-    }
-    let inside = |outer: &fs::Metadata, inner: &fs::Metadata| inner.canonical.starts_with(&(outer.canonical.clone() + "/"));
-    if inside(source, &target) || inside(&target, source) {
-        return Err(EINVAL);
-    }
-    let temporary = (0..100)
-        .map(|n| alloc::format!("{from}.~x{n}"))
-        .find(|candidate| fs::metadata(candidate).is_none())
-        .ok_or(EEXIST)?;
-    move_entry(&source.canonical, from, &temporary).ok_or(EIO)?;
-    let parked = fs::metadata(&temporary).ok_or(EIO)?.canonical;
-    if move_entry(&target.canonical, to, from).is_none() {
-        let _ = move_entry(&parked, &temporary, from);
-        return Err(EIO);
-    }
-    if move_entry(&parked, &temporary, to).is_none() {
-        if let Some(moved) = fs::metadata(from) {
-            let _ = move_entry(&moved.canonical, from, to);
-        }
-        let _ = move_entry(&parked, &temporary, from);
-        return Err(EIO);
-    }
-    Ok(())
-}
-
-/// rename(from, to). Replaces an existing file at `to`, as Linux does
-/// (FAT itself can't, so it's removed first).
-///
-/// FAT names are case-insensitive, and a long name has a short alias, so
-/// `from` and `to` can name the same file (`mv notes NOTES`, or
-/// `mv LONGFI~1.TXT longfilename.txt`): their canonical paths match. Then
-/// nothing may be removed, since that would delete the file itself. As on
-/// Linux, renaming a file to another name for itself does nothing, except
-/// that a change of case only is made, through a temporary name, since FAT
-/// sees the new name as already taken.
+/// rename(from, to). Replaces an existing file at `to`, or an empty
+/// directory if `from` is one too.
 ///
 /// `flags` are renameat2's: RENAME_NOREPLACE fails with EEXIST if `to`
-/// exists, RENAME_EXCHANGE swaps the two (`exchange`); anything else, or
-/// both, is EINVAL, as on Linux's FAT (RENAME_WHITEOUT included). Checked
-/// in Linux's order: the names, then both parent directories (ENOENT,
-/// ENOTDIR), then what's there.
+/// exists, RENAME_EXCHANGE swaps the two; anything else, or both, is EINVAL
+/// (RENAME_WHITEOUT included). Checked in Linux's order: the names, then
+/// both parent directories (ENOENT, ENOTDIR), then what's there.
 pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), i64> {
     if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 || flags == RENAME_NOREPLACE | RENAME_EXCHANGE {
         return Err(EINVAL);
     }
     check_entry_name(from, None)?;
     check_entry_name(to, None)?;
-    let (written_from, written_to) = (from, to);
-    let (from, to) = (resolve(from), resolve(to));
-    check_parent(&from)?;
-    check_parent(&to)?;
-    let source = fs::metadata(&from).ok_or(ENOENT)?;
-    if !source.is_dir && (names_dir(written_from) || names_dir(written_to)) {
+    let mut volume = fs::lock()?;
+    let source = fs::walk(&mut volume, from, Last::Name)?;
+    let target = fs::walk(&mut volume, to, Last::Name)?;
+    if source.proc || target.proc {
+        return Err(if source.proc && target.proc { EPERM } else { EXDEV });
+    }
+    let number = source.inode.ok_or(ENOENT)?;
+    let exchange = flags & RENAME_EXCHANGE != 0;
+    if exchange && target.inode.is_none() {
+        return Err(ENOENT);
+    }
+    if flags & RENAME_NOREPLACE != 0 && target.inode.is_some() {
+        return Err(EEXIST);
+    }
+    // A name that ends in a slash is a directory's: whichever is moved to
+    // `to`, and there's `from` for the other in an exchange.
+    let slash = source.slash || (target.slash && !exchange);
+    if slash && !volume.inode(number)?.is_dir() {
         return Err(ENOTDIR);
     }
-    if flags & RENAME_EXCHANGE != 0 {
-        return exchange(&from, &to, &source);
+    if let Some(there) = target.inode.filter(|_| exchange && target.slash)
+        && !volume.inode(there)?.is_dir()
+    {
+        return Err(ENOTDIR);
     }
-    // A directory can't go inside itself: FAT would let it, and it would
-    // be cut off from the root, contents and all.
-    if source.is_dir {
-        let parent = &to[..to.rfind('/').unwrap_or(0)];
-        let parent = fs::metadata(if parent.is_empty() { "/" } else { parent }).ok_or(ENOENT)?; // there: `check_parent`
-        let inside = parent.canonical == source.canonical
-            || parent.canonical.starts_with(&(source.canonical.clone() + "/"));
-        if inside {
-            return Err(EINVAL);
-        }
+    let (from, to) = (source.name.as_bytes(), target.name.as_bytes());
+    if exchange {
+        return volume.exchange(source.parent, from, target.parent, to);
     }
-    let new_canonical = || fs::metadata(&to).map(|m| m.canonical);
-    match fs::metadata(&to) {
-        Some(target) if target.canonical == source.canonical => {
-            if from == to || !from.eq_ignore_ascii_case(&to) {
-                return Ok(());
-            }
-            let temporary = (0..100)
-                .map(|n| alloc::format!("{to}.~mv{n}"))
-                .find(|candidate| fs::metadata(candidate).is_none())
-                .ok_or(EEXIST)?;
-            cache::rename(&source.canonical, || {
-                fs::rename(&from, &temporary)?;
-                if fs::rename(&temporary, &to).is_none() {
-                    let _ = fs::rename(&temporary, &from); // put it back
-                    return None;
-                }
-                new_canonical()
-            })
-            .ok_or(EIO)
-        }
-        Some(_) if flags & RENAME_NOREPLACE != 0 => Err(EEXIST),
-        Some(target) => {
-            if target.is_dir != source.is_dir {
-                return Err(if target.is_dir { EISDIR } else { ENOTDIR });
-            }
-            if target.is_dir && !fs::list_dir(&to).ok_or(EIO)?.is_empty() {
-                return Err(ENOTEMPTY);
-            }
-            // Its cached pages leave the cache only once it's off the
-            // disk; if it won't go, its descriptors keep writing to it.
-            let unlinked = if target.is_dir { cache::Unlinked::NONE } else { cache::unlink(&target.canonical)? };
-            if fs::remove(&to).is_none() {
-                cache::relink(unlinked);
-                return Err(EIO);
-            }
-            cache::rename(&source.canonical, || fs::rename(&from, &to).and_then(|_| new_canonical())).ok_or(EIO)
-        }
-        None => cache::rename(&source.canonical, || fs::rename(&from, &to).and_then(|_| new_canonical())).ok_or(EIO),
+    match volume.rename(source.parent, from, target.parent, to, false)? {
+        Some(replaced) => removed(volume, replaced),
+        None => Ok(()),
     }
 }
 
 /// chdir(path).
 pub fn chdir(path: &str) -> Result<(), i64> {
-    let path = resolve(path);
-    if procfs::is_proc_path(&path) {
-        return match procfs::lookup(&path).ok_or(ENOENT)? {
-            procfs::Node::Dir(_) => {
-                scheduler::set_current_cwd(path);
-                Ok(())
-            }
-            procfs::Node::File(_) => Err(ENOTDIR),
-        };
+    let mut volume = fs::lock()?;
+    let (walk, found) = find(&mut volume, path, Last::Follow)?;
+    drop(volume);
+    let is_dir = match found {
+        Some((_, inode)) => inode.is_dir(),
+        None => matches!(procfs::lookup(&walk.path).ok_or(ENOENT)?, procfs::Node::Dir(_)),
+    };
+    if !is_dir {
+        return Err(ENOTDIR);
     }
-    match fs::metadata(&path) {
-        Some(meta) if meta.is_dir => {
-            scheduler::set_current_cwd(path);
-            Ok(())
-        }
-        Some(_) => Err(ENOTDIR),
-        None => Err(ENOENT),
-    }
+    scheduler::set_current_cwd(walk.path);
+    Ok(())
 }

@@ -291,8 +291,10 @@ struct Thread {
     /// `files_struct` is (`fork` copies it). `None` until first used.
     open_files: Option<SharedFiles>,
     /// Current working directory, as an absolute path; empty means the
-    /// root. Relative paths resolve against it (`file::resolve`).
+    /// root. Relative paths start from it (`fs::walk`).
     cwd: String,
+    /// The permissions new files don't get (`umask`).
+    umask: u16,
     /// The process that started this one (by `fork`, or Velora's
     /// `spawn`), which `wait4` reports its exit to; 0 for none.
     parent: Pid,
@@ -570,6 +572,7 @@ impl Thread {
             mmap_claim: None,
             open_files: None,
             cwd: String::new(),
+            umask: 0o022,
             parent: 0,
             pgid: 0,
             sid: 0,
@@ -899,8 +902,8 @@ fn sync_group(state: &mut SchedulerState, from: ThreadId, heap: bool) {
     if !(0..MAX_THREADS).any(|slot| is_sibling(state, slot, tgid, from)) {
         return;
     }
-    let (memory, actions, parent, pgid, sid, identity) =
-        (source.user_memory, source.signals.actions, source.parent, source.pgid, source.sid, source.identity);
+    let (memory, actions, parent, pgid, sid, identity, umask) =
+        (source.user_memory, source.signals.actions, source.parent, source.pgid, source.sid, source.identity, source.umask);
     // The descriptor table is shared already: only the directory is copied.
     let cwd = heap.then(|| source.cwd.clone());
     for slot in 0..MAX_THREADS {
@@ -914,6 +917,7 @@ fn sync_group(state: &mut SchedulerState, from: ThreadId, heap: bool) {
         thread.pgid = pgid;
         thread.sid = sid;
         thread.identity = identity;
+        thread.umask = umask;
         if let Some(cwd) = &cwd {
             thread.cwd = cwd.clone();
         }
@@ -1260,6 +1264,16 @@ pub fn current_cwd() -> String {
 /// Change the running thread's current directory to absolute path `path`.
 pub fn set_current_cwd(path: String) {
     with_process(|thread| thread.cwd = path);
+}
+
+/// The running process's umask: the permissions files it makes don't get.
+pub fn current_umask() -> u16 {
+    with_current_thread(|thread| thread.umask)
+}
+
+/// Change the running process's umask. Returns the old one.
+pub fn set_current_umask(umask: u16) -> u16 {
+    with_process(|thread| core::mem::replace(&mut thread.umask, umask))
 }
 
 /// Run `f` with the kernel's own page table active, then switch back to
@@ -3214,14 +3228,15 @@ pub fn fork_current(
         unsafe { Cr3::write(state.kernel_page_table, flags) };
         let current = state.current;
         let (child_slot, _) = unpack_pid(child);
-        let (files, cwd, user_memory, pgid, sid, signals, identity, grandparent, own_exit_signal) = {
+        let (files, cwd, umask, user_memory, pgid, sid, signals, identity, grandparent, own_exit_signal) = {
             let me = state.threads[current].as_mut().expect("current thread missing");
             let files = files_of(me).lock().copy();
-            (Some(Arc::new(spin::Mutex::new(files))), me.cwd.clone(), me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity, me.parent, me.exit_signal)
+            (Some(Arc::new(spin::Mutex::new(files))), me.cwd.clone(), me.umask, me.user_memory, me.pgid, me.sid, me.signals.for_fork(), me.identity, me.parent, me.exit_signal)
         };
         let thread = state.threads[child_slot].as_mut().expect("fork child missing");
         thread.open_files = files; // the console defaults it was given are dropped here
         thread.cwd = cwd;
+        thread.umask = umask;
         thread.user_memory = user_memory;
         // CLONE_PARENT: a sibling of the caller, which ends with the
         // caller's own exit signal, as on Linux.
@@ -3307,12 +3322,13 @@ pub fn spawn_thread(
         let (child_slot, _) = unpack_pid(child);
         let me = state.threads[current].as_mut().expect("current thread missing");
         let files = Some(files_of(me).clone()); // the same table
-        let (files, cwd, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
-            (files, me.cwd.clone(), me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
+        let (files, cwd, umask, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
+            (files, me.cwd.clone(), me.umask, me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
         let signals = me.signals.for_thread();
         let thread = state.threads[child_slot].as_mut().expect("new thread missing");
         thread.open_files = files;
         thread.cwd = cwd;
+        thread.umask = umask;
         thread.user_memory = user_memory;
         thread.parent = parent;
         thread.pgid = pgid;

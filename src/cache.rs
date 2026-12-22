@@ -5,15 +5,14 @@
 // next open (or the next `execve` of BusyBox) doesn't go back to the disk.
 //
 // Each file on the disk that's been opened has an `Inode` here, found by
-// its canonical path (`fs::Metadata::canonical`: every part's 8.3 short
-// name), which is the same however the file is named. FAT matches names
-// regardless of case and accepts a short alias for a long name, so a path
-// as typed isn't enough: two spellings would get two inodes, each with its
-// own copy of the file. Every path this module takes is canonical.
+// its inode number, which is the same whatever name the file was opened by.
 // Its pages are loaded when first read, a run of up to `READ_AHEAD` at a
-// time; a write changes the pages and marks them dirty. Dirty pages go
-// back to the disk (`fs::write_back`) when the file is fsync'ed, when a
-// descriptor for it is closed, or when the page has to be evicted.
+// time; a write changes the pages and marks them dirty. Dirty pages go back
+// to the disk when the file is fsync'ed, every couple of seconds
+// (`write_dirty`, from src/fs.rs's `flusher`), or when the page has to be
+// evicted. The rest of a file (its size, times, and which blocks it has) is
+// the volume's (src/ext2.rs), and changes there at once: so a write to a
+// full disk fails when it's made, not later.
 //
 // Each page is a physical frame from the frame allocator, reached through
 // the bootloader's map of all physical memory, rather than heap memory:
@@ -35,16 +34,17 @@
 // ordinary page again. `sync_shared` writes those pages back, on `munmap`,
 // `msync`, `execve` and exit.
 //
-// A file that's unlinked while still open keeps its contents, as on
-// Linux: the rest of it is read in, and the inode leaves the table, so its
-// pages live until the last descriptor closes and are never written back.
+// A file whose last name is removed while it's still open stays on the
+// disk, without a name, until the last descriptor closes. It leaves the
+// table at once (`forget`), and dropping its `Inode` frees it on the disk.
 //
 // Locks. The table (`INODES`) is only held briefly, and never while
-// waiting for an inode's lock: an inode's lock can be held across disk
-// I/O, and its holder may need the table. Eviction only ever `try_lock`s
-// other inodes, skipping busy ones. Every lock is taken by yielding until
-// it's free, as `fs::lock_volume` does: the holder can be preempted, and with
-// interrupts on, spinning would just waste its turn.
+// waiting for another lock. A file's lock can be held across disk I/O, and
+// the volume's (`fs::lock`) is taken while holding it, never the other way
+// round. Eviction only ever `try_lock`s other files, skipping busy ones.
+// Every lock is taken by yielding until it's free, as `fs::lock` does: the
+// holder can be preempted, and with interrupts on, spinning would just waste
+// its turn.
 //
 // Like src/file.rs, everything here runs with the kernel's page table
 // active.
@@ -53,10 +53,9 @@
 use crate::fs;
 use crate::memory::{self, GlobalFrameAllocator};
 use alloc::collections::BTreeMap;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, MutexGuard};
 use x86_64::structures::paging::{FrameAllocator, FrameDeallocator, PhysFrame};
 
@@ -64,9 +63,9 @@ pub const PAGE_SIZE: usize = 4096;
 
 /// How many pages one cache miss reads from the disk: the missed page and
 /// the ones after it, which a program reading the file in order will want
-/// next. Each disk read finds the file again, so
-/// reading 64 KiB at once is much cheaper than 16 separate pages.
-const READ_AHEAD: u64 = 16;
+/// next. Reading 128 KiB with one command is much cheaper than 32 pages
+/// with one each.
+const READ_AHEAD: u64 = 32;
 
 /// How many pages one eviction frees, so it doesn't run again for the
 /// very next page.
@@ -74,32 +73,18 @@ const EVICT_BATCH: usize = 32;
 
 /// One file's cached contents.
 pub struct Inode {
+    number: u32,
     state: Mutex<State>,
+    /// Its last name is gone: when nothing uses it any more, it's freed.
+    unnamed: AtomicBool,
 }
 
 struct State {
-    /// Where the file is on the disk (canonical). `None` once it's been
-    /// unlinked: its
-    /// contents are all in `pages` then, and nothing is written back.
-    path: Option<String>,
-    /// The file's length, as programs see it.
+    number: u32,
+    /// The file's length: the same as on the disk.
     size: u64,
-    /// How many leading bytes can be read from the disk. Past this, a page
-    /// that isn't cached is zeros: the file was shortened (and maybe grown
-    /// again) since it was last written back, or extended past its end.
-    backed: u64,
-    /// How long the file is on the disk.
-    on_disk: u64,
-    /// When its contents last changed, in seconds since 1970, rounded as FAT
-    /// keeps it (`fs::round_time`).
-    modified: u64,
-    /// `modified` has changed, maybe alone, and isn't on the disk yet.
-    restamped: bool,
     /// Cached pages, by page number within the file.
     pages: BTreeMap<u64, Page>,
-    /// Being read in whole by `unlink`: none of its pages may be evicted,
-    /// or they'd read back as zeros once it's off the disk.
-    pinned: bool,
 }
 
 struct Page {
@@ -112,8 +97,10 @@ struct Page {
     used: u64,
 }
 
-/// Every cached file, by canonical path.
-static INODES: Mutex<BTreeMap<String, Arc<Inode>>> = Mutex::new(BTreeMap::new());
+/// Every cached file that has a name, by inode number.
+static INODES: Mutex<BTreeMap<u32, Arc<Inode>>> = Mutex::new(BTreeMap::new());
+/// Whether any page has been made dirty since `write_dirty` last ran.
+static CHANGED: AtomicBool = AtomicBool::new(false);
 /// How many pages the cache holds, across every inode.
 static CACHED_PAGES: AtomicUsize = AtomicUsize::new(0);
 /// How many pages are `shared_writable`, so `sync_shared` has nothing to
@@ -130,10 +117,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         }
         crate::scheduler::yield_now();
     }
-}
-
-fn key(path: &str) -> String {
-    path.to_ascii_uppercase()
 }
 
 fn tick() -> u64 {
@@ -154,10 +137,6 @@ impl Page {
     /// Nothing to write back, and nothing maps it: it can be dropped.
     fn evictable(&self) -> bool {
         !self.dirty && !self.shared_writable && !memory::frame_is_shared(self.frame)
-    }
-
-    fn needs_writing(&self) -> bool {
-        self.dirty || self.shared_writable
     }
 
     fn bytes(&mut self) -> &mut [u8; PAGE_SIZE] {
@@ -200,13 +179,17 @@ impl Drop for State {
     }
 }
 
-impl State {
-    /// Its contents change now.
-    fn touch(&mut self) {
-        self.modified = fs::round_time(crate::time::now().0);
-        self.restamped = true;
+impl Drop for Inode {
+    fn drop(&mut self) {
+        if *self.unnamed.get_mut()
+            && let Ok(mut volume) = fs::lock()
+        {
+            let _ = volume.release(self.number);
+        }
     }
+}
 
+impl State {
     /// A frame for a new page of this file, zeroed. Makes room first if
     /// the cache is full; `None` if memory has run out even after that.
     fn new_frame(&mut self) -> Option<PhysFrame> {
@@ -226,14 +209,11 @@ impl State {
     /// after it, up to `READ_AHEAD`) from the disk if it isn't. Returns it.
     fn page(&mut self, index: u64) -> Result<&mut Page, i64> {
         if !self.pages.contains_key(&index) {
-            let start = index * PAGE_SIZE as u64;
-            let count = if start >= self.backed || self.path.is_none() {
-                1 // nothing on the disk: a page of zeros
+            let end = self.size.div_ceil(PAGE_SIZE as u64);
+            let count = if index >= end {
+                1 // past the end: a page of zeros
             } else {
-                let backed_pages = self.backed.div_ceil(PAGE_SIZE as u64);
-                (index..(index + READ_AHEAD).min(backed_pages))
-                    .take_while(|i| !self.pages.contains_key(i))
-                    .count() as u64
+                (index..(index + READ_AHEAD).min(end)).take_while(|i| !self.pages.contains_key(i)).count()
             };
             let mut frames = Vec::new();
             for _ in 0..count {
@@ -243,15 +223,13 @@ impl State {
                     None => return Err(crate::file::ENOMEM),
                 }
             }
-            if start < self.backed
-                && let Some(path) = &self.path
-            {
+            if index < end {
                 // Safety: the frames are fresh, each referenced once here.
                 let mut buffers: Vec<&mut [u8]> =
                     frames.iter().map(|&f| unsafe { frame_bytes(f) }.as_mut_slice()).collect();
-                if fs::read_at(path, start, self.backed - start, &mut buffers).is_none() {
+                if let Err(errno) = fs::lock().and_then(|mut volume| volume.read_pages(self.number, index, &mut buffers)) {
                     frames.into_iter().for_each(free_frame);
-                    return Err(crate::file::EIO);
+                    return Err(errno);
                 }
             }
             let now = tick();
@@ -264,41 +242,73 @@ impl State {
         Ok(page)
     }
 
-    /// Write every dirty page back, and make the file on the disk exactly
-    /// `size` bytes long.
-    fn write_back(&mut self) -> Result<(), i64> {
-        // Whether a shared mapping was written to can't be seen: say it was.
-        if self.path.is_some() && self.pages.values().any(|p| p.shared_writable) {
-            self.touch();
+    /// Write every dirty page back. With `mapped`, also those a program has
+    /// mapped shared and writable: whether they changed can't be seen, so
+    /// that says they did.
+    fn write_back(&mut self, mapped: bool) -> Result<(), i64> {
+        let mapped = mapped && self.pages.values().any(|page| page.shared_writable);
+        if !mapped && !self.pages.values().any(|page| page.dirty) {
+            return Ok(());
         }
-        let Some(path) = &self.path else { return Ok(()) };
         let size = self.size;
+        let mut volume = fs::lock()?;
         let mut pieces: Vec<(u64, &[u8])> = Vec::new();
-        for (&index, page) in self.pages.iter().filter(|(_, p)| p.needs_writing()) {
-            let offset = index * PAGE_SIZE as u64;
-            if offset >= size {
+        for (&index, page) in self.pages.iter().filter(|(_, p)| p.dirty || (mapped && p.shared_writable)) {
+            let start = index * PAGE_SIZE as u64;
+            if start >= size {
                 continue; // wholly past the end: nothing of it is the file's
             }
-            let length = (size - offset).min(PAGE_SIZE as u64) as usize;
-            // Safety: read-only views, while `self` is borrowed.
-            let bytes: &[u8; PAGE_SIZE] = unsafe { frame_bytes(page.frame) };
-            pieces.push((offset, &bytes[..length]));
+            // Safety: the pages are only looked at here, one at a time,
+            // while `self` is borrowed.
+            let bytes = unsafe { frame_bytes(page.frame) };
+            let end = size.min(start + PAGE_SIZE as u64);
+            if page.shared_writable {
+                // A program can write past the end of the file in its last
+                // page, but that's not part of it.
+                bytes[(end - start) as usize..].fill(0);
+                volume.allocate(self.number, start, end)?;
+            }
+            pieces.push((index, bytes));
         }
-        if pieces.is_empty() && self.backed == size && self.on_disk == size && !self.restamped {
-            return Ok(()); // already matches the disk
+        volume.write_pages(self.number, &pieces)?;
+        if mapped {
+            volume.update(self.number, |inode| inode.modified = inode.changed)?;
         }
-        fs::write_back(path, self.backed, &pieces, size, self.modified).ok_or(crate::file::EIO)?;
-        drop(pieces);
+        drop(volume);
         for page in self.pages.values_mut() {
             page.dirty = false;
-            if page.shared_writable && !memory::frame_is_shared(page.frame) {
+            if mapped && page.shared_writable && !memory::frame_is_shared(page.frame) {
                 page.shared_writable = false; // unmapped: it can't change now
                 SHARED_WRITABLE.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        self.backed = size;
-        self.on_disk = size;
-        self.restamped = false;
+        Ok(())
+    }
+
+    /// Write `data` at `within` in page `index`, growing the file if that's
+    /// past its end.
+    fn write_page(&mut self, index: u64, within: usize, data: &[u8]) -> Result<(), i64> {
+        let start = index * PAGE_SIZE as u64 + within as u64;
+        let end = start + data.len() as u64;
+        // In memory first: the file mustn't grow over a page there's no
+        // memory for.
+        if data.len() == PAGE_SIZE && !self.pages.contains_key(&index) {
+            // Every byte gets replaced: no need to read it first.
+            let frame = self.new_frame().ok_or(crate::file::ENOMEM)?;
+            if let Err(errno) = fs::lock().and_then(|mut volume| volume.prepare_write(self.number, start, end)) {
+                free_frame(frame);
+                return Err(errno);
+            }
+            self.pages.insert(index, Page { frame, dirty: false, shared_writable: false, used: tick() });
+        } else {
+            self.page(index)?;
+            fs::lock()?.prepare_write(self.number, start, end)?;
+        }
+        self.size = self.size.max(end);
+        let page = self.pages.get_mut(&index).unwrap();
+        page.bytes()[within..within + data.len()].copy_from_slice(data);
+        page.dirty = true;
+        CHANGED.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -312,19 +322,17 @@ impl State {
 /// Drop up to `count` of the least recently used clean pages from the
 /// cache, from `own` (the inode the caller has locked) and whichever other
 /// inodes aren't busy. If too few pages are clean, files are written back
-/// first so their pages can go. The pages of unlinked files stay: they
-/// couldn't be read again.
+/// first so their pages can go.
 fn evict(own: &mut State, count: usize) {
     let others: Vec<Arc<Inode>> = lock(&INODES).values().cloned().collect();
     let mut guards: Vec<MutexGuard<'_, State>> = others.iter().filter_map(|i| i.state.try_lock()).collect();
     let mut states: Vec<&mut State> = guards.iter_mut().map(|g| &mut **g).collect();
     states.push(own);
-    states.retain(|s| s.path.is_some() && !s.pinned);
 
     let clean = |states: &[&mut State]| states.iter().flat_map(|s| s.pages.values()).filter(|p| p.evictable()).count();
     if clean(&states) < count {
         for state in states.iter_mut() {
-            let _ = state.write_back();
+            let _ = state.write_back(true);
         }
     }
 
@@ -354,73 +362,39 @@ fn prune() {
     });
 }
 
-/// The inode for the file on the disk that `meta` describes, from the
-/// table if it's there.
-pub fn open(meta: &fs::Metadata) -> Arc<Inode> {
-    let (path, size) = (meta.canonical.as_str(), meta.size);
-    let mut table = lock(&INODES);
-    table
-        .entry(key(path))
+/// Inode `number`, a file `size` bytes long, from the table if it's there.
+/// Called with the volume locked, so it can't be removed meanwhile.
+pub fn open(number: u32, size: u64) -> Arc<Inode> {
+    lock(&INODES)
+        .entry(number)
         .or_insert_with(|| {
             Arc::new(Inode {
-                state: Mutex::new(State {
-                    path: Some(String::from(path)),
-                    size,
-                    backed: size,
-                    on_disk: size,
-                    modified: meta.modified,
-                    restamped: false,
-                    pages: BTreeMap::new(),
-                    pinned: false,
-                }),
+                number,
+                state: Mutex::new(State { number, size, pages: BTreeMap::new() }),
+                unnamed: AtomicBool::new(false),
             })
         })
         .clone()
 }
 
-/// The cached inode for `path`, if there is one.
-fn find(path: &str) -> Option<Arc<Inode>> {
-    lock(&INODES).get(&key(path)).cloned()
-}
-
-/// The length of the file at canonical path `path`, and when it last
-/// changed, as the cache sees them (which can be ahead of the disk), if
-/// it's cached.
-pub fn size_and_time(path: &str) -> Option<(u64, u64)> {
-    let inode = find(path)?;
-    let state = lock(&inode.state);
-    Some((state.size, state.modified))
-}
-
-/// The whole file at `path` (any spelling), through the cache. For
-/// `execve`.
-pub fn read_whole(path: &str) -> Option<Vec<u8>> {
-    let meta = fs::metadata(path).filter(|m| !m.is_dir)?;
-    let inode = open(&meta);
-    let mut data = alloc::vec![0u8; inode.size() as usize];
-    let count = inode.read(0, &mut data).ok()?;
-    data.truncate(count);
-    Some(data)
+/// Inode `number`'s last name was removed: take it out of the table, if it's
+/// there. Called with the volume locked; once it isn't, drop the result, and
+/// when nobody else has the file open either, that frees it on the disk. If
+/// it's not in the table, the caller frees it (`ext2::Volume::release`).
+pub fn forget(number: u32) -> Option<Arc<Inode>> {
+    let inode = lock(&INODES).remove(&number)?;
+    inode.unnamed.store(true, Ordering::Relaxed);
+    Some(inode)
 }
 
 impl Inode {
+    /// Its inode number.
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
     pub fn size(&self) -> u64 {
         lock(&self.state).size
-    }
-
-    /// When its contents last changed, in seconds since 1970.
-    pub fn modified(&self) -> u64 {
-        lock(&self.state).modified
-    }
-
-    /// Say it last changed at `seconds` since 1970 (`utimensat`), on the
-    /// disk too.
-    pub fn set_modified(&self, seconds: u64) -> Result<(), i64> {
-        let mut state = lock(&self.state);
-        state.write_back()?; // first: that can set the time itself
-        state.modified = fs::round_time(seconds);
-        state.restamped = true;
-        state.write_back()
     }
 
     /// Read from `offset` into `buf`, as far as the end of the file.
@@ -444,36 +418,26 @@ impl Inode {
     }
 
     /// Write `data` at `offset`, growing the file if it goes past the end.
-    /// A gap left between the old end and `offset` reads as zeros.
-    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), i64> {
+    /// A gap left between the old end and `offset` reads as zeros. Returns
+    /// how much was written: less than all of it if the disk filled up on the
+    /// way, and ENOSPC if it was full already.
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<usize, i64> {
         let mut state = lock(&self.state);
         let end = offset.checked_add(data.len() as u64).ok_or(crate::file::EFBIG)?;
-        if !data.is_empty() {
-            state.touch();
-        }
         let mut position = offset;
         while position < end {
             let index = position / PAGE_SIZE as u64;
             let within = (position % PAGE_SIZE as u64) as usize;
             let count = (PAGE_SIZE - within).min((end - position) as usize);
-            let page = if count == PAGE_SIZE && !state.pages.contains_key(&index) {
-                // Every byte gets replaced: no need to read it first.
-                let frame = state.new_frame().ok_or(crate::file::ENOMEM)?;
-                state.pages.entry(index).or_insert(Page { frame, dirty: false, shared_writable: false, used: tick() })
-            } else {
-                state.page(index)?
-            };
             let done = (position - offset) as usize;
-            page.bytes()[within..within + count].copy_from_slice(&data[done..done + count]);
-            page.dirty = true;
-            position += count as u64;
-            // Grown page by page, not once at the end: making room for the
-            // next page can write this file back (`evict`), and that must
-            // see a size that covers every page written so far, or it
-            // would store them cut short and then let them go as clean.
-            state.size = state.size.max(position);
+            let written = state.write_page(index, within, &data[done..done + count]);
+            match written {
+                Err(errno) if done == 0 => return Err(errno),
+                Err(_) => return Ok(done),
+                Ok(()) => position += count as u64,
+            }
         }
-        Ok(())
+        Ok(data.len())
     }
 
     /// Cut the file down, or extend it with zeros, to `length` bytes.
@@ -488,18 +452,17 @@ impl Inode {
                 let page = state.page(boundary)?;
                 page.bytes()[within..].fill(0);
                 page.dirty = true;
+                CHANGED.store(true, Ordering::Relaxed);
             }
             state.free_pages_from(length.div_ceil(PAGE_SIZE as u64));
-            state.backed = state.backed.min(length);
         }
         state.size = length;
-        state.touch();
-        Ok(())
+        fs::lock()?.truncate(self.number, length)
     }
 
     /// Write the file's changes back to the disk now.
     pub fn flush(&self) -> Result<(), i64> {
-        lock(&self.state).write_back()
+        lock(&self.state).write_back(true)
     }
 
     /// Page `index` of the file, for `mmap` to map into a program, with
@@ -511,6 +474,13 @@ impl Inode {
         let mut state = lock(&self.state);
         if index * PAGE_SIZE as u64 >= state.size {
             return Err(crate::file::ENXIO);
+        }
+        state.page(index)?;
+        if shared_writable {
+            // Writes to it can't fail later, so it needs its blocks now.
+            let start = index * PAGE_SIZE as u64;
+            let end = state.size.min(start + PAGE_SIZE as u64);
+            fs::lock()?.allocate(self.number, start, end)?;
         }
         let page = state.page(index)?;
         if !memory::share_frame(page.frame) {
@@ -535,7 +505,7 @@ pub fn sync_shared() {
     for inode in inodes {
         let mut state = lock(&inode.state);
         if state.pages.values().any(|p| p.shared_writable) {
-            let _ = state.write_back();
+            let _ = state.write_back(true);
         }
     }
 }
@@ -552,7 +522,7 @@ pub fn sync_frames(frames: &[PhysFrame]) {
     for inode in inodes {
         let mut state = lock(&inode.state);
         if state.pages.values().any(|p| p.shared_writable && wanted.contains(&p.frame.start_address().as_u64())) {
-            let _ = state.write_back();
+            let _ = state.write_back(true);
         }
     }
 }
@@ -563,76 +533,20 @@ pub fn sync_all() {
     for inode in inodes {
         let _ = inode.flush();
     }
-    fs::sync();
+    let _ = fs::flush(true);
 }
 
-/// What `unlink` took out of the cache, for `relink` to put back if the
-/// file couldn't be deleted after all.
-pub struct Unlinked(Option<(String, Arc<Inode>)>);
-
-impl Unlinked {
-    /// Nothing taken out (a directory, which isn't cached).
-    pub const NONE: Unlinked = Unlinked(None);
-}
-
-/// The file at canonical path `path` is about to be deleted. If anyone has
-/// it open, read the rest of it in so they can keep using it, and stop it
-/// being written back; either way, it leaves the table. Its pages are
-/// pinned while they're read in, so making room for one can't evict
-/// another (that would lose it: once the file is off the disk, a page
-/// that isn't cached reads as zeros). Call `relink` with the result if
-/// the file isn't deleted after all.
-pub fn unlink(path: &str) -> Result<Unlinked, i64> {
-    let Some(inode) = lock(&INODES).remove(&key(path)) else { return Ok(Unlinked::NONE) };
-    if Arc::strong_count(&inode) > 1 {
-        let mut state = lock(&inode.state);
-        state.pinned = true;
-        let pages = state.size.div_ceil(PAGE_SIZE as u64);
-        let read = (0..pages).try_for_each(|index| state.page(index).map(|_| ()));
-        state.pinned = false;
-        if let Err(error) = read {
-            drop(state);
-            lock(&INODES).insert(key(path), inode);
-            return Err(error);
-        }
-        state.path = None;
+/// Write back what programs have written since the last time: called every
+/// couple of seconds. What they've written through shared mappings isn't
+/// known, so that waits for `sync_shared` or `sync_all`.
+pub fn write_dirty() {
+    if !CHANGED.swap(false, Ordering::Relaxed) {
+        return;
     }
-    Ok(Unlinked(Some((String::from(path), inode))))
-}
-
-/// Undo `unlink`: the file is still on the disk, so its descriptors go on
-/// writing to it, and it's back in the table (unless the path has been
-/// opened again meanwhile, as a new inode).
-pub fn relink(unlinked: Unlinked) {
-    let Some((path, inode)) = unlinked.0 else { return };
-    lock(&inode.state).path = Some(path.clone());
-    lock(&INODES).entry(key(&path)).or_insert(inode);
-}
-
-/// Rename the file or directory at canonical path `from` on the disk with
-/// `rename`, which returns the new canonical path, keeping the cache in
-/// step: every cached file at or under `from` moves to the matching path
-/// under the new one. The inodes are held locked across the rename, so
-/// none of them is written back under a path that no longer exists.
-pub fn rename(from: &str, rename: impl FnOnce() -> Option<String>) -> Option<()> {
-    let (from_key, prefix) = (key(from), key(from) + "/");
-    let moving: Vec<(String, Arc<Inode>)> = lock(&INODES)
-        .iter()
-        .filter(|(k, _)| **k == from_key || k.starts_with(&prefix))
-        .map(|(k, i)| (k.clone(), i.clone()))
-        .collect();
-    // In key order, so two renames can't each hold what the other wants.
-    let mut guards: Vec<MutexGuard<'_, State>> = moving.iter().map(|(_, i)| lock(&i.state)).collect();
-    let to = rename()?;
-    let mut table = lock(&INODES);
-    for ((old_key, inode), state) in moving.iter().zip(guards.iter_mut()) {
-        if let Some(path) = &state.path {
-            let mut new_path = to.clone();
-            new_path.push_str(&path[from.len()..]);
-            state.path = Some(new_path.clone());
-            table.remove(old_key);
-            table.insert(key(&new_path), inode.clone());
+    let inodes: Vec<Arc<Inode>> = lock(&INODES).values().cloned().collect();
+    for inode in inodes {
+        if lock(&inode.state).write_back(false).is_err() {
+            CHANGED.store(true, Ordering::Relaxed); // try again
         }
     }
-    Some(())
 }

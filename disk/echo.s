@@ -4,7 +4,7 @@
 # freestanding x86-64 ELF64 executable, assembled and linked by the host
 # toolchain (as/ld — see build.rs) rather than hand-encoded the way
 # src/userspace.rs's shellcode demos are. It's linked, packed onto a
-# FAT16 disk image, and read back through src/fs.rs and src/elf.rs at
+# disk image, and read back through src/fs.rs and src/elf.rs at
 # boot, exactly the way a real userspace binary would be.
 #
 # Behavior: print a one-line banner once (proving the from-disk binary
@@ -46,7 +46,7 @@ read_loop:
 
 .section .rodata
 banner:
-    .ascii "ECHO.ELF: loaded from the FAT16 disk and running\n"
+    .ascii "ECHO.ELF: loaded from the disk and running\n"
 banner_len = . - banner
 
 .section .bss

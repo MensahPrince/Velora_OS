@@ -38,18 +38,13 @@ pub enum Node {
     File(Vec<u8>),
 }
 
-/// Whether `path` (absolute, resolved) is /proc or inside it.
-pub fn is_proc_path(path: &str) -> bool {
-    path == "/proc" || path.starts_with("/proc/")
-}
-
 const SYSTEM_FILES: [&str; 8] = ["meminfo", "stat", "uptime", "loadavg", "mounts", "cpuinfo", "version", "filesystems"];
 const NET_FILES: [&str; 10] = ["arp", "dev", "raw", "raw6", "route", "tcp", "tcp6", "udp", "udp6", "unix"];
 /// What the ones for IPv6 have, of which there are no sockets.
 const NO_SOCKETS: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 const PROCESS_FILES: [&str; 5] = ["stat", "status", "statm", "cmdline", "comm"];
 
-/// Look up `path` (for which `is_proc_path` holds), producing its listing
+/// Look up `path` (/proc, or a path inside it: see `fs::Walk::proc`), producing its listing
 /// or contents. `None` if it doesn't exist. Allocates: call under the
 /// kernel's page table.
 pub fn lookup(path: &str) -> Option<Node> {
@@ -90,10 +85,10 @@ pub fn lookup(path: &str) -> Option<Node> {
         "stat" => system_stat(),
         "uptime" => uptime(),
         "loadavg" => loadavg(),
-        "mounts" => String::from("/dev/hdb / vfat rw 0 0\nproc /proc proc rw 0 0\n"),
+        "mounts" => String::from("/dev/hdb / ext2 rw,noatime 0 0\nproc /proc proc rw 0 0\n"),
         "cpuinfo" => cpuinfo(),
         "version" => format!("Velora OS version {} (rustc, no_std)\n", env!("CARGO_PKG_VERSION")),
-        "filesystems" => String::from("\tvfat\nnodev\tproc\n"),
+        "filesystems" => String::from("\text2\nnodev\tproc\n"),
         _ => return None,
     };
     Some(Node::File(text.into_bytes()))
@@ -110,17 +105,22 @@ fn parse_pid(name: &str) -> Option<Pid> {
     name.parse().ok()
 }
 
+/// `inode` is filled in by src/file.rs, which knows the whole path.
 fn file_entry(name: &str) -> DirEntry {
-    DirEntry { name: name.to_string(), is_dir: false, size: 0 }
+    DirEntry { name: name.to_string(), inode: 0, kind: crate::ext2::S_IFREG }
+}
+
+fn dir_entry(name: &str) -> DirEntry {
+    DirEntry { name: name.to_string(), inode: 0, kind: crate::ext2::S_IFDIR }
 }
 
 fn root_listing() -> Vec<DirEntry> {
     let mut entries: Vec<DirEntry> = scheduler::processes()
         .iter()
-        .map(|p| DirEntry { name: p.pid.to_string(), is_dir: true, size: 0 })
+        .map(|p| dir_entry(&p.pid.to_string()))
         .collect();
-    entries.push(DirEntry { name: "self".to_string(), is_dir: true, size: 0 });
-    entries.push(DirEntry { name: "net".to_string(), is_dir: true, size: 0 });
+    entries.push(dir_entry("self"));
+    entries.push(dir_entry("net"));
     entries.extend(SYSTEM_FILES.iter().map(|name| file_entry(name)));
     entries
 }

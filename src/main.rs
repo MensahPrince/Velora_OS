@@ -133,8 +133,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         }
     }
 
-    // The filesystem (src/fs.rs, on the `fatfs` crate): read a file from a
-    // subdirectory by its long name, as mtools wrote it (build.rs), then
+    // The filesystem (src/fs.rs): read a file from a
+    // subdirectory by its long name, as mke2fs wrote it (build.rs), then
     // make a directory, write a file into it, read it back, list it, and
     // delete both again so the disk image ends up as it started.
     #[cfg(not(test))]
@@ -222,12 +222,12 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     }
 
     // A real filesystem (src/fs.rs): the same ELF-loading behavior as the
-    // demo above, but for a binary read off an actual FAT16 disk
+    // demo above, but for a binary read off an actual disk
     // (`fs.img`, built by build.rs from disk/echo.s) through a real
     // directory/cluster-chain walk, rather than one this kernel built or
     // embedded itself. `fs::read_file` returns `None` gracefully — not a
     // panic — if the secondary drive has no recognizable filesystem on it
-    // (e.g. `mkfs.fat`/`mtools` weren't installed when `build.rs` ran), so
+    // (e.g. `mke2fs` wasn't installed when `build.rs` ran), so
     // this is safe to always attempt. `run: false` for the same
     // "prints forever in the background" reason as every other ring-3
     // demo above; flip to `true` to re-verify the full disk-to-ring-3 path
@@ -236,7 +236,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     {
         match velora_os::fs::read_file("ECHO.ELF") {
             Some(elf_bytes) => {
-                serial_println!("[fs]    read ECHO.ELF ({} bytes) off the FAT16 disk", elf_bytes.len());
+                serial_println!("[fs]    read ECHO.ELF ({} bytes) off the disk", elf_bytes.len());
                 velora_os::userspace::spawn_disk_elf_demo(
                     &elf_bytes,
                     &mut mapper,
@@ -246,7 +246,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
                 );
             }
             None => serial_println!(
-                "[fs]    ECHO.ELF not found on the FAT16 disk (was fs.img built? see build.rs)"
+                "[fs]    ECHO.ELF not found on the disk (was fs.img built? see build.rs)"
             ),
         }
     }
@@ -392,7 +392,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // terminal (src/tty.rs).
     #[cfg(not(test))]
     {
-        if velora_os::fs::metadata("/busybox").is_some() {
+        // What programs write reaches the disk through this thread.
+        velora_os::scheduler::spawn(velora_os::fs::flusher);
+        if velora_os::file::open_program("/busybox").is_ok() {
             velora_os::scheduler::spawn(init_loop);
         } else {
             match velora_os::fs::read_file("SHELL.ELF") {
@@ -503,7 +505,7 @@ fn run_bringup_demo(
 /// other boot self-check.
 #[cfg(not(test))]
 fn fs_self_check() {
-    use velora_os::fs;
+    use velora_os::{file, fs};
 
     const LONG_NAME_PATH: &str = "/docs/a long file name.txt"; // build.rs
     const LONG_NAME_CONTENTS: &[u8] = b"read from a subdirectory, by its long name\n";
@@ -522,19 +524,18 @@ fn fs_self_check() {
     const FILE: &str = "/selftest/written by velora.txt";
     let contents: Vec<u8> = (0..1500u32).map(|i| b'a' + (i % 26) as u8).collect(); // spans 3 sectors
 
-    let ok = fs::create_dir(DIR).is_some()
-        && fs::write_file(FILE, &contents).is_some()
+    let flags = file::O_CREAT | file::O_WRONLY;
+    let ok = file::mkdir(DIR, 0o755).is_ok()
+        && file::open_handle(FILE, flags, 0o644).is_ok()
+        && file::open_inode(FILE).is_ok_and(|inode| inode.write(0, &contents) == Ok(1500))
         && fs::read_file(FILE).as_deref() == Some(&contents[..])
-        && fs::list_dir(DIR).is_some_and(|entries| {
-            entries.len() == 1 && entries[0].name == "written by velora.txt" && entries[0].size == 1500
-        });
+        && file::stat(FILE, true).is_ok_and(|stat| stat.size == 1500 && stat.mode == 0o100644);
     // Clean up whether or not the checks above passed.
-    let removed = fs::remove(FILE).is_some() && fs::remove(DIR).is_some();
-    let gone = fs::read_file(FILE).is_none()
-        && fs::list_dir("/").is_some_and(|entries| entries.iter().all(|e| e.name != "selftest"));
+    let removed = file::remove(FILE, false).is_ok() && file::remove(DIR, true).is_ok();
+    let gone = fs::read_file(FILE).is_none() && file::stat(DIR, true).is_err();
 
     if ok && removed && gone {
-        serial_println!("[fs]    mkdir/write/read/list/remove round trip OK");
+        serial_println!("[fs]    mkdir/write/read/stat/remove round trip OK");
     } else {
         serial_println!(
             "[fs]    FAILED — round trip (checks {}, removed {}, gone {})",
