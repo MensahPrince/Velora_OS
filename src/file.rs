@@ -374,7 +374,7 @@ impl Stat {
 
     fn of(number: u32, inode: &Inode, block_size: usize) -> Stat {
         Stat {
-            device: fs::DEVICE,
+            device: fs::device(),
             inode: number as u64,
             links: inode.links as u64,
             mode: inode.mode,
