@@ -21,6 +21,7 @@
 // and the individual man pages).
 // ============================================================
 
+use crate::locks;
 use crate::cred;
 use crate::ext2::Time;
 use crate::file::{self, EBADF, EINVAL, ENOENT, Target};
@@ -1660,15 +1661,70 @@ fn linux_flock(fd: u64, operation: u64) -> i64 {
     loop {
         match with_kernel_page_table(|| file::flock(fd, exclusive)) {
             Ok(()) => return 0,
-            Err(file::WOULD_BLOCK) if operation & LOCK_NB != 0 => return -file::EAGAIN,
-            Err(file::WOULD_BLOCK) if process::interrupted() => return -ERESTARTSYS,
-            Err(file::WOULD_BLOCK) => match &wait {
+            Err(locks::EAGAIN) if operation & LOCK_NB != 0 => return -locks::EAGAIN,
+            Err(locks::EAGAIN) if process::interrupted() => return -ERESTARTSYS,
+            Err(locks::EAGAIN) => match &wait {
                 Some(wait) => wait.sleep(),
-                None => wait = Some(scheduler::Wait::new(&[file::flock_channel()], None)),
+                None => wait = Some(scheduler::Wait::new(&[locks::channel()], None)),
             },
             Err(errno) => return -errno,
         }
     }
+}
+
+/// fcntl's record locks: `what` is 0 to see what's in the way, 1 to take
+/// or give up a lock, 2 to wait for it. `open`: the F_OFD_ kind.
+fn linux_record_lock(fd: u64, what: u64, arg: u64, open: bool) -> i64 {
+    if scheduler::fd_cloexec(fd).is_none() {
+        return -EBADF;
+    }
+    // struct flock { short type, whence; off_t start, len; pid_t pid; }
+    let mut raw = [0u8; 32];
+    if !user_range_ok(arg, raw.len(), what == 0) {
+        return -EFAULT;
+    }
+    copy_from_user(arg, &mut raw);
+    let lock = file::Flock {
+        kind: i16::from_le_bytes(raw[0..2].try_into().unwrap()),
+        whence: i16::from_le_bytes(raw[2..4].try_into().unwrap()),
+        start: i64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        len: i64::from_le_bytes(raw[16..24].try_into().unwrap()),
+        pid: i32::from_le_bytes(raw[24..28].try_into().unwrap()),
+    };
+    if what == 0 {
+        return match with_kernel_page_table(|| file::get_record_lock(fd, &lock, open)) {
+            Ok(found) => {
+                raw[0..2].copy_from_slice(&found.kind.to_le_bytes());
+                raw[2..4].copy_from_slice(&found.whence.to_le_bytes());
+                raw[8..16].copy_from_slice(&found.start.to_le_bytes());
+                raw[16..24].copy_from_slice(&found.len.to_le_bytes());
+                raw[24..28].copy_from_slice(&found.pid.to_le_bytes());
+                copy_to_user(arg, &raw);
+                0
+            }
+            Err(errno) => -errno,
+        };
+    }
+    let mut wait: Option<scheduler::Wait> = None;
+    let result = loop {
+        match with_kernel_page_table(|| file::set_record_lock(fd, &lock, open, what == 2)) {
+            Ok(()) => break 0,
+            Err(locks::EAGAIN) if what == 2 => {
+                if process::interrupted() {
+                    break -ERESTARTSYS;
+                }
+                match &wait {
+                    Some(wait) => wait.sleep(),
+                    None => wait = Some(scheduler::Wait::new(&[locks::channel()], None)),
+                }
+            }
+            Err(errno) => break -errno,
+        }
+    };
+    if wait.is_some() {
+        with_kernel_page_table(locks::stop_waiting);
+    }
+    result
 }
 
 /// fcntl(fd, cmd, arg).
@@ -1697,8 +1753,9 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             true => Ok(file::PIPE_CAPACITY as i64),
             false => Err(file::EBADF),
         }),
-        // Record locks (F_GETLK etc.): nothing else could hold one.
-        5..=7 => 0,
+        // F_GETLK, F_SETLK and F_SETLKW, then the same for F_OFD_ locks.
+        5..=7 => linux_record_lock(fd, cmd - 5, arg, false),
+        36..=38 => linux_record_lock(fd, cmd - 36, arg, true),
         _ => -EINVAL,
     }
 }

@@ -30,6 +30,7 @@
 // the kernel's page table, and tries again.
 // ============================================================
 
+use crate::locks;
 use crate::cred::{self, Credentials};
 use crate::cache;
 use crate::ext2::{self, Inode, Time};
@@ -432,64 +433,130 @@ fn inode_handle(object: Object, flags: u64, inode: u32, name: String) -> Handle 
 
 impl Drop for Description {
     fn drop(&mut self) {
-        unlock(self);
+        locks::description_closed(self as *const Description as usize);
     }
 }
 
-/// A `flock` lock: on the file `inode`, held by an open file description
-/// (its address), so by every descriptor made from it by `dup` or `fork`.
-struct FileLock {
-    inode: u64,
-    owner: usize,
-    exclusive: bool,
-}
-
-/// Every `flock` lock held. A leaf lock: nothing else is taken under it.
-static FILE_LOCKS: Mutex<Vec<FileLock>> = Mutex::new(Vec::new());
-
-/// What `flock` waits on: any lock being given up.
-pub fn flock_channel() -> scheduler::Channel {
-    &FILE_LOCKS as *const _ as scheduler::Channel
-}
-
-/// Give up `description`'s `flock` lock, if it has one.
-fn unlock(description: &Description) {
-    let owner = description as *const Description as usize;
-    let had = {
-        let mut locks = FILE_LOCKS.lock();
-        let before = locks.len();
-        locks.retain(|lock| lock.owner != owner);
-        locks.len() != before
-    };
-    if had {
-        scheduler::wake(flock_channel());
-    }
+/// What stands for a description's file among the locks (src/locks.rs): its
+/// inode number, or its own address (above any of those) for something
+/// that isn't on the disk.
+fn lock_key(handle: &Handle) -> u64 {
+    if handle.inode == 0 { &**handle as *const Description as u64 } else { handle.inode as u64 }
 }
 
 /// flock(fd): take the lock, shared or `exclusive`, or give it up for
-/// `None`. WOULD_BLOCK if somebody else's is in the way. As on Linux,
-/// changing from one kind to the other gives up the old one first, and
-/// it stays given up if the new one can't be had.
+/// `None`.
 pub fn flock(fd: u64, exclusive: Option<bool>) -> Result<(), i64> {
     let handle = handle(fd)?;
-    let Some(exclusive) = exclusive else {
-        unlock(&handle);
-        return Ok(());
+    locks::lock_whole(lock_key(&handle), &*handle as *const Description as usize, exclusive)
+}
+
+/// What `fcntl`'s record locks are asked with: a `struct flock`.
+#[derive(Clone, Copy)]
+pub struct Flock {
+    /// F_RDLCK (0), F_WRLCK (1) or F_UNLCK (2).
+    pub kind: i16,
+    pub whence: i16,
+    pub start: i64,
+    pub len: i64,
+    pub pid: i32,
+}
+
+pub const F_UNLCK: i16 = 2;
+
+/// The bytes `lock` is about, first and last, and who'd own it: the
+/// process, or with `open` (F_OFD_*) the description.
+fn lock_range(fd: u64, handle: &Handle, lock: &Flock, open: bool) -> Result<locks::Record, i64> {
+    const EOVERFLOW: i64 = 75;
+    let from = match lock.whence {
+        0 => 0,
+        1 => lseek(fd, 0, 1).unwrap_or(0) as i64,
+        2 => fstat(fd)?.size as i64,
+        _ => return Err(EINVAL),
     };
-    let owner = &*handle as *const Description as usize;
-    // Something that isn't on the disk is only itself: its own address
-    // stands for it (all above any inode number).
-    let inode = if handle.inode == 0 { owner as u64 } else { handle.inode as u64 };
-    if FILE_LOCKS.lock().iter().any(|lock| lock.owner == owner && lock.exclusive == exclusive) {
+    let start = from.checked_add(lock.start).ok_or(EOVERFLOW)?;
+    if start < 0 {
+        return Err(EINVAL);
+    }
+    // A negative length is the bytes before `start`; 0 is to the end.
+    let (start, end) = match lock.len {
+        0 => (start, i64::MAX),
+        1.. => (start, start.checked_add(lock.len - 1).ok_or(EOVERFLOW)?),
+        _ if start + lock.len < 0 => return Err(EINVAL),
+        _ => (start + lock.len, start - 1),
+    };
+    if !(0..=F_UNLCK).contains(&lock.kind) {
+        return Err(EINVAL);
+    }
+    let owner = if open {
+        locks::Owner::Open(&**handle as *const Description as usize)
+    } else {
+        locks::Owner::Process(scheduler::current_tgid())
+    };
+    Ok(locks::Record { file: lock_key(handle), owner, exclusive: lock.kind == 1, start: start as u64, end: end as u64 })
+}
+
+/// F_SETLK and F_SETLKW (`wait`), and their F_OFD_ versions (`open`).
+/// `locks::EAGAIN` if it can't be had yet.
+pub fn set_record_lock(fd: u64, lock: &Flock, open: bool, wait: bool) -> Result<(), i64> {
+    let handle = handle(fd)?;
+    let record = lock_range(fd, &handle, lock, open)?;
+    // A lock for reading needs it open for that, and one for writing too.
+    let mode = *handle.flags.lock() & O_ACCMODE;
+    if lock.kind == 0 && mode == O_WRONLY || lock.kind == 1 && mode == O_RDONLY {
+        return Err(EBADF);
+    }
+    if open && lock.pid != 0 {
+        return Err(EINVAL);
+    }
+    if lock.kind == F_UNLCK {
+        locks::unlock_record(record.file, record.owner, record.start, record.end);
         return Ok(());
     }
-    unlock(&handle);
-    let mut locks = FILE_LOCKS.lock();
-    if locks.iter().any(|lock| lock.inode == inode && (exclusive || lock.exclusive)) {
-        return Err(WOULD_BLOCK);
+    locks::lock_record(record, wait)?;
+    // Closed meanwhile by another thread, which gave up the locks there
+    // were then: this one came too late for that.
+    if !open && !scheduler::fd_get(fd).is_some_and(|now| Arc::ptr_eq(&now, &handle)) {
+        closed(&[handle]);
+        return Err(EBADF);
     }
-    locks.push(FileLock { inode, owner, exclusive });
     Ok(())
+}
+
+/// F_GETLK: what's in the way of `lock`, or `lock` itself with F_UNLCK for
+/// its kind if nothing is.
+pub fn get_record_lock(fd: u64, lock: &Flock, open: bool) -> Result<Flock, i64> {
+    let handle = handle(fd)?;
+    if !open && lock.kind == F_UNLCK {
+        return Err(EINVAL);
+    }
+    let record = lock_range(fd, &handle, lock, open)?;
+    if open && lock.pid != 0 {
+        return Err(EINVAL);
+    }
+    let other = if lock.kind == F_UNLCK { None } else { locks::find_record(&record) };
+    Ok(match other {
+        None => Flock { kind: F_UNLCK, ..*lock },
+        Some(other) => Flock {
+            kind: other.exclusive as i16,
+            whence: 0,
+            start: other.start as i64,
+            len: if other.end == locks::TO_END { 0 } else { (other.end - other.start + 1) as i64 },
+            pid: match other.owner {
+                locks::Owner::Process(pid) => pid as i32,
+                locks::Owner::Open(_) => -1,
+            },
+        },
+    })
+}
+
+/// The running process has closed descriptors of these: its record locks on
+/// their files go, even if it has others open on them.
+pub fn closed(handles: &[Handle]) {
+    let owner = locks::Owner::Process(scheduler::current_tgid());
+    for handle in handles {
+        locks::unlock_record(lock_key(handle), owner, 0, locks::TO_END);
+    }
 }
 
 impl Description {
@@ -1755,7 +1822,7 @@ pub fn set_flags(fd: u64, new: u64) -> Result<(), i64> {
 /// close(fd): free the descriptor. If it was the last one for its
 /// description, that closes too.
 pub fn close(fd: u64) -> Result<(), i64> {
-    drop(scheduler::fd_take(fd).ok_or(EBADF)?);
+    closed(&[scheduler::fd_take(fd).ok_or(EBADF)?]);
     Ok(())
 }
 
@@ -1763,6 +1830,7 @@ pub fn close(fd: u64) -> Result<(), i64> {
 /// what its shared mappings changed. Called on exit and when a process is
 /// killed.
 pub fn close_all() {
+    locks::process_ended(scheduler::current_tgid());
     drop(scheduler::fd_take_all());
     cache::sync_shared();
 }
@@ -2026,5 +2094,5 @@ pub fn chroot(path: &str) -> Result<(), i64> {
 
 /// close_range(first, last, flags), `cloexec` for CLOSE_RANGE_CLOEXEC.
 pub fn close_range(first: u64, last: u64, cloexec: bool) {
-    drop(scheduler::fd_take_range(first, last, cloexec));
+    closed(&scheduler::fd_take_range(first, last, cloexec));
 }

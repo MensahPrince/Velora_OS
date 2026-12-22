@@ -38,7 +38,7 @@ use x86_64::instructions::interrupts::without_interrupts;
 
 /// How many there can be at once (Linux's kernel.pty.max is 4096). One
 /// more is ENOSPC.
-const MAX_PTYS: usize = 64;
+const MAX_PTYS: usize = 256;
 
 /// How much the slave can write before the master reads any of it.
 const OUTPUT_CAPACITY: usize = 8192;
