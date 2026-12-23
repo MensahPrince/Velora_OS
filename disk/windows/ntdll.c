@@ -37,6 +37,9 @@ SYSTEM_CALL(NtWriteFile, 1);
 SYSTEM_CALL(NtProtectVirtualMemory, 2);
 // Find the DLL called `name` and map it.
 SYSTEM_CALL(NtVeloraMapDll, 3);
+SYSTEM_CALL(NtAllocateVirtualMemory, 4);
+SYSTEM_CALL(NtFreeVirtualMemory, 5);
+SYSTEM_CALL(NtQueryVirtualMemory, 6);
 NTSTATUS WINAPI NtVeloraMapDll(const UNICODE_STRING *name, BYTE **base);
 
 #define THIS_PROCESS ((HANDLE)-1)
@@ -61,16 +64,26 @@ DWORD WINAPI RtlNtStatusToDosError(NTSTATUS status) {
     case STATUS_SUCCESS: return 0;
     case STATUS_OBJECT_NAME_NOT_FOUND: return 2;    // ERROR_FILE_NOT_FOUND
     case STATUS_FILE_IS_A_DIRECTORY:
+    case STATUS_ALREADY_COMMITTED:
     case STATUS_ACCESS_DENIED: return 5;            // ERROR_ACCESS_DENIED
     case STATUS_INVALID_HANDLE: return 6;           // ERROR_INVALID_HANDLE
     case STATUS_NO_MEMORY: return 8;                // ERROR_NOT_ENOUGH_MEMORY
     case STATUS_NOT_SUPPORTED: return 50;           // ERROR_NOT_SUPPORTED
+    case STATUS_INFO_LENGTH_MISMATCH: return 24;    // ERROR_BAD_LENGTH
+    case STATUS_INVALID_INFO_CLASS:
+    case STATUS_INVALID_PAGE_PROTECTION:
+    case STATUS_UNABLE_TO_FREE_VM:
     case STATUS_INVALID_PARAMETER: return 87;       // ERROR_INVALID_PARAMETER
     case STATUS_PIPE_BROKEN: return 109;            // ERROR_BROKEN_PIPE
     case STATUS_DISK_FULL: return 112;              // ERROR_DISK_FULL
     case STATUS_INVALID_IMAGE_FORMAT: return 193;   // ERROR_BAD_EXE_FORMAT
+    case STATUS_CONFLICTING_ADDRESSES:
+    case STATUS_NOT_COMMITTED:
+    case STATUS_FREE_VM_NOT_AT_BASE:
+    case STATUS_MEMORY_NOT_ALLOCATED: return 487;   // ERROR_INVALID_ADDRESS
     case STATUS_ACCESS_VIOLATION: return 998;       // ERROR_NOACCESS
     case STATUS_IO_DEVICE_ERROR: return 1117;       // ERROR_IO_DEVICE
+    case STATUS_COMMITMENT_LIMIT: return 1455;      // ERROR_COMMITMENT_LIMIT
     default: return 317;                            // ERROR_MR_MID_NOT_FOUND: no number for it
     }
 }
@@ -447,6 +460,11 @@ static const char *program_name(void) {
 // Where the process starts.
 NORETURN void WINAPI LdrInitializeThunk(void) {
     add_module(__ImageBase, "ntdll.dll");
+    peb()->ProcessHeap = RtlCreateHeap(0, NULL, 0, 0, NULL, NULL);
+    if (!peb()->ProcessHeap) {
+        say("no memory for the program's heap");
+        give_up(STATUS_NO_MEMORY);
+    }
     const MODULE *program = add_module(peb()->ImageBaseAddress, program_name());
     prepare(program);
     while (started < starting_count) {

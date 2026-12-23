@@ -32,6 +32,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Starting from UEFI as well as a BIOS, from the same disk, and powering off as the ACPI tables say (see `uefi.md`).
 - A personality for each process, Linux's or Velora's own, and errors that aren't Linux's in the core (see `personality.md`).
 - A first Windows program: a loader for its format, and Velora's own `ntdll.dll` and `kernel32.dll` (see `windows.md`).
+- Memory for Windows programs: `VirtualAlloc` and the heap functions.
 
 ## Where we are
 
@@ -58,7 +59,7 @@ None at the moment.
 
 ## The system
 
-- **Windows programs built with a C library:** reading, memory, thread-local variables and the C library's DLL (see the end of `windows.md`).
+- **Windows programs built with a C library:** reading, thread-local variables and the C library's DLL (see the end of `windows.md`).
 - **Giving the disk cache's memory to programs** when there's none left, before failing them.
 - **The rest of what language tools ask for:** `waitid`, `pidfd_open`, `copy_file_range`, `statx`, `mremap`, `getrusage`; then a C compiler and Rust's.
 - **Several CPUs:** the APIC, starting the other cores, and per-CPU scheduling and locks.

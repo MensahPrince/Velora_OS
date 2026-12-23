@@ -305,6 +305,9 @@ struct Thread {
     cwd: String,
     /// The file its program came from (/proc/<pid>/exe): empty if none.
     exe: String,
+    /// Which of the process's addresses are taken, if its system keeps
+    /// account of that (src/regions.rs). Its threads share it.
+    regions: Option<Arc<spin::Mutex<Regions>>>,
 /// Where its paths start (`chroot`), as a path from the real root;
     /// empty for the real root itself. The current directory is kept as a
     /// path from the real root too.
@@ -420,6 +423,7 @@ struct Thread {
 /// What an open descriptor refers to: see src/file.rs.
 use crate::cred::Credentials;
 use crate::personality::{self, Personality};
+use crate::regions::Regions;
 use crate::file::Handle;
 use crate::signal::{SigInfo, SignalState};
 
@@ -597,6 +601,7 @@ impl Thread {
             open_files: None,
             cwd: String::new(),
             exe: String::new(),
+            regions: None,
             root: String::new(),
             dumpable: true,
             umask: 0o022,
@@ -3607,9 +3612,11 @@ pub fn spawn_thread(
         let (files, (cwd, root, exe, dumpable), umask, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
             (files, (me.cwd.clone(), me.root.clone(), me.exe.clone(), me.dumpable), me.umask, me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
         let signals = me.signals.for_thread();
+        let regions = me.regions.clone(); // the same ones
         let thread = state.threads[child_slot].as_mut().expect("new thread missing");
         thread.open_files = files;
         thread.cwd = cwd;
+        thread.regions = regions;
         thread.exe = exe;
         thread.root = root;
         thread.dumpable = dumpable;
@@ -3712,6 +3719,25 @@ pub fn set_exe_of(pid: Pid, path: String) {
         Some(core::mem::replace(&mut thread.exe, path))
     });
     drop(old);
+}
+
+/// Say which addresses process `pid`'s new program has taken. Under the
+/// kernel's page table.
+pub fn set_regions_of(pid: Pid, regions: Option<Regions>) {
+    let regions = regions.map(|regions| Arc::new(spin::Mutex::new(regions)));
+    let old = interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let thread = state.threads[slot_of(state, pid)?].as_mut()?;
+        Some(core::mem::replace(&mut thread.regions, regions))
+    });
+    drop(old);
+}
+
+/// The running process's regions. Under the kernel's page table, and to be
+/// dropped under it.
+pub fn current_regions() -> Option<Arc<spin::Mutex<Regions>>> {
+    with_current_thread(|thread| thread.regions.clone())
 }
 
 /// Which file the running program came from. Under the kernel's page table.

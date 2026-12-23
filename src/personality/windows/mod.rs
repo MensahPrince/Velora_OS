@@ -22,11 +22,13 @@
 
 pub mod pe;
 mod status;
+mod virtual_memory;
 
 use super::Personality;
 use crate::elf::{self, ElfFile, LoadedProgram, STACK_END, STACK_LIMIT, Source, StartInfo};
 use crate::entry::SyscallFrame;
 use crate::error::Error;
+use crate::regions::{Region, Regions};
 use crate::scheduler::{self, with_kernel_page_table};
 use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use crate::{descriptor, file, memory, process};
@@ -48,6 +50,9 @@ const NT_PROTECT_VIRTUAL_MEMORY: u32 = 2;
 /// Velora's own: find a DLL and map it. (On Windows that's three calls:
 /// open the file, make a section of it, map that.)
 const NT_VELORA_MAP_DLL: u32 = 3;
+const NT_ALLOCATE_VIRTUAL_MEMORY: u32 = 4;
+const NT_FREE_VIRTUAL_MEMORY: u32 = 5;
+const NT_QUERY_VIRTUAL_MEMORY: u32 = 6;
 
 /// "MZ", as every Windows program begins. DOS ones do too: `pe::read` tells.
 fn recognizes(header: &[u8]) -> bool {
@@ -206,6 +211,11 @@ fn parameters(start: &StartInfo) -> Result<Block, Error> {
     Ok(block)
 }
 
+/// Memory the kernel made for the program: PAGE_READWRITE.
+fn add_private(regions: &mut Regions, start: u64, end: u64) {
+    regions.add(Region { start, end, image: false, protection: 0x04 });
+}
+
 /// Load the program in `file`: see the top of this file.
 fn load(file: &ElfFile, _args: &[u8], start: &StartInfo) -> Result<(OffsetPageTable<'static>, LoadedProgram), Error> {
     let image = pe::read(file)?;
@@ -223,17 +233,20 @@ fn load(file: &ElfFile, _args: &[u8], start: &StartInfo) -> Result<(OffsetPageTa
     let offset = memory::physical_memory_offset();
     let allocator = &mut memory::GlobalFrameAllocator;
     let (table, mut mapper) = unsafe { memory::new_address_space(offset, allocator) };
+    let mut regions = Regions::new();
     let loaded = (|| {
         // ntdll first, so it always has the place it was made for: nobody
         // is there to correct it if it doesn't.
-        let ntdll = pe::map(&ntdll, &ntdll_image, table)?;
-        let program = pe::map(file, &image, table)?;
+        let ntdll = pe::map(&ntdll, &ntdll_image, table, &mut regions)?;
+        let program = pe::map(file, &image, table, &mut regions)?;
         if ntdll.entry == 0 || program.entry == 0 {
             return Err(Error::NotAProgram);
         }
         for block in &blocks {
             elf::map_segment(&mut mapper, offset, allocator, &block.bytes, block.address, block.bytes.len() as u64, true, false)?;
+            add_private(&mut regions, block.address, block.address + block.bytes.len().next_multiple_of(PAGE_SIZE as usize) as u64);
         }
+        add_private(&mut regions, STACK_END - STACK_LIMIT, STACK_END);
         elf::write_user(&mapper, offset, PEB + 0x10, &program.base.to_le_bytes()).ok_or(Error::NotAProgram)?;
         // The top page to begin with. It grows as it's touched.
         elf::map_segment(&mut mapper, offset, allocator, &[], STACK_END - PAGE_SIZE, PAGE_SIZE, true, false)?;
@@ -253,6 +266,7 @@ fn load(file: &ElfFile, _args: &[u8], start: &StartInfo) -> Result<(OffsetPageTa
                 args_len: 0,
                 brk_start: 0,
                 gs_base: TEB,
+                regions: Some(regions),
             },
         )),
         Err(error) => {
@@ -266,23 +280,41 @@ fn load(file: &ElfFile, _args: &[u8], start: &StartInfo) -> Result<(OffsetPageTa
 // The calls
 // ============================================================
 
+/// Why a call failed: what the core said, or, where Windows tells things
+/// apart that the core doesn't, the status itself.
+#[derive(Clone, Copy)]
+enum Failure {
+    Core(Error),
+    Status(u32),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Failure {
+        Failure::Core(error)
+    }
+}
+
 fn syscall(frame: &mut SyscallFrame) -> u64 {
     let result = match frame.rax as u32 {
         NT_TERMINATE_PROCESS => terminate_process(frame.r10, frame.rdx as u32),
         NT_WRITE_FILE => write_file(frame),
-        NT_PROTECT_VIRTUAL_MEMORY => protect_memory(frame),
+        NT_PROTECT_VIRTUAL_MEMORY => virtual_memory::protect(frame),
         NT_VELORA_MAP_DLL => map_dll(frame.r10, frame.rdx),
+        NT_ALLOCATE_VIRTUAL_MEMORY => virtual_memory::allocate(frame),
+        NT_FREE_VIRTUAL_MEMORY => virtual_memory::free(frame),
+        NT_QUERY_VIRTUAL_MEMORY => virtual_memory::query(frame),
         number => {
             crate::serial_println!("[windows] unknown call {}", number);
-            Err(Error::NoSuchCall)
+            Err(Failure::Core(Error::NoSuchCall))
         }
     };
     let result = match result {
         Ok(()) => status::SUCCESS as u64,
         // Stopped (Ctrl+Z) and continued, or killed, which the program
         // doesn't get to see. If it goes on, the call is made again.
-        Err(Error::InterruptedEarly) => (-Error::InterruptedEarly) as u64,
-        Err(error) => status::of(error) as u64,
+        Err(Failure::Core(Error::InterruptedEarly)) => (-Error::InterruptedEarly) as u64,
+        Err(Failure::Core(error)) => status::of(error) as u64,
+        Err(Failure::Status(status)) => status as u64,
     };
     process::deliver_signals(frame, result)
 }
@@ -328,13 +360,13 @@ fn is_self(handle: u64) -> bool {
 
 /// NtTerminateProcess(process, status). A Unix parent sees the lowest 8 bits
 /// of the status, so one that isn't 0 but would look like it becomes 1.
-fn terminate_process(process: u64, status: u32) -> Result<(), Error> {
+fn terminate_process(process: u64, status: u32) -> Result<(), Failure> {
     // 0 is for ending the process's other threads. There are none yet.
     if process == 0 {
         return Ok(());
     }
     if !is_self(process) {
-        return Err(Error::NotOpen);
+        return Err(Error::NotOpen.into());
     }
     process::exit(match status {
         0 => 0,
@@ -344,24 +376,24 @@ fn terminate_process(process: u64, status: u32) -> Result<(), Error> {
 
 /// NtWriteFile(file, event, apc, apc_context, status_block, buffer, length,
 /// offset, key): write at the file's own position, and wait until it's done.
-fn write_file(frame: &SyscallFrame) -> Result<(), Error> {
+fn write_file(frame: &SyscallFrame) -> Result<(), Failure> {
     let fd = descriptor_of(frame.r10).ok_or(Error::NotOpen)?;
     let status_block = stack_argument(frame, 0)?;
     let buffer = stack_argument(frame, 1)?;
     let length = stack_argument(frame, 2)? as u32 as u64;
     let offset = stack_argument(frame, 3)?;
     if frame.rdx != 0 || frame.r8 != 0 || offset != 0 {
-        return Err(Error::NotSupported); // to be told later, or a place in the file
+        return Err(Error::NotSupported.into()); // to be told later, or a place in the file
     }
     if !user_range_ok(status_block, 16, true) {
-        return Err(Error::BadAddress);
+        return Err(Error::BadAddress.into());
     }
     if !with_kernel_page_table(|| scheduler::fd_get(fd).is_some()) {
-        return Err(Error::NotOpen);
+        return Err(Error::NotOpen.into());
     }
 
     let written = match crate::socket::write(fd, buffer, length) {
-        Some(result) if result == -Error::InterruptedEarly => return Err(Error::InterruptedEarly),
+        Some(result) if result == -Error::InterruptedEarly => return Err(Error::InterruptedEarly.into()),
         Some(result) => u64::try_from(result).map_err(|_| Error::NoReader)?,
         None => write_bytes(fd, buffer, length)?,
     };
@@ -371,7 +403,7 @@ fn write_file(frame: &SyscallFrame) -> Result<(), Error> {
     // IO_STATUS_BLOCK: the status, and how much was written.
     let mut done = [0; 16];
     done[8..].copy_from_slice(&written.to_le_bytes());
-    write(status_block, &done)
+    Ok(write(status_block, &done)?)
 }
 
 /// Write it all, or as much as there was before an error or a signal: then
@@ -418,56 +450,21 @@ fn protection_value(protection: memory::Protection) -> u32 {
     }
 }
 
-/// NtProtectVirtualMemory(process, &address, &size, protection, &old): for
-/// the whole pages the range touches. Address and size come back as those
-/// pages, and `old` is what the first one's protection was.
-fn protect_memory(frame: &SyscallFrame) -> Result<(), Error> {
-    if !is_self(frame.r10) {
-        return Err(Error::NotOpen);
-    }
-    let old = stack_argument(frame, 0)?;
-    let (address, size) = (read_u64(frame.rdx)?, read_u64(frame.r8)?);
-    let protection = protection_of(frame.r9 as u32).ok_or(Error::InvalidArgument)?;
-    let start = address & !(PAGE_SIZE - 1);
-    let end = address.checked_add(size).and_then(|end| end.checked_add(PAGE_SIZE - 1)).ok_or(Error::InvalidArgument)? & !(PAGE_SIZE - 1);
-    if size == 0 || end > elf::USER_LIMIT {
-        return Err(Error::InvalidArgument);
-    }
-    for (pointer, length) in [(frame.rdx, 8), (frame.r8, 8), (old, 4)] {
-        if !user_range_ok(pointer, length, true) {
-            return Err(Error::BadAddress);
-        }
-    }
-    let table = scheduler::current_page_table();
-    let before = with_kernel_page_table(|| {
-        let offset = memory::physical_memory_offset();
-        let before = memory::protection_at(table, start, offset).ok_or(Error::InvalidArgument)?;
-        memory::protect_user_pages(table, start, (end - start) / PAGE_SIZE, protection, false, offset)
-            .map_err(|_| Error::InvalidArgument)?;
-        Ok(before)
-    })?;
-    // `old` first: these may be in the pages just protected, which is the
-    // program's own doing, and then it hears of it.
-    write(old, &protection_value(before).to_le_bytes())?;
-    write(frame.rdx, &start.to_le_bytes())?;
-    write(frame.r8, &(end - start).to_le_bytes())
-}
-
 /// NtVeloraMapDll(&name, &base): map the DLL called `name` (a UNICODE_STRING,
 /// with no directory) and say where. Velora's own come first; then whatever
 /// is beside the program. File names are case-sensitive here and DLL names
 /// aren't, so it's looked for as written and in lower case.
-fn map_dll(name: u64, base: u64) -> Result<(), Error> {
+fn map_dll(name: u64, base: u64) -> Result<(), Failure> {
     const LONGEST: usize = 255;
     let string: [u8; 16] = read(name)?;
     let length = u16::from_le_bytes([string[0], string[1]]) as usize;
     let buffer = u64::from_le_bytes(string[8..].try_into().unwrap());
     if length == 0 || length % 2 != 0 || length > LONGEST * 2 {
-        return Err(Error::InvalidArgument);
+        return Err(Error::InvalidArgument.into());
     }
     let mut units = [0; LONGEST * 2];
     if !user_range_ok(buffer, length, false) || !user_range_ok(base, 8, true) {
-        return Err(Error::BadAddress);
+        return Err(Error::BadAddress.into());
     }
     copy_from_user(buffer, &mut units[..length]);
 
@@ -494,9 +491,11 @@ fn map_dll(name: u64, base: u64) -> Result<(), Error> {
         if !image.is_dll {
             return Err(Error::NotAProgram);
         }
-        pe::map(&dll, &image, table)
+        let regions = scheduler::current_regions().ok_or(Error::InvalidArgument)?;
+        let mut regions = regions.lock();
+        pe::map(&dll, &image, table, &mut regions)
     })?;
-    write(base, &mapped.base.to_le_bytes())
+    Ok(write(base, &mapped.base.to_le_bytes())?)
 }
 
 #[test_case]

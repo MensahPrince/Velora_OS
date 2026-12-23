@@ -121,6 +121,7 @@ velora_os/
 │   ├── file.rs            Descriptors: files, directories, pipes and the console
 │   ├── cache.rs           Page cache: file contents in 4 KiB pages, shared and kept
 │   ├── procfs.rs          /proc: processes, memory, CPU time, load, mounts
+│   ├── regions.rs         Which of a process's addresses are taken, for systems that ask
 │   ├── process.rs         fork, execve, wait4, signals, pipes, dup, poll
 │   ├── epoll.rs           epoll and eventfd
 │   ├── socket.rs          Unix-domain sockets

@@ -17,12 +17,16 @@
 use crate::elf::{self, ElfFile};
 use crate::error::Error;
 use crate::memory;
+use crate::regions::{Region, Regions};
 use x86_64::VirtAddr;
 use x86_64::structures::paging::{OffsetPageTable, PhysFrame};
 
+use super::virtual_memory::{GRANULARITY, find_space};
+
 const PAGE_SIZE: u64 = 4096;
-/// Windows puts images at multiples of 64 KiB.
-const GRANULARITY: u64 = 0x1_0000;
+/// The protection Windows says an image has as a whole:
+/// PAGE_EXECUTE_WRITECOPY.
+const IMAGE_PROTECTION: u32 = 0x80;
 /// The biggest image taken. (The format's own limit is 4 GiB.)
 const MAX_IMAGE: u64 = 1 << 30;
 
@@ -178,23 +182,24 @@ fn parse(file: &ElfFile) -> Option<Image> {
 
 /// Map `image`, read from `file`, into the address space rooted at `table`:
 /// where it asks to be, or if that's taken, somewhere else, provided it can
-/// be moved (ntdll then corrects the addresses in it). All of it or none.
+/// be moved (ntdll then corrects the addresses in it). All of it or none. It
+/// becomes one of `regions`.
 ///
 /// The kernel's page table must be active; the switch back to the program's
 /// flushes the TLB.
-pub fn map(file: &ElfFile, image: &Image, table: PhysFrame) -> Result<Mapped, Error> {
+pub fn map(file: &ElfFile, image: &Image, table: PhysFrame, regions: &mut Regions) -> Result<Mapped, Error> {
     let offset = memory::physical_memory_offset();
     let pages = image.size / PAGE_SIZE;
     // As for an ELF program: not more than all of memory.
     if image.size > memory::memory_stats().0 {
         return Err(Error::OutOfMemory);
     }
-    let fits = image.preferred >= LOWEST && image.preferred.checked_add(image.size).is_some_and(|end| end <= HIGHEST);
+    let fits = image.preferred >= LOWEST
+        && image.preferred.checked_add(image.size).is_some_and(|end| end <= HIGHEST && regions.first_in(image.preferred, end).is_none());
     let base = if fits && memory::user_pages_replaceable(table, image.preferred, pages, true, offset) {
         image.preferred
     } else if image.can_move {
-        let found = memory::find_free_range(table, ELSEWHERE, HIGHEST, image.size + GRANULARITY, offset, &mut |_, _| None);
-        (found.ok_or(Error::OutOfMemory)? + GRANULARITY - 1) & !(GRANULARITY - 1)
+        find_space(table, regions, ELSEWHERE, HIGHEST, image.size).ok_or(Error::OutOfMemory)?
     } else {
         return Err(Error::NotAProgram);
     };
@@ -204,6 +209,7 @@ pub fn map(file: &ElfFile, image: &Image, table: PhysFrame) -> Result<Mapped, Er
         memory::unmap_user_pages(table, base, pages, offset);
         return Err(error);
     }
+    regions.add(Region { start: base, end: base + image.size, image: true, protection: IMAGE_PROTECTION });
     Ok(Mapped { base, entry: if image.entry == 0 { 0 } else { base + image.entry } })
 }
 

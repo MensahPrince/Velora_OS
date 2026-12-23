@@ -15,13 +15,9 @@
 //   wintest.exe much       write 1,000,000 bytes
 // ============================================================
 
-#include "nt.h"
+#include "check.h"
 
-__declspec(dllimport) HANDLE WINAPI GetStdHandle(DWORD which);
-__declspec(dllimport) BOOL WINAPI WriteFile(HANDLE file, const void *buffer, DWORD length, DWORD *written, void *overlapped);
 __declspec(dllimport) NORETURN void WINAPI ExitProcess(DWORD code);
-__declspec(dllimport) DWORD WINAPI GetLastError(void);
-__declspec(dllimport) void WINAPI SetLastError(DWORD error);
 __declspec(dllimport) WCHAR *WINAPI GetCommandLineW(void);
 
 __declspec(dllimport) int one_data;
@@ -32,23 +28,6 @@ __declspec(dllimport) int one_by_number(void);
 __declspec(dllimport) int one_forward(void);
 __declspec(dllimport) int one_forward_number(void);
 __declspec(dllimport) int two_value(void);
-
-static int failed;
-
-static void print(const char *text) {
-    DWORD length = 0, written;
-    while (text[length]) {
-        length++;
-    }
-    WriteFile(GetStdHandle(-11), text, length, &written, NULL);
-}
-
-static void check(const char *what, BOOL right) {
-    print(right ? "ok    " : "FAIL  ");
-    print(what);
-    print("\n");
-    failed += !right;
-}
 
 static ULONG64 gs(DWORD offset) {
     ULONG64 value;

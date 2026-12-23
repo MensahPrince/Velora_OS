@@ -151,6 +151,8 @@ pub struct LoadedProgram {
     /// The GS base its first thread starts with: where a Windows program
     /// finds its thread's block. 0 for the others.
     pub gs_base: u64,
+    /// Which addresses are taken, for systems that keep account of it.
+    pub regions: Option<crate::regions::Regions>,
 }
 
 /// Read a little-endian integer at `base + offset` — `None` if that range
@@ -403,6 +405,7 @@ pub fn load(
                 args_len,
                 brk_start,
                 gs_base: 0,
+                regions: None,
             },
         )),
         Err(errno) => {

@@ -333,26 +333,28 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         Err(errno) => return -errno,
     };
     let new_table = program.page_table;
+    let regions = program.regions;
 
     // The other threads go first (as Linux's execve does): they run in the
     // address space about to be freed. Wait until they're gone entirely,
     // freed too, not just told. Only one thread wins: one already told to
     // go, by another thread's execve or exit_group, goes instead, and the
     // process ends or runs the other program as that thread decided.
-    let lost = |new_table| -> ! {
+    let lost = |new_table, regions: Option<crate::regions::Regions>| -> ! {
         let stack = scheduler::current_kernel_stack();
-        with_kernel_page_table(|| unsafe {
-            memory::free_address_space(new_table, memory::physical_memory_offset(), stack, &mut memory::GlobalFrameAllocator)
+        with_kernel_page_table(move || {
+            drop(regions);
+            unsafe { memory::free_address_space(new_table, memory::physical_memory_offset(), stack, &mut memory::GlobalFrameAllocator) }
         });
         scheduler::exit_thread(None)
     };
     if scheduler::sibling_threads_remain() {
         if !scheduler::zap_siblings(None, true) {
-            lost(new_table);
+            lost(new_table, regions);
         }
         while scheduler::sibling_threads_remain() {
             if scheduler::current_zapped() {
-                lost(new_table); // a fatal signal ended the process meanwhile
+                lost(new_table, regions); // a fatal signal ended the process meanwhile
             }
             let wait = scheduler::Wait::new(&[], Some(crate::time::uptime_nanos() + 1_000_000));
             wait.sleep();
@@ -364,7 +366,10 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     let memory = UserMemory { brk_start: program.brk_start, brk: program.brk_start, mmap_base: MMAP_BASE };
     let old_table = scheduler::replace_current_image(new_table, personality, memory, program.gs_base);
     scheduler::set_current_identity(identity);
-    with_kernel_page_table(move || scheduler::set_exe_of(scheduler::current_pid(), exe));
+    with_kernel_page_table(move || {
+        scheduler::set_exe_of(scheduler::current_pid(), exe);
+        scheduler::set_regions_of(scheduler::current_pid(), regions);
+    });
     scheduler::set_current_credentials(credentials);
     // A program running as someone else isn't its starter's to look into.
     scheduler::set_dumpable(!credentials.gained());
