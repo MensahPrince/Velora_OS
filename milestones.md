@@ -31,6 +31,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - inotify: programs are told when files change (see `inotify.md`).
 - Starting from UEFI as well as a BIOS, from the same disk, and powering off as the ACPI tables say (see `uefi.md`).
 - A personality for each process, Linux's or Velora's own, and errors that aren't Linux's in the core (see `personality.md`).
+- A first Windows program: a loader for its format, and Velora's own `ntdll.dll` and `kernel32.dll` (see `windows.md`).
 
 ## Where we are
 
@@ -57,7 +58,7 @@ None at the moment.
 
 ## The system
 
-- **A first Windows program,** text only: a loader for its format (PE), and the few calls it needs. That shows which of what's still Linux's in the core has to move (see the end of `personality.md`).
+- **Windows programs built with a C library:** reading, memory, thread-local variables and the C library's DLL (see the end of `windows.md`).
 - **Giving the disk cache's memory to programs** when there's none left, before failing them.
 - **The rest of what language tools ask for:** `waitid`, `pidfd_open`, `copy_file_range`, `statx`, `mremap`, `getrusage`; then a C compiler and Rust's.
 - **Several CPUs:** the APIC, starting the other cores, and per-CPU scheduling and locks.

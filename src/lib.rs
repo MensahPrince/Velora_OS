@@ -39,6 +39,7 @@ pub mod acpi;
 pub mod ahci;
 pub mod ata;
 pub mod cred;
+pub mod descriptor;
 pub mod disk;
 pub mod ext2;
 pub mod framebuffer;

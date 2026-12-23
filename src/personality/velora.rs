@@ -27,7 +27,7 @@ pub const SYS_SPAWN: u64 = 5;
 pub const SYS_WAIT: u64 = 6;
 pub const SYS_SET_ECHO: u64 = 7;
 
-pub static PERSONALITY: Personality = Personality { name: "velora", recognizes, syscall, interrupt };
+pub static PERSONALITY: Personality = Personality { name: "velora", recognizes, load: super::load_elf, syscall, interrupt };
 
 /// What a Velora program's ELF file has as its system: a 'V', which no
 /// other system uses.

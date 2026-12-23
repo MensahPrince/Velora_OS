@@ -86,6 +86,20 @@ const BARE_PROGRAMS: &[(&str, &str)] = &[("bare", "bare")];
 /// The dynamic test programs are skipped if it isn't there.
 const MUSL_INTERPRETER: &str = "/lib/ld-musl-x86_64.so.1";
 
+/// Where the sources of what's for Windows programs are.
+const WINDOWS: &str = "disk/windows";
+/// Velora's own Windows DLLs, in the order they're built, each with those it
+/// uses and where it's made to be in memory: ntdll's place must always be
+/// free (see src/personality/windows/mod.rs). They go in /windows/system32.
+const WINDOWS_DLLS: &[(&str, &[&str], &str)] =
+    &[("ntdll", &[], "0x7F7000000000"), ("kernel32", &["ntdll"], "0x7F7100000000")];
+/// The DLLs `wintest` uses. They ask for the same place, on purpose.
+const WINDOWS_TEST_DLLS: &[(&str, &[&str], &str)] = &[("wintwo", &[], "0x180000000"), ("winone", &["wintwo"], "0x180000000")];
+/// Windows programs, each with the DLLs it uses, by their import libraries.
+/// `winmissing` is there to be refused.
+const WINDOWS_PROGRAMS: &[(&str, &[&str])] =
+    &[("winhello", &["kernel32"]), ("wintest", &["kernel32", "ntdll", "winone", "wintwo"]), ("winmissing", &["winmissing"])];
+
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of
 /// compiling); `scripts/build-busybox.sh` builds it and puts it here.
@@ -188,6 +202,7 @@ fn main() {
         );
     }
     println!("cargo:rerun-if-changed={}", link_script.display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(WINDOWS).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(BUSYBOX).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(NEOVIM).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(CURL).display());
@@ -422,6 +437,11 @@ fn build_fs_image(
         ),
     }
 
+    match (which("clang"), rust_lld()) {
+        (Some(_), Some(linker)) => build_windows(&disk.join("windows"), out_dir, &linker, &tree)?,
+        _ => println!("cargo:warning=fs.img: skipping the Windows programs (they need `clang`, and rustup's `rust-lld`)."),
+    }
+
     let busybox = manifest_dir.join(BUSYBOX);
     if busybox.exists() {
         // Set-user-ID root, for `su`, `passwd` and the like. The commands
@@ -586,6 +606,78 @@ fn build_bare_program(manifest_dir: &Path, out_dir: &Path, stem: &str) -> Result
         .arg(&elf)
         .arg(&source))?;
     Ok(elf)
+}
+
+/// The linker that comes with rustc. It makes Windows files as well.
+fn rust_lld() -> Option<PathBuf> {
+    let output = Command::new(env::var_os("RUSTC")?).args(["--print", "sysroot"]).output().ok()?;
+    let sysroot = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    let linker = sysroot.join("lib/rustlib").join(env::var("HOST").ok()?).join("bin/rust-lld");
+    linker.is_file().then_some(linker)
+}
+
+/// Velora's Windows DLLs, and the Windows programs, from `sources`.
+fn build_windows(sources: &Path, out_dir: &Path, linker: &Path, tree: &Tree) -> Result<(), String> {
+    let out = out_dir.join("windows");
+    std::fs::create_dir_all(&out).map_err(|e| format!("failed to make {}: {e}", out.display()))?;
+    let link = || {
+        let mut command = Command::new(linker);
+        command.args(["-flavor", "link"]);
+        command
+    };
+    let compile = |stem: &str| -> Result<PathBuf, String> {
+        let object = out.join(format!("{stem}.obj"));
+        // No C library, so nothing the compiler would want from one: no
+        // stack checks and no floating-point marker.
+        run(Command::new("clang")
+            .args(["--target=x86_64-pc-windows-msvc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror"])
+            .args(["-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-c"])
+            .arg(sources.join(format!("{stem}.c")))
+            .arg("-o")
+            .arg(&object))?;
+        Ok(object)
+    };
+    let argument = |name: &str, path: &Path| format!("/{name}:{}", path.display());
+    let libraries = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|name| out.join(format!("{name}.lib"))).collect() };
+
+    for (dlls, directory) in [(WINDOWS_DLLS, "windows/system32/"), (WINDOWS_TEST_DLLS, "")] {
+        for (stem, uses, base) in dlls {
+            let dll = out.join(format!("{stem}.dll"));
+            // ntdll is where a process starts, so that's its entry. Of the
+            // others, those with something to do as they start have `start`.
+            let entry = match *stem {
+                "ntdll" => "/entry:LdrInitializeThunk",
+                "kernel32" => "/noentry",
+                _ => "/entry:start",
+            };
+            run(link()
+                .args(["/dll", "/nodefaultlib", "/Brepro", entry])
+                .arg(format!("/base:{base}"))
+                .arg(argument("def", &sources.join(format!("{stem}.def"))))
+                .arg(argument("implib", &out.join(format!("{stem}.lib"))))
+                .arg(argument("out", &dll))
+                .arg(compile(stem)?)
+                .args(libraries(uses)))?;
+            tree.copy(&dll, &format!("{directory}{stem}.dll"), 0o644)?;
+        }
+    }
+    // For a function that isn't there: only its import library.
+    run(link()
+        .args(["/lib", "/machine:x64"])
+        .arg(argument("def", &sources.join("winmissing.def")))
+        .arg(argument("out", &out.join("winmissing.lib"))))?;
+    for (stem, uses) in WINDOWS_PROGRAMS {
+        let program = out.join(format!("{stem}.exe"));
+        run(link()
+            // As much stack as Velora gives every program. (Windows gives
+            // what's asked here.)
+            .args(["/entry:start", "/subsystem:console", "/nodefaultlib", "/Brepro", "/stack:0x800000"])
+            .arg(argument("out", &program))
+            .arg(compile(stem)?)
+            .args(libraries(uses)))?;
+        tree.program(&program, &format!("{stem}.exe"))?;
+    }
+    Ok(())
 }
 
 /// Kept in sync with `userspace::OPEN_READ_DEMO_READ_LEN` (src/userspace.rs)

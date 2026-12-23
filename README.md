@@ -113,7 +113,8 @@ velora_os/
 │   ├── scheduler/         Preemptive round-robin scheduler and context switching
 │   ├── task/              Async executor and cooperative task infrastructure
 │   ├── entry.rs           How programs enter the kernel (syscall, int 0x80) and leave it
-│   ├── personality/       Which system a program is for: a table each for Linux and Velora's own
+│   ├── personality/       Which system a program is for: a table each for Linux, Windows and Velora's own
+│   ├── descriptor.rs      Writing to a descriptor, and waiting for it
 │   ├── error.rs           Why something failed, in the core's own words
 │   ├── user_copy.rs       Reading and writing a program's memory, checked
 │   ├── spawn.rs           Starting a program from the kernel
@@ -198,6 +199,7 @@ cargo test    # execute the integration test suite (headless)
 | Isolated address spaces (per-process paging) | Implemented |
 | System-call interface | Implemented (Velora's own over `int 0x80`: `read`, `write`, `exit`, `open`, `close`, `spawn`, `wait`, `set_echo`) |
 | Linux system-call interface | Partial (enough for static musl programs, threaded ones included, and BusyBox: I/O, files and directories, `brk`/`mmap` memory, threads and futexes, TLS, time; see `src/personality/linux/mod.rs`) |
+| Windows programs | Started (64-bit text programs that need only a few functions of `kernel32.dll`, which is Velora's own; see `windows.md`) |
 | ELF64 loading | Implemented (static, static-PIE and dynamically linked executables, with musl's dynamic linker; unaligned segments; Linux initial stack) |
 | Disk I/O | Implemented (PIO sector reads and writes, primary + secondary drive) |
 | Filesystem | Implemented (our own ext2 driver: permissions, owners, symbolic and hard links, device files, FIFOs, sparse files; a shared page cache in front of it, written back every 2 seconds) |

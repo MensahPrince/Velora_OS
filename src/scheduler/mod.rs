@@ -21,7 +21,7 @@ mod context;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use crate::error::Error;
 use alloc::string::String;
-use x86_64::registers::model_specific::FsBase;
+use x86_64::registers::model_specific::{FsBase, GsBase};
 use crate::gdt;
 use crate::memory;
 use alloc::alloc::Layout;
@@ -265,6 +265,10 @@ struct Thread {
     /// outgoing thread's and loads the incoming one's on every switch. The
     /// kernel itself never uses FS.
     fs_base: u64,
+    /// The GS segment base, likewise: a Windows program finds its thread's
+    /// own block there (src/personality/windows/mod.rs). The kernel doesn't
+    /// use GS either.
+    gs_base: u64,
     /// This thread's x87/SSE register state, saved with `fxsave` when it's
     /// switched away from and restored with `fxrstor` when it's switched
     /// back to. The kernel is built soft-float and never touches these
@@ -363,7 +367,7 @@ struct Thread {
     /// `ring3_trampoline` (`spawn_user`, below) — the user-mode entry
     /// point, initial stack pointer, and argument block (where it lives in
     /// the new address space, and how many bytes of it are meaningful —
-    /// see `elf::LoadedElf`), consumed once the same way `entry` is. `None`
+    /// see `elf::LoadedProgram`), consumed once the same way `entry` is. `None`
     /// for every other thread: the fixed handful of boot-time demos in
     /// src/userspace.rs each carry their own dedicated entry/stack-top
     /// statics instead (fine for them — there's only ever one of each in
@@ -585,6 +589,7 @@ impl Thread {
             page_table,
             kernel_stack_top: if stack_base.is_null() { 0 } else { stack_base as u64 + stack_size as u64 },
             fs_base: 0,
+            gs_base: 0,
             fpu_state: FpuState::new(),
             personality: &personality::velora::PERSONALITY,
             user_memory: UserMemory::EMPTY,
@@ -2321,6 +2326,7 @@ pub fn exit_current_thread() -> ! {
     }
     // Only canonical values are ever stored (see `set_current_fs_base`).
     FsBase::write(VirtAddr::new_truncate(next_thread.fs_base));
+    set_gs_base(next_thread.gs_base);
     next_thread.fpu_state.restore();
     set_running_personality(next_thread.personality);
 
@@ -2519,6 +2525,7 @@ fn schedule(how: Switch) {
             .as_mut()
             .expect("current thread missing from thread table");
         previous_thread.fs_base = FsBase::read().as_u64();
+        previous_thread.gs_base = GsBase::read().as_u64();
         previous_thread.fpu_state.save();
         let now = unsafe { core::arch::x86_64::_rdtsc() };
         let ran = now.wrapping_sub(state.switched_in);
@@ -2565,6 +2572,7 @@ fn schedule(how: Switch) {
     }
     // Only canonical values are ever stored (see `set_current_fs_base`).
     FsBase::write(VirtAddr::new_truncate(next_thread.fs_base));
+    set_gs_base(next_thread.gs_base);
     next_thread.fpu_state.restore();
     set_running_personality(next_thread.personality);
 
@@ -3373,7 +3381,7 @@ pub fn map_current_kernel_stack(
 }
 
 /// `execve`'s switch: the running process now runs in `page_table`, with
-/// a fresh FS base, FPU state, heap/mmap bookkeeping and signal handlers.
+/// fresh FS and GS bases, FPU state, heap/mmap bookkeeping and signal handlers.
 /// Returns the old page table for the caller to free, unless another
 /// process is still in it (its `vfork` parent, usually). CR3 is switched
 /// here, with interrupts off so the thread's record and the live registers
@@ -3384,13 +3392,14 @@ pub fn map_current_kernel_stack(
 /// so its tid becomes the pid, as Linux's `de_thread` swaps them. Its
 /// `clear_child_tid` is forgotten: the address meant something only to the
 /// old program.
-pub fn replace_current_image(page_table: PhysFrame, personality: &'static Personality, memory: UserMemory) -> Option<PhysFrame> {
+pub fn replace_current_image(page_table: PhysFrame, personality: &'static Personality, memory: UserMemory, gs_base: u64) -> Option<PhysFrame> {
     interrupts::without_interrupts(|| {
         take_leader_slot();
         let stack = current_kernel_stack();
         let old = with_current_thread(|thread| {
             let old = thread.page_table.replace(page_table);
             thread.fs_base = 0;
+            thread.gs_base = gs_base;
             thread.fpu_state = FpuState::new();
             thread.personality = personality;
             set_running_personality(personality);
@@ -3401,6 +3410,7 @@ pub fn replace_current_image(page_table: PhysFrame, personality: &'static Person
             old
         });
         FsBase::write(VirtAddr::new(0));
+        set_gs_base(gs_base);
         FpuState::new().restore();
         unsafe { Cr3::write(page_table, Cr3::read().1) };
         let mut guard = SCHEDULER.lock();
@@ -3521,6 +3531,7 @@ pub fn fork_current(
         thread.signals = signals;
         thread.identity = identity;
         thread.fs_base = fs_base;
+        thread.gs_base = GsBase::read().as_u64();
         thread.fpu_state.save(); // the caller's live SSE registers
         thread.fork_frame = Some(frame);
         unsafe { Cr3::write(caller_page_table, flags) };
@@ -3615,6 +3626,7 @@ pub fn spawn_thread(
         thread.signals = signals;
         thread.clear_child_tid = clear_child_tid;
         thread.fs_base = fs_base;
+        thread.gs_base = GsBase::read().as_u64();
         thread.fpu_state.save();
         thread.fork_frame = Some(frame);
         unsafe { Cr3::write(caller_page_table, flags) };
@@ -3633,6 +3645,27 @@ pub fn set_spawned_parent(child: Pid, parent: Pid) {
             if let Some(thread) = state.threads[slot].as_mut() {
                 thread.parent = parent;
             }
+        }
+    })
+}
+
+/// Load `base` as the GS base. Nearly every thread's is 0, so usually there's
+/// nothing to write, which takes longer than finding that out.
+fn set_gs_base(base: u64) {
+    if GsBase::read().as_u64() != base {
+        GsBase::write(VirtAddr::new_truncate(base));
+    }
+}
+
+/// Set the GS base a not-yet-run process will start with.
+pub fn set_gs_base_of(pid: Pid, base: u64) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(state) = guard.as_mut() else { return };
+        if let Some(slot) = slot_of(state, pid)
+            && let Some(thread) = state.threads[slot].as_mut()
+        {
+            thread.gs_base = base;
         }
     })
 }
@@ -3679,6 +3712,11 @@ pub fn set_exe_of(pid: Pid, path: String) {
         Some(core::mem::replace(&mut thread.exe, path))
     });
     drop(old);
+}
+
+/// Which file the running program came from. Under the kernel's page table.
+pub fn current_exe() -> String {
+    with_process(|thread| thread.exe.clone())
 }
 
 /// Rename the running process (`prctl(PR_SET_NAME)`).

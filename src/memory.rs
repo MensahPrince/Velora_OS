@@ -1806,7 +1806,7 @@ fn unshare_frame(frame: PhysFrame) -> bool {
 /// allowed. (`map_to` would copy the leaf's flags up instead, and a table
 /// first created for a read-only page would then stop its other pages
 /// ever being made writable.)
-fn user_table_flags() -> x86_64::structures::paging::PageTableFlags {
+pub(crate) fn user_table_flags() -> x86_64::structures::paging::PageTableFlags {
     use x86_64::structures::paging::PageTableFlags;
     PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE
 }
@@ -1972,6 +1972,22 @@ pub struct Protection {
     pub access: bool,
     pub write: bool,
     pub execute: bool,
+}
+
+/// The protection of the program's page at page-aligned `addr` in the address
+/// space rooted at `l4_frame`, None if it has none there. Same precondition
+/// as `map_user_pages`.
+pub fn protection_at(l4_frame: PhysFrame, addr: u64, physical_memory_offset: VirtAddr) -> Option<Protection> {
+    use x86_64::structures::paging::PageTableFlags;
+    let flags = leaf_entry(l4_frame, addr, physical_memory_offset)?.flags();
+    if !programs_page(flags) && !zero_fill(flags) {
+        return None;
+    }
+    Some(Protection {
+        access: !flags.contains(INACCESSIBLE),
+        write: flags.intersects(PageTableFlags::WRITABLE | COPY_ON_WRITE),
+        execute: !flags.contains(PageTableFlags::NO_EXECUTE),
+    })
 }
 
 /// mprotect(): set the protection of the `count` pages from page-aligned

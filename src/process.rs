@@ -328,10 +328,11 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     });
     // The lists are on the kernel heap: free them under its page table.
     with_kernel_page_table(move || drop((path, argv, envp)));
-    let (((new_table, entry, stack_top, brk_start), personality, credentials, exe), identity) = match loaded {
+    let ((program, personality, credentials, exe), identity) = match loaded {
         Ok(loaded) => loaded,
         Err(errno) => return -errno,
     };
+    let new_table = program.page_table;
 
     // The other threads go first (as Linux's execve does): they run in the
     // address space about to be freed. Wait until they're gone entirely,
@@ -360,8 +361,8 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
 
     // Past the point of no return: the old program is gone from here on.
     with_kernel_page_table(|| file::closed(&scheduler::fd_take_cloexec()));
-    let memory = UserMemory { brk_start, brk: brk_start, mmap_base: MMAP_BASE };
-    let old_table = scheduler::replace_current_image(new_table, personality, memory);
+    let memory = UserMemory { brk_start: program.brk_start, brk: program.brk_start, mmap_base: MMAP_BASE };
+    let old_table = scheduler::replace_current_image(new_table, personality, memory, program.gs_base);
     scheduler::set_current_identity(identity);
     with_kernel_page_table(move || scheduler::set_exe_of(scheduler::current_pid(), exe));
     scheduler::set_current_credentials(credentials);
@@ -379,8 +380,8 @@ pub fn execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: 
 
     // Start the new program with clean registers, as Linux does.
     *frame = SyscallFrame::from_words([0; FORK_FRAME_WORDS]);
-    frame.rcx = entry;
-    frame.user_rsp = stack_top;
+    frame.rcx = program.entry.as_u64();
+    frame.user_rsp = program.stack_top.as_u64();
     frame.r11 = RFlags::INTERRUPT_FLAG.bits() | 0x2;
     0
 }
@@ -395,7 +396,7 @@ const SCRIPT_LINE: usize = 256;
 /// read a page at a time as it's loaded, never whole: see
 /// `elf::ElfFile`): ENOENT if it isn't there, EACCES if it isn't a file or
 /// can't be run by this user, as Linux's `do_open_execat`.
-fn open_executable(path: &str) -> Result<(crate::elf::ElfFile<'static>, crate::ext2::Inode, String), Error> {
+pub(crate) fn open_executable(path: &str) -> Result<(crate::elf::ElfFile<'static>, crate::ext2::Inode, String), Error> {
     let (file, inode, path) = file::open_program(path)?;
     Ok((crate::elf::ElfFile::new(crate::elf::Source::File(file)), inode, path))
 }
@@ -446,14 +447,13 @@ fn parse_shebang(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), Error> {
 /// `execve`. A script starting with `#!` runs its interpreter instead,
 /// with the script's path added to the arguments, and so on if the
 /// interpreter is a script too, MAX_SCRIPT_DEPTH times at most (then
-/// ELOOP). Returns the new page table, entry point, initial stack pointer
-/// heap start, which system the program is for, who it runs as, and which file it is.
-#[allow(clippy::type_complexity)]
+/// ELOOP). Returns what was loaded, which system the program is for, who
+/// it runs as, and which file it is.
 fn load_program(
     path: &str,
     argv: &mut Vec<Vec<u8>>,
     envp: &[Vec<u8>],
-) -> Result<((x86_64::structures::paging::PhysFrame, u64, u64, u64), &'static Personality, cred::Credentials, String), Error> {
+) -> Result<(crate::elf::LoadedProgram, &'static Personality, cred::Credentials, String), Error> {
     let (mut elf, mut inode, mut exe) = open_executable(path)?;
     let mut depth = 0;
     while elf.starts_with(b"#!") {
@@ -480,25 +480,11 @@ fn load_program(
     }
 
     let personality = personality::of(elf.header()).ok_or(ENOEXEC)?;
-    // A dynamically linked program names its interpreter (musl's dynamic
-    // linker), which is loaded alongside it and runs first.
-    let interpreter = match crate::elf::interpreter_path(&elf)? {
-        Some(name) => Some(open_executable(&name)?.0),
-        None => None,
-    };
-
     let argv_refs: Vec<&[u8]> = argv.iter().map(|a| a.as_slice()).collect();
     let envp_refs: Vec<&[u8]> = envp.iter().map(|e| e.as_slice()).collect();
     let credentials = cred::current().for_exec(&inode);
     let start = crate::elf::StartInfo { argv: &argv_refs, envp: &envp_refs, execfn: path.as_bytes(), credentials };
-    let (mut mapper, loaded) = crate::elf::load(
-        &elf,
-        interpreter.as_ref(),
-        memory::physical_memory_offset(),
-        &mut memory::GlobalFrameAllocator,
-        &[],
-        &start,
-    )?;
+    let (mut mapper, loaded) = (personality.load)(&elf, &[], &start)?;
     if !scheduler::map_current_kernel_stack(&mut mapper, &mut memory::GlobalFrameAllocator) {
         let stack = scheduler::current_kernel_stack();
         unsafe {
@@ -506,7 +492,7 @@ fn load_program(
         };
         return Err(ENOMEM);
     }
-    Ok(((loaded.page_table, loaded.entry.as_u64(), loaded.stack_top.as_u64(), loaded.brk_start), personality, credentials, exe))
+    Ok((loaded, personality, credentials, exe))
 }
 
 /// exit(code) / exit_group(code).

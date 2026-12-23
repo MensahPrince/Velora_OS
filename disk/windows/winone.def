@@ -1,0 +1,5 @@
+LIBRARY winone.dll
+EXPORTS
+one_by_number @7 NONAME
+one_forward = wintwo.two_value
+one_forward_number = wintwo.#9

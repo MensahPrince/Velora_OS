@@ -64,8 +64,7 @@ pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler
     let start = elf::StartInfo { argv: &argv, envp: default_environment(), execfn: path.as_bytes(), credentials: crate::cred::current() };
     let program = elf::ElfFile::new(elf::Source::Bytes(&data));
     let personality = crate::personality::of(program.header())?;
-    let (mut isolated_mapper, loaded) =
-        elf::load(&program, None, physical_memory_offset, &mut memory::GlobalFrameAllocator, args, &start).ok()?;
+    let (mut isolated_mapper, loaded) = (personality.load)(&program, args, &start).ok()?;
 
     // No long-lived mapper of its own to reach for here, unlike
     // kernel_main — memory::current_mapper builds one fresh over whatever
@@ -88,6 +87,7 @@ pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler
             &mut isolated_mapper,
             &mut memory::GlobalFrameAllocator,
         )?;
+        scheduler::set_gs_base_of(pid, loaded.gs_base);
         scheduler::init_user_memory(pid, brk_start, memory::MMAP_BASE);
         scheduler::set_identity_of(pid, scheduler::Identity::new(path.as_bytes(), &argv));
         if let Ok((_, _, exe)) = crate::file::open_program(path) {
