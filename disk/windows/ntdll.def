@@ -1,0 +1,10 @@
+LIBRARY ntdll.dll
+EXPORTS
+LdrInitializeThunk
+NtProtectVirtualMemory
+NtTerminateProcess
+NtWriteFile
+RtlExitUserProcess
+RtlGetLastWin32Error
+RtlNtStatusToDosError
+RtlSetLastWin32Error

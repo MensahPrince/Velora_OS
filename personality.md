@@ -4,7 +4,7 @@ Velora is to run programs made for several systems, with a core that belongs to 
 
 ## How it works
 
-- **A personality** (`src/personality/mod.rs`) is what one system does its own way: how to recognize its programs, and what their calls mean. There are two, Linux's (`linux/`) and Velora's own (`velora.rs`).
+- **A personality** (`src/personality/mod.rs`) is what one system does its own way: how to recognize its programs, and what their calls mean. There were two at first, Linux's (`linux/`) and Velora's own (`velora.rs`).
 - **Each process has one,** chosen from its program's file when it starts, and again at each `execve`. `fork` passes it on. A file no personality recognizes doesn't run.
 - **`src/entry.rs`** is the way into the kernel, for everybody. It saves the registers and asks the running program's personality what the call means.
 - **`src/error.rs`** has the core's own errors, such as `NotFound` and `AccessDenied`, with no numbers. Linux's names and numbers for them are in `linux/errno.rs`. They were defined over again in some twenty files.
@@ -26,10 +26,9 @@ Files, disks, the page cache, terminals, memory, the program loader and the sche
 
 ## What's still Linux's in the core
 
-These come next, each when a second system needs it done differently:
+These come next, each when a second system needs it done differently. (Loading a program was here too, until `windows.md`.)
 
 - **Calls beside the core:** `process.rs`, `socket.rs`, `epoll.rs`, `futex.rs` and `net/` have Linux's calls and what's behind them in the same file.
-- **Loading a program:** what's on its stack at the start (`elf.rs`) is as Linux has it. A Windows program needs a loader for its own format.
 - **Signals:** a crash or Ctrl+C is a Linux signal. Windows has exceptions.
 - **Paths, open flags, file modes and users** are Unix's.
 - **Descriptors** are Unix's small numbers. Windows has handles, for more kinds of things.

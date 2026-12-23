@@ -1,0 +1,43 @@
+// ============================================================
+// personality/windows/status.rs
+// The core's errors as Windows' native calls report them: an NTSTATUS,
+// where 0 is success and 0xC....... an error. ntdll and kernel32 turn these
+// into the numbers GetLastError gives (disk/windows/).
+// ============================================================
+
+use crate::error::Error;
+
+pub const SUCCESS: u32 = 0;
+pub const ACCESS_VIOLATION: u32 = 0xC000_0005;
+pub const INVALID_HANDLE: u32 = 0xC000_0008;
+pub const INVALID_PARAMETER: u32 = 0xC000_000D;
+pub const NO_MEMORY: u32 = 0xC000_0017;
+pub const INVALID_SYSTEM_SERVICE: u32 = 0xC000_001C;
+pub const ACCESS_DENIED: u32 = 0xC000_0022;
+pub const OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
+pub const INVALID_IMAGE_FORMAT: u32 = 0xC000_007B;
+pub const DISK_FULL: u32 = 0xC000_007F;
+pub const IO_DEVICE_ERROR: u32 = 0xC000_0185;
+pub const NOT_SUPPORTED: u32 = 0xC000_00BB;
+pub const FILE_IS_A_DIRECTORY: u32 = 0xC000_00BA;
+pub const PIPE_BROKEN: u32 = 0xC000_014B;
+pub const UNSUCCESSFUL: u32 = 0xC000_0001;
+
+pub fn of(error: Error) -> u32 {
+    match error {
+        Error::NotPermitted | Error::AccessDenied => ACCESS_DENIED,
+        Error::NotFound | Error::NotADirectory => OBJECT_NAME_NOT_FOUND,
+        Error::NotOpen => INVALID_HANDLE,
+        Error::NotAProgram => INVALID_IMAGE_FORMAT,
+        Error::OutOfMemory => NO_MEMORY,
+        Error::BadAddress => ACCESS_VIOLATION,
+        Error::InvalidArgument | Error::NameTooLong => INVALID_PARAMETER,
+        Error::IsADirectory => FILE_IS_A_DIRECTORY,
+        Error::DeviceFailed => IO_DEVICE_ERROR,
+        Error::DiskFull => DISK_FULL,
+        Error::NoReader => PIPE_BROKEN,
+        Error::NoSuchCall => INVALID_SYSTEM_SERVICE,
+        Error::NotSupported => NOT_SUPPORTED,
+        _ => UNSUCCESSFUL,
+    }
+}

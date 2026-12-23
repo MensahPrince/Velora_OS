@@ -1,0 +1,5 @@
+LIBRARY wintwo.dll
+EXPORTS
+two_value
+two_started DATA
+two_by_number @9 NONAME

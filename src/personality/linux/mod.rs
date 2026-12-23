@@ -22,7 +22,8 @@
 pub mod errno;
 
 use crate::error::Error;
-use errno::{EACCES, EAGAIN, EBADF, EEXIST, EFAULT, EINTR, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTTY, ENXIO, EOPNOTSUPP, EPERM, EPIPE, ERESTARTSYS, ESPIPE, ESRCH, ERANGE};
+use errno::{EACCES, EAGAIN, EBADF, EEXIST, EFAULT, EINTR, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTTY, ENXIO, EOPNOTSUPP, EPERM, ERESTARTSYS, ESPIPE, ESRCH, ERANGE};
+use crate::descriptor::{self, sleep_on_fd};
 use crate::locks;
 use crate::cred;
 use crate::ext2::Time;
@@ -213,6 +214,8 @@ const SYS_SETSOCKOPT: u64 = 54;
 const SYS_GETSOCKOPT: u64 = 55;
 const SYS_ACCEPT4: u64 = 288;
 
+const ARCH_SET_GS: u64 = 0x1001;
+const ARCH_GET_GS: u64 = 0x1004;
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 const TIOCGWINSZ: u64 = 0x5413;
@@ -254,7 +257,7 @@ const PAGE_SIZE: u64 = 4096;
 /// heap well clear of the `mmap` region.
 const BRK_MAX: u64 = 1 << 30;
 
-pub static PERSONALITY: Personality = Personality { name: "linux", recognizes, syscall, interrupt };
+pub static PERSONALITY: Personality = Personality { name: "linux", recognizes, load: super::load_elf, syscall, interrupt };
 
 /// Any ELF program that isn't another system's: few say they're Linux's.
 fn recognizes(header: &[u8]) -> bool {
@@ -977,63 +980,13 @@ fn linux_write(fd: u64, buf: u64, count: u64) -> i64 {
     written as i64
 }
 
-/// After `fd` said it would block: the first time, arm a wait on it and
-/// return so the caller tries once more (anything that happened before
-/// the wait was armed would otherwise be missed); after that, sleep until
-/// it's woken.
-fn sleep_on_fd(fd: u64, wait: &mut Option<scheduler::Wait>) {
-    match wait {
-        Some(wait) => wait.sleep(),
-        None => {
-            let channel = with_kernel_page_table(|| file::wait_channel(fd));
-            *wait = Some(scheduler::Wait::new(channel.as_slice(), None));
-        }
-    }
-}
-
-/// Write bytes already in kernel memory to `fd`, all of them unless an
-/// error stops it partway (then the count so far, or the error if none).
-/// Waits while a pipe is full; writing to a pipe nobody reads raises
-/// SIGPIPE, as on Linux.
+/// `descriptor::write`, as Linux has it: writing where nobody is left to
+/// read raises SIGPIPE.
 fn write_bytes(fd: u64, bytes: &[u8]) -> Result<usize, Error> {
-    let mut done = 0;
-    let mut wait = None;
-    while done < bytes.len() {
-        let written = match with_kernel_page_table(|| file::write(fd, &bytes[done..])) {
-            Ok(file::Written::Count(count)) => Ok(Some(count)),
-            // With TOSTOP set, a background job writing stops (SIGTTOU).
-            Ok(file::Written::ToTerminal) => process::terminal_access(fd, process::TerminalUse::Write)
-                .and_then(|()| with_kernel_page_table(|| file::write_terminal(fd, &bytes[done..]))),
-            Err(errno) => Err(errno),
-        };
-        match written {
-            Ok(Some(count)) => done += count,
-            Ok(None) => {
-                print_bytes(&bytes[done..]);
-                done = bytes.len();
-            }
-            Err(Error::MustWait) => {
-                if done > 0 {
-                    return Ok(done);
-                }
-                if with_kernel_page_table(|| file::nonblocking(fd)) {
-                    return Err(EAGAIN);
-                }
-                if process::interrupted() {
-                    return Err(ERESTARTSYS); // EINTR, or written again under SA_RESTART
-                }
-                sleep_on_fd(fd, &mut wait);
-            }
-            Err(errno) => {
-                if errno == EPIPE {
-                    let info = crate::signal::SigInfo::from_process(crate::signal::SI_USER, scheduler::current_tgid(), cred::current().user.real);
-                    scheduler::send_to_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE, info);
-                }
-                return if done > 0 { Ok(done) } else { Err(errno) };
-            }
-        }
-    }
-    Ok(done)
+    descriptor::write(fd, bytes, &mut || {
+        let info = crate::signal::SigInfo::from_process(crate::signal::SI_USER, scheduler::current_tgid(), cred::current().user.real);
+        scheduler::send_to_thread(0, scheduler::current_pid(), crate::signal::SIGPIPE, info);
+    })
 }
 
 /// sendfile(out_fd, in_fd, offset, count): copy from an open file to
@@ -1100,23 +1053,6 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) -> i64 {
         kernel(|| file::lseek(in_fd, saved, 0).map(|_| 0));
     }
     if total > 0 { total as i64 } else { result }
-}
-
-/// Print raw bytes. Linux writes bytes, not text, so invalid UTF-8 can't
-/// be refused the way Velora's own `write` does; it's shown as U+FFFD
-/// (which the VGA writer draws as its placeholder block).
-fn print_bytes(bytes: &[u8]) {
-    // UTF-8, decoded by the screen itself, so a character split between
-    // two writes still comes out whole.
-    use crate::tty::{CONSOLE, ONLCR, OPOST};
-    let newline_returns = CONSOLE.termios().oflag & (OPOST | ONLCR) == OPOST | ONLCR;
-    crate::vga_buffer::write_bytes(bytes, newline_returns);
-    // A query (where's the cursor?) is answered on the terminal's input.
-    if let Some((reply, len)) = crate::vga_buffer::take_report() {
-        for &byte in &reply[..len] {
-            crate::tty::input(byte);
-        }
-    }
 }
 
 /// writev(fd, iov, iovcnt): one write of several buffers, each a `struct
@@ -2357,7 +2293,7 @@ fn linux_sched_setaffinity(pid: u64, len: u64, mask: u64) -> i64 {
 }
 
 /// arch_prctl(code, addr): get or set the FS base, which C libraries point
-/// at their thread-local storage.
+/// at their thread-local storage, or the GS base, which few programs use.
 fn linux_arch_prctl(code: u64, addr: u64) -> i64 {
     match code {
         ARCH_SET_FS => match VirtAddr::try_new(addr) {
@@ -2369,6 +2305,18 @@ fn linux_arch_prctl(code: u64, addr: u64) -> i64 {
         },
         ARCH_GET_FS => {
             let base = x86_64::registers::model_specific::FsBase::read().as_u64();
+            copy_to_user(addr, &base.to_le_bytes());
+            0
+        }
+        ARCH_SET_GS => match VirtAddr::try_new(addr) {
+            Ok(base) if addr < 0x0000_8000_0000_0000 => {
+                x86_64::registers::model_specific::GsBase::write(base);
+                0
+            }
+            _ => -EPERM,
+        },
+        ARCH_GET_GS => {
+            let base = x86_64::registers::model_specific::GsBase::read().as_u64();
             copy_to_user(addr, &base.to_le_bytes());
             0
         }

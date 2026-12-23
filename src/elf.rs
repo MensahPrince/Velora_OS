@@ -53,7 +53,7 @@ const PT_GNU_STACK: u32 = 0x6474_e551;
 const PAGE_SIZE: u64 = 4096;
 /// The loaded binary's user stack: just below `STACK_END`, near the top of
 /// the user half of the address space, well away from the program and its
-/// heap (which grows up from the program's end, see `LoadedElf::brk_start`).
+/// heap (which grows up from the program's end, see `LoadedProgram::brk_start`).
 /// `STACK_INITIAL` of it is mapped at the start, as Linux's
 /// `setup_arg_pages` maps 128 KiB (the arguments and environment come out
 /// of it too). Below that it grows a page at a time, on a fault or when a
@@ -128,8 +128,8 @@ impl<T> OrNoexec<T> for Option<T> {
 /// not special-casing the empty case.
 const ARGS_SIZE: u64 = PAGE_SIZE;
 
-/// Everything needed to actually run a loaded ELF binary.
-pub struct LoadedElf {
+/// Everything needed to actually run a loaded program, of any system's.
+pub struct LoadedProgram {
     /// The L4 frame for this binary's own address space — load into CR3
     /// (via `scheduler::spawn_isolated`) to run it.
     pub page_table: PhysFrame,
@@ -148,6 +148,9 @@ pub struct LoadedElf {
     /// Where the program's heap starts: the first page boundary above its
     /// highest segment. `brk` (src/personality/linux/mod.rs) grows the heap up from here.
     pub brk_start: u64,
+    /// The GS base its first thread starts with: where a Windows program
+    /// finds its thread's block. 0 for the others.
+    pub gs_base: u64,
 }
 
 /// Read a little-endian integer at `base + offset` — `None` if that range
@@ -172,7 +175,8 @@ pub enum Source<'a> {
     File(Arc<crate::cache::Inode>),
 }
 
-/// An ELF file being loaded. Its ELF header and program header table are
+/// An ELF file being loaded (or another system's program: then only `read`
+/// and `header` mean anything). Its ELF header and program header table are
 /// read once, into memory; everything else (the interpreter's name, each
 /// segment's contents) is read from the file when needed, a page at a
 /// time, straight into the new program's pages. A program never has to
@@ -229,7 +233,7 @@ impl<'a> ElfFile<'a> {
 
     /// Fill `out` from the file at `offset`: None if that runs past its
     /// end (or the disk fails).
-    fn read(&self, offset: u64, out: &mut [u8]) -> Option<()> {
+    pub(crate) fn read(&self, offset: u64, out: &mut [u8]) -> Option<()> {
         let end = offset.checked_add(out.len() as u64)?;
         if end > self.size {
             return None;
@@ -245,10 +249,15 @@ impl<'a> ElfFile<'a> {
         Some(())
     }
 
-    fn read_vec(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+    pub(crate) fn read_vec(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
         let mut out = alloc::vec![0u8; len];
         self.read(offset, &mut out)?;
         Some(out)
+    }
+
+    /// How long the file is.
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
     /// The file's first 64 bytes, or fewer if it's shorter.
@@ -269,7 +278,7 @@ impl<'a> ElfFile<'a> {
 
 /// `path` becomes `argv[0]`; `args` is split on spaces into the rest of
 /// argv, and is also copied in verbatim for Velora's own programs, which
-/// take it in RDI/RSI (see `LoadedElf::args_ptr`).
+/// take it in RDI/RSI (see `LoadedProgram::args_ptr`).
 ///
 /// Parse `bytes` as an ELF64 executable, build a fresh address space for
 /// it (`memory::new_address_space`), map each PT_LOAD segment and a user
@@ -370,7 +379,7 @@ pub fn load(
     frame_allocator: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     args: &[u8],
     start: &StartInfo,
-) -> Result<(OffsetPageTable<'static>, LoadedElf), Error> {
+) -> Result<(OffsetPageTable<'static>, LoadedProgram), Error> {
     elf_type(elf)?;
     // An interpreter is a shared object (musl's is its libc.so), loaded at
     // its own base. A PT_INTERP of its own is ignored, as Linux ignores it.
@@ -386,13 +395,14 @@ pub fn load(
     match load_segments_and_stack(elf, interpreter, l4_frame, &mut mapper, physical_memory_offset, frame_allocator, args, start) {
         Ok((entry, stack_top, args_ptr, args_len, brk_start)) => Ok((
             mapper,
-            LoadedElf {
+            LoadedProgram {
                 page_table: l4_frame,
                 entry,
                 stack_top,
                 args_ptr,
                 args_len,
                 brk_start,
+                gs_base: 0,
             },
         )),
         Err(errno) => {
@@ -616,7 +626,7 @@ fn map_image(
 /// starts in it): then that page just gets this segment's permissions
 /// too, as `map_segment` does for a shared page. A marker already there
 /// (another segment's BSS) is left as it is, gaining them likewise.
-fn zero_fill_page(
+pub(crate) fn zero_fill_page(
     l4_frame: PhysFrame,
     mapper: &mut OffsetPageTable<'_>,
     physical_memory_offset: VirtAddr,
@@ -756,7 +766,7 @@ fn random_bytes() -> [u8; 16] {
 /// Copy `data` into the (not yet active) address space behind `mapper`,
 /// starting at user virtual address `vaddr`, through the physical-memory-
 /// offset alias. Every page touched must already be mapped.
-fn write_user(
+pub(crate) fn write_user(
     mapper: &OffsetPageTable<'_>,
     physical_memory_offset: VirtAddr,
     vaddr: u64,
@@ -783,7 +793,7 @@ fn align_up(addr: u64, align: u64) -> Option<u64> {
 
 /// Copy `len` bytes of `elf` from `offset` into the (already mapped) pages
 /// at `vaddr` of the address space behind `mapper`, a page at a time.
-fn copy_segment(
+pub(crate) fn copy_segment(
     elf: &ElfFile,
     offset: u64,
     len: u64,
@@ -820,7 +830,7 @@ fn copy_segment(
 /// the kernel itself uses (`memory::kernel_uses_region`: mapping there
 /// would write into page tables every address space shares); OutOfMemory if
 /// memory runs out.
-fn map_segment(
+pub(crate) fn map_segment(
     mapper: &mut OffsetPageTable<'_>,
     physical_memory_offset: VirtAddr,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
@@ -883,7 +893,11 @@ fn map_segment(
                 unsafe { core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize) };
                 // `ignore`, not `flush`: this table isn't active, so the
                 // TLB holds nothing for it.
-                unsafe { mapper.map_to(page, frame, flags, frame_allocator).map_err(|_| Error::OutOfMemory)?.ignore() };
+                // The tables above it allow everything, whatever this page
+                // does: else a region that starts with only read-only
+                // pages could never have one made writable.
+                let mapped = unsafe { mapper.map_to_with_table_flags(page, frame, flags, memory::user_table_flags(), frame_allocator) };
+                mapped.map_err(|_| Error::OutOfMemory)?.ignore();
             }
         }
     }
