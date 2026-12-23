@@ -1,10 +1,20 @@
 LIBRARY ntdll.dll
 EXPORTS
 LdrInitializeThunk
+NtAllocateVirtualMemory
+NtFreeVirtualMemory
 NtProtectVirtualMemory
+NtQueryVirtualMemory
 NtTerminateProcess
 NtWriteFile
+RtlAllocateHeap
+RtlCreateHeap
+RtlDestroyHeap
 RtlExitUserProcess
+RtlFreeHeap
 RtlGetLastWin32Error
 RtlNtStatusToDosError
+RtlReAllocateHeap
 RtlSetLastWin32Error
+RtlSizeHeap
+RtlValidateHeap

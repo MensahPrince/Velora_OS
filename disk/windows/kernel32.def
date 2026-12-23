@@ -3,6 +3,19 @@ EXPORTS
 ExitProcess
 GetCommandLineW
 GetLastError
+GetProcessHeap
 GetStdHandle
+GetSystemInfo
+HeapAlloc = ntdll.RtlAllocateHeap
+HeapCreate
+HeapDestroy
+HeapFree = ntdll.RtlFreeHeap
+HeapReAlloc = ntdll.RtlReAllocateHeap
+HeapSize = ntdll.RtlSizeHeap
+HeapValidate = ntdll.RtlValidateHeap
 SetLastError
+VirtualAlloc
+VirtualFree
+VirtualProtect
+VirtualQuery
 WriteFile

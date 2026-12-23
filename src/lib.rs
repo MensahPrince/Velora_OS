@@ -50,6 +50,7 @@ pub mod file;
 pub mod locks;
 pub mod personality;
 pub mod process;
+pub mod regions;
 pub mod pty;
 pub mod futex;
 pub mod time;

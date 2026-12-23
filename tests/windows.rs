@@ -21,6 +21,7 @@ use velora_os::elf::{ElfFile, Source};
 use velora_os::error::Error;
 use velora_os::memory::{self, GlobalFrameAllocator};
 use velora_os::personality::windows::{command_line, pe};
+use velora_os::regions::{Region, Regions};
 use x86_64::VirtAddr;
 
 entry_point!(main);
@@ -83,7 +84,7 @@ fn map(bytes: &[u8]) -> Result<u64, Error> {
     let image = pe::read(&file)?;
     let offset = memory::physical_memory_offset();
     let (table, _) = unsafe { memory::new_address_space(offset, &mut GlobalFrameAllocator) };
-    let mapped = pe::map(&file, &image, table);
+    let mapped = pe::map(&file, &image, table, &mut Regions::new());
     unsafe { memory::free_address_space(table, offset, 0..0, &mut GlobalFrameAllocator) };
     mapped.map(|mapped| mapped.base)
 }
@@ -161,4 +162,24 @@ fn puts_a_command_line_together() {
     assert_eq!(line(&["a", "say \"hi\""]), "a \"say \\\"hi\\\"\"");
     assert_eq!(line(&["a", "b c\\"]), "a \"b c\\\\\"");
     assert_eq!(line(&["a", "x\\\"y"]), "a \"x\\\\\\\"y\"");
+}
+
+#[test_case]
+fn keeps_regions_apart() {
+    let region = |start, end| Region { start, end, image: false, protection: 4 };
+    let mut regions = Regions::new();
+    assert!(regions.add(region(0x30, 0x40)));
+    assert!(regions.add(region(0x10, 0x20)));
+    assert!(regions.add(region(0x20, 0x30))); // touching both
+    for (start, end) in [(0x10, 0x20), (0x0, 0x11), (0x3F, 0x50), (0x0, 0x50), (0x18, 0x19), (0x50, 0x50), (0x60, 0x50)] {
+        assert!(!regions.add(region(start, end)), "{:#x} to {:#x}", start, end);
+    }
+    assert_eq!(regions.at(0xF), None);
+    assert_eq!(regions.at(0x1F), Some(region(0x10, 0x20)));
+    assert_eq!(regions.at(0x40), None);
+    assert_eq!(regions.around(0x20, 0x30), Some(region(0x20, 0x30)));
+    assert_eq!(regions.around(0x20, 0x31), None);
+    regions.remove(0x20);
+    assert_eq!(regions.first_in(0x20, 0x31), Some(region(0x30, 0x40)));
+    assert_eq!(regions.first_in(0x20, 0x30), None);
 }

@@ -13,11 +13,24 @@ A Windows program makes no system calls itself. It calls functions in DLLs, and 
 - **`disk/windows/ntdll.c`** gets the program ready, in the program's own address space: loads the DLLs it names, corrects addresses in any that had to move, fills in what's imported, runs each DLL's start, and then the program's. A damaged file can only hurt its own process there.
 - **`disk/windows/kernel32.c`** has the functions programs call: `GetStdHandle`, `WriteFile`, `ExitProcess`, `GetLastError`, `SetLastError` and `GetCommandLineW`.
 
-There are four calls: `NtTerminateProcess`, `NtWriteFile`, `NtProtectVirtualMemory`, and one of Velora's own that finds a DLL and maps it. Velora's DLLs are in `/windows/system32`. Others are looked for beside the program.
+The calls are `NtTerminateProcess`, `NtWriteFile`, four for memory (below), and one of Velora's own that finds a DLL and maps it. Velora's DLLs are in `/windows/system32`. Others are looked for beside the program.
 
 A program that needs something that isn't there says so: `winmissing.exe: needs NoSuchFunction from kernel32.dll, which isn't in it`.
 
 Wine and ReactOS were read to learn how this goes. No code comes from them. Their sources are beside this repository, in `../wine` and `../reactos`, only the parts that matter here (`git sparse-checkout add` gets more).
+
+## Memory
+
+This is branch `feat/windows-memory`.
+
+A Windows program gets memory in two steps. It reserves a range of addresses, in units of 64 KiB, and then commits pages in it, which gives them memory. It frees a range as the unit it reserved. A page table can't say all that, so:
+
+- **`src/regions.rs`** keeps a list, for each process, of which addresses are taken and as what: a program's or DLL's file, or memory it asked for. Linux programs have no such list and don't need one.
+- **`src/personality/windows/virtual_memory.rs`** has the calls: `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory` and `NtQueryVirtualMemory`. A committed page gets its memory when it's first touched, as on Linux.
+- **`disk/windows/heap.c`**, in ntdll, is the heap, which `malloc` will be made of. Small blocks come from ranges it reserves and commits as needed. Blocks of 512 KiB or more get a range of their own, which goes back when they're freed. A pointer that isn't one of the heap's blocks, or was freed already, is refused.
+- **In `kernel32.dll`:** `VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `VirtualQuery`, `GetProcessHeap`, `HeapCreate`, `HeapDestroy`, `HeapAlloc`, `HeapReAlloc`, `HeapFree`, `HeapSize`, `HeapValidate` and `GetSystemInfo`.
+
+Not there yet: guard pages and uncached memory (refused), other processes' memory, `MEM_TOP_DOWN` (accepted, but it changes nothing), and exceptions when a heap is full (`HEAP_GENERATE_EXCEPTIONS`; it returns NULL).
 
 ## What had to move out of the core
 
@@ -39,6 +52,7 @@ A program's first page in a region decided what the page tables above it allowed
 ## Tests
 
 - **`wintest.exe`** has 30 checks: the blocks, stack, registers, DLLs (moved, by number, forwarded, in order), protections, and writing. All pass on Velora, and the same file passes under Wine 11.0.
+- **`winmemory.exe`** has 67 checks: reserving, committing, freeing, protecting and asking about memory, what's refused, 64 GB reserved at once, and the heap, with 40,000 random changes to it. All pass on Velora. Under Wine 11.0, 63 do. The other four come down to two faults of Wine's: it reports one reserved range as several after a decommit, where its own tests say Windows doesn't, and it can count a block that was made smaller as 16 bytes too large. A copy that allows for just those passes there. `winmemory.exe wrong` gives the calls addresses that are no good.
 - **`tests/windows.rs`** gives the kernel damaged files: cut short at every length, and with every header byte changed four ways. It refuses or loads them, goes on, and loses no memory.
 - **By hand:** output to a file, a pipe that's slow to be read, and a TCP connection; `kill`, Ctrl+C and Ctrl+Z; two at once, watching GS, beside `threadtest`.
 - **Seen once, not explained for certain:** Ctrl+C during `while /wintest.exe spin; do echo again; done` ended the loop only after the program had finished. Most likely it came between two runs, when it goes to the shell alone. It didn't happen again; ending a program itself with Ctrl+C worked every time.
@@ -52,7 +66,6 @@ A program's first page in a region decided what the page tables above it allowed
 Roughly in the order programs will ask for it:
 
 - **Reading:** `ReadFile`, and the console functions most C libraries use instead of it.
-- **Memory:** `VirtualAlloc` and the heap functions.
 - **A C library:** `ucrtbase.dll` or `msvcrt.dll`, and thread-local variables, which nearly every program built with one has. Until then those are refused with a message.
 - **Files:** `CreateFileW`, `C:\` paths, names that are the same in capitals or not.
 - **Loading DLLs while running:** `LoadLibrary`, `GetProcAddress`, and the list of DLLs in the process's block.

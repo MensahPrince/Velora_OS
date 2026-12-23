@@ -1967,7 +1967,7 @@ pub fn user_pages_replaceable(
 /// What `protect_user_pages` sets a page to: PROT_NONE (no access at
 /// all), or readable, plus writable and executable as asked. Executable
 /// implies readable (x86 has no execute-only pages).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Protection {
     pub access: bool,
     pub write: bool,
@@ -1988,6 +1988,20 @@ pub fn protection_at(l4_frame: PhysFrame, addr: u64, physical_memory_offset: Vir
         write: flags.intersects(PageTableFlags::WRITABLE | COPY_ON_WRITE),
         execute: !flags.contains(PageTableFlags::NO_EXECUTE),
     })
+}
+
+/// The first of the program's pages from page-aligned `start` up to `end` in
+/// the address space rooted at `l4_frame`. Takes no time for the parts with
+/// no page tables. Same precondition as `map_user_pages`.
+pub fn next_programs_page(l4_frame: PhysFrame, start: u64, end: u64, physical_memory_offset: VirtAddr) -> Option<u64> {
+    let mut found = None;
+    walk_range(l4_frame, start, end, physical_memory_offset, &mut |addr, entry| {
+        if programs_entry(entry.flags()) {
+            found = Some(addr);
+        }
+        found.is_none()
+    });
+    found
 }
 
 /// mprotect(): set the protection of the `count` pages from page-aligned

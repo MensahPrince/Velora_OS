@@ -88,6 +88,7 @@ pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler
             &mut memory::GlobalFrameAllocator,
         )?;
         scheduler::set_gs_base_of(pid, loaded.gs_base);
+        scheduler::set_regions_of(pid, loaded.regions);
         scheduler::init_user_memory(pid, brk_start, memory::MMAP_BASE);
         scheduler::set_identity_of(pid, scheduler::Identity::new(path.as_bytes(), &argv));
         if let Ok((_, _, exe)) = crate::file::open_program(path) {
