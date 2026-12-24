@@ -1,0 +1,6 @@
+LIBRARY winlocal.dll
+EXPORTS
+local_number
+local_add
+local_address
+local_order

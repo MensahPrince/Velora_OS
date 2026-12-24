@@ -48,6 +48,18 @@ The console is the same terminal Linux programs use, so `console.rs` in kernel32
 
 Not there yet: reading at a given place in a file or without waiting (`OVERLAPPED`, refused), key and mouse events (`ReadConsoleInputW`), and the cursor, colours and size of the screen other than by escape sequences. The console's code page is always UTF-8.
 
+## Thread-local variables
+
+This is branch `feat/windows-tls`. It's all in the DLLs. The kernel didn't change.
+
+A variable that's one for each thread can be made in three ways:
+
+- **By the compiler** (`_Thread_local`). The file says what the variables start as. `loader.rs` in ntdll makes a copy for the thread, gives each program or DLL that has some a number, and calls the functions the file names for it, before the DLL's own start and again as the program ends.
+- **`TlsAlloc`** and its three companions: 1,087 slots, each with a value.
+- **`FlsAlloc`** and its three: the same, but each slot has a function that's called with the value when the slot is freed or the program ends. Microsoft's newer C library uses these.
+
+A program has one thread so far. When there are more, each needs a copy of its own, the slots need locks, and the copies have to be freed as threads end.
+
 ## What had to move out of the core
 
 - **Loading a program** is now each personality's (`Personality::load`). Linux's and Velora's own share the ELF one.
@@ -74,6 +86,8 @@ A program's first page in a region decided what the page tables above it allowed
 - **`winmemory.exe`** has 67 checks: reserving, committing, freeing, protecting and asking about memory, what's refused, 64 GB reserved at once, and the heap, with 40,000 random changes to it. All pass on Velora. Under Wine 11.0, 63 do. The other four come down to two faults of Wine's: it reports one reserved range as several after a decommit, where its own tests say Windows doesn't, and it can count a block that was made smaller as 16 bytes too large. A copy that allows for just those passes there. `winmemory.exe wrong` gives the calls addresses that are no good.
 - **`wininput.exe`** checks reading. All of it passes on Velora: a file (13 checks), a pipe (12), `/dev/null` (5), a closed handle (5), one that's only for writing (2), and 26 on typed lines and single keys. Under Wine 11.0 the typed ones and `/dev/null` pass, and the rest but for two things. Given a bad status block, Wine reads first and loses what it read. And at the end of a pipe that came from a Unix shell it says it worked. Its own tests expect `ERROR_BROKEN_PIPE` from Windows' pipes, which is what Velora gives. The closed and write-only handles weren't tried there.
 - **Typed in `tmux`:** accents and emoji, read 1, 5 and 7 units at a time, and written in halves; a background read stopping, `fg`, Ctrl+Z and Ctrl+C in the middle of a read.
+- **`winlocals.exe`** has 37 checks on thread-local variables and slots, with `winlocal.dll`, which has variables of its own and has to move. All pass on Velora, and under Wine 11.0. `winlocals.exe end` shows the order things are called in at the end. Wine's is the same, except that it never calls the program's own function then. ReactOS does, after the DLLs', so Velora does too.
+- **120 damaged copies of `winlocal.dll`**, with numbers changed in what it says about its variables: 84 are refused with a message, 28 still work, 8 crash or fail a check. Only that process ends, and no memory is lost.
 - **150 damaged copies of `winone.dll`**, with a number changed in its tables: 114 are refused with a message, 26 still work, 10 crash or fail a check because what they point to is wrong. Only that process ends.
 - **`tests/windows.rs`** gives the kernel damaged files: cut short at every length, and with every header byte changed four ways. It refuses or loads them, goes on, and loses no memory.
 - **By hand:** output to a file, a pipe that's slow to be read, and a TCP connection; `kill`, Ctrl+C and Ctrl+Z; two at once, watching GS, beside `threadtest`.
@@ -87,7 +101,7 @@ A program's first page in a region decided what the page tables above it allowed
 
 Roughly in the order programs will ask for it:
 
-- **A C library:** `ucrtbase.dll` or `msvcrt.dll`, and thread-local variables, which nearly every program built with one has. Until then those are refused with a message.
+- **A C library:** `msvcrt.dll` first, which MinGW's programs use, then `ucrtbase.dll`.
 - **Files:** `CreateFileW`, `C:\` paths, names that are the same in capitals or not.
 - **Loading DLLs while running:** `LoadLibrary`, `GetProcAddress`, and the list of DLLs in the process's block.
 - **Threads,** and waiting for things.

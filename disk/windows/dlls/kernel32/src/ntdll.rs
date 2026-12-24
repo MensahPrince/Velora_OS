@@ -12,6 +12,10 @@ unsafe extern "system" {
     pub safe fn RtlSetLastWin32Error(error: u32);
     pub safe fn RtlNtStatusToDosError(status: Status) -> u32;
     pub safe fn RtlExitUserProcess(status: Status) -> !;
+    pub fn RtlFlsAlloc(callback: *const c_void, index: *mut u32) -> Status;
+    pub safe fn RtlFlsFree(index: u32) -> Status;
+    pub fn RtlFlsGetValue(index: u32, value: *mut *mut c_void) -> Status;
+    pub safe fn RtlFlsSetValue(index: u32, value: *mut c_void) -> Status;
     pub fn NtTerminateProcess(process: Handle, status: Status) -> Status;
     pub fn NtWriteFile(
         file: Handle,
@@ -67,6 +71,7 @@ unsafe extern "system" {
         length: u64,
         returned: *mut u64,
     ) -> Status;
+    pub fn RtlAllocateHeap(heap: Handle, flags: u32, size: u64) -> *mut u8;
     pub fn RtlCreateHeap(
         flags: u32,
         address: *mut u8,
