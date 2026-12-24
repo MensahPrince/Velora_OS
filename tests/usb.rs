@@ -16,9 +16,11 @@ use alloc::vec::Vec;
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use velora_os::memory::{self, GlobalFrameAllocator};
+use velora_os::partitions::{self, Partition};
 use velora_os::usb::describe;
 use velora_os::usb::ports::{self, Group};
 use velora_os::usb::ring::{Entry, Events, Ring, CHAIN, CYCLE, TOGGLE};
+use velora_os::usb::storage::{self, Trouble};
 use x86_64::VirtAddr;
 
 entry_point!(main);
@@ -269,4 +271,123 @@ fn texts_do_nothing_to_a_terminal() {
     assert_eq!(describe::text(&[]), None);
     assert_eq!(describe::language(&[4, 3, 9, 4]), Some(0x0409));
     assert_eq!(describe::language(&[2, 3, 9, 4]), None);
+}
+
+#[test_case]
+fn a_stick_is_found_among_the_parts() {
+    let with = |packet: u16, more: &[u8]| {
+        let [low, high] = packet.to_le_bytes();
+        let mut bytes = vec![9, 2, 0, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 8, 6, 0x50, 0];
+        bytes.extend([7, 5, 0x81, 2, low, high, 0]);
+        bytes.extend(more);
+        bytes.extend([7, 5, 0x02, 2, low, high, 0]);
+        bytes.extend(more);
+        bytes[2] = bytes.len() as u8;
+        bytes
+    };
+    let found = describe::storage(&with(512, &[]), 3).unwrap();
+    assert_eq!((found.configuration, found.interface), (1, 0));
+    assert_eq!((found.gives.address, found.takes.address, found.gives.packet, found.gives.burst), (0x81, 0x02, 512, 0));
+    assert_eq!(describe::storage(&with(1024, &[6, 0x30, 15, 0, 0, 0]), 4).unwrap().takes.burst, 15);
+    // Packets of a length that its speed doesn't have.
+    assert_eq!(describe::storage(&with(512, &[]), 4), None);
+    assert_eq!(describe::storage(&with(0, &[]), 3), None);
+    // A mouse isn't one, and neither is half of one.
+    assert_eq!(describe::storage(&PARTS, 3), None);
+    let whole = with(512, &[]);
+    for length in 0..whole.len() {
+        assert_eq!(describe::storage(&whole[..length], 3), None);
+    }
+    for at in 0..whole.len() {
+        for value in 0..=255 {
+            let mut wrong = whole.clone();
+            wrong[at] = value;
+            if let Some(found) = describe::storage(&wrong, 3) {
+                assert!(found.gives.address & 0xF != 0 && found.takes.address & 0xF != 0 && found.gives.packet == 512);
+            }
+        }
+    }
+}
+
+#[test_case]
+fn a_stick_has_its_commands_wrapped() {
+    let (command, length) = storage::read_command(0x0102_0304, 0x80);
+    assert_eq!(command[..length], [0x28, 0, 1, 2, 3, 4, 0, 0, 0x80, 0]);
+    let wrapped = storage::wrap(7, 65536, &command[..length]);
+    assert_eq!(wrapped[..15], [b'U', b'S', b'B', b'C', 7, 0, 0, 0, 0, 0, 1, 0, 0x80, 0, 10]);
+    assert_eq!(wrapped[15..25], command[..10]);
+    // The last one that the short way reaches, and the first it doesn't.
+    assert_eq!(storage::read_command(u32::MAX as u64, 1).1, 10);
+    let (command, length) = storage::read_command(u32::MAX as u64, 2);
+    assert_eq!(command[..length], [0x88, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 2, 0, 0]);
+
+    let mut status = *b"USBS\x07\0\0\0\0\0\0\0\0";
+    assert_eq!(storage::worked(7, &status), Some(true));
+    assert_eq!(storage::worked(8, &status), None);
+    assert_eq!(storage::worked(7, &status[..12]), None);
+    status[12] = 1;
+    assert_eq!(storage::worked(7, &status), Some(false));
+    status[12] = 2;
+    assert_eq!(storage::worked(7, &status), None);
+
+    assert_eq!(storage::capacity(&[0, 0, 0xFF, 0xFF, 0, 0, 2, 0]), Some((65536, 512)));
+    assert_eq!(storage::capacity(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 2, 0]), None);
+    let mut sense = [0; storage::SENSE];
+    for (key, code, wanted) in [(6, 0x29, Trouble::NotYet), (6, 0x28, Trouble::Changed), (2, 0x3A, Trouble::Empty), (3, 0x11, Trouble::Other(3, 0x11, 0))] {
+        (sense[0], sense[2], sense[12]) = (0x70, key, code);
+        assert_eq!(storage::trouble(&sense), wanted);
+    }
+}
+
+/// A disk of `size` sectors with these at its beginning.
+fn divided(size: u64, sectors: &[[u8; 512]]) -> Vec<Partition> {
+    partitions::find(size, |at, to: &mut [u8]| {
+        assert!(at < size && to.len() == 512);
+        to.copy_from_slice(sectors.get(at as usize).unwrap_or(&[0; 512]));
+        Ok::<(), ()>(())
+    })
+    .unwrap()
+}
+
+#[test_case]
+fn a_disk_is_divided_as_its_table_says() {
+    let mut mbr = [0u8; 512];
+    let mut entry = |index: usize, kind: u8, start: u32, sectors: u32| {
+        let at = 446 + index * 16;
+        mbr[at + 4] = kind;
+        mbr[at + 8..at + 12].copy_from_slice(&start.to_le_bytes());
+        mbr[at + 12..at + 16].copy_from_slice(&sectors.to_le_bytes());
+    };
+    entry(0, 0x0C, 2048, 1000);
+    entry(1, 0x83, u32::MAX, u32::MAX); // past its end
+    entry(2, 0x05, 4000, 10); // others inside
+    entry(3, 0x83, 9999, 1);
+    (mbr[510], mbr[511]) = (0x55, 0xAA);
+    let wanted = [Partition { number: 1, start: 2048, sectors: 1000 }, Partition { number: 4, start: 9999, sectors: 1 }];
+    assert_eq!(divided(10000, &[mbr]), wanted);
+    assert_eq!(divided(9999, &[mbr]), wanted[..1]);
+    // One volume on all of it, no table, nothing at all.
+    let mut volume = mbr;
+    volume[82..87].copy_from_slice(b"FAT32");
+    assert_eq!(divided(10000, &[volume]), []);
+    assert_eq!(divided(10000, &[[0xFF; 512]]), []);
+    assert_eq!(divided(0, &[]), []);
+
+    let (mut first, mut header, mut table) = (mbr, [0u8; 512], [0u8; 512]);
+    first[446 + 4] = 0xEE;
+    header[..8].copy_from_slice(b"EFI PART");
+    header[72] = 2;
+    header[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+    header[84] = 128;
+    for (index, start, last) in [(0usize, 2048u64, 3000u64), (2, 100, 50), (3, 9000, 9999)] {
+        table[index * 128] = 1;
+        table[index * 128 + 32..index * 128 + 40].copy_from_slice(&start.to_le_bytes());
+        table[index * 128 + 40..index * 128 + 48].copy_from_slice(&last.to_le_bytes());
+    }
+    let wanted = [Partition { number: 1, start: 2048, sectors: 953 }, Partition { number: 4, start: 9000, sectors: 1000 }];
+    assert_eq!(divided(10000, &[first, header, table]), wanted);
+    header[72..80].fill(0xFF);
+    assert_eq!(divided(10000, &[first, header, table]), []);
+    header[84] = 0;
+    assert_eq!(divided(10000, &[first, header, table]), []);
 }

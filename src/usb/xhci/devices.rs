@@ -8,14 +8,15 @@
 //      address.
 //   3. Ask what it is, by its control endpoint, which all devices have.
 //
-// Nothing is switched on in it yet: that's for the drivers.
+// Then its driver switches it on, if there's one: so far, sticks.rs.
 //
 // A device that doesn't do its part is tried again, and then left alone. It
 // doesn't cost the controller, and with that the other devices, anything.
 // ============================================================
 
+use super::sticks::Stick;
 use super::*;
-use crate::usb::describe;
+use crate::usb::{describe, storage};
 use core::sync::atomic::fence;
 
 // Kinds of entry: commands, and the steps of a control transfer.
@@ -23,7 +24,7 @@ const ENABLE_SLOT: u32 = 9;
 const DISABLE_SLOT: u32 = 10;
 const ADDRESS_DEVICE: u32 = 11;
 const EVALUATE_CONTEXT: u32 = 13;
-const RESET_ENDPOINT: u32 = 14;
+pub const RESET_ENDPOINT: u32 = 14;
 const STOP_ENDPOINT: u32 = 15;
 const SET_DEQUEUE: u32 = 16;
 const SETUP: u32 = 2;
@@ -31,16 +32,17 @@ const DATA: u32 = 3;
 const STATUS: u32 = 4;
 const TRANSFER_DONE: u32 = 32;
 
-const TELL_IF_SHORT: u32 = 1 << 2;
-const TELL_WHEN_DONE: u32 = 1 << 5;
+pub const TELL_IF_SHORT: u32 = 1 << 2;
+pub const TELL_WHEN_DONE: u32 = 1 << 5;
 /// The entry has the data itself, not its address.
 const IMMEDIATE: u32 = 1 << 6;
 const TO_US: u32 = 1 << 16;
 const SETUP_THEN_TO_US: u32 = 3 << 16;
 
-// How a transfer ended.
+// How a transfer ended. (The first isn't the controller's.)
+const NOT_IN_TIME: u32 = 0;
 const NOT_ANSWERED: u32 = 4;
-const REFUSED: u32 = 6;
+pub const REFUSED: u32 = 6;
 const SHORT: u32 = 13;
 
 /// The control endpoint's number for the controller.
@@ -59,20 +61,26 @@ const AFTER_ADDRESS: u64 = 10;
 
 /// A device with an address.
 pub struct Device {
-    slot: u32,
-    port: usize,
-    speed: u32,
+    pub slot: u32,
+    pub port: usize,
+    pub speed: u32,
     /// What the controller keeps about it, and the ring to its control
     /// endpoint: a page each.
     context: u64,
     ring: u64,
     control: Ring,
+    /// If it's a stick, and switched on.
+    pub stick: Option<Stick>,
 }
 
 /// Whose fault it was.
-enum Fault {
+pub enum Fault {
     Controller(String),
     Device(String),
+    /// A sector that can't be read. The rest may well be fine.
+    Sector(storage::Trouble),
+    /// What was in the device isn't there any more.
+    Medium(storage::Trouble),
 }
 
 /// (What `command` and `listen` report.)
@@ -82,27 +90,29 @@ impl From<String> for Fault {
     }
 }
 
-fn device_fault(why: &str) -> Fault {
+pub fn device_fault(why: &str) -> Fault {
     Fault::Device(String::from(why))
 }
 
-fn ended(code: u32) -> String {
+pub fn ended(code: u32) -> String {
     match code {
-        NOT_ANSWERED => String::from("it doesn't answer"),
+        NOT_ANSWERED | NOT_IN_TIME => String::from("it doesn't answer"),
         REFUSED => String::from("it refuses to answer"),
         code => format!("asking it failed, with code {code}"),
     }
 }
 
 impl Controller<'_> {
-    /// Something has been plugged into port `number`: find out what.
-    pub fn greet(&mut self, number: usize) -> Result<(), String> {
+    /// Something has been plugged into port `number`: find out what. With
+    /// `reset`, it's there already, and has to begin from the beginning.
+    pub fn greet(&mut self, number: usize, reset: bool) -> Result<(), String> {
         let mut last = String::new();
         for attempt in 0..TRIES {
-            match self.set_up(number, attempt > 0) {
+            match self.set_up(number, reset || attempt > 0, attempt + 1 == TRIES) {
                 Ok(()) => return Ok(()),
                 Err(Fault::Controller(why)) => return Err(why),
                 Err(Fault::Device(why)) => last = why,
+                Err(Fault::Sector(why) | Fault::Medium(why)) => last = format!("it can't be read ({why:?})"),
             }
             if self.run.read(port_register(number)) & ports::CONNECTED == 0 {
                 return Ok(()); // pulled out again, which the port will tell
@@ -112,7 +122,7 @@ impl Controller<'_> {
         Ok(())
     }
 
-    fn set_up(&mut self, number: usize, again: bool) -> Result<(), Fault> {
+    fn set_up(&mut self, number: usize, again: bool, last: bool) -> Result<(), Fault> {
         let speed = self.reset_port(number, again)?;
         let (context, ring) = (self.buffers.page()?, self.buffers.page()?);
         let answer = self.command(Entry::new(ENABLE_SLOT, 0, 0, 0))?;
@@ -125,17 +135,35 @@ impl Controller<'_> {
             return Err(Fault::Controller(format!("it gave out place {slot}")));
         }
         let control = unsafe { Ring::new(virt(ring) as *mut Entry, ring, ENTRIES) };
-        let mut device = Device { slot, port: number, speed, context, ring, control };
-        match self.introduce(&mut device) {
+        let mut device = Device { slot, port: number, speed, context, ring, control, stick: None };
+        match self.introduce(&mut device).and_then(|(text, storage)| self.switch_on(&mut device, text, storage, last)) {
             Ok(text) => {
                 crate::serial_println!("[usb]   {}: port {} (USB {}): {}", self.name, number, self.ports[number - 1].usb, text);
                 crate::usb::add_to_list(self.index, slot, text);
                 self.ports[number - 1].device = Some(device);
                 Ok(())
             }
-            Err(Fault::Device(why)) => {
+            Err(Fault::Controller(why)) => Err(Fault::Controller(why)),
+            Err(fault) => {
                 self.forget(device)?;
-                Err(Fault::Device(why))
+                Err(fault)
+            }
+        }
+    }
+
+    /// Start the driver for it, if there's one. What to say about it. If the
+    /// driver can't after all the tries, it's at least known what it is.
+    fn switch_on(&mut self, device: &mut Device, text: String, parts: Option<describe::Storage>, last: bool) -> Result<String, Fault> {
+        let Some(parts) = parts else { return Ok(text) };
+        match self.start_stick(device, &parts, &text) {
+            Ok(what) => Ok(format!("{text}: {what}")),
+            Err(Fault::Controller(why)) => Err(Fault::Controller(why)),
+            Err(fault) if last => {
+                storage::remove(self.index, Some(device.port));
+                Ok(match fault {
+                    Fault::Controller(why) | Fault::Device(why) => format!("{text}: can't be read: {why}"),
+                    Fault::Sector(why) | Fault::Medium(why) => format!("{text}: can't be read ({why:?})"),
+                })
             }
             Err(fault) => Err(fault),
         }
@@ -178,10 +206,11 @@ impl Controller<'_> {
         }
     }
 
-    /// Give it an address, and have it say what it is.
-    fn introduce(&mut self, device: &mut Device) -> Result<String, Fault> {
+    /// Give it an address, and have it say what it is, and whether it's a
+    /// disk.
+    fn introduce(&mut self, device: &mut Device) -> Result<(String, Option<describe::Storage>), Fault> {
         let first = describe::first_packet(device.speed);
-        self.write_input(device, first, true);
+        self.write_device(device, first, true);
         unsafe { (virt(self.buffers.devices) as *mut u64).add(device.slot as usize).write_volatile(device.context) };
         self.ask_controller(Entry::new(ADDRESS_DEVICE, self.buffers.input, 0, device.slot << 24))?;
         pause(AFTER_ADDRESS);
@@ -191,7 +220,7 @@ impl Controller<'_> {
         let begin = self.ask(device, describe::DEVICE, 0, 0, 8)?;
         let packet = describe::packet(&begin, device.speed).ok_or_else(|| device_fault("what it says of itself makes no sense"))?;
         if packet != first {
-            self.write_input(device, packet, false);
+            self.write_device(device, packet, false);
             self.ask_controller(Entry::new(EVALUATE_CONTEXT, self.buffers.input, 0, device.slot << 24))?;
         }
         let about = self.ask(device, describe::DEVICE, 0, 0, describe::DEVICE_LENGTH)?;
@@ -199,7 +228,8 @@ impl Controller<'_> {
 
         let begin = self.ask(device, describe::CONFIGURATION, 0, 0, describe::CONFIGURATION_LENGTH)?;
         let length = describe::configuration_length(&begin).ok_or_else(|| device_fault("what it says of its parts makes no sense"))?;
-        let parts = describe::parts(&self.ask(device, describe::CONFIGURATION, 0, 0, length.min(PAGE as usize))?);
+        let configuration = self.ask(device, describe::CONFIGURATION, 0, 0, length.min(PAGE as usize))?;
+        let parts = describe::parts(&configuration);
 
         let (mut maker, mut name) = (None, None);
         if about.maker != 0 || about.name != 0 {
@@ -221,18 +251,14 @@ impl Controller<'_> {
             text.push(' ');
         }
         text += &format!("({}, {})", describe::kind(about.class, &parts), ports::speed_name(device.speed));
-        Ok(text)
+        Ok((text, describe::storage(&configuration, device.speed)))
     }
 
     /// What the controller is to know about the device: all, or only how
     /// long its packets are.
-    fn write_input(&self, device: &Device, packet: u32, all: bool) {
-        let input = virt(self.buffers.input) as *mut u32;
-        unsafe { core::ptr::write_bytes(input as *mut u8, 0, PAGE as usize) };
-        // First which parts follow, then the device, then its endpoints.
-        let write = |part: usize, word: usize, value: u32| unsafe {
-            input.add(part * self.context_size / 4 + word).write_volatile(value);
-        };
+    fn write_device(&self, device: &Device, packet: u32, all: bool) {
+        self.clear_input();
+        let write = |part, word, value| self.write_input(part, word, value);
         write(0, 1, if all { 0b11 } else { 0b10 });
         if all {
             const ONE_ENDPOINT: u32 = 1 << 27;
@@ -249,8 +275,18 @@ impl Controller<'_> {
         fence(Ordering::SeqCst);
     }
 
+    pub fn clear_input(&self) {
+        unsafe { core::ptr::write_bytes(virt(self.buffers.input), 0, PAGE as usize) };
+    }
+
+    /// One word of what the controller is told: part 0 says which parts
+    /// follow, 1 is the device, and the rest are its endpoints.
+    pub fn write_input(&self, part: usize, word: usize, value: u32) {
+        unsafe { (virt(self.buffers.input) as *mut u32).add(part * self.context_size / 4 + word).write_volatile(value) };
+    }
+
     /// A command about a device, whose fault it is if it fails.
-    fn ask_controller(&mut self, command: Entry) -> Result<(), Fault> {
+    pub fn ask_controller(&mut self, command: Entry) -> Result<(), Fault> {
         match self.command(command)?.code() {
             SUCCESS => Ok(()),
             NOT_ANSWERED => Err(Fault::Device(ended(NOT_ANSWERED))),
@@ -285,67 +321,89 @@ impl Controller<'_> {
     /// Ask a device for a block about itself: at most `length` bytes, which
     /// is at most a page. It may answer with fewer.
     fn ask(&mut self, device: &mut Device, kind: u8, number: u8, language: u16, length: usize) -> Result<Vec<u8>, Fault> {
-        let data = self.buffers.data;
-        let setup = [GET_DESCRIPTION | (number as u32) << 16 | (kind as u32) << 24, language as u32 | (length as u32) << 16];
-        let entries = [
-            Entry::new(SETUP, setup[0] as u64 | (setup[1] as u64) << 32, 8, IMMEDIATE | SETUP_THEN_TO_US),
-            Entry::new(DATA, data, length as u32, TO_US | TELL_IF_SHORT),
+        let request = GET_DESCRIPTION | (number as u32) << 16 | (kind as u32) << 24;
+        let length = self.control(device, request, language as u32, length)?;
+        Ok(unsafe { core::slice::from_raw_parts(virt(self.buffers.data), length) }.to_vec())
+    }
+
+    /// A request to a device's control endpoint: its kind, number and value,
+    /// and what it's about. Up to `length` bytes come back, into the page
+    /// for what devices say. How many it was.
+    pub fn control(&mut self, device: &mut Device, request: u32, about: u32, length: usize) -> Result<usize, Fault> {
+        let setup = request as u64 | (about as u64) << 32 | (length as u64) << 48;
+        let answer = [
+            Entry::new(SETUP, setup, 8, IMMEDIATE | SETUP_THEN_TO_US),
+            Entry::new(DATA, self.buffers.data, length as u32, TO_US | TELL_IF_SHORT),
             Entry::new(STATUS, 0, 0, TELL_WHEN_DONE),
         ];
-        let last = device.control.add(&entries).ok_or_else(|| device_fault("the question doesn't fit"))?;
+        let no_answer = [Entry::new(SETUP, setup, 8, IMMEDIATE), Entry::new(STATUS, 0, 0, TELL_WHEN_DONE | TO_US)];
+        let entries = if length == 0 { &no_answer[..] } else { &answer[..] };
+        let last = device.control.add(entries).ok_or_else(|| device_fault("the question doesn't fit"))?;
         self.doorbells.write(device.slot as u64 * 4, CONTROL);
+        match self.finish(device.slot, device.port, CONTROL, last, ANSWER_TIME)? {
+            Ok(missing) => Ok(length.saturating_sub(missing)),
+            Err(code) => {
+                let how = if code == NOT_IN_TIME { STOP_ENDPOINT } else { RESET_ENDPOINT };
+                self.recover(device.slot, CONTROL, device.control.start(), how)?;
+                Err(Fault::Device(ended(code)))
+            }
+        }
+    }
 
-        let give_up = uptime_nanos() + ANSWER_TIME;
+    /// Wait until a transfer has ended: how many bytes are missing from what
+    /// was asked for, or how it failed. `last` is its last entry.
+    pub fn finish(&mut self, slot: u32, port: usize, endpoint: u32, last: u64, time: u64) -> Result<Result<usize, u32>, Fault> {
+        let give_up = uptime_nanos() + time;
         let (mut missing, mut end) = (0, None);
         loop {
             let look = Wait::new(&[channel(self.index)], Some(uptime_nanos() + LOOK));
             self.listen(|event| {
                 let from = event.0[3];
-                if event.kind() != TRANSFER_DONE || from >> 24 != device.slot || from >> 16 & 0x1F != CONTROL {
+                if event.kind() != TRANSFER_DONE || from >> 24 != slot || from >> 16 & 0x1F != endpoint {
                     return;
                 }
-                match event.code() {
-                    SHORT if event.address() != last => missing = (event.0[2] & 0xFF_FFFF) as usize,
+                let code = event.code();
+                if code == SHORT {
+                    missing = (event.0[2] & 0xFF_FFFF) as usize;
+                }
+                match code {
                     SUCCESS | SHORT if event.address() == last => end = Some(SUCCESS),
-                    SUCCESS => {}
+                    SUCCESS | SHORT => {}
                     code => end = Some(code),
                 }
             })?;
             match end {
-                Some(SUCCESS) => break,
-                Some(code) => {
-                    self.recover(device, RESET_ENDPOINT)?;
-                    return Err(Fault::Device(ended(code)));
+                Some(SUCCESS) => {
+                    fence(Ordering::SeqCst);
+                    return Ok(Ok(missing));
                 }
-                None if self.run.read(port_register(device.port)) & ports::CONNECTED == 0 => return Err(device_fault("it's gone again")),
-                None if uptime_nanos() >= give_up => {
-                    self.recover(device, STOP_ENDPOINT)?;
-                    return Err(Fault::Device(ended(NOT_ANSWERED)));
-                }
+                Some(code) => return Ok(Err(code)),
+                None if self.run.read(port_register(port)) & ports::CONNECTED == 0 => return Err(device_fault("it's gone again")),
+                None if uptime_nanos() >= give_up => return Ok(Err(NOT_IN_TIME)),
                 None => look.sleep(),
             }
         }
-        fence(Ordering::SeqCst);
-        let length = length.saturating_sub(missing);
-        Ok(unsafe { core::slice::from_raw_parts(virt(data), length) }.to_vec())
     }
 
-    /// After a transfer that failed: go on behind it. If that fails too, so
-    /// will the next transfer, and nothing is lost by trying.
-    fn recover(&mut self, device: &Device, how: u32) -> Result<(), String> {
-        let endpoint = device.slot << 24 | CONTROL << 16;
-        self.command(Entry::new(how, 0, 0, endpoint))?;
-        self.command(Entry::new(SET_DEQUEUE, device.control.start(), 0, endpoint))?;
+    /// After a transfer that failed: have the endpoint go on at `start`. If
+    /// that fails too, so will the next transfer, and nothing is lost by
+    /// trying.
+    pub fn recover(&mut self, slot: u32, endpoint: u32, start: u64, how: u32) -> Result<(), String> {
+        let which = slot << 24 | endpoint << 16;
+        self.command(Entry::new(how, 0, 0, which))?;
+        self.command(Entry::new(SET_DEQUEUE, start, 0, which))?;
         Ok(())
     }
 
     /// It has been pulled out, or can't be used.
     pub fn forget(&mut self, device: Device) -> Result<(), String> {
         crate::usb::take_off_list(self.index, Some(device.slot));
+        storage::remove(self.index, Some(device.port));
         // Without that its memory may still be written to, so it's kept.
         if self.command(Entry::new(DISABLE_SLOT, 0, 0, device.slot << 24))?.code() == SUCCESS {
             unsafe { (virt(self.buffers.devices) as *mut u64).add(device.slot as usize).write_volatile(0) };
             self.buffers.spare.extend([device.context, device.ring]);
+            self.buffers.spare.extend(device.stick.iter().flat_map(Stick::pages));
         }
         Ok(())
     }

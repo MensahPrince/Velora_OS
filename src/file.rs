@@ -41,6 +41,7 @@ use crate::procfs;
 use crate::pty;
 use crate::scheduler;
 use crate::tty;
+use crate::usb::storage::Place;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -160,6 +161,8 @@ enum Contents {
     Random { blocking: bool },
     /// /dev/wifi (src/net/wifi/control.rs): what it said when it was opened.
     Wifi(Vec<u8>),
+    /// A stick, or a partition of one: /dev/usb/sda and so on.
+    Disk(Place),
 }
 
 /// Device numbers (`st_rdev`) of the memory devices, as Linux numbers
@@ -205,6 +208,8 @@ impl Contents {
             Contents::Random { blocking: true } => Some(DEV_RANDOM),
             Contents::Random { blocking: false } => Some(DEV_URANDOM),
             Contents::Wifi(_) => Some(DEV_WIFI),
+            // (It has a position, unlike the others.)
+            Contents::Disk(_) => None,
             Contents::Cached(_) | Contents::Memory(_) => None,
         }
     }
@@ -215,6 +220,7 @@ impl RegularFile {
         match &self.contents {
             Contents::Cached(inode) => inode.size() as usize,
             Contents::Memory(data) => data.len(),
+            Contents::Disk(place) => place.bytes() as usize,
             Contents::Null | Contents::Zero | Contents::Random { .. } | Contents::Wifi(_) => 0,
         }
     }
@@ -387,6 +393,11 @@ impl Stat {
             procfs::Node::Terminal(terminal) if let Some(pty) = terminal.pty() => Stat::pty(pty),
             procfs::Node::Link(target) => {
                 Stat { mode: ext2::S_IFLNK | 0o777, size: target.len() as u64, ..Stat::proc(path, false) }
+            }
+            // Only for root: whatever permissions the files on it have,
+            // they don't count here.
+            procfs::Node::Disk(place) => {
+                Stat { mode: ext2::S_IFBLK | 0o400, represents: makedev(8, place.minor), ..Stat::proc(path, false) }
             }
             node => Stat::proc(path, matches!(node, procfs::Node::Dir(_))),
         }
@@ -950,6 +961,12 @@ fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, Error>
     }
     let name = path.clone();
     Ok(match node {
+        procfs::Node::Disk(_) if flags & O_DIRECTORY != 0 => return Err(Error::NotADirectory),
+        procfs::Node::Disk(_) if !cred::current().capable(cred::CAP_DAC_READ_SEARCH) => return Err(Error::AccessDenied),
+        procfs::Node::Disk(place) => {
+            let contents = Contents::Disk(place);
+            new_handle(Object::File(RegularFile { path, contents, offset: 0, readable: true, writable: false }), kept_flags, name)
+        }
         // Followed already, unless O_NOFOLLOW said not to.
         procfs::Node::Link(_) | procfs::Node::Terminal(_) => return Err(Error::TooManyLinksFollowed),
         procfs::Node::Dir(entries) => {
@@ -1062,6 +1079,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, Error> {
                     buf[..count].copy_from_slice(&data[start..start + count]);
                     count
                 }
+                Contents::Disk(place) => place.read(f.offset as u64, buf)?,
                 // A device has no position: reading doesn't move it.
                 Contents::Null => return Ok(0),
                 Contents::Zero => {
@@ -1526,7 +1544,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, Error> {
             // Linux's FIONREAD only answers for regular files, leaving the
             // rest to the device: /dev/null and /dev/zero have no ioctl
             // (NotForThisFile), and the random devices' say InvalidArgument.
-            Contents::Null | Contents::Zero | Contents::Wifi(_) => return Err(Error::NotForThisFile),
+            Contents::Null | Contents::Zero | Contents::Wifi(_) | Contents::Disk(_) => return Err(Error::NotForThisFile),
             Contents::Random { .. } => return Err(Error::InvalidArgument),
         }),
         Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),

@@ -1,6 +1,6 @@
 # USB: what it takes
 
-**So far (branch `feat/usb`):** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). It's not tried on a real PC yet.
+**So far (branch `feat/usb`):** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Of step 3, sticks can be read, but not yet the files on them. It's not tried on a real PC yet.
 
 What follows was a study, before any code (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
 
@@ -38,7 +38,7 @@ Everything goes through **rings**: lists in memory of 16-byte entries. One bit i
 | Events | Handled in the interrupt, all under one lock | The interrupt only wakes a later step, which stops after a while and goes on afterwards | The interrupt wakes the thread that waits, as in `ahci.rs` |
 | A controller that hangs | Noticed when a command takes too long | Also looked at every 5 seconds, and started anew | Noticed by the limits, and started anew |
 | Finding devices | One worker for all hubs | State machines, about 20 files of them | One thread that goes through the steps in order |
-| Most in one transfer to a stick | 120 KiB, or 1 MiB with USB 3 | 64 KiB | To be measured: 120 KiB to 1 MiB |
+| Most in one transfer to a stick | 120 KiB, or 1 MiB with USB 3 | 64 KiB | 64 KiB, which one ring entry holds; more if real sticks show that it pays |
 | UAS, the faster way of newer disks | Yes, and off for known faulty ones | None found | Later |
 | Known faulty devices | Over 300 entries for sticks and disks | Switches for about 60 faults of controllers | None at first; added when one turns up |
 
@@ -65,7 +65,7 @@ If Velora takes the controller, the firmware can no longer imitate an old keyboa
 
 1. **The controller:** find it, take it over, reset it, rings, one command answered, ports listed.
 2. **Devices:** reset, address, descriptions; what's plugged in is listed (`usb`).
-3. **Sticks,** first only reading, then writing.
+3. **Sticks:** reading them, then the files on them (FAT, as nearly all have), then writing.
 4. **Keeping files:** a volume of Velora's own on the stick, beside the one it starts from. As with SATA, only a volume named `velora` is mounted, and nothing else is written to.
 5. **Hubs, then keyboards and mice,** plugging in and pulling out at any time.
 6. **Internet from a phone.**
@@ -103,6 +103,22 @@ If Velora takes the controller, the firmware can no longer imitate an old keyboa
 - **Why not `lsusb`:** the shell uses BusyBox's own, which reads `/sys`, and Velora has none.
 - **Tried in QEMU:** ten kinds of device, at 12 Mb/s, 480 Mb/s and 5 Gb/s, on both controllers; plugged in and pulled out 66 times, more than there are places; one swapped for another within 30 ms. With a kernel changed for it: a command and a question that aren't answered, and 200 refused ones.
 - **Not there yet:** what's behind a hub (step 5). PCs of about 2012 whose sockets are on the older controller until they're switched over (Intel's 7 series) aren't handled.
+
+## Step 3, first part: reading sticks
+
+A stick shows up in `/dev/usb` with its partitions, for root only and only to read:
+
+    Bus 001 Device 001: ID 46f4:0001 QEMU USB HARDDRIVE (storage, 5 Gb/s): 40 MiB at /dev/usb/sda, with sda1, sda2
+
+`md5sum /dev/usb/sda1` or `dd if=/dev/usb/sda bs=1M ...` read it. The files on it can't be opened yet: that takes a reader for FAT.
+
+- **`storage.rs`:** the commands and their wrapper, the list of disks, and reading. A reader hands the controller's thread a request and waits. Reading on from where the last read ended gets 64 KiB at a time.
+- **`xhci/sticks.rs`:** switches a stick on, asks what it is, whether it's ready and how large, and does the reads.
+- **`src/partitions.rs`:** MBR and GPT.
+- **A stick that stops answering or loses its place** is reset and set up from the beginning. If it still says that it's the same one, the read is tried again, and the program that reads doesn't notice. One that was swapped for another is never taken for the old one: reading goes on with an error.
+- **Nothing is written** to a stick; Velora has no command for it yet.
+- **Tried in QEMU:** sticks with an MBR, a GPT and neither, one of 3 TB read near its end, at 480 Mb/s and 5 Gb/s, with checksums compared; two reading at once; a bad sector; pulled out and swapped in the middle of a read. With a kernel changed for it: a stick that falls silent, loses its place, and refuses, during reads that still came out right.
+- **Not read:** sectors of 4 KiB, CD drives, disks that know only the faster way (UAS; most know both), and all but the first of several disks in one device (card readers with many slots). A card put in later is seen only once its reader is plugged in again.
 
 ## Trying it
 

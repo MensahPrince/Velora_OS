@@ -64,6 +64,7 @@ pub mod error;
 pub mod inotify;
 pub mod socket;
 pub mod random;
+pub mod partitions;
 pub mod pci;
 pub mod apic;
 pub mod net;

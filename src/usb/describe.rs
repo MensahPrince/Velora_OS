@@ -16,6 +16,9 @@ pub const DEVICE: u8 = 1;
 pub const CONFIGURATION: u8 = 2;
 pub const TEXT: u8 = 3;
 const INTERFACE: u8 = 4;
+const ENDPOINT: u8 = 5;
+/// After an endpoint, with USB 3.
+const MORE_ABOUT_ENDPOINT: u8 = 0x30;
 
 pub const DEVICE_LENGTH: usize = 18;
 pub const CONFIGURATION_LENGTH: usize = 9;
@@ -91,21 +94,77 @@ pub fn configuration_length(bytes: &[u8]) -> Option<usize> {
 /// What the parts of a device ("interfaces") are for, from a configuration
 /// with all that belongs to it. Those cut off are left out.
 pub fn parts(bytes: &[u8]) -> Vec<Class> {
-    let mut parts = Vec::new();
-    let Some(length) = configuration_length(bytes) else { return parts };
-    let mut rest = &bytes[..length.min(bytes.len())];
-    while let [length, kind, ..] = *rest {
-        let length = length as usize;
+    // (Other settings of the same part have a number that isn't 0.)
+    blocks(bytes).filter(|b| b[1] == INTERFACE && b.len() >= 9 && b[3] == 0).map(|b| [b[5], b[6], b[7]]).collect()
+}
+
+/// The blocks of a configuration, one by one, up to where they stop making
+/// sense.
+fn blocks(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = &bytes[..configuration_length(bytes).unwrap_or(0).min(bytes.len())];
+    core::iter::from_fn(move || {
+        let length = *rest.first()? as usize;
         if length < 2 || length > rest.len() {
-            break;
+            return None;
         }
-        // (Other settings of the same part have a number that isn't 0.)
-        if kind == INTERFACE && length >= 9 && rest[3] == 0 {
-            parts.push([rest[5], rest[6], rest[7]]);
+        let (block, after) = rest.split_at(length);
+        rest = after;
+        Some(block)
+    })
+}
+
+/// Where a device takes or gives large amounts of data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    /// Its number, and 0x80 if it gives.
+    pub address: u8,
+    /// How long its packets are, and how many more than one it may send at
+    /// a time.
+    pub packet: u32,
+    pub burst: u32,
+}
+
+/// The part of a device that's a disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Storage {
+    /// The configuration it's in, and its number there.
+    pub configuration: u8,
+    pub interface: u8,
+    pub gives: Endpoint,
+    pub takes: Endpoint,
+}
+
+/// A disk that takes SCSI commands in the simple wrapper, which even those
+/// that know a faster way do.
+const DISK: Class = [0x08, 0x06, 0x50];
+
+pub fn storage(bytes: &[u8], speed: u32) -> Option<Storage> {
+    let configuration = *bytes.get(5)?;
+    let mut interface = None;
+    let mut endpoints: Vec<Endpoint> = Vec::new();
+    for block in blocks(bytes) {
+        match block[1] {
+            INTERFACE if interface.is_some() => break,
+            INTERFACE if block.len() >= 9 && block[3] == 0 && [block[5], block[6], block[7]] == DISK => interface = Some(block[2]),
+            // (Only those for large amounts.)
+            ENDPOINT if interface.is_some() && block.len() >= 7 && block[3] & 0b11 == 2 => {
+                endpoints.push(Endpoint { address: block[2] & 0x8F, packet: number(block, 4) as u32 & 0x7FF, burst: 0 });
+            }
+            MORE_ABOUT_ENDPOINT if block.len() >= 6 => {
+                if let Some(endpoint) = endpoints.last_mut() {
+                    endpoint.burst = block[2].min(15) as u32;
+                }
+            }
+            _ => {}
         }
-        rest = &rest[length..];
     }
-    parts
+    let right = |packet: u32| match speed {
+        SUPER.. => packet == 1024,
+        HIGH => packet == 512,
+        _ => matches!(packet, 8 | 16 | 32 | 64),
+    };
+    let find = |gives: bool| endpoints.iter().copied().find(|e| (e.address & 0x80 != 0) == gives && e.address & 0xF != 0 && right(e.packet));
+    Some(Storage { configuration, interface: interface?, gives: find(true)?, takes: find(false)? })
 }
 
 /// The first language it has texts in, from its text number 0.

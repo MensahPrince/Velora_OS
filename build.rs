@@ -403,6 +403,7 @@ fn build_fs_image(
     set_mode(&tree.root.join("tmp"), 0o1777)?;
     set_mode(&tree.dir(HOME.0)?, 0o700)?;
     tree.dir("dev/pts")?; // the kernel fills it in (src/pty.rs)
+    tree.dir("dev/usb")?; // and this (src/usb/storage.rs)
 
     for (stem, name) in DISK_PROGRAMS {
         let object = out_dir.join(format!("{stem}.o"));

@@ -5,6 +5,7 @@
 //   ring.rs       the lists in memory by which the controller is talked to
 //   ports.rs      the controller's ports
 //   describe.rs   what a device says about itself
+//   storage.rs    sticks: their commands, and reading them
 //   xhci.rs       the controller itself, and the devices' addresses
 //
 // Each controller has a thread of its own, which does everything in order;
@@ -19,6 +20,7 @@
 pub mod describe;
 pub mod ports;
 pub mod ring;
+pub mod storage;
 mod xhci;
 
 use crate::{pci, scheduler};

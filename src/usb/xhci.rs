@@ -14,9 +14,11 @@
 // ============================================================
 
 mod devices;
+mod sticks;
 
 use super::ports::{self, Group};
 use super::ring::{Entry, Events, Ring};
+use super::storage;
 use devices::Device;
 use crate::scheduler::{self, Channel, Wait};
 use crate::time::uptime_nanos;
@@ -118,10 +120,22 @@ static INTERRUPTERS: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
 static LINES: [AtomicU8; MOST] = [const { AtomicU8::new(0xFF) }; MOST];
 /// How many interrupts have come from each.
 static INTERRUPTS: [AtomicUsize; MOST] = [const { AtomicUsize::new(0) }; MOST];
+/// Where what's read from sticks is.
+static SECTORS_AT: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
 fn channel(index: usize) -> Channel {
     0x05B0 << 48 | index as Channel
+}
+
+/// Have controller `index`'s thread look for what it's asked to do.
+pub fn wake(index: usize) {
+    scheduler::wake(channel(index));
+}
+
+/// Where it puts what it reads from sticks. Not before it has.
+pub fn sectors_at(index: usize) -> *const u8 {
+    virt(SECTORS_AT[index].load(Ordering::SeqCst))
 }
 
 /// Registers, by where they start.
@@ -168,6 +182,9 @@ fn virt(phys: u64) -> *mut u8 {
     (memory::physical_memory_offset().as_u64() + phys) as *mut u8
 }
 
+/// The most a stick gives at a time.
+const SECTORS: u64 = (storage::MOST * crate::disk::SECTOR_SIZE) as u64;
+
 /// Memory that the controller can use, one piece.
 fn pages(count: u64, reach: u64) -> Result<u64, String> {
     match memory::allocate_contiguous(count).map(|frame| frame.start_address().as_u64()) {
@@ -192,6 +209,9 @@ struct Buffers {
     /// time.
     input: u64,
     data: u64,
+    /// What's read from sticks: one entry's worth, which mayn't cross a
+    /// boundary of its own size.
+    sectors: u64,
     /// The devices' pages, and those of them that aren't used.
     pool: Vec<u64>,
     spare: Vec<u64>,
@@ -211,6 +231,7 @@ impl Buffers {
             own: (0..own).map(|_| pages(1)).collect::<Result<_, _>>()?,
             input: pages(1)?,
             data: pages(1)?,
+            sectors: pages(2 * SECTORS / PAGE - 1)?.next_multiple_of(SECTORS),
             pool: Vec::new(),
             spare: Vec::new(),
             reach,
@@ -303,6 +324,8 @@ pub fn run(index: usize, device: &pci::Device) {
         let Err(why) = controller.start().and_then(|()| controller.watch());
         let quiet = controller.stop();
         super::take_off_list(index, None);
+        storage::remove(index, None);
+        storage::answer(index, Err(crate::error::Error::DeviceFailed));
         if STOPPING.load(Ordering::SeqCst) {
             return;
         }
@@ -377,6 +400,7 @@ impl<'a> Controller<'a> {
             "[usb]   {}: {:04x}:{:04x}, xHCI {:x}.{:x}, {} USB 2 and {} USB 3 ports, room for {} devices, {} pages for itself",
             name, device.vendor, device.device, version >> 8, version >> 4 & 0xF, ports_of(2), ports_of(3), slots, own
         );
+        SECTORS_AT[index].store(buffers.sectors, Ordering::SeqCst);
         let (commands, events) = unsafe { rings(&buffers) };
         Ok(Controller {
             index,
@@ -589,6 +613,10 @@ impl<'a> Controller<'a> {
                     seen = true;
                 }
             }
+            if let Some(request) = storage::take(self.index) {
+                self.serve(request)?;
+                seen = true;
+            }
             if !seen {
                 look.sleep();
             }
@@ -615,7 +643,7 @@ impl<'a> Controller<'a> {
         }
         if connected && !self.ports[number - 1].connected {
             self.ports[number - 1].connected = true;
-            self.greet(number)?;
+            self.greet(number, false)?;
         }
         Ok(())
     }

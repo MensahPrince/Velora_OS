@@ -14,7 +14,7 @@
 //   /proc/usb      what's plugged in by USB, for `usb` (Linux has none)
 //
 // And /dev/pts, which has a terminal for each pty (src/pty.rs): it's looked
-// up the same way.
+// up the same way. So is /dev/usb, with the sticks (src/usb/storage.rs).
 //
 // The formats are the ones documented in proc(5), so programs written for
 // Linux parse them unchanged. Times are in clock ticks of 1/100 s (what
@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::fs::DirEntry;
+use crate::usb::storage::Place;
 use crate::scheduler::{self, Pid, ProcessInfo};
 use crate::tty::{self, Terminal};
 
@@ -44,6 +45,8 @@ pub enum Node {
     Link(String),
     /// /dev/pts/N.
     Terminal(Arc<Terminal>),
+    /// /dev/usb/sda and so on.
+    Disk(Place),
 }
 
 /// Where the ptys are.
@@ -56,6 +59,17 @@ pub fn pty_inode(index: u32) -> u32 {
 
 pub fn pty_path(terminal: &Terminal) -> String {
     format!("{PTS}/{}", terminal.pty().map_or(0, |pty| pty.index))
+}
+
+/// Look up `rest` in /dev/usb: the sticks, and their partitions.
+fn lookup_stick(rest: &str) -> Option<Node> {
+    let places = crate::usb::storage::disks().into_iter().flat_map(|disk| disk.places());
+    let name = rest.trim_matches('/');
+    if name.is_empty() {
+        return Some(Node::Dir(places.map(|(name, _)| DirEntry { name, inode: 0, kind: crate::ext2::S_IFBLK }).collect()));
+    }
+    let mut places = places;
+    places.find(|(place, _)| place == name).map(|(_, place)| Node::Disk(place))
 }
 
 /// Look up `rest` in /dev/pts.
@@ -117,6 +131,9 @@ const PROCESS_FILES: [&str; 5] = ["stat", "status", "statm", "cmdline", "comm"];
 pub fn lookup(path: &str) -> Option<Node> {
     if let Some(rest) = path.strip_prefix(PTS) {
         return lookup_pty(rest);
+    }
+    if let Some(rest) = path.strip_prefix("/dev/usb") {
+        return lookup_stick(rest);
     }
     let rest = path.strip_prefix("/proc").unwrap_or("").trim_start_matches('/');
     let mut parts = rest.split('/').filter(|p| !p.is_empty());
