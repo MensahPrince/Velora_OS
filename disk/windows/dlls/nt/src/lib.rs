@@ -64,6 +64,7 @@ pub mod error {
     pub const NOT_ENOUGH_MEMORY: u32 = 8;
     pub const NOT_SUPPORTED: u32 = 50;
     pub const INVALID_PARAMETER: u32 = 87;
+    pub const NO_MORE_ITEMS: u32 = 259;
 }
 
 /// How memory may be used: PAGE_READONLY and the others.
@@ -117,6 +118,28 @@ pub struct Parameters {
     pub environment: *mut u16,          // 0x80
 }
 
+/// How many slots TlsAlloc has: those in the thread's block, and more in
+/// memory of their own.
+pub const TLS_SLOTS: usize = 64;
+pub const TLS_MORE_SLOTS: usize = 1024;
+
+/// The parts of the thread's block (TEB) that are used here.
+#[repr(C)]
+pub struct Teb {
+    unused1: [u8; 0x58],
+    /// For each program or DLL with thread-local variables, where this
+    /// thread's are.
+    pub thread_locals: *mut *mut u8, // 0x58
+    pub peb: *mut Peb,
+    unused2: [u8; 0x1480 - 0x68],
+    pub tls_slots: [*mut c_void; TLS_SLOTS], // 0x1480
+    unused3: [u8; 0x1780 - 0x1680],
+    pub tls_more_slots: *mut *mut c_void, // 0x1780
+    unused4: [u8; 0x17C8 - 0x1788],
+    /// ntdll's own.
+    pub fls_values: *mut c_void, // 0x17C8
+}
+
 /// The parts of the process's block (PEB) that are used here.
 #[repr(C)]
 pub struct Peb {
@@ -126,6 +149,11 @@ pub struct Peb {
     pub process_parameters: *mut Parameters, // 0x20
     unused3: usize,
     pub process_heap: Handle, // 0x30
+    unused4: [u8; 0x80 - 0x38],
+    /// Which of the slots are taken, a bit for each.
+    pub tls_taken: [u32; TLS_SLOTS / 32], // 0x80
+    unused5: [u8; 0x240 - 0x88],
+    pub tls_more_taken: [u32; TLS_MORE_SLOTS / 32], // 0x240
 }
 
 const _: () = {
@@ -136,14 +164,26 @@ const _: () = {
     assert!(offset_of!(Peb, image_base_address) == 0x10);
     assert!(offset_of!(Peb, process_parameters) == 0x20);
     assert!(offset_of!(Peb, process_heap) == 0x30);
+    assert!(offset_of!(Peb, tls_taken) == 0x80);
+    assert!(offset_of!(Peb, tls_more_taken) == 0x240);
+    assert!(offset_of!(Teb, thread_locals) == 0x58);
+    assert!(offset_of!(Teb, tls_slots) == 0x1480);
+    assert!(offset_of!(Teb, tls_more_slots) == 0x1780);
+    assert!(offset_of!(Teb, fls_values) == 0x17C8);
 };
 
-/// The process's block. Its address is in the thread's, which GS points at.
-pub fn peb() -> *mut Peb {
-    let peb;
+/// The thread's block. GS points at it, and it has its own address.
+pub fn teb() -> *mut Teb {
+    let teb;
     // SAFETY: the kernel sets GS and that field before a thread runs.
-    unsafe { core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, preserves_flags, readonly)) };
-    peb
+    unsafe { core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, preserves_flags, readonly)) };
+    teb
+}
+
+/// The process's block.
+pub fn peb() -> *mut Peb {
+    // SAFETY: the kernel makes both.
+    unsafe { (*teb()).peb }
 }
 
 /// The program's parameters.

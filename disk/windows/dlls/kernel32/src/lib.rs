@@ -12,6 +12,7 @@ mod console;
 mod file;
 mod memory;
 mod ntdll;
+mod slots;
 
 use ntdll::*;
 use nt::{Handle, Status, THIS_PROCESS, error};

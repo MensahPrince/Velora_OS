@@ -96,11 +96,11 @@ const WINDOWS_DLLS: &[&str] = &["ntdll", "kernel32"];
 /// seconds.
 const WINDOWS_TARGET: &str = "target/windows-dlls";
 /// The DLLs `wintest` uses. They ask for the same place, on purpose.
-const WINDOWS_TEST_DLLS: &[(&str, &[&str], &str)] = &[("wintwo", &[], "0x180000000"), ("winone", &["wintwo"], "0x180000000")];
+const WINDOWS_TEST_DLLS: &[(&str, &[&str], &str)] = &[("wintwo", &[], "0x180000000"), ("winone", &["wintwo"], "0x180000000"), ("winlocal", &["kernel32", "wintwo"], "0x180000000")];
 /// Windows programs, each with the DLLs it uses, by their import libraries.
 /// `winmissing` is there to be refused.
 const WINDOWS_PROGRAMS: &[(&str, &[&str])] =
-    &[("winhello", &["kernel32"]), ("wintest", &["kernel32", "ntdll", "winone", "wintwo"]), ("winmemory", &["kernel32", "ntdll"]), ("wininput", &["kernel32", "ntdll"]), ("winmissing", &["winmissing"])];
+    &[("winhello", &["kernel32"]), ("wintest", &["kernel32", "ntdll", "winone", "wintwo"]), ("winmemory", &["kernel32", "ntdll"]), ("wininput", &["kernel32", "ntdll"]), ("winlocals", &["kernel32", "ntdll", "winlocal", "wintwo"]), ("winmissing", &["winmissing"])];
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of

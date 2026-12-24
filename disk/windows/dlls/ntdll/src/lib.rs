@@ -8,6 +8,7 @@
 //
 //   calls.rs    the system calls
 //   errors.rs   the last error, and which one a status stands for
+//   fls.rs      slots for values with a function to clear them up
 //   heap.rs     the heaps, which malloc is made of
 //   loader.rs   starting a program: its DLLs, and connecting them
 //   message.rs  saying why a program can't start
@@ -22,6 +23,7 @@ extern crate alloc;
 
 mod calls;
 mod errors;
+mod fls;
 mod heap;
 mod loader;
 mod message;
