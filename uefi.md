@@ -24,7 +24,9 @@ The kernel took some things as given that a BIOS sets up and UEFI firmware needn
 - **The same disk** starts both ways in QEMU and in VirtualBox 7.2, with the keyboard, network and powering off working. Restarting was tried with UEFI in QEMU.
 - **Other machines in QEMU,** with UEFI: 4.5 GB of memory with 4 processors, a virtio screen, a plain memory screen (800x600), and no screen at all.
 
-**Not tried:** a real PC, and VMware.
+**A real PC:** started from a USB stick on a ThinkPad (`stick.md`).
+
+**Not tried:** VMware.
 
 ## Where it falls short
 

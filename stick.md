@@ -1,6 +1,6 @@
 # Starting on a real PC, from a USB stick
 
-This is branch `feat/usb-start`: Velora starts from a USB stick and runs from memory, without touching the PC's own disk. **It hasn't been tried on a real PC yet.** Everything below was tested in QEMU.
+This is branch `feat/usb-start`: Velora starts from a USB stick and runs from memory, without touching the PC's own disk. **It runs on a real PC:** the ThinkPad it's developed on (2026-12-24).
 
 ## Making the stick
 
@@ -28,6 +28,10 @@ Then, on the PC: Secure Boot off, and choose the stick in the firmware's boot me
 If the last line on the screen is "Velora: starting the kernel", it stopped before it could draw.
 
 ## Tests
+
+**On the ThinkPad:** the shell, with the laptop's own keyboard and its 1366x768 screen, all 8 GB of memory, the right date, and `sleep 5` taking 5.00 seconds. The old timer works there, so the HPET wasn't needed. Neovim and the Windows programs run, and `poweroff` switches it off. The network cards have no driver yet.
+
+**In QEMU:**
 
 - **The PC's disk isn't touched.** A virtual PC had a second disk with a Velora volume on it, which the drivers would have mounted. From the kernel's first message to the end, the disk's counters and its controller's registers didn't change, and neither did its contents. With the ordinary loader the same check does see the disk being used.
 - **Without the old timer:** starts, `sleep 2` takes 2.00 seconds, and the timer tests pass. Without the HPET as well, it says that there's no timer.
