@@ -87,6 +87,9 @@ pub fn init() {
             crate::serial_println!("[usb]   {}: not used, there are {} others", place, count);
         } else {
             FOUND.lock().push((count, device));
+            if count == 0 {
+                scheduler::spawn(files::flusher);
+            }
             count += 1;
             scheduler::spawn(run);
         }

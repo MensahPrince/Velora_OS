@@ -204,10 +204,10 @@ fn made_up(path: &str) -> Option<Node> {
         "stat" => system_stat(),
         "uptime" => uptime(),
         "loadavg" => loadavg(),
-        "mounts" => alloc::format!("/dev/{} / ext2 rw,noatime 0 0\nproc /proc proc rw 0 0\ndevpts /dev/pts devpts rw,gid=5,mode=620 0 0\n", crate::fs::device_name()),
+        "mounts" => alloc::format!("/dev/{} / ext2 rw,noatime 0 0\nproc /proc proc rw 0 0\ndevpts /dev/pts devpts rw,gid=5,mode=620 0 0\n{}", crate::fs::device_name(), files::mounts()),
         "cpuinfo" => cpuinfo(),
         "version" => format!("Velora OS version {} (rustc, no_std)\n", env!("CARGO_PKG_VERSION")),
-        "filesystems" => String::from("\text2\nnodev\tproc\nnodev\tdevpts\n"),
+        "filesystems" => String::from("\text2\n\tvfat\n\texfat\nnodev\tproc\nnodev\tdevpts\n"),
         "usb" => crate::usb::list(),
         _ => return None,
     };

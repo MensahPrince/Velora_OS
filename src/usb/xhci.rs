@@ -136,8 +136,9 @@ pub fn wake(index: usize) {
     scheduler::wake(channel(index));
 }
 
-/// Where it puts what it reads from sticks. Not before it has.
-pub fn sectors_at(index: usize) -> *const u8 {
+/// Where it puts what it reads from sticks, and takes what it writes. Not
+/// while it's at it.
+pub fn sectors_at(index: usize) -> *mut u8 {
     virt(SECTORS_AT[index].load(Ordering::SeqCst))
 }
 

@@ -1,6 +1,6 @@
 # USB: what it takes
 
-**So far:** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Of step 3, sticks and the files on them can be read, but not changed. Of step 5, hubs work in QEMU (branch `feat/usb-hubs`). On the ThinkPad (2026-12-24) the commands ran, but no drive showed up, neither the stick nor an old hard disk. That was without hubs, and the stick was in one when Linux was asked, so that may be all it is. The ThinkPad is still to be tried again, with the stick in the hub and straight in the laptop.
+**So far:** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Step 3, sticks: the files on them can be read, and written (branch `feat/usb-write`). Of step 5, hubs work in QEMU (branch `feat/usb-hubs`). On the ThinkPad (2026-12-24) the commands ran, but no drive showed up, neither the stick nor an old hard disk. That was without hubs, and the stick was in one when Linux was asked, so that may be all it is. The ThinkPad is still to be tried again, with the stick in the hub and straight in the laptop.
 
 What follows was a study, before any code (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
 
@@ -116,7 +116,7 @@ A stick shows up in `/dev/usb` with its partitions, for root only and only to re
 - **`xhci/sticks.rs`:** switches a stick on, asks what it is, whether it's ready and how large, and does the reads.
 - **`src/partitions.rs`:** MBR and GPT.
 - **A stick that stops answering or loses its place** is reset and set up from the beginning. If it still says that it's the same one, the read is tried again, and the program that reads doesn't notice. One that was swapped for another is never taken for the old one: reading goes on with an error.
-- **Nothing is written** to a stick; Velora has no command for it yet.
+- **Nothing was written** to a stick at this point; that came with the third part.
 - **Tried in QEMU:** sticks with an MBR, a GPT and neither, one of 3 TB read near its end, at 480 Mb/s and 5 Gb/s, with checksums compared; two reading at once; a bad sector; pulled out and swapped in the middle of a read. With a kernel changed for it: a stick that falls silent, loses its place, and refuses, during reads that still came out right.
 - **Tried in VirtualBox** too, whose stick is stricter: it sends an empty packet before the status if a command without data is said to have some. Both the mistake and the empty packet are dealt with.
 - **Not read:** sectors of 4 KiB, CD drives, disks that know only the faster way (UAS; most know both), and all but the first of several disks in one device (card readers with many slots). A card put in later is seen only once its reader is plugged in again.
@@ -130,9 +130,27 @@ They're in `/usb`, by the name of the partition, for as long as the stick is plu
 
 - **`src/fat.rs`:** FAT12, FAT16, FAT32 and exFAT, which sticks and cards of 64 GB and up come with. Long names, names in any capitals, dates.
 - **`src/usb/files.rs`:** `/usb` itself. Volumes are looked at when somebody looks.
-- **Only to read:** everybody may, and changes are refused with "Read-only file system". Programs can't be started from a stick; copy them first.
+- **Everybody may read.** Changing them came with the third part, below. Programs can't be started from a stick; copy them first.
 - **Compared with Linux:** volumes of all four kinds with 157 to 160 files each, broken up on purpose. FAT32 and exFAT read with the same checksums and names as Linux reads; FAT12 and FAT16 with the checksums of what was written. `tests/fat.rs` changes every byte of a volume's structures in 17 ways: nothing hangs or stops Velora.
-- **Not there:** NTFS and Linux's own ext4 on sticks, `df` for them, and mapping a file into memory (`mmap`), which few programs insist on.
+- **Not there:** NTFS and Linux's own ext4 on sticks, and mapping a file into memory (`mmap`), which few programs insist on.
+
+## Step 3, third part: writing
+
+Files in `/usb` can be made, written, renamed, moved and removed like any others:
+
+    cp -r ~/Photos /usb/sda1
+    sync
+
+- **Before pulling a stick out:** wait two seconds after the last change, or type `sync`. What's changed is written once a second.
+- **Pulled out too soon,** the stick says so: it's marked as in use before the first change, and unmarked when all is written, so Windows and Linux offer to check it. Files' contents are written first, then the tables, then the directories.
+- **Only root may change them,** as nothing on such a stick belongs to anybody. `/dev/usb/sda` itself can still only be read.
+- **Owners and permissions aren't kept,** and `chmod` and `chown` there do nothing, without saying so: otherwise `mv` and `cp -p` would complain. There are no links.
+- **Names:** `" * : < > ? \ |` aren't allowed, nor a dot or space at the end, which Windows couldn't open. A name that's the hidden short name of another file is refused with "File exists".
+- **`src/fat/`:** `change.rs` has the changes, `entries.rs` what directories say, `cache.rs` what's still to be written. Small writes are gathered into commands of 64 KiB.
+- **A write that fails** is tried again. If the stick has to be reset for that and might be another one by then, it isn't. A write that keeps failing is an I/O error for the program, or for the next one that writes if it had ended already.
+- **Checked with Linux:** the same code, run on the PC, made about 2000 random changes to each of some 250 volumes, of all four kinds and also until they were full. Everything read back right, and `fsck.fat` and `fsck.exfat` found nothing wrong. Linux itself read four of them, over 2000 files, with the same names and contents.
+- **Tried in QEMU and VirtualBox,** with the shell's commands: directly and in a hub, two programs at once, a protected stick, a bad sector, and one pulled out in the middle of writing.
+- **Not tried on a real stick yet.** The first one should have nothing on it that would be missed.
 
 ## Step 5, first part: hubs
 

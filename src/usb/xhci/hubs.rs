@@ -74,11 +74,11 @@ impl Controller<'_> {
     }
 
     /// Whether one of the hubs by which it's reached has something to report
-    /// that hasn't been seen to yet.
+    /// that hasn't been seen to yet, or has said that something changed there.
     pub fn hub_has_news(&self, number: usize) -> bool {
         let mut at = number;
         while let Some((parent, _)) = self.ports[at - 1].hub {
-            if self.hubs.iter().any(|hub| hub.port == parent && hub.news.is_some()) {
+            if self.ports[at - 1].changed.is_some() || self.hubs.iter().any(|hub| hub.port == parent && hub.news.is_some()) {
                 return true;
             }
             at = parent;

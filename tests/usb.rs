@@ -312,15 +312,19 @@ fn a_stick_is_found_among_the_parts() {
 
 #[test_case]
 fn a_stick_has_its_commands_wrapped() {
-    let (command, length) = storage::read_command(0x0102_0304, 0x80);
+    let (command, length) = storage::sectors_command(0x0102_0304, 0x80, false);
     assert_eq!(command[..length], [0x28, 0, 1, 2, 3, 4, 0, 0, 0x80, 0]);
-    let wrapped = storage::wrap(7, 65536, &command[..length]);
+    let wrapped = storage::wrap(7, 65536, true, &command[..length]);
     assert_eq!(wrapped[..15], [b'U', b'S', b'B', b'C', 7, 0, 0, 0, 0, 0, 1, 0, 0x80, 0, 10]);
     assert_eq!(wrapped[15..25], command[..10]);
-    assert_eq!(storage::wrap(7, 0, &storage::ARE_YOU_READY)[8..15], [0, 0, 0, 0, 0, 0, 6]);
+    assert_eq!(storage::wrap(7, 0, true, &storage::ARE_YOU_READY)[8..15], [0, 0, 0, 0, 0, 0, 6]);
+    // Writing: the same, but the data goes the other way.
+    assert_eq!(storage::wrap(7, 512, false, &command[..length])[8..15], [0, 2, 0, 0, 0, 0, 10]);
+    assert_eq!(storage::sectors_command(9, 1, true).0[..10], [0x2A, 0, 0, 0, 0, 9, 0, 0, 1, 0]);
+    assert_eq!(storage::sectors_command(1 << 32, 1, true).0[..10], [0x8A, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
     // The last one that the short way reaches, and the first it doesn't.
-    assert_eq!(storage::read_command(u32::MAX as u64, 1).1, 10);
-    let (command, length) = storage::read_command(u32::MAX as u64, 2);
+    assert_eq!(storage::sectors_command(u32::MAX as u64, 1, false).1, 10);
+    let (command, length) = storage::sectors_command(u32::MAX as u64, 2, false);
     assert_eq!(command[..length], [0x88, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 2, 0, 0]);
 
     let mut status = *b"USBS\x07\0\0\0\0\0\0\0\0";
@@ -335,7 +339,7 @@ fn a_stick_has_its_commands_wrapped() {
     assert_eq!(storage::capacity(&[0, 0, 0xFF, 0xFF, 0, 0, 2, 0]), Some((65536, 512)));
     assert_eq!(storage::capacity(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 2, 0]), None);
     let mut sense = [0; storage::SENSE];
-    for (key, code, wanted) in [(6, 0x29, Trouble::NotYet), (6, 0x28, Trouble::Changed), (2, 0x3A, Trouble::Empty), (3, 0x11, Trouble::Other(3, 0x11, 0))] {
+    for (key, code, wanted) in [(6, 0x29, Trouble::NotYet), (6, 0x28, Trouble::Changed), (2, 0x3A, Trouble::Empty), (7, 0x27, Trouble::Protected), (3, 0x11, Trouble::Other(3, 0x11, 0))] {
         (sense[0], sense[2], sense[12]) = (0x70, key, code);
         assert_eq!(storage::trouble(&sense), wanted);
     }
