@@ -92,7 +92,21 @@ Velora is to run on more than these two laptops, so from the first step:
 
 ## Step 1: the firmware starts
 
-Written, and tried with a pretend card only. **It hasn't run on a real one yet.**
+Written, and works with a pretend card. **On the ThinkPad's real one it hasn't yet.**
+
+**First try (2026-12-24):** the card was found, taken over and its clocks started, and then the first 712 bytes of firmware didn't arrive:
+
+    [wifi]  Intel 8265: section 1 for processor 1 didn't arrive: stopped at 0x404000 (causes 20000000, 00000000)
+
+That cause is an error in the card's hardware, and this is the first time the card reads the PC's memory. The likely reason: it's behind a PCI bridge, and a bridge has a switch of its own for passing on what devices ask of memory (bus mastering). Velora turned on only the card's, and UEFI needn't have turned on the bridge's. Linux turns on every bridge on the way.
+
+`Device::enable` (`src/pci.rs`) now does too, for every driver, and logs each bridge that was closed. **Whether that was it, the next try will show:** if so, there's a line like this before the card's own:
+
+    [pci]   bridge 00:1c.3 kept bus 03 from memory (command 0003): opened
+
+If a section still doesn't arrive, the message now has the card's PCI status too, and an error from before the copying is told apart.
+
+The card also said that its radio is switched off. That doesn't matter for this step, but will for the next.
 
 `dmesg | grep wifi` shows how far it came. All is well if it ends with the card's address:
 
@@ -117,4 +131,5 @@ Anything else says where it stopped, with the registers that tell why. The card 
 - **A pretend 8265:** QEMU 10.1 can have another program play a PCI card (`vfio-user-pci`). A small one, not in the repository, takes the real firmware file as the card would, checks each section byte for byte, and complains of registers used while the card may doze. It shows that the driver does what it's meant to, not that a real card agrees.
 - **What goes wrong:** the management firmware holding on for a while, or for good; no clocks; a piece that never arrives; firmware that stays silent, or says it's unwell; the radio switched off; no firmware file; an unknown card. Each is logged, and the shell and the wired network go on.
 - **Found on the way:** UEFI had put the card's registers at 448 GB, beyond Velora's map of memory. `memory::map_registers` adds what's missing, for the wired and SATA drivers too. Newer PCs do this; the two laptops don't seem to.
+- **A closed bridge:** the pretend card behind one, whose switch was turned off as the kernel started: opened and logged, and the firmware starts. QEMU may let a device through a closed bridge, so this doesn't show that a closed one gives the error above.
 - **`tests/wifi.rs`:** firmware files cut short at every length, wrong lengths, and the card's messages.

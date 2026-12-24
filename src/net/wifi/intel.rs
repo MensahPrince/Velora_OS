@@ -291,6 +291,7 @@ pub fn read_messages(buffer: &[u8], messages: &mut Vec<Message>) {
 }
 
 struct Card<'a> {
+    device: &'a pci::Device,
     registers: Registers,
     name: &'a str,
 }
@@ -304,7 +305,7 @@ pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<Ma
     let phys = device.memory_bar(0).ok_or("it has no registers")?;
     let base = memory::map_registers(phys, REGISTERS_SIZE).ok_or_else(|| format!("its registers at {phys:#x} can't be reached"))?;
     device.enable(pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_NO_LINE);
-    let card = Card { registers: Registers(base), name };
+    let card = Card { device, registers: Registers(base), name };
 
     let revision = card.registers.read(REVISION);
     if revision == !0 {
@@ -346,12 +347,22 @@ impl Card<'_> {
 
         // It notes what it would interrupt for, though it can't.
         r.write(CAUSES_WANTED, CAUSE_SENT);
+        let causes = r.read(CAUSES);
+        if causes & CAUSE_HARDWARE_ERROR != 0 {
+            return Err(format!("it had an error before its firmware was sent (causes {causes:08x}, {})", self.on_the_bus()));
+        }
         let begun = uptime_nanos();
         self.load(firmware)?;
         crate::serial_println!("[wifi]  {}: its firmware is in, after {} ms", self.name, (uptime_nanos() - begun) / 1_000_000);
         self.wait_alive(&mut receiver)?;
         crate::serial_println!("[wifi]  {}: its firmware is alive", self.name);
         self.address()
+    }
+
+    /// How it fares on the PCI bus.
+    fn on_the_bus(&self) -> String {
+        let (command, status) = self.device.command_and_status();
+        format!("PCI command {command:04x}, status {status:04x}")
     }
 
     /// Have it be ours, not the PC's management firmware's.
@@ -454,7 +465,7 @@ impl Card<'_> {
             }
             let causes = r.read(CAUSES);
             if !done || causes & CAUSE_HARDWARE_ERROR != 0 {
-                return Err(format!("stopped at {to:#x} (causes {causes:08x}, {:08x})", r.read(FLOW_CAUSES)));
+                return Err(format!("stopped at {to:#x} (causes {causes:08x}, {:08x}, {})", r.read(FLOW_CAUSES), self.on_the_bus()));
             }
         }
         Ok(())
