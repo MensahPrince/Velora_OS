@@ -3,7 +3,8 @@
 // What's plugged into a controller's ports (the xHCI specification, 4.3,
 // 4.6 and 4.11.2.2). For each, in order:
 //
-//   1. Reset it, so that it listens. (USB 3 does that by itself.)
+//   1. Reset it, so that it listens. (USB 3 does that by itself.) At
+//      480 Mb/s, ask it something and reset it once more: see FIRST_LOOK.
 //   2. Have the controller make room for it (a "slot") and give it an
 //      address.
 //   3. Ask what it is, by its control endpoint, which all devices have.
@@ -51,7 +52,18 @@ const CONTROL: u32 = 1;
 /// Asking a device for a block about itself.
 const GET_DESCRIPTION: u32 = 0x80 | 6 << 8;
 
-const TRIES: u32 = 3;
+/// How often a device is tried, and how long it's left alone after the first
+/// time that failed, in milliseconds: twice as long after each other one.
+/// Some take a while after they get power.
+const TRIES: u32 = 5;
+const BEFORE_AGAIN: u64 = 100;
+/// So much is asked of a device at 480 Mb/s before it has an address, after
+/// which it's reset. The specification doesn't want that, but Windows and
+/// Linux do it, and there are sticks that were never tried with anything
+/// else. Every other try is without.
+const FIRST_LOOK: usize = 64;
+/// For ADDRESS_DEVICE: get ready for it, but don't give it an address yet.
+const NO_ADDRESS_YET: u32 = 1 << 9;
 const RESET_TIME: u64 = 1000 * MILLISECOND;
 /// It has half a second for each part of an answer.
 const ANSWER_TIME: u64 = 1000 * MILLISECOND;
@@ -108,10 +120,19 @@ pub fn device_fault(why: &str) -> Fault {
 
 pub fn ended(code: u32) -> String {
     match code {
-        NOT_ANSWERED | NOT_IN_TIME => String::from("it doesn't answer"),
+        NOT_ANSWERED => String::from("it doesn't answer"),
+        NOT_IN_TIME => String::from("it doesn't answer in time"),
         REFUSED => String::from("it refuses to answer"),
         code => format!("asking it failed, with code {code}"),
     }
+}
+
+/// Say at which step a device failed.
+fn step<T>(name: &str, result: Result<T, Fault>) -> Result<T, Fault> {
+    result.map_err(|fault| match fault {
+        Fault::Device(why) => Fault::Device(format!("{name}: {why}")),
+        fault => fault,
+    })
 }
 
 impl Controller<'_> {
@@ -120,7 +141,15 @@ impl Controller<'_> {
     pub fn greet(&mut self, number: usize, reset: bool) -> Result<(), String> {
         let mut last = String::new();
         for attempt in 0..TRIES {
-            match self.set_up(number, reset || attempt > 0, attempt + 1 == TRIES) {
+            if attempt > 0 {
+                crate::serial_println!("[usb]   {}: port {} (USB {}): try {} failed: {}", self.name, self.port_name(number), self.ports[number - 1].usb, attempt, last);
+                pause(BEFORE_AGAIN << (attempt - 1));
+                self.listen(|_| {})?;
+                if !self.connected(number)? {
+                    return Ok(());
+                }
+            }
+            match self.set_up(number, reset || attempt > 0, attempt % 2 == 0, attempt + 1 == TRIES) {
                 Ok(()) => return Ok(()),
                 Err(Fault::Controller(why)) => return Err(why),
                 Err(Fault::Device(why)) => last = why,
@@ -135,7 +164,7 @@ impl Controller<'_> {
         Ok(())
     }
 
-    fn set_up(&mut self, number: usize, again: bool, last: bool) -> Result<(), Fault> {
+    fn set_up(&mut self, number: usize, again: bool, look: bool, last: bool) -> Result<(), Fault> {
         let speed = self.reset_port(number, again)?;
         let (context, ring) = (self.buffers.page()?, self.buffers.page()?);
         let answer = self.command(Entry::new(ENABLE_SLOT, 0, 0, 0))?;
@@ -151,7 +180,7 @@ impl Controller<'_> {
         let way = self.way(number, speed);
         let place = [way.route | speed << 20, (way.root as u32) << 16, way.translator.map_or(0, |(slot, port)| slot | (port as u32) << 8)];
         let mut device = Device { slot, port: number, speed, place, context, ring, control, stick: None };
-        match self.introduce(&mut device).and_then(|(text, driver)| self.switch_on(&mut device, text, driver, last)) {
+        match self.introduce(&mut device, look).and_then(|(text, driver)| self.switch_on(&mut device, text, driver, last)) {
             Ok(text) => {
                 crate::serial_println!("[usb]   {}: port {} (USB {}): {}", self.name, self.port_name(number), self.ports[number - 1].usb, text);
                 crate::usb::add_to_list(self.index, slot, text);
@@ -228,29 +257,45 @@ impl Controller<'_> {
         }
     }
 
+    /// Ask a device something before it has an address, and reset it (see
+    /// FIRST_LOOK). What it says doesn't matter: it's asked again later.
+    fn first_look(&mut self, device: &mut Device, packet: u32) -> Result<(), Fault> {
+        self.write_device(device, packet, true);
+        self.ask_controller(Entry::new(ADDRESS_DEVICE, self.buffers.input, 0, device.slot << 24 | NO_ADDRESS_YET))?;
+        self.ask(device, describe::DEVICE, 0, 0, FIRST_LOOK)?;
+        if self.reset_port(device.port, true)? != device.speed {
+            return Err(device_fault("its speed isn't the same after a reset"));
+        }
+        Ok(())
+    }
+
     /// Give it an address, and have it say what it is, and what
     /// driver it needs.
-    fn introduce(&mut self, device: &mut Device) -> Result<(String, Option<Driver>), Fault> {
+    fn introduce(&mut self, device: &mut Device, look: bool) -> Result<(String, Option<Driver>), Fault> {
         let first = describe::first_packet(device.speed);
-        self.write_device(device, first, true);
         unsafe { (virt(self.buffers.devices) as *mut u64).add(device.slot as usize).write_volatile(device.context) };
-        self.ask_controller(Entry::new(ADDRESS_DEVICE, self.buffers.input, 0, device.slot << 24))?;
+        if look && device.speed == describe::HIGH {
+            step("the first look", self.first_look(device, first))?;
+        }
+        // (That also has the controller go on where its ring is by now.)
+        self.write_device(device, first, true);
+        step("its address", self.ask_controller(Entry::new(ADDRESS_DEVICE, self.buffers.input, 0, device.slot << 24)))?;
         pause(AFTER_ADDRESS);
 
         // How long its packets may be is in the first 8 bytes, which fit in
         // one of any length.
-        let begin = self.ask(device, describe::DEVICE, 0, 0, 8)?;
+        let begin = step("its first 8 bytes", self.ask(device, describe::DEVICE, 0, 0, 8))?;
         let packet = describe::packet(&begin, device.speed).ok_or_else(|| device_fault("what it says of itself makes no sense"))?;
         if packet != first {
             self.write_device(device, packet, false);
             self.ask_controller(Entry::new(EVALUATE_CONTEXT, self.buffers.input, 0, device.slot << 24))?;
         }
-        let about = self.ask(device, describe::DEVICE, 0, 0, describe::DEVICE_LENGTH)?;
+        let about = step("what it is", self.ask(device, describe::DEVICE, 0, 0, describe::DEVICE_LENGTH))?;
         let about = describe::device(&about).ok_or_else(|| device_fault("what it says of itself makes no sense"))?;
 
-        let begin = self.ask(device, describe::CONFIGURATION, 0, 0, describe::CONFIGURATION_LENGTH)?;
+        let begin = step("its parts", self.ask(device, describe::CONFIGURATION, 0, 0, describe::CONFIGURATION_LENGTH))?;
         let length = describe::configuration_length(&begin).ok_or_else(|| device_fault("what it says of its parts makes no sense"))?;
-        let configuration = self.ask(device, describe::CONFIGURATION, 0, 0, length.min(PAGE as usize))?;
+        let configuration = step("its parts", self.ask(device, describe::CONFIGURATION, 0, 0, length.min(PAGE as usize)))?;
         let parts = describe::parts(&configuration);
 
         let (mut maker, mut name) = (None, None);

@@ -1,6 +1,6 @@
 # USB: what it takes
 
-**So far:** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Step 3, sticks: the files on them can be read, and written (branch `feat/usb-write`). Of step 5, hubs work in QEMU (branch `feat/usb-hubs`). On the ThinkPad (2026-12-24) the commands ran, but no drive showed up, neither the stick nor an old hard disk. That was without hubs, and the stick was in one when Linux was asked, so that may be all it is. The ThinkPad is still to be tried again, with the stick in the hub and straight in the laptop.
+**So far:** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Step 3, sticks: the files on them can be read, and written (branch `feat/usb-write`). Of step 5, hubs work in QEMU (branch `feat/usb-hubs`). On the ThinkPad (2026-12-24) the commands ran, but no drive showed up, neither the stick nor an old hard disk. That was without hubs. With them (second try, the same day) its hub is found, both halves of it, and a slow mouse behind it, but the stick beside the mouse "doesn't answer". Linux uses the same stick in the same port. What Velora did differently is changed now ("The first look", under step 2), but **not tried on the ThinkPad yet**.
 
 What follows was a study, before any code (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
 
@@ -99,7 +99,8 @@ If Velora takes the controller, the firmware can no longer imitate an old keyboa
 
 - **`xhci/devices.rs`:** for each device: reset, a place in the controller, an address, then questions: how long its packets may be, what it is, its parts, and its texts. Nothing is switched on in it yet; that's for the drivers.
 - **`describe.rs`:** reads the answers. It believes no length and passes on nothing that would do something to a terminal; `tests/usb.rs` gives it every wrong byte.
-- **A device that fails** is tried three times and then left alone. A command or question that isn't answered is taken back, so the controller and the other devices go on.
+- **The first look:** at 480 Mb/s a device is asked for 64 bytes before it has an address, reset again, and only then given one. The specification has the address first, but Windows and Linux do it this way, and some sticks are only ever tried with that. It's the likely reason why the ThinkPad's stick (`048d:1234`) didn't answer. Every other try is without it.
+- **A device that fails** is tried five times, with 100 ms before the second try and twice as long before each other one, and then left alone. `dmesg | grep usb` says for each try at which step it failed. A command or question that isn't answered is taken back, so the controller and the other devices go on.
 - **Why not `lsusb`:** the shell uses BusyBox's own, which reads `/sys`, and Velora has none.
 - **Tried in QEMU:** ten kinds of device, at 12 Mb/s, 480 Mb/s and 5 Gb/s, on both controllers; plugged in and pulled out 66 times, more than there are places; one swapped for another within 30 ms. With a kernel changed for it: a command and a question that aren't answered, and 200 refused ones.
 - **Not there yet:** PCs of about 2012 whose sockets are on the older controller until they're switched over (Intel's 7 series) aren't handled.
@@ -162,7 +163,7 @@ They came before writing, because the ThinkPad's stick is behind one. What's in 
 - **A stick pulled out of a hub in the middle of a read** is noticed by that report. Without it, the read went on for 20 seconds in QEMU, as only the controller's own ports were looked at.
 - **What can't be used** in a hub is cut off there, as it might listen at the address that the next new device has at first.
 - **Tried in QEMU:** both controllers; five hubs in a row; sticks, mice and hubs plugged in and pulled out, full hubs too, and more often than there are places; a stick, and a hub with one, pulled out during a read. All 157 files on FAT12, FAT16 and FAT32 volumes, behind two hubs, with the right checksums.
-- **QEMU can't show:** its hub is an old one, of 12 Mb/s. Faster ones, for USB 3 too, are only tested in what they say, and so is the way by which a fast hub talks to slow devices. The ThinkPad's hub is of that kind.
+- **QEMU can't show:** its hub is an old one, of 12 Mb/s. Faster ones are tried on the ThinkPad only, whose hub (Realtek, `0bda:5411` and `0bda:0411`) has both kinds: it's found, and a mouse of 1.5 Mb/s behind it, which it has to translate for. A stick in it is still to be seen working.
 
 ## Trying it
 
