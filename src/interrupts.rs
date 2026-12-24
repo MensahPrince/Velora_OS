@@ -1,11 +1,14 @@
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
 use crate::println;
+use core::sync::atomic::Ordering;
 use lazy_static::lazy_static;
 
 // in src/interrupts.rs
 
 use crate::gdt;
+use crate::kernel_lock::{self, Interrupt};
+use crate::this_core;
 
 lazy_static! {
     static ref IDT: InterruptDescriptorTable = {
@@ -66,6 +69,11 @@ lazy_static! {
         // Past the PICs' lines: a device's message (src/apic.rs).
         idt[MESSAGE_VECTOR as usize].set_handler_fn(message_handler);
         idt[USB_VECTOR as usize].set_handler_fn(usb_handler);
+        unsafe {
+            idt[CORE_TIMER_VECTOR as usize]
+                .set_handler_addr(x86_64::VirtAddr::new(core_timer_entry as *const () as u64));
+            idt[CALL_VECTOR as usize].set_handler_addr(x86_64::VirtAddr::new(call_entry as *const () as u64));
+        }
         idt[crate::apic::SPURIOUS_VECTOR as usize].set_handler_fn(spurious_handler);
 
         // The syscall gate (src/entry.rs). DPL 3 so ring-3 code is
@@ -311,19 +319,27 @@ fn float_exception_code(vector: u64) -> i32 {
 extern "C" fn fault_body(frame: &mut FaultFrame) {
     use x86_64::registers::control::Cr2;
     let cr2 = if frame.vector == 14 { Cr2::read().as_u64() } else { 0 };
+    let _kernel = Interrupt::enter(frame.cs);
     if frame.vector == 14 {
         let error = PageFaultErrorCode::from_bits_truncate(frame.error_code);
-        let write_to_present_page =
-            error.contains(PageFaultErrorCode::CAUSED_BY_WRITE | PageFaultErrorCode::PROTECTION_VIOLATION);
-        if write_to_present_page && crate::memory::resolve_copy_on_write(x86_64::VirtAddr::new_truncate(cr2)) {
+        // Another thread of the program, on another core, may have come here
+        // for the same page first, and then it's all done.
+        if crate::memory::access_allowed(
+            cr2,
+            error.contains(PageFaultErrorCode::CAUSED_BY_WRITE),
+            error.contains(PageFaultErrorCode::INSTRUCTION_FETCH),
+        ) {
+            return;
+        }
+        // It goes by what's there now, not by what the processor saw: that
+        // may have changed since, while this core waited for the lock.
+        let address = x86_64::VirtAddr::new_truncate(cr2);
+        if error.contains(PageFaultErrorCode::CAUSED_BY_WRITE) && crate::memory::resolve_copy_on_write(address) {
             return;
         }
         // A page of BSS touched for the first time: give it its frame.
         // Below the stack's lowest page, within its limit: grow it.
-        if !error.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
-            && (crate::memory::populate_zero_fill(x86_64::VirtAddr::new_truncate(cr2))
-                || crate::memory::populate_stack_page(x86_64::VirtAddr::new_truncate(cr2)))
-        {
+        if crate::memory::populate_zero_fill(address) || crate::memory::populate_stack_page(address) {
             return;
         }
     }
@@ -332,6 +348,10 @@ extern "C" fn fault_body(frame: &mut FaultFrame) {
             "EXCEPTION: {} (error code {:#x}) at rip {:#x}, cr2 {:#x}, rsp {:#x}",
             fault_name(frame.vector), frame.error_code, frame.rip, cr2, frame.rsp
         );
+    }
+    if frame.vector == 14 && crate::scheduler::being_mapped(cr2, 1) {
+        crate::scheduler::yield_now();
+        return; // it tries again
     }
     let (signal, info) = fault_signal(frame, cr2);
     crate::serial_println!(
@@ -414,7 +434,8 @@ pub fn unmask_irq(irq: u8) {
 // heap).
 macro_rules! unhandled_pic_interrupt {
     ($name:ident, $vector:expr) => {
-        extern "x86-interrupt" fn $name(_stack_frame: InterruptStackFrame) {
+        extern "x86-interrupt" fn $name(stack_frame: InterruptStackFrame) {
+            let _kernel = Interrupt::enter(stack_frame.code_segment);
             let irq = ($vector - PIC_1_OFFSET) as u8;
             if crate::net::card::interrupt(irq) {
                 crate::net::wake();
@@ -448,7 +469,8 @@ unhandled_pic_interrupt!(irq15_handler, PIC_2_OFFSET + 7);
 pub const MESSAGE_LINE: u8 = 16;
 pub const MESSAGE_VECTOR: u8 = PIC_1_OFFSET + MESSAGE_LINE;
 
-extern "x86-interrupt" fn message_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn message_handler(stack_frame: InterruptStackFrame) {
+    let _kernel = Interrupt::enter(stack_frame.code_segment);
     if crate::net::card::interrupt(MESSAGE_LINE) {
         crate::net::wake();
     }
@@ -459,9 +481,61 @@ extern "x86-interrupt" fn message_handler(_stack_frame: InterruptStackFrame) {
 pub const USB_LINE: u8 = MESSAGE_LINE + 1;
 pub const USB_VECTOR: u8 = PIC_1_OFFSET + USB_LINE;
 
-extern "x86-interrupt" fn usb_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn usb_handler(stack_frame: InterruptStackFrame) {
+    let _kernel = Interrupt::enter(stack_frame.code_segment);
     crate::usb::interrupt(USB_LINE);
     crate::apic::end_of_interrupt();
+}
+
+/// The timer of a core other than the first, from its own APIC.
+pub const CORE_TIMER_VECTOR: u8 = USB_VECTOR + 1;
+
+/// Whether what was interrupted, on a core that `frame` came to, was the wait
+/// for something to do (`scheduler::idle`).
+fn was_idle(frame: &TrapFrame) -> bool {
+    frame.cs & 3 == 0 && !this_core::block().has_kernel.load(Ordering::Relaxed)
+}
+
+/// Like `timer_interrupt`, but what's done once for the whole computer is the
+/// first core's to do. With nothing to do there's nothing to change, so it
+/// leaves the lock to those who work: whoever has something calls.
+extern "C" fn core_timer_interrupt(frame: &mut TrapFrame) {
+    this_core::block().ticks.fetch_add(1, Ordering::Relaxed);
+    crate::apic::end_of_interrupt();
+    if was_idle(frame) {
+        return;
+    }
+    let kernel = Interrupt::enter(frame.cs);
+    crate::scheduler::take_turns();
+    after_turn(&kernel, frame);
+}
+
+/// Another core's call (`kernel_lock::call`). One with nothing to do has
+/// woken by it, and goes on to look; one in the kernel, which got there by
+/// itself, has nothing left to do either.
+pub const CALL_VECTOR: u8 = CORE_TIMER_VECTOR + 1;
+
+extern "C" fn call_interrupt(frame: &mut TrapFrame) {
+    crate::apic::end_of_interrupt();
+    if frame.cs & 3 != 3 {
+        return;
+    }
+    let _kernel = Interrupt::enter(frame.cs);
+    crate::scheduler::leave_if_unwanted();
+    crate::process::signals_at_interrupt(frame);
+}
+
+/// The interrupted thread has the core again, or still.
+fn after_turn(kernel: &Interrupt, frame: &mut TrapFrame) {
+    if kernel.of_kernel() {
+        // Another core may have been waiting for this one's system call.
+        kernel_lock::let_others();
+    } else if frame.cs & 3 == 3 {
+        // A program interrupted in ring 3 may have a signal to act on while
+        // it never makes a syscall: ended by Ctrl+C, stopped by Ctrl+Z, or a
+        // handler to run, which starts as this interrupt returns.
+        crate::process::signals_at_interrupt(frame);
+    }
 }
 
 /// The APIC's word for "never mind": it isn't to be acknowledged.
@@ -495,57 +569,66 @@ pub struct TrapFrame {
     pub ss: u64,
 }
 
-/// The timer interrupt's entry. An `x86-interrupt` function only saves
+/// The entry of an interrupt after which a signal's handler may start: the
+/// timers', and another core's call. An `x86-interrupt` function only saves
 /// the registers it uses, and can change only RIP, RSP and RFLAGS of the
 /// code it returns to; starting a signal handler in a program that's busy
 /// in a loop needs all of them, both to save in the handler's frame (for
 /// `rt_sigreturn` to restore exactly) and to set its arguments. So this
 /// pushes every general-purpose register into a `TrapFrame` and returns
-/// with whatever `timer_interrupt` left there.
+/// with whatever its body left there.
 ///
 /// Stack alignment: from ring 3 or ring 0, the CPU aligns RSP to 16 before
 /// pushing its five words; fifteen more make 160 bytes, so RSP is 16-byte
 /// aligned at the `call`, as the C ABI wants.
-#[unsafe(naked)]
-unsafe extern "C" fn timer_entry() {
-    core::arch::naked_asm!(
-        "push rcx",
-        "push r11",
-        "push rax",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "push r10",
-        "push r8",
-        "push r9",
-        "push rbp",
-        "push rbx",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        "mov rdi, rsp",
-        "cld", // the interrupted code may have left the direction flag set
-        "call {body}",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbx",
-        "pop rbp",
-        "pop r9",
-        "pop r8",
-        "pop r10",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "pop rax",
-        "pop r11",
-        "pop rcx",
-        "iretq",
-        body = sym timer_interrupt,
-    );
+macro_rules! full_entry {
+    ($name:ident, $body:ident) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "push rcx",
+                "push r11",
+                "push rax",
+                "push rdi",
+                "push rsi",
+                "push rdx",
+                "push r10",
+                "push r8",
+                "push r9",
+                "push rbp",
+                "push rbx",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "mov rdi, rsp",
+                "cld", // the interrupted code may have left the direction flag set
+                "call {body}",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop rbx",
+                "pop rbp",
+                "pop r9",
+                "pop r8",
+                "pop r10",
+                "pop rdx",
+                "pop rsi",
+                "pop rdi",
+                "pop rax",
+                "pop r11",
+                "pop rcx",
+                "iretq",
+                body = sym $body,
+            );
+        }
+    };
 }
+
+full_entry!(timer_entry, timer_interrupt);
+full_entry!(core_timer_entry, core_timer_interrupt);
+full_entry!(call_entry, call_interrupt);
 
 // The EOI must happen before scheduler::tick(): tick() may switch to a
 // different thread's stack, in which case this specific call doesn't
@@ -553,18 +636,14 @@ unsafe extern "C" fn timer_entry() {
 // long time from now. Acknowledging the interrupt has to happen right
 // away regardless, or the PIC would never deliver another timer interrupt.
 extern "C" fn timer_interrupt(frame: &mut TrapFrame) {
+    let kernel = Interrupt::enter(frame.cs);
     crate::time::count_tick();
     unsafe {
         PICS.lock()
             .notify_end_of_interrupt(InterruptIndex::Timer.as_u8());
     }
-    // A program interrupted in ring 3 may have a signal to act on while it
-    // never makes a syscall: ended by Ctrl+C, stopped by Ctrl+Z, or a
-    // handler to run, which starts as this interrupt returns.
-    if frame.cs & 3 == 3 {
-        crate::process::signals_at_interrupt(frame);
-    }
     crate::scheduler::tick();
+    after_turn(&kernel, frame);
 }
 
 // in/src/interrupts.rs
@@ -574,10 +653,11 @@ extern "C" fn timer_interrupt(frame: &mut TrapFrame) {
 // (src/task/keyboard.rs); this handler just reads the raw scancode and
 // hands it off, so keystrokes can't block or slow down other interrupts.
 extern "x86-interrupt" fn keyboard_interrupt_handler(
-    _stack_frame: InterruptStackFrame)
+    stack_frame: InterruptStackFrame)
 {
     use x86_64::instructions::port::Port;
     use x86_64::registers::control::Cr3;
+    let _kernel = Interrupt::enter(stack_frame.code_segment);
 
     // add_scancode() (and the task wakeup it can trigger) touches
     // heap-backed queues — but this handler can run with *any* thread's

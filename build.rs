@@ -75,7 +75,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/personality/linux/mod.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest"), ("ptytest", "ptytest"), ("locktest", "locktest"), ("inotifytest", "inotifytest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest"), ("ptytest", "ptytest"), ("locktest", "locktest"), ("inotifytest", "inotifytest"), ("coretest", "coretest")];
 
 /// C programs built the same way but without a C library (`-nostdlib`):
 /// they start at their own `_start` and make raw syscalls. `bare` is what
@@ -120,7 +120,7 @@ const FIRMWARE_LICENCE: &[(&str, &str)] =
     &[("/usr/share/licenses/iwlwifi-mvm-firmware/LICENCE.iwlwifi_firmware", "lib/firmware/LICENCE.iwlwifi_firmware")];
 
 /// Shell scripts in `disk/` that go in `/bin` on `fs.img`, with BusyBox.
-const SCRIPTS: &[&str] = &["shutdown", "usb", "wifi"];
+const SCRIPTS: &[&str] = &["cores", "shutdown", "usb", "wifi"];
 /// A prebuilt Neovim, its runtime files and its tree-sitter parsers,
 /// copied onto `fs.img` as `/bin/nvim`, `/usr/local/share/nvim/runtime`
 /// and `/usr/local/lib/nvim/parser` (where it looks for them) if they're

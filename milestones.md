@@ -68,7 +68,7 @@ None at the moment.
 - **Giving the disk cache's memory to programs** when there's none left, before failing them.
 - **The rest of what language tools ask for:** `waitid`, `pidfd_open`, `copy_file_range`, `statx`, `mremap`, `getrusage`; then a C compiler and Rust's.
 - **The machine's readings, kept by the kernel** for any program to pick up cheaply: processor, memory, disk and network. After joining Wi-Fi networks. The design is in `notes.md`.
-- **Several CPUs:** the APIC, starting the other cores, and per-CPU scheduling and locks.
+- **Several CPUs:** programs run on all of them, the kernel on one at a time (`cores.md`). It works on the HP. To do: a try on the ThinkPad, and smaller locks.
 - **Logging in at start** instead of a root shell, if wanted, and keeping accounts when the disk image is made again.
 - **More of the filesystem:** a journal (ext3) or `fsck` on Velora itself, mounting a second disk, indexed directories.
 - **Loading programs by mapping their page-cache pages** instead of copying them.

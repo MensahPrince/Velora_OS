@@ -100,6 +100,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // See `memory::FRAME_ALLOCATOR`'s doc comment.
     unsafe { memory::init_frame_allocator(&boot_info.memory_map) };
     memory::set_physical_memory_offset(phys_mem_offset);
+    if let Some(handoff) = handoff {
+        memory::set_low_pages(handoff.low_pages);
+    }
     let mut frame_allocator = memory::GlobalFrameAllocator;
     // A handful of virtual addresses whose physical mappings we want to print.
     // This exercises the new mapper and confirms the paging setup is correct.
@@ -144,6 +147,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     velora_os::enable_interrupts();
     // The clock and the timer's interrupts, which everything that waits needs.
     velora_os::time::settle();
+    velora_os::cores::init();
 
     // The disks (src/disk.rs): find them, and read the first sector of each
     // back. One of them is the disk this kernel itself just booted from,
@@ -457,13 +461,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     serial_println!("Velora OS ready — shell running");
 
-    // Hand off to the cooperative-multitasking executor. It never returns:
-    // it polls ready tasks and `hlt`s the CPU whenever there's nothing to
-    // do, waking back up on the next interrupt (e.g. a keystroke).
-    use velora_os::task::{Task, executor::Executor, keyboard::print_keypresses};
-    let mut executor = Executor::new();
-    executor.spawn(Task::new(print_keypresses()));
-    executor.run();
+    velora_os::scheduler::spawn(velora_os::task::executor::keyboard_thread);
+    // From here on every core runs whatever there is to run, this one too.
+    velora_os::cores::join();
+    velora_os::scheduler::idle();
 }
 
 // ------------------------------------------------------------------
@@ -673,6 +674,7 @@ fn panic(info: &PanicInfo) -> ! {
     // Disable interrupts so the timer/keyboard handlers can't keep printing
     // and scroll the panic message off screen while we're halted.
     x86_64::instructions::interrupts::disable();
+    velora_os::kernel_lock::stop_others();
     // Showing it may be what panicked: then the serial port has to do.
     let first = !PANICKED.swap(true, Ordering::Relaxed);
     velora_os::serial::show_on_screen(false);

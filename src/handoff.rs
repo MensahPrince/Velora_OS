@@ -12,7 +12,7 @@
 
 /// How far into the `BootInfo`'s page it is.
 pub const OFFSET: usize = 3072;
-pub const MAGIC: [u8; 16] = *b"VELORA UEFI v002";
+pub const MAGIC: [u8; 16] = *b"VELORA UEFI v003";
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -26,6 +26,9 @@ pub struct Handoff {
     /// kernel mustn't touch any disk: the machine's own belongs to someone.
     pub files: u64,
     pub files_size: u64,
+    /// The physical address of two pages below 640 KiB that nobody uses once
+    /// the kernel runs. The first is mapped at that same address, as code.
+    pub low_pages: u64,
 }
 
 /// A screen made of pixels, 32 bits each.

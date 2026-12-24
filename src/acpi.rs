@@ -1,7 +1,7 @@
 // ============================================================
 // acpi.rs
 // The little of ACPI that's needed: where the HPET is, a clock that
-// src/time.rs may have to use, and how to turn the machine off, which is
+// src/time.rs may have to use, the processor's cores, and how to turn the machine off, which is
 // which register does it, and what to write there. These differ between machines, and the
 // firmware's tables say: UEFI gives the address of the first one (see
 // src/handoff.rs), and a BIOS leaves it where it can be searched for.
@@ -42,6 +42,13 @@ pub fn model() -> Option<Model> {
     MODEL.try_get().ok().copied()
 }
 
+static PROCESSORS: OnceCell<Vec<u32>> = OnceCell::uninit();
+
+/// The numbers of the cores' APICs, the one this runs on among them.
+pub fn processors() -> &'static [u32] {
+    PROCESSORS.try_get().map_or(&[], |list| list)
+}
+
 static POWER_OFF: OnceCell<PowerOff> = OnceCell::uninit();
 
 /// In a control register: ACPI is on; and go to sleep now.
@@ -56,6 +63,16 @@ pub fn init(root: Option<u64>) {
         number::<8>(table, 44).filter(|_| table.get(40) == Some(&0))
     }) {
         HPET.store(address, Ordering::Relaxed);
+    }
+    if let Some(table) = tables.iter().find(|table| table.starts_with(b"APIC")) {
+        let mut list: Vec<u32> = Vec::new();
+        for id in processors_in(table) {
+            // It may be there in both ways.
+            if !list.contains(&id) {
+                list.push(id);
+            }
+        }
+        PROCESSORS.init_once(|| list);
     }
     if let Some(table) = tables.iter().find(|table| table.starts_with(b"FACP"))
         && let (Ok(maker), Ok(model)) = (table[10..16].try_into(), table[16..24].try_into())
@@ -161,6 +178,45 @@ fn read_tables(root: u64) -> Option<Vec<Vec<u8>>> {
         None => table(number::<4>(&pointer, 16)?)?[36..].chunks_exact(4).filter_map(|entry| number::<4>(entry, 0)).collect(),
     };
     Some(tables.into_iter().filter_map(table).collect())
+}
+
+/// The cores that can be used, in the "MADT", whose name is in fact APIC: a
+/// list of entries of many kinds, each with its kind and length first.
+fn processors_in(table: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    const USABLE: u64 = 1;
+    let mut rest = table.get(44..).unwrap_or(&[]);
+    core::iter::from_fn(move || {
+        let entry = rest.get(..*rest.get(1)? as usize).filter(|entry| entry.len() >= 2)?;
+        rest = &rest[entry.len()..];
+        Some(match entry[0] {
+            // By the APIC's 8-bit number, or its 32-bit one.
+            0 => number::<4>(entry, 4).filter(|flags| flags & USABLE != 0 && entry[3] != 0xFF).map(|_| entry[3] as u32),
+            9 => number::<4>(entry, 8).filter(|flags| flags & USABLE != 0).and_then(|_| number::<4>(entry, 4)).map(|id| id as u32),
+            _ => None,
+        })
+    })
+    .flatten()
+}
+
+#[test_case]
+fn finds_the_cores() {
+    let list = |entries: &[u8]| {
+        let mut table = [0; 100];
+        table[44..44 + entries.len()].copy_from_slice(entries);
+        let mut found = [u32::MAX; 4];
+        processors_in(&table[..44 + entries.len()]).zip(&mut found).for_each(|(id, at)| *at = id);
+        found
+    };
+    const NONE: u32 = u32::MAX;
+    // One, an I/O APIC, one that's switched off, another, one that isn't there.
+    let old = [0, 8, 0, 0, 1, 0, 0, 0, 1, 12, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 1, 1, 0, 0, 0, 0, 0, 8, 2, 4, 1, 0, 0, 0, 0, 8, 3, 0xFF, 1, 0, 0, 0];
+    assert_eq!(list(&old), [0, 4, NONE, NONE]);
+    assert_eq!(list(&[9, 16, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]), [256, NONE, NONE, NONE]);
+    // Cut short, and lengths that can't be.
+    assert_eq!(list(&[0, 8, 0, 3, 1]), [NONE; 4]);
+    assert_eq!(list(&[0, 0, 0, 3, 1, 0, 0, 0]), [NONE; 4]);
+    assert_eq!(list(&[0, 4, 0, 3]), [NONE; 4]);
+    assert_eq!(list(&[]), [NONE; 4]);
 }
 
 fn how_to_power_off(tables: &[Vec<u8>]) -> Option<PowerOff> {

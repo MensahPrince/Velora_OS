@@ -6,14 +6,18 @@
 // is for: see src/personality/mod.rs.
 // ============================================================
 
+use crate::kernel_lock;
+use crate::this_core::{self, Block};
+use crate::personality::Personality;
 use crate::scheduler::{self, FORK_FRAME_WORDS};
 use core::arch::naked_asm;
 use x86_64::VirtAddr;
-use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
+use x86_64::instructions::interrupts;
+use x86_64::registers::model_specific::{Efer, EferFlags, KernelGsBase, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 
 /// Turn on the `syscall` instruction and point it at `syscall_entry`.
-/// Called once from `crate::init`, after the GDT is loaded.
+/// Called once on each core, after its GDT is loaded.
 pub fn init() {
     let (user_code, user_data, kernel_code, kernel_data) = crate::gdt::syscall_selectors();
     Star::write(user_code, user_data, kernel_code, kernel_data)
@@ -29,13 +33,10 @@ pub fn init() {
             | RFlags::ALIGNMENT_CHECK
             | RFlags::NESTED_TASK,
     );
+    // What `syscall_entry` finds with `swapgs`.
+    KernelGsBase::write(VirtAddr::from_ptr(this_core::block()));
     unsafe { Efer::update(|flags| flags.insert(EferFlags::SYSTEM_CALL_EXTENSIONS)) };
 }
-
-/// The user's RSP, parked for the two instructions between `syscall` (which
-/// leaves RSP pointing at the user's stack) and the stub pushing it onto
-/// the kernel stack. One slot is enough: single CPU, interrupts off.
-static mut USER_RSP_SCRATCH: u64 = 0;
 
 /// Every register the entry stub saves, in memory order (the stub pushes
 /// them in reverse). `dispatch` gets a pointer to this.
@@ -80,8 +81,9 @@ impl SyscallFrame {
 /// Return to ring 3 with `registers` (a `SyscallFrame`'s words) loaded, as
 /// the end of `syscall_entry` does: where a `fork` child starts.
 pub fn return_to_user(registers: &[u64; FORK_FRAME_WORDS]) -> ! {
-    x86_64::instructions::interrupts::disable();
+    interrupts::disable();
     let frame = *registers; // onto this thread's own kernel stack
+    kernel_lock::release(true);
     unsafe {
         core::arch::asm!(
             "mov rsp, {frame}",
@@ -116,7 +118,7 @@ pub fn return_to_user(registers: &[u64; FORK_FRAME_WORDS]) -> ! {
 /// Leaves whatever kernel stack frames led here behind: the next entry
 /// into the kernel starts again from the top of this thread's stack.
 pub fn return_to_user_context(context: &[u64; 18]) -> ! {
-    x86_64::instructions::interrupts::disable();
+    interrupts::disable();
     let (user_code, user_data, _, _) = crate::gdt::syscall_selectors();
     // What `iretq` pops, after the registers: RIP, CS, RFLAGS, RSP, SS.
     let mut frame = [0u64; 20];
@@ -126,6 +128,7 @@ pub fn return_to_user_context(context: &[u64; 18]) -> ! {
     frame[17] = context[17];
     frame[18] = context[16];
     frame[19] = user_data.0 as u64;
+    kernel_lock::release(true);
     unsafe {
         core::arch::asm!(
             "mov rsp, {frame}",
@@ -162,9 +165,12 @@ pub fn return_to_user_context(context: &[u64; 18]) -> ! {
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() {
     naked_asm!(
-        "mov qword ptr [rip + {scratch}], rsp",
-        "mov rsp, qword ptr [rip + {kernel_rsp}]",
-        "push qword ptr [rip + {scratch}]",
+        // This core's block, by GS, until the registers are saved: interrupts
+        // are off that long, and everywhere else GS is the program's.
+        "swapgs",
+        "mov qword ptr gs:[{user_rsp}], rsp",
+        "mov rsp, qword ptr gs:[{kernel_rsp}]",
+        "push qword ptr gs:[{user_rsp}]",
         "push rcx",
         "push r11",
         "push rax",
@@ -180,17 +186,15 @@ unsafe extern "C" fn syscall_entry() {
         "push r13",
         "push r14",
         "push r15",
+        "mov rsi, qword ptr gs:[{personality}]", // dispatch's 2nd argument
+        "swapgs",
         // 16 pushes onto a 16-aligned stack top: still 16-aligned here, as
         // the call below requires.
         "mov rdi, rsp",
-        // On the kernel stack now: let interrupts in for the syscall
-        // itself, as Linux does. With them off, a long one (execve reading
-        // a 1 MB program off the disk) made the keyboard drop keys.
-        "sti",
+        // Interrupts are off when it returns, as they have to be: the last
+        // pop puts RSP back on the user's stack, where none may land in
+        // ring 0.
         "call {dispatch}",
-        // Off again before the pops: the last one puts RSP back on the
-        // user's stack, where no interrupt may land in ring 0.
-        "cli",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -208,16 +212,22 @@ unsafe extern "C" fn syscall_entry() {
         "pop rcx",
         "pop rsp", // back on the user's stack, interrupts still off...
         "sysretq", // ...until here, which restores RFLAGS from R11
-        scratch = sym USER_RSP_SCRATCH,
-        kernel_rsp = sym crate::gdt::SYSCALL_KERNEL_RSP,
+        user_rsp = const core::mem::offset_of!(Block, user_rsp),
+        personality = const core::mem::offset_of!(Block, personality),
+        kernel_rsp = const core::mem::offset_of!(Block, kernel_rsp),
         dispatch = sym dispatch,
     );
 }
 
-extern "C" fn dispatch(frame: &mut SyscallFrame) -> u64 {
-    // Interrupts must come back on in ring 3, whatever was in R11.
+extern "C" fn dispatch(frame: &mut SyscallFrame, personality: &'static Personality) -> u64 {
+    kernel_lock::acquire();
+    // Let interrupts in for the syscall itself, as Linux does. With them off,
+    // a long one (execve reading a 1 MB program off the disk) made the
+    // keyboard drop keys.
+    interrupts::enable();
+    // They must come back on in ring 3, whatever was in R11.
     frame.r11 |= RFlags::INTERRUPT_FLAG.bits();
-    let result = (scheduler::current_personality().syscall)(frame);
+    let result = (personality.syscall)(frame);
 
     // `sysret` to a non-canonical RIP faults in ring 0 on Intel CPUs, with
     // the user's RSP already loaded. RCX holds the address after the
@@ -228,6 +238,8 @@ extern "C" fn dispatch(frame: &mut SyscallFrame) -> u64 {
         scheduler::kill_current_thread("syscall returning to a non-canonical address");
     }
     frame.r11 |= RFlags::INTERRUPT_FLAG.bits();
+    interrupts::disable();
+    kernel_lock::release(true);
     result
 }
 
@@ -310,5 +322,6 @@ pub unsafe extern "C" fn interrupt_entry() {
 }
 
 extern "C" fn dispatch_interrupt(number: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> u64 {
+    let _kernel = kernel_lock::Interrupt::enter(3);
     (scheduler::current_personality().interrupt)(number, [arg1, arg2, arg3, arg4])
 }

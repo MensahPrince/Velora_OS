@@ -120,7 +120,15 @@ pub fn fork(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u64,
         let (child_table, mut child_mapper) = if shares {
             (parent_table, unsafe { memory::mapper_for(parent_table, physical_memory_offset) })
         } else {
-            memory::fork_address_space(parent_table).ok_or(ENOMEM)?
+            // Its other threads mustn't change what's being copied meanwhile.
+            // (With none, interrupts can come: it takes a while.)
+            let copy = || memory::fork_address_space(parent_table);
+            let copied = if scheduler::has_sibling_threads() {
+                x86_64::instructions::interrupts::without_interrupts(copy)
+            } else {
+                copy()
+            };
+            copied.ok_or(ENOMEM)?
         };
         let mut kernel_mapper = unsafe { memory::mapper_for(scheduler::kernel_page_table(), physical_memory_offset) };
         let tls = (flags & CLONE_SETTLS != 0).then_some(tls);

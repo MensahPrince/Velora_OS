@@ -7,7 +7,7 @@
 // gives each task a `Waker` that pushes the task's ID back onto a ready
 // queue when something wakes it (e.g. a keyboard interrupt delivering a new
 // scancode); the executor only polls tasks that are actually in that queue,
-// and `hlt`s the CPU when the queue is empty.
+// and sleeps when the queue is empty.
 // ============================================================
 
 use super::{Task, TaskId};
@@ -21,6 +21,9 @@ use crossbeam_queue::ArrayQueue;
 /// before it's next polled), so this is headroom against bursts, not a cap
 /// on the number of distinct tasks.
 const MAX_QUEUED_TASKS: usize = 128;
+
+/// What the executor's thread waits for: a task to be queued.
+const CHANNEL: crate::scheduler::Channel = 0x7A5C << 48;
 
 struct TaskWaker {
     task_id: TaskId,
@@ -49,6 +52,7 @@ impl TaskWaker {
                 self.task_id
             );
         }
+        crate::scheduler::wake(CHANNEL);
     }
 }
 
@@ -113,32 +117,20 @@ impl Executor {
         }
     }
 
-    /// Halt the CPU until the next interrupt if there's nothing ready to
-    /// poll. Interrupts are disabled first so a wakeup can't land between
-    /// the emptiness check and the `hlt` (which would mean the wakeup gets
-    /// missed and we `hlt` anyway); `enable_and_hlt` re-enables and halts as
-    /// a single atomic step, so no interrupt is lost.
-    fn sleep_if_idle(&self) {
-        use x86_64::instructions::interrupts::{self, enable_and_hlt};
-
-        crate::scheduler::reap_exited();
-        interrupts::disable();
-        if !self.task_queue.is_empty() {
-            interrupts::enable();
-        } else if crate::scheduler::has_runnable_thread() {
-            // Another thread has work: let it have the CPU rather than
-            // halting through the rest of this turn.
-            interrupts::enable();
-            crate::scheduler::yield_now();
-        } else {
-            enable_and_hlt();
-        }
-    }
-
     pub fn run(&mut self) -> ! {
+        let wait = crate::scheduler::Wait::new(&[CHANNEL], None);
         loop {
             self.run_ready_tasks();
-            self.sleep_if_idle();
+            // Comes back at once if a task was queued since.
+            wait.sleep();
         }
     }
+}
+
+/// The thread that does what keys ask for.
+pub fn keyboard_thread() -> ! {
+    crate::scheduler::set_current_name(b"keyboard");
+    let mut executor = Executor::new();
+    executor.spawn(Task::new(super::keyboard::print_keypresses()));
+    executor.run()
 }

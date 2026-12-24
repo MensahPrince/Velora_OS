@@ -6,8 +6,15 @@
 // in place of it: threads here have their own real stacks and can be
 // interrupted mid-instruction by the timer, the way "real" OS scheduling
 // works. In this kernel, the async executor just runs as the body of one
-// thread (see kernel_main) — its `print_keypresses` task and friends keep
-// working exactly as before, just now preemptible like everything else.
+// thread (`task::executor::keyboard_thread`) — its `print_keypresses` task and
+// friends keep working exactly as before, just now preemptible like everything
+// else.
+//
+// Every core of the processor runs threads, from one queue: whichever is next
+// goes to whichever core is free, or asks first. Only one core at a time is in
+// here, or anywhere in the kernel (src/kernel_lock.rs), and a core keeps the
+// lock through a switch, so a thread that's been switched away from is really
+// off its stack before another core can take it.
 //
 // Threads are ring 0 only by default, but a thread can instead be given its
 // own address space (`spawn_isolated`) — a genuinely separate set of page
@@ -18,12 +25,14 @@
 
 mod context;
 
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::Ordering;
 use crate::error::Error;
 use alloc::string::String;
 use x86_64::registers::model_specific::{FsBase, GsBase};
 use crate::gdt;
+use crate::kernel_lock;
 use crate::memory;
+use crate::this_core;
 use alloc::alloc::Layout;
 use alloc::vec::Vec;
 use alloc::sync::Arc;
@@ -89,7 +98,7 @@ pub fn current_user_memory() -> UserMemory {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref().expect("scheduler not initialized");
-        state.threads[state.current].as_ref().map_or(UserMemory::EMPTY, |t| t.user_memory)
+        state.threads[state.current()].as_ref().map_or(UserMemory::EMPTY, |t| t.user_memory)
     })
 }
 
@@ -98,7 +107,7 @@ pub fn set_current_user_memory(memory: UserMemory) {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         if let Some(thread) = state.threads[current].as_mut() {
             thread.user_memory = memory;
         }
@@ -124,7 +133,7 @@ pub fn vfork_child_busy(pid: Pid) -> bool {
 
 /// The running thread is done with its parent's memory, if it was in it.
 fn vfork_done(state: &mut SchedulerState) {
-    let current = state.current;
+    let current = state.current();
     let pid = pack_pid(current, state.slot_generations[current]);
     if state.threads[current].as_mut().is_some_and(|thread| core::mem::take(&mut thread.vfork)) {
         wake_channel(state, exit_channel(pid));
@@ -144,7 +153,7 @@ pub fn claim_mmap(length: u64, pick: impl FnOnce(&mut dyn FnMut(u64, u64) -> Opt
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         let table = state.threads[current].as_ref()?.page_table;
         let (threads, top) = (&state.threads, state.top);
         let mut busy = |start: u64, end: u64| {
@@ -165,7 +174,7 @@ pub fn finish_mmap() {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         if let Some(thread) = state.threads[current].as_mut() {
             thread.mmap_claim = None;
         }
@@ -193,7 +202,7 @@ pub fn current_page_table() -> PhysFrame {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref().expect("scheduler not initialized");
-        state.threads[state.current]
+        state.threads[state.current()]
             .as_ref()
             .and_then(|t| t.page_table)
             .unwrap_or(state.kernel_page_table)
@@ -397,6 +406,14 @@ struct Thread {
     /// Told to end by another thread of its process (`exit_group`, a fatal
     /// signal, `execve`): it exits at its next chance, quietly.
     zapped: bool,
+    /// It has exited, and is its core's `zombie` until it's freed.
+    exited: bool,
+    /// What a core runs when there's nothing else: it halts it. (The boot
+    /// thread is one of these too, once it's done.) It's never asleep and,
+    /// once `idle` runs, never in the ready queue.
+    idle: bool,
+    /// The cores it may run on: a bit for each, by its number.
+    affinity: u64,
     /// Has run `execve` since it was forked (Linux's PF_FORKNOEXEC
     /// cleared): its parent can no longer move it to another process group
     /// (`set_pgid`). Velora's own `spawn` counts as an exec.
@@ -629,6 +646,9 @@ impl Thread {
             tgid: 0,
             clear_child_tid: 0,
             zapped: false,
+            exited: false,
+            idle: false,
+            affinity: u64::MAX,
             execed: false,
             exit_signal: crate::signal::SIGCHLD,
             futex_bitset: u32::MAX,
@@ -694,11 +714,15 @@ impl ReadyQueue {
         self.len += 1;
     }
 
-    fn pop_front(&mut self) -> Option<ThreadId> {
-        if self.len == 0 {
-            return None;
+    /// Take out the first that `fits`.
+    fn take(&mut self, fits: impl Fn(ThreadId) -> bool) -> Option<ThreadId> {
+        let place = |i: usize| (self.head + i) % MAX_THREADS;
+        let at = (0..self.len).find(|i| fits(self.ids[place(*i)]))?;
+        let id = self.ids[place(at)];
+        // Those before it move up.
+        for i in (0..at).rev() {
+            self.ids[(self.head + i + 1) % MAX_THREADS] = self.ids[(self.head + i) % MAX_THREADS];
         }
-        let id = self.ids[self.head];
         self.head = (self.head + 1) % MAX_THREADS;
         self.len -= 1;
         Some(id)
@@ -710,8 +734,110 @@ impl ReadyQueue {
 // never touched from two places at once.
 unsafe impl Send for Thread {}
 
+/// What the scheduler keeps for each core.
+#[derive(Clone, Copy)]
+struct OnCore {
+    /// The thread it's running; `NO_THREAD` for a core that the scheduler
+    /// doesn't use.
+    current: ThreadId,
+    /// Set by `exit_current_thread()` to the thread it just switched away
+    /// from for good — its slot in `threads` is still occupied (so its
+    /// `stack_base`/`stack_size` are on hand) but it will never run again.
+    /// `reap_zombie()` frees it and clears this the next time *any* other
+    /// thread reaches a scheduling decision — never here, since a thread
+    /// can't free the stack it's still executing on. At most one pending
+    /// zombie ever exists on a core: `reap_zombie()` runs at the top of both
+    /// `schedule()` and `exit_current_thread()`, so nothing new can be
+    /// switched away from until the previous one is cleared.
+    zombie: Option<ThreadId>,
+    /// The TSC when its thread was switched to, for CPU time.
+    switched_in: u64,
+    /// The thread it runs when there's no other; `NO_THREAD` for the first
+    /// core while Velora starts, when the boot thread takes its turn.
+    idle: ThreadId,
+    /// TSC cycles spent in user processes, kernel threads, and nothing, since
+    /// boot, without the running thread's since `switched_in`.
+    totals: [u64; 3],
+}
+
+const NO_THREAD: ThreadId = usize::MAX;
+
+/// How many threads there's room for, the cores' idle ones included.
+const SLOTS: usize = MAX_THREADS + this_core::MAX;
+
+impl SchedulerState {
+    /// The thread this core is running.
+    fn current(&self) -> ThreadId {
+        self.cores[this_core::number()].current
+    }
+
+    fn this_core(&mut self) -> &mut OnCore {
+        &mut self.cores[this_core::number()]
+    }
+
+    /// Whether the thread in `slot` has exited, on any core, and only waits
+    /// to be freed.
+    fn is_zombie(&self, slot: ThreadId) -> bool {
+        self.threads[slot].as_ref().is_some_and(|thread| thread.exited)
+    }
+
+    /// The core that's running the thread in `slot`.
+    fn core_of(&self, slot: ThreadId) -> Option<usize> {
+        this_core::numbers(this_core::used()).find(|core| self.cores[*core].current == slot)
+    }
+
+    /// Whether the thread in `slot` may run on core `core`.
+    fn may_run(&self, slot: ThreadId, core: usize) -> bool {
+        self.threads[slot].as_ref().is_some_and(|thread| thread.affinity & 1 << core != 0)
+    }
+
+    /// Take the next thread for this core out of the ready queue.
+    fn take_ready(&mut self) -> Option<ThreadId> {
+        let bit = 1u64 << this_core::number();
+        let threads = &self.threads;
+        self.ready_queue.take(|slot| threads[slot].as_ref().is_some_and(|thread| thread.affinity & bit != 0))
+    }
+
+    /// Put the thread in `slot` in the ready queue, and see that a core comes
+    /// for it, if one has nothing to do.
+    fn make_ready(&mut self, slot: ThreadId) {
+        self.ready_queue.push_back(slot);
+        self.find_core(slot);
+    }
+
+    /// Wake a core that has nothing to do for the thread in `slot`, which is
+    /// in the ready queue.
+    fn find_core(&mut self, slot: ThreadId) {
+        let this = this_core::number();
+        let here = &self.cores[this];
+        if here.current == here.idle && self.ready_queue.len == 1 && self.may_run(slot, this) {
+            return; // this one, once it's done with what interrupted it
+        }
+        let allowed = self.threads[slot].as_ref().map_or(0, |thread| thread.affinity);
+        for core in this_core::numbers(allowed & this_core::used() & !(1 << this)) {
+            if this_core::block_of(core).idle.swap(false, Ordering::Relaxed) {
+                kernel_lock::call(core);
+                return;
+            }
+        }
+    }
+
+    /// If the thread in `slot` is running a program, on another core, have it
+    /// come into the kernel, where it sees what has changed for it.
+    fn call_thread(&self, slot: ThreadId) {
+        if let Some(core) = self.core_of(slot)
+            && core != this_core::number()
+            && this_core::block_of(core).in_program.load(Ordering::Relaxed)
+        {
+            kernel_lock::call(core);
+        }
+    }
+}
+
 struct SchedulerState {
-    /// The thread table, `MAX_THREADS` slots. Not on the
+    /// The thread table: `MAX_THREADS` slots, and after them one for each
+    /// core's idle thread (but the first core's, which is thread 0). Those
+    /// have no pid, and nothing that goes by `top` sees them. Not on the
     /// heap, which a process's page table doesn't map: in frames of its own,
     /// reached through the map of all physical memory (as
     /// `memory::SHARES`).
@@ -720,22 +846,13 @@ struct SchedulerState {
     /// at. (`fill_slot` raises it, `trim_top` lowers it.)
     top: usize,
     ready_queue: ReadyQueue,
-    current: ThreadId,
+    /// What each core is doing, by its number.
+    cores: [OnCore; this_core::MAX],
     /// The L4 frame that was active when `init()` ran — i.e. the shared
     /// address space every ordinary (non-isolated) thread runs under.
     /// `schedule()` switches CR3 back to this for any thread whose own
     /// `page_table` is `None`.
     kernel_page_table: PhysFrame,
-    /// Set by `exit_current_thread()` to the thread it just switched away
-    /// from for good — its slot in `threads` is still occupied (so its
-    /// `stack_base`/`stack_size` are on hand) but it will never run again.
-    /// `reap_zombie()` frees it and clears this the next time *any* other
-    /// thread reaches a scheduling decision — never here, since a thread
-    /// can't free the stack it's still executing on. At most one pending
-    /// zombie ever exists: `reap_zombie()` runs at the top of both
-    /// `schedule()` and `exit_current_thread()`, so nothing new can be
-    /// switched away from until the previous one is cleared.
-    zombie: Option<ThreadId>,
     /// Bumped every time thread-table slot `i` is (re)populated with a new
     /// thread (`spawn`, `spawn_isolated_inner`, and the boot thread's own
     /// creation in `init`) — see `Pid`'s own doc comment for why: without
@@ -753,14 +870,8 @@ struct SchedulerState {
     /// thread into the first thread's slot, so that its tid becomes the
     /// pid, as on Linux. 0 for a slot nobody holds.
     held: [Pid; MAX_THREADS],
-    /// The TSC when the running thread was switched to, for CPU time.
-    switched_in: u64,
     /// Switches between threads since boot (`/proc/stat`'s `ctxt`).
     switches: u64,
-    /// TSC cycles spent in user processes, kernel threads, and the boot
-    /// thread (which halts the CPU when there's nothing to do, so its time
-    /// is idle time), since boot.
-    cpu_totals: [u64; 3],
     /// Load averages over 1, 5 and 15 minutes: fixed point, 11 fraction
     /// bits. Updated every 5 seconds.
     loads: [u64; 3],
@@ -811,20 +922,20 @@ static SCHEDULER: Mutex<Option<SchedulerState>> = Mutex::new(None);
 /// Register the currently executing context as thread 0 and bring the
 /// scheduler up. Must be called once, before `spawn` or `tick`.
 pub fn init() {
-    let bytes = core::mem::size_of::<Option<Thread>>() * MAX_THREADS;
+    let bytes = core::mem::size_of::<Option<Thread>>() * SLOTS;
     let frame = memory::allocate_contiguous(bytes.div_ceil(4096) as u64).expect("no memory for the thread table");
     let table = (memory::physical_memory_offset() + frame.start_address().as_u64()).as_mut_ptr::<Option<Thread>>();
     let threads = unsafe {
-        for slot in 0..MAX_THREADS {
+        for slot in 0..SLOTS {
             table.add(slot).write(None);
         }
-        core::slice::from_raw_parts_mut(table, MAX_THREADS)
+        core::slice::from_raw_parts_mut(table, SLOTS)
     };
     // The boot thread: no stack to allocate, it's already running on one.
     // `stack_pointer` is never read for it until the first time it's
     // switched *away* from, at which point `schedule` fills in a real
     // value.
-    threads[0] = Some(Thread::new(0, core::ptr::null_mut(), 0, None, None, None));
+    threads[0] = Some(Thread { idle: true, ..Thread::new(0, core::ptr::null_mut(), 0, None, None, None) });
     // Slot 0's own first (and only) generation — every other slot starts
     // at 0, meaning "never yet populated"; `spawn`/`spawn_isolated_inner`
     // bump a slot to its next generation right before creating the thread
@@ -832,21 +943,23 @@ pub fn init() {
     let mut slot_generations = [0u64; MAX_THREADS];
     slot_generations[0] = 1;
 
+    let unused = OnCore { current: NO_THREAD, zombie: None, switched_in: 0, idle: NO_THREAD, totals: [0; 3] };
+    let mut cores = [unused; this_core::MAX];
+    cores[this_core::number()] = OnCore { current: 0, switched_in: unsafe { core::arch::x86_64::_rdtsc() }, ..unused };
+
     interrupts::without_interrupts(|| {
         let (kernel_page_table, _) = Cr3::read();
+        this_core::block().table.store(kernel_page_table.start_address().as_u64(), Ordering::Relaxed);
         *SCHEDULER.lock() = Some(SchedulerState {
             threads,
             top: 1,
             ready_queue: ReadyQueue::new(),
-            current: 0,
+            cores,
             kernel_page_table,
-            zombie: None,
             slot_generations,
             exited: [None; MAX_EXIT_RECORDS],
             held: [0; MAX_THREADS],
-            switched_in: unsafe { core::arch::x86_64::_rdtsc() },
             switches: 0,
-            cpu_totals: [0; 3],
             loads: [0; 3],
             load_sampled: 0,
             itimers: [NO_ITIMERS; MAX_THREADS],
@@ -890,7 +1003,7 @@ fn with_current_thread<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
             unsafe { Cr3::write(state.kernel_page_table, flags) };
         }
 
-        let thread = state.threads[state.current]
+        let thread = state.threads[state.current()]
             .as_mut()
             .expect("current thread missing from thread table");
         let result = f(thread);
@@ -913,7 +1026,7 @@ fn with_process<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
         if needs_switch {
             unsafe { Cr3::write(state.kernel_page_table, flags) };
         }
-        let current = state.current;
+        let current = state.current();
         let result = f(state.threads[current].as_mut().expect("current thread missing from thread table"));
         sync_group(state, current, true);
         if needs_switch {
@@ -928,7 +1041,7 @@ fn with_process<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
 fn is_sibling(state: &SchedulerState, slot: ThreadId, tgid: Pid, except: ThreadId) -> bool {
     tgid != 0
         && slot != except
-        && state.zombie != Some(slot)
+        && !state.is_zombie(slot)
         && state.threads[slot].as_ref().is_some_and(|t| t.tgid == tgid)
 }
 
@@ -975,7 +1088,7 @@ fn sync_group(state: &mut SchedulerState, from: ThreadId, heap: bool) {
 /// still running, otherwise any live thread of it.
 fn process_slot(state: &SchedulerState, pid: Pid) -> Option<ThreadId> {
     if let Some(slot) = slot_of(state, pid)
-        && state.zombie != Some(slot)
+        && !state.is_zombie(slot)
         && state.threads[slot].as_ref().is_some_and(|t| t.tgid == pid || t.tgid == 0)
     {
         return Some(slot);
@@ -1002,8 +1115,8 @@ pub fn current_tgid() -> Pid {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref().expect("scheduler not initialized");
-        let thread = state.threads[state.current].as_ref();
-        thread.map(|t| t.tgid).filter(|&t| t != 0).unwrap_or_else(|| pack_pid(state.current, state.slot_generations[state.current]))
+        let thread = state.threads[state.current()].as_ref();
+        thread.map(|t| t.tgid).filter(|&t| t != 0).unwrap_or_else(|| pack_pid(state.current(), state.slot_generations[state.current()]))
     })
 }
 
@@ -1012,8 +1125,28 @@ pub fn has_sibling_threads() -> bool {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref().expect("scheduler not initialized");
-        let tgid = state.threads[state.current].as_ref().map_or(0, |t| t.tgid);
-        (0..state.top).any(|slot| is_sibling(state, slot, tgid, state.current))
+        let tgid = state.threads[state.current()].as_ref().map_or(0, |t| t.tgid);
+        (0..state.top).any(|slot| is_sibling(state, slot, tgid, state.current()))
+    })
+}
+
+/// Whether another thread of the running process is mapping something at one
+/// of the `length` addresses from `start` just now (`claim_mmap`). What's
+/// there may be gone for a moment, to be replaced: whoever finds nothing has
+/// to wait and look again.
+pub fn being_mapped(start: u64, length: u64) -> bool {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let Some(state) = guard.as_ref() else { return false };
+        let current = state.current();
+        let tgid = state.threads[current].as_ref().map_or(0, |t| t.tgid);
+        (0..state.top).any(|slot| {
+            is_sibling(state, slot, tgid, current)
+                && state.threads[slot]
+                    .as_ref()
+                    .and_then(|t| t.mmap_claim)
+                    .is_some_and(|(from, to)| start < to && from < start.saturating_add(length))
+        })
     })
 }
 
@@ -1024,10 +1157,10 @@ pub fn sibling_threads_remain() -> bool {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref().expect("scheduler not initialized");
-        let tgid = state.threads[state.current].as_ref().map_or(0, |t| t.tgid);
+        let tgid = state.threads[state.current()].as_ref().map_or(0, |t| t.tgid);
         tgid != 0
             && (0..state.top)
-                .any(|slot| slot != state.current && state.threads[slot].as_ref().is_some_and(|t| t.tgid == tgid))
+                .any(|slot| slot != state.current() && state.threads[slot].as_ref().is_some_and(|t| t.tgid == tgid))
     })
 }
 
@@ -1047,7 +1180,7 @@ pub fn zap_siblings(status: Option<u32>, exec: bool) -> bool {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         let tgid = state.threads[current].as_ref().map_or(0, |t| t.tgid);
         if state.threads[current].as_ref().is_some_and(|t| t.zapped) {
             return false;
@@ -1104,7 +1237,7 @@ pub fn current_pid() -> Pid {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref().expect("scheduler not initialized");
-        pack_pid(state.current, state.slot_generations[state.current])
+        pack_pid(state.current(), state.slot_generations[state.current()])
     })
 }
 
@@ -1114,7 +1247,7 @@ pub fn set_current_fs_base(base: VirtAddr) {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         if let Some(thread) = state.threads[current].as_mut() {
             thread.fs_base = base.as_u64();
         }
@@ -1346,19 +1479,19 @@ pub fn set_current_root(path: String) {
     with_process(|thread| thread.root = if path == "/" { String::new() } else { path });
 }
 
-/// The running thread's personality, kept here at each switch: every system
-/// call asks, and taking the scheduler's lock for it made them 12% slower.
-static RUNNING_PERSONALITY: AtomicPtr<Personality> =
-    AtomicPtr::new(&raw const personality::velora::PERSONALITY as *mut Personality);
-
+/// The running thread's personality is also in its core's block, set at each
+/// switch: every system call asks for it, and locking the scheduler for that
+/// made them 12% slower.
 fn set_running_personality(personality: &'static Personality) {
-    RUNNING_PERSONALITY.store(personality as *const Personality as *mut Personality, Ordering::Relaxed);
+    this_core::block().personality.store(personality as *const Personality as *mut Personality, Ordering::Relaxed);
 }
 
 /// Which system the running program is for.
 pub fn current_personality() -> &'static Personality {
+    // Not to be moved to another core between finding this one's and looking.
+    let personality = interrupts::without_interrupts(|| this_core::block().personality.load(Ordering::Relaxed));
     // SAFETY: only ever set from a `&'static`, and never written through.
-    unsafe { &*RUNNING_PERSONALITY.load(Ordering::Relaxed) }
+    unsafe { &*personality }
 }
 
 /// PR_GET_DUMPABLE.
@@ -1490,7 +1623,7 @@ pub fn spawn(entry: fn() -> !) {
         state.slot_generations[id] += 1;
 
         fill_slot(state, id, Thread::new(stack_pointer, stack_base, STACK_SIZE, Some(entry), None, None));
-        state.ready_queue.push_back(id);
+        state.make_ready(id);
     });
 }
 
@@ -1643,7 +1776,7 @@ fn spawn_isolated_inner(
             thread.execed = true;
         }
         fill_slot(state, id, thread);
-        state.ready_queue.push_back(id);
+        state.make_ready(id);
 
         Some(pid)
     })
@@ -1725,7 +1858,7 @@ extern "C" fn thread_trampoline() -> ! {
     let entry = interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        state.threads[state.current]
+        state.threads[state.current()]
             .as_mut()
             .and_then(|t| t.entry.take())
             .expect("thread_trampoline entered for a thread with no entry point")
@@ -1753,7 +1886,7 @@ fn ring3_trampoline() -> ! {
     let (entry, stack_top, args_ptr, args_len) = interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        state.threads[state.current]
+        state.threads[state.current()]
             .as_mut()
             .and_then(|t| t.user_entry.take())
             .expect("ring3_trampoline entered for a thread with no user entry point")
@@ -1779,7 +1912,7 @@ pub fn thread_alive(pid: Pid) -> bool {
         slot < MAX_THREADS
             && state.threads[slot].is_some()
             && state.slot_generations[slot] == generation
-            && state.zombie != Some(slot)
+            && !state.is_zombie(slot)
     })
 }
 
@@ -1793,12 +1926,118 @@ pub fn wait_for_exit(pid: Pid) {
     }
 }
 
-/// Called from the timer interrupt handler. Rotates to the next ready
-/// thread, if there is one to switch to.
+/// Called from the timer interrupt handler, on the first core: what's done
+/// once for them all, and then its own turn.
 pub fn tick() {
     sample_load();
     wake_expired();
+    take_turns();
+}
+
+/// Called from each core's timer interrupt handler. Rotates to the next ready
+/// thread, if there is one to switch to.
+pub fn take_turns() {
     schedule(Switch::Preempt);
+}
+
+/// Have the running thread go on elsewhere if it mayn't be on this core any
+/// more (`set_affinity`).
+pub fn leave_if_unwanted() {
+    let unwanted = interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        guard.as_ref().is_some_and(|state| !state.may_run(state.current(), this_core::number()))
+    });
+    if unwanted {
+        schedule(Switch::Preempt);
+    }
+}
+
+/// The cores that thread `pid` may run on (0: the running one), of those that
+/// there are.
+pub fn affinity_of(pid: Pid) -> Option<u64> {
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref()?;
+        let slot = if pid == 0 { state.current() } else { slot_of(state, pid)? };
+        state.threads[slot].as_ref().map(|thread| thread.affinity & this_core::used())
+    })
+}
+
+/// Let thread `pid` (0: the running one) run only on `cores`, one of which
+/// there must be. False if there's no such thread.
+pub fn set_affinity(pid: Pid, cores: u64) -> bool {
+    let found = interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let Some(state) = guard.as_mut() else { return false };
+        let slot = if pid == 0 { Some(state.current()) } else { slot_of(state, pid) };
+        let Some(slot) = slot else { return false };
+        let Some(thread) = state.threads[slot].as_mut() else { return false };
+        thread.affinity = cores;
+        let waits = !thread.blocked;
+        match state.core_of(slot) {
+            Some(core) if !state.may_run(slot, core) => state.call_thread(slot),
+            None if waits => state.find_core(slot),
+            _ => {}
+        }
+        true
+    });
+    leave_if_unwanted();
+    found
+}
+
+/// Give core `number` a thread to run when there's no other: the code it's
+/// running now, on the stack at `stack`. From here on it may take the
+/// kernel's lock and call `idle`.
+pub fn add_core(number: usize, stack: &'static mut [u128]) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let slot = MAX_THREADS + number;
+        let thread = Thread::new(0, stack.as_mut_ptr().cast(), size_of_val(stack), None, None, None);
+        state.threads[slot] = Some(Thread { idle: true, affinity: 1 << number, ..thread });
+        let core = &mut state.cores[number];
+        (core.current, core.idle) = (slot, slot);
+        core.switched_in = unsafe { core::arch::x86_64::_rdtsc() };
+        let table = state.kernel_page_table.start_address().as_u64();
+        this_core::block_of(number).table.store(table, Ordering::Relaxed);
+        this_core::use_core(number);
+    });
+}
+
+/// What each core comes to in the end: run whatever is ready, and halt while
+/// nothing is.
+pub fn idle() -> ! {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        state.this_core().idle = state.current();
+    });
+    loop {
+        // Comes back once there's nothing for this core, having freed what
+        // the last thread left.
+        schedule(Switch::Yield);
+        interrupts::disable();
+        let core = this_core::block();
+        let nothing = {
+            let guard = SCHEDULER.lock();
+            let state = guard.as_ref().expect("scheduler not initialized");
+            let queue = &state.ready_queue;
+            !(0..queue.len).any(|i| state.may_run(queue.ids[(queue.head + i) % MAX_THREADS], this_core::number()))
+        };
+        if nothing {
+            // Said while this core has the lock: whoever makes something
+            // ready after this sees it, and calls.
+            core.idle.store(true, Ordering::Relaxed);
+            kernel_lock::release(false);
+            while core.idle.load(Ordering::Relaxed) {
+                // In one step, so that nothing comes between unnoticed.
+                interrupts::enable_and_hlt();
+                interrupts::disable();
+            }
+            kernel_lock::acquire();
+        }
+        interrupts::enable();
+    }
 }
 
 /// Every 5 seconds, fold the number of processes that want the CPU into
@@ -1824,7 +2063,7 @@ fn sample_load() {
             .threads
             .iter()
             .enumerate()
-            .filter(|(slot, t)| *slot != 0 && state.zombie != Some(*slot) && t.as_ref().is_some_and(|t| !t.waiting))
+            .filter(|(slot, t)| !state.is_zombie(*slot) && t.as_ref().is_some_and(|t| !t.waiting && !t.idle))
             .count() as u64;
         for (load, decay) in state.loads.iter_mut().zip(DECAY) {
             *load = (*load * decay + wanting * FIXED_1 * (FIXED_1 - decay)) >> 11;
@@ -1835,13 +2074,18 @@ fn sample_load() {
 /// Voluntarily give up the rest of this thread's turn. Unlike `tick()`,
 /// this can be called from ordinary (non-interrupt) code.
 pub fn yield_now() {
+    // What it's waiting for may be up to a thread on another core.
+    kernel_lock::let_others();
     schedule(Switch::Yield);
 }
 
 /// Whether the running thread can sleep: the boot thread never does (see
 /// `schedule`), so it has to keep looking instead.
 pub fn may_sleep() -> bool {
-    interrupts::without_interrupts(|| SCHEDULER.lock().as_ref().is_some_and(|state| state.current != 0))
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        guard.as_ref().is_some_and(|state| state.threads[state.current()].as_ref().is_some_and(|thread| !thread.idle))
+    })
 }
 
 /// Why `schedule()` was called.
@@ -1997,7 +2241,7 @@ fn with_running<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         f(state.threads[current].as_mut().expect("current thread missing from thread table"))
     })
 }
@@ -2099,7 +2343,9 @@ fn wake_slot(state: &mut SchedulerState, slot: ThreadId) {
     thread.armed = false;
     if thread.blocked {
         thread.blocked = false;
-        state.ready_queue.push_back(slot);
+        state.make_ready(slot);
+    } else {
+        state.call_thread(slot); // it may have a signal, or have to end
     }
 }
 
@@ -2204,7 +2450,7 @@ pub fn set_itimer(which: usize, value: u64, interval: u64) -> (u64, u64) {
 
 /// The running thread's process id, under the scheduler's lock.
 fn running_tgid(state: &SchedulerState) -> Pid {
-    let current = state.current;
+    let current = state.current();
     state.threads[current]
         .as_ref()
         .map(|t| t.tgid)
@@ -2265,11 +2511,9 @@ pub fn kill_current_thread(reason: impl core::fmt::Display) -> ! {
 /// through physical memory itself.
 ///
 /// # Panics
-/// If called by the boot thread (id 0 — `kernel_main` never calls this,
-/// so this should be unreachable) or if no other thread is left in the
-/// ready queue to switch into (unreachable in practice: the boot thread
-/// stays in the rotation for the life of the kernel, so there's always at
-/// least one other thread for any *other* thread to exit into).
+/// If called by the boot thread (id 0 — `kernel_main` never calls this, so
+/// this should be unreachable). There's always something else to run: the
+/// core's idle thread, if nothing more.
 pub fn exit_current_thread() -> ! {
     // There's room for one dead thread (`zombie`), so the one before has to
     // be gone. It's freed with interrupts on, if they were, so another
@@ -2280,7 +2524,7 @@ pub fn exit_current_thread() -> ! {
         reap_zombie();
         interrupts::disable();
         let guard = SCHEDULER.lock();
-        if guard.as_ref().is_some_and(|state| state.zombie.is_none()) {
+        if guard.as_ref().is_some_and(|state| state.cores[this_core::number()].zombie.is_none()) {
             break guard;
         }
         drop(guard);
@@ -2290,49 +2534,29 @@ pub fn exit_current_thread() -> ! {
     };
     let state = guard.as_mut().expect("scheduler not initialized");
 
-    let id = state.current;
+    let id = state.current();
     assert_ne!(id, 0, "the boot thread can't exit");
     vfork_done(state);
     record_exit(state, id);
 
-    let next = state
-        .ready_queue
-        .pop_front()
-        .expect("exit_current_thread: no other thread left to run");
-    state.current = next;
     // Not pushed back into ready_queue — that omission is what actually
     // removes this thread from rotation for good.
-    state.zombie = Some(id);
+    let next = state.take_ready().unwrap_or(state.this_core().idle);
+    assert_ne!(next, NO_THREAD, "exit_current_thread: no other thread left to run");
+    state.this_core().zombie = Some(id);
+    charge(state, id);
 
     let old_stack_slot = {
         let dying_thread = state.threads[id]
             .as_mut()
             .expect("current thread missing from thread table");
+        dying_thread.exited = true;
         // Never read again (this thread is never resumed), but switch_to
         // unconditionally writes through this pointer, so it still has to
         // point somewhere valid.
         &mut dying_thread.stack_pointer as *mut u64
     };
-    let next_thread = state.threads[next]
-        .as_ref()
-        .expect("next thread missing from thread table");
-    let new_stack = next_thread.stack_pointer;
-    let new_page_table = next_thread
-        .resume_cr3
-        .or(next_thread.page_table)
-        .unwrap_or(state.kernel_page_table)
-        .start_address()
-        .as_u64();
-    let new_rsp0 = next_thread.kernel_stack_top;
-
-    unsafe {
-        gdt::set_rsp0(VirtAddr::new(new_rsp0));
-    }
-    // Only canonical values are ever stored (see `set_current_fs_base`).
-    FsBase::write(VirtAddr::new_truncate(next_thread.fs_base));
-    set_gs_base(next_thread.gs_base);
-    next_thread.fpu_state.restore();
-    set_running_personality(next_thread.personality);
+    let (new_stack, new_page_table) = switch_in(state, next);
 
     // Same reasoning as schedule()'s own drop(guard): switch_to leaves via
     // a raw `ret` that never returns here, so a held guard would never
@@ -2362,11 +2586,18 @@ pub fn exit_current_thread() -> ! {
 /// happens before it takes `SCHEDULER`'s lock: the global allocator has
 /// its own internal lock, and there's no reason to hold two at once
 /// longer than necessary.
+///
+/// Every core's: they have the lock until they've switched away.
 fn reap_zombie() {
+    while reap_one() {}
+}
+
+/// Free one core's, if there is one.
+fn reap_one() -> bool {
     let reaped: Option<(Thread, PhysFrame, bool)> = interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let zombie_id = state.zombie.take()?;
+        let zombie_id = this_core::numbers(this_core::used()).find_map(|core| state.cores[core].zombie.take())?;
         let dead = state.threads[zombie_id].take()?;
         trim_top(state);
         // Another thread of its process still runs in its address space.
@@ -2390,7 +2621,7 @@ fn reap_zombie() {
     });
 
     let Some((thread, kernel_page_table, shared)) = reaped else {
-        return;
+        return false;
     };
 
     // Whichever thread was actually running when this function got called
@@ -2416,6 +2647,7 @@ fn reap_zombie() {
     // return without switching (nothing else to run, or a wait that was
     // already woken), and its caller may be about to touch user memory.
     unsafe { Cr3::write(caller_page_table, cr3_flags) };
+    true
 }
 
 /// The freeing half of `reap_zombie`, under the kernel's page table.
@@ -2453,6 +2685,54 @@ fn free_zombie(thread: Thread, shared: bool) {
     }
 }
 
+/// The running thread, `slot`, is about to be switched away from: count its
+/// time.
+fn charge(state: &mut SchedulerState, slot: ThreadId) {
+    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    let kind = time_kind(state, slot);
+    let core = state.this_core();
+    let ran = now.wrapping_sub(core.switched_in);
+    core.switched_in = now;
+    core.totals[kind] += ran;
+    state.switches += 1;
+    if let Some(thread) = state.threads[slot].as_mut().filter(|thread| !thread.idle) {
+        thread.cpu_cycles += ran;
+    }
+}
+
+/// Where the time of the thread in `slot` goes in `OnCore::totals`.
+fn time_kind(state: &SchedulerState, slot: ThreadId) -> usize {
+    match state.threads[slot].as_ref() {
+        Some(thread) if thread.idle => 2, // it halts the core
+        Some(thread) if thread.page_table.is_some() => 0,
+        _ => 1,
+    }
+}
+
+/// Make `next` this core's thread, all but its stack and page tables, which
+/// this gives for `context::switch_to`.
+fn switch_in(state: &mut SchedulerState, next: ThreadId) -> (u64, u64) {
+    state.this_core().current = next;
+    let next_thread = state.threads[next]
+        .as_ref()
+        .expect("next thread missing from thread table");
+    let own_table = next_thread.page_table.unwrap_or(state.kernel_page_table);
+    this_core::block().table.store(own_table.start_address().as_u64(), Ordering::Relaxed);
+    // Unlike the CR3 write (handled inside switch_to itself — see its doc
+    // comment for why), updating RSP0 doesn't change what's currently
+    // accessible, so there's no ordering hazard in doing it here, as
+    // plain Rust, before the actual switch.
+    unsafe {
+        gdt::set_rsp0(VirtAddr::new(next_thread.kernel_stack_top));
+    }
+    // Only canonical values are ever stored (see `set_current_fs_base`).
+    FsBase::write(VirtAddr::new_truncate(next_thread.fs_base));
+    set_gs_base(next_thread.gs_base);
+    next_thread.fpu_state.restore();
+    set_running_personality(next_thread.personality);
+    (next_thread.stack_pointer, next_thread.resume_cr3.unwrap_or(own_table).start_address().as_u64())
+}
+
 /// Pick the next ready thread and switch to it, if there is one besides
 /// the one already running.
 ///
@@ -2486,14 +2766,14 @@ fn schedule(how: Switch) {
         }
     };
 
-    let previous = state.current;
-    // The boot thread is the idle loop and never sleeps, which is what
-    // guarantees a sleeping thread always has something to switch to.
-    let blocking = how == Switch::Block && previous != 0 && {
+    let previous = state.current();
+    // A core's idle thread never sleeps, which is what guarantees that a
+    // sleeping thread always has something to switch to.
+    let blocking = how == Switch::Block && {
         let thread = state.threads[previous].as_ref().expect("current thread missing from thread table");
         // Woken (or its deadline passed) while it was still checking
         // whether it needed to sleep: it goes round and checks again.
-        thread.armed && !(thread.wake_at != 0 && crate::time::uptime_nanos() >= thread.wake_at)
+        !thread.idle && thread.armed && !(thread.wake_at != 0 && crate::time::uptime_nanos() >= thread.wake_at)
     };
     if how == Switch::Block && !blocking {
         drop(guard);
@@ -2503,12 +2783,17 @@ fn schedule(how: Switch) {
         return;
     }
 
-    let next = match state.ready_queue.pop_front() {
+    let idle = state.this_core().idle;
+    let has_to_go = blocking || !state.may_run(previous, this_core::number());
+    let next = match state.take_ready() {
         Some(id) => id,
+        None if has_to_go && idle != NO_THREAD => idle,
         None => {
-            // No other thread wants to run right now. (A thread trying to
-            // sleep always finds one: the boot thread never sleeps, so
-            // it's in the queue whenever anything else is running.)
+            // No other thread wants to run right now. (While Velora starts,
+            // a thread trying to sleep always finds one: the boot thread
+            // never sleeps, so it's in the queue whenever anything else is
+            // running.)
+            assert!(!blocking, "nothing to run while a thread sleeps");
             drop(guard);
             if interrupts_were_enabled {
                 interrupts::enable();
@@ -2516,13 +2801,13 @@ fn schedule(how: Switch) {
             return;
         }
     };
-    if !blocking {
+    if !blocking && previous != idle {
         // A thread preempted while armed stays in the queue: it may be
         // holding a lock its waker needs, and only its own `Wait::sleep`
         // takes it off.
-        state.ready_queue.push_back(previous);
+        state.make_ready(previous);
     }
-    state.current = next;
+    charge(state, previous);
 
     let old_stack_slot = {
         let previous_thread = state.threads[previous]
@@ -2531,23 +2816,6 @@ fn schedule(how: Switch) {
         previous_thread.fs_base = FsBase::read().as_u64();
         previous_thread.gs_base = GsBase::read().as_u64();
         previous_thread.fpu_state.save();
-        let now = unsafe { core::arch::x86_64::_rdtsc() };
-        let ran = now.wrapping_sub(state.switched_in);
-        // The boot thread's time is idle time: it halts the CPU when
-        // nothing else wants it. (A sleeping thread doesn't run at all.)
-        let kind = if previous == 0 {
-            2
-        } else if previous_thread.page_table.is_some() {
-            0
-        } else {
-            1
-        };
-        if kind != 2 {
-            previous_thread.cpu_cycles += ran;
-        }
-        state.cpu_totals[kind] += ran;
-        state.switched_in = now;
-        state.switches += 1;
         if blocking {
             previous_thread.blocked = true;
             previous_thread.waiting = true;
@@ -2555,30 +2823,7 @@ fn schedule(how: Switch) {
         previous_thread.resume_cr3 = Some(Cr3::read().0);
         &mut previous_thread.stack_pointer as *mut u64
     };
-    let next_thread = state.threads[next]
-        .as_ref()
-        .expect("next thread missing from thread table");
-    let new_stack = next_thread.stack_pointer;
-    let new_page_table = next_thread
-        .resume_cr3
-        .or(next_thread.page_table)
-        .unwrap_or(state.kernel_page_table)
-        .start_address()
-        .as_u64();
-    let new_rsp0 = next_thread.kernel_stack_top;
-
-    // Unlike the CR3 write (handled inside switch_to itself — see its doc
-    // comment for why), updating RSP0 doesn't change what's currently
-    // accessible, so there's no ordering hazard in doing it here, as
-    // plain Rust, before the actual switch.
-    unsafe {
-        gdt::set_rsp0(VirtAddr::new(new_rsp0));
-    }
-    // Only canonical values are ever stored (see `set_current_fs_base`).
-    FsBase::write(VirtAddr::new_truncate(next_thread.fs_base));
-    set_gs_base(next_thread.gs_base);
-    next_thread.fpu_state.restore();
-    set_running_personality(next_thread.personality);
+    let (new_stack, new_page_table) = switch_in(state, next);
 
     // Unlock before the switch: holding a spin::Mutex guard across
     // switch_to would deadlock the first time anything tried to lock
@@ -2765,7 +3010,7 @@ pub fn pgid_of(pid: Pid) -> Option<Pid> {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref()?;
-        let slot = if pid == 0 { state.current } else { process_slot(state, pid)? };
+        let slot = if pid == 0 { state.current() } else { process_slot(state, pid)? };
         state.threads[slot].as_ref().map(|t| t.pgid)
     })
 }
@@ -2811,7 +3056,7 @@ pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), Error> {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().ok_or(Error::NoSuchProcess)?;
-        let current = state.current;
+        let current = state.current();
         let me = state.threads[current].as_ref().map(|t| t.tgid).filter(|&t| t != 0)
             .unwrap_or_else(|| pack_pid(current, state.slot_generations[current]));
         let target = if pid == 0 { me } else { pid as Pid };
@@ -2823,7 +3068,7 @@ pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), Error> {
         // A thread's own id that isn't its process's: InvalidArgument.
         if pid > 0
             && let Some(slot) = slot_of(state, target)
-            && state.zombie != Some(slot)
+            && !state.is_zombie(slot)
             && state.threads[slot].as_ref().is_some_and(|t| t.tgid != 0 && t.tgid != target)
         {
             return Err(Error::InvalidArgument);
@@ -2846,7 +3091,7 @@ pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), Error> {
         }
         if pgid != target {
             let exists = state.threads[..state.top].iter().enumerate().any(|(slot, t)| {
-                state.zombie != Some(slot) && t.as_ref().is_some_and(|t| t.page_table.is_some() && t.pgid == pgid && t.sid == my_sid)
+                !state.is_zombie(slot) && t.as_ref().is_some_and(|t| t.page_table.is_some() && t.pgid == pgid && t.sid == my_sid)
             });
             if !exists {
                 return Err(Error::NotPermitted);
@@ -2866,12 +3111,12 @@ pub fn set_sid() -> Result<Pid, Error> {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         let me = state.threads[current].as_ref().map(|t| t.tgid).filter(|&t| t != 0)
             .unwrap_or_else(|| pack_pid(current, state.slot_generations[current]));
         let leader = state.threads[current].as_ref().is_some_and(|t| t.sid == me);
         let group_exists = state.threads[..state.top].iter().enumerate()
-            .any(|(slot, t)| state.zombie != Some(slot) && t.as_ref().is_some_and(|t| t.pgid == me));
+            .any(|(slot, t)| !state.is_zombie(slot) && t.as_ref().is_some_and(|t| t.pgid == me));
         if leader || group_exists {
             return Err(Error::NotPermitted);
         }
@@ -2887,9 +3132,9 @@ pub fn set_sid() -> Result<Pid, Error> {
 /// `check_kill_permission`): its own process always; SIGCONT anywhere in
 /// its session, for a shell to continue its jobs; else by who they are.
 fn may_signal(state: &SchedulerState, slot: ThreadId, signal: u8) -> bool {
-    let (Some(me), Some(target)) = (state.threads[state.current].as_ref(), state.threads[slot].as_ref()) else { return false };
+    let (Some(me), Some(target)) = (state.threads[state.current()].as_ref(), state.threads[slot].as_ref()) else { return false };
     (me.tgid != 0 && me.tgid == target.tgid)
-        || slot == state.current
+        || slot == state.current()
         || me.credentials.may_signal(&target.credentials)
         || (signal == crate::signal::SIGCONT && me.sid == target.sid)
 }
@@ -2964,7 +3209,7 @@ pub fn send_to_all(signal: u8, info: SigInfo, except: Pid) -> Sent {
         let mut sent = Sent::default();
         for slot in 0..state.top {
             let Some(thread) = state.threads[slot].as_ref() else { continue };
-            if thread.page_table.is_none() || state.zombie == Some(slot) {
+            if thread.page_table.is_none() || state.is_zombie(slot) {
                 continue;
             }
             let tgid = if thread.tgid != 0 { thread.tgid } else { pack_pid(slot, state.slot_generations[slot]) };
@@ -2988,7 +3233,7 @@ pub fn send_to_thread(tgid: Pid, tid: Pid, signal: u8, info: SigInfo) -> Sent {
         let mut sent = Sent::default();
         let mut guard = SCHEDULER.lock();
         let Some(state) = guard.as_mut() else { return sent };
-        let Some(slot) = slot_of(state, tid).filter(|&slot| state.zombie != Some(slot)) else { return sent };
+        let Some(slot) = slot_of(state, tid).filter(|&slot| !state.is_zombie(slot)) else { return sent };
         let owner = state.threads[slot].as_ref().map_or(0, |t| t.tgid);
         if tgid == 0 || owner == tgid || tid == tgid {
             send(state, slot, signal, info, &mut sent);
@@ -3005,7 +3250,7 @@ fn each_in_group(state: &mut SchedulerState, group: Pid, signal: u8, mut f: impl
     let mut count = 0;
     for slot in 0..state.top {
         let Some(thread) = state.threads[slot].as_ref() else { continue };
-        if thread.pgid != group || thread.page_table.is_none() || state.zombie == Some(slot) {
+        if thread.pgid != group || thread.page_table.is_none() || state.is_zombie(slot) {
             continue;
         }
         let tgid = thread.tgid;
@@ -3052,7 +3297,7 @@ pub fn send_to_group(group: Pid, signal: u8, info: SigInfo) -> Sent {
 /// could continue it. `exiting` is a thread on its way out, counted as
 /// gone already. A group with no members counts as orphaned.
 fn group_orphaned(state: &SchedulerState, group: Pid, exiting: Option<ThreadId>) -> bool {
-    let gone = |slot: ThreadId| Some(slot) == exiting || state.zombie == Some(slot);
+    let gone = |slot: ThreadId| Some(slot) == exiting || state.is_zombie(slot);
     for slot in 0..state.top {
         let Some(member) = state.threads[slot].as_ref() else { continue };
         if member.pgid != group || member.page_table.is_none() || gone(slot) {
@@ -3075,7 +3320,7 @@ pub fn current_group_orphaned() -> bool {
     interrupts::without_interrupts(|| {
         let guard = SCHEDULER.lock();
         let state = guard.as_ref().expect("scheduler not initialized");
-        let group = state.threads[state.current].as_ref().map_or(0, |t| t.pgid);
+        let group = state.threads[state.current()].as_ref().map_or(0, |t| t.pgid);
         group_orphaned(state, group, None)
     })
 }
@@ -3193,7 +3438,7 @@ pub fn stop_current(signal: u8) {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         let thread = state.threads[current].as_mut().expect("current thread missing");
         thread.stopped = signal;
         thread.stop_unreported = true;
@@ -3222,7 +3467,7 @@ pub fn with_signals<R>(f: impl FnOnce(&mut SignalState) -> R) -> R {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         let result = f(&mut state.threads[current].as_mut().expect("current thread missing").signals);
         sync_group(state, current, false); // handlers are the process's
         result
@@ -3236,7 +3481,7 @@ pub fn drop_ignored_signals() {
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         let tgid = state.threads[current].as_ref().map_or(0, |t| t.tgid);
         for slot in 0..state.top {
             if (slot == current || is_sibling(state, slot, tgid, current))
@@ -3296,10 +3541,10 @@ pub fn wait_child(filter: i64, which: WhichChildren, stops: bool, continues: boo
     interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         let me = state.threads[current].as_ref().map(|t| t.tgid).filter(|&t| t != 0)
             .unwrap_or_else(|| pack_pid(current, state.slot_generations[current]));
-        let my_pgid = state.threads[state.current].as_ref().map_or(0, |t| t.pgid);
+        let my_pgid = state.threads[state.current()].as_ref().map_or(0, |t| t.pgid);
         let selected = |pid: Pid, pgid: Pid| match filter {
             -1 => true,
             0 => pgid == my_pgid,
@@ -3322,10 +3567,11 @@ pub fn wait_child(filter: i64, which: WhichChildren, stops: bool, continues: boo
         }
         let mut living = false;
         for slot in 0..state.top {
+            let zombie = state.is_zombie(slot);
             let Some(t) = state.threads[slot].as_mut() else { continue };
             let pid = t.tgid; // the child process, whichever of its threads this is
             let clone_child = t.exit_signal != crate::signal::SIGCHLD;
-            if t.parent != me || !matches(pid, t.pgid, clone_child) || state.zombie == Some(slot) {
+            if t.parent != me || !matches(pid, t.pgid, clone_child) || zombie {
                 continue;
             }
             living = true;
@@ -3417,6 +3663,7 @@ pub fn replace_current_image(page_table: PhysFrame, personality: &'static Person
         set_gs_base(gs_base);
         FpuState::new().restore();
         unsafe { Cr3::write(page_table, Cr3::read().1) };
+        this_core::block().table.store(page_table.start_address().as_u64(), Ordering::Relaxed);
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
         vfork_done(state);
@@ -3438,7 +3685,7 @@ pub fn replace_current_image(page_table: PhysFrame, personality: &'static Person
 fn take_leader_slot() {
     let mut guard = SCHEDULER.lock();
     let state = guard.as_mut().expect("scheduler not initialized");
-    let current = state.current;
+    let current = state.current();
     let Some(tgid) = state.threads[current].as_ref().map(|t| t.tgid) else { return };
     let (leader, generation) = unpack_pid(tgid);
     if tgid == 0 || leader == current || leader >= MAX_THREADS {
@@ -3451,7 +3698,7 @@ fn take_leader_slot() {
     // that while the other threads go; with none, the first thread ended
     // earlier and nobody has taken the slot since).
     let free = state.threads[leader].is_none()
-        && state.zombie != Some(leader)
+        && !state.is_zombie(leader)
         && state.held[leader] == 0
         && state.slot_generations[leader] == generation;
     if !free {
@@ -3461,13 +3708,7 @@ fn take_leader_slot() {
         fill_slot(state, leader, thread);
     }
     trim_top(state);
-    state.current = leader;
-}
-
-/// Free the thread that last exited, if that hasn't happened yet. For the
-/// idle loop, before it halts: the timer doesn't do it (see `schedule`).
-pub fn reap_exited() {
-    reap_zombie();
+    state.this_core().current = leader;
 }
 
 /// Start a copy of the running process (`fork`): a new thread running in
@@ -3505,9 +3746,9 @@ pub fn fork_current(
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
         unsafe { Cr3::write(state.kernel_page_table, flags) };
-        let current = state.current;
+        let current = state.current();
         let (child_slot, _) = unpack_pid(child);
-        let credentials = state.threads[current].as_ref().expect("current thread missing").credentials;
+        let (credentials, affinity) = state.threads[current].as_ref().map(|me| (me.credentials, me.affinity)).expect("current thread missing");
         let (files, (cwd, root, exe, dumpable), umask, user_memory, pgid, sid, signals, identity, grandparent, own_exit_signal) = {
             let me = state.threads[current].as_mut().expect("current thread missing");
             let files = files_of(me).lock().copy();
@@ -3538,6 +3779,8 @@ pub fn fork_current(
         thread.gs_base = GsBase::read().as_u64();
         thread.fpu_state.save(); // the caller's live SSE registers
         thread.fork_frame = Some(frame);
+        thread.affinity = affinity;
+        state.find_core(child_slot);
         unsafe { Cr3::write(caller_page_table, flags) };
         Some(child)
     })
@@ -3565,7 +3808,7 @@ fn fork_trampoline() -> ! {
     let (frame, set_child_tid, pid) = interrupts::without_interrupts(|| {
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
-        let current = state.current;
+        let current = state.current();
         let pid = pack_pid(current, state.slot_generations[current]);
         let thread = state.threads[current].as_mut().expect("fork_trampoline: no thread");
         let frame = thread.fork_frame.take().expect("fork_trampoline entered for a thread with no fork frame");
@@ -3603,11 +3846,11 @@ pub fn spawn_thread(
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
         unsafe { Cr3::write(state.kernel_page_table, flags) };
-        let current = state.current;
+        let current = state.current();
         let (child_slot, _) = unpack_pid(child);
         let me = state.threads[current].as_mut().expect("current thread missing");
         let files = Some(files_of(me).clone()); // the same table
-        let credentials = me.credentials;
+        let (credentials, affinity) = (me.credentials, me.affinity);
         let (files, (cwd, root, exe, dumpable), umask, user_memory, parent, pgid, sid, identity, tgid, execed, exit_signal) =
             (files, (me.cwd.clone(), me.root.clone(), me.exe.clone(), me.dumpable), me.umask, me.user_memory, me.parent, me.pgid, me.sid, me.identity, me.tgid, me.execed, me.exit_signal);
         let signals = me.signals.for_thread();
@@ -3635,6 +3878,8 @@ pub fn spawn_thread(
         thread.gs_base = GsBase::read().as_u64();
         thread.fpu_state.save();
         thread.fork_frame = Some(frame);
+        thread.affinity = affinity;
+        state.find_core(child_slot);
         unsafe { Cr3::write(caller_page_table, flags) };
         Some(child)
     })
@@ -3786,19 +4031,20 @@ pub fn processes() -> Vec<ProcessInfo> {
         let mut out = Vec::new();
         for (slot, thread) in state.threads[..state.top].iter().enumerate() {
             let Some(thread) = thread else { continue };
-            if slot == 0 || state.zombie == Some(slot) {
+            if thread.idle || state.is_zombie(slot) {
                 continue;
             }
             let mut cycles = thread.cpu_cycles;
-            if slot == state.current {
-                cycles += now.wrapping_sub(state.switched_in);
+            let running = state.core_of(slot);
+            if let Some(core) = running {
+                cycles += now.saturating_sub(state.cores[core].switched_in);
             }
             // A process's other threads add to its entry.
             let pid = if thread.tgid != 0 { thread.tgid } else { pack_pid(slot, state.slot_generations[slot]) };
             if let Some(entry) = out.iter_mut().find(|p: &&mut ProcessInfo| p.pid == pid) {
                 entry.threads += 1;
                 entry.cpu_nanos += crate::time::cycles_to_nanos(cycles);
-                if thread.stopped == 0 && !(thread.waiting && slot != state.current) && entry.state == b'S' {
+                if thread.stopped == 0 && !(thread.waiting && running.is_none()) && entry.state == b'S' {
                     entry.state = b'R';
                 }
                 continue;
@@ -3813,7 +4059,7 @@ pub fn processes() -> Vec<ProcessInfo> {
                 credentials: thread.credentials,
                 state: if thread.stopped != 0 {
                     b'T'
-                } else if thread.waiting && slot != state.current {
+                } else if thread.waiting && running.is_none() {
                     b'S'
                 } else {
                     b'R'
@@ -3840,7 +4086,7 @@ pub fn mapped_pages(pid: Pid) -> u64 {
             let guard = SCHEDULER.lock();
             let state = guard.as_ref().expect("scheduler not initialized");
             state.threads[..state.top].iter().enumerate().find_map(|(slot, thread)| {
-                let thread = thread.as_ref().filter(|_| state.zombie != Some(slot))?;
+                let thread = thread.as_ref().filter(|_| !state.is_zombie(slot))?;
                 let own = if thread.tgid != 0 { thread.tgid } else { pack_pid(slot, state.slot_generations[slot]) };
                 thread.page_table.filter(|_| own == pid)
             })
@@ -3858,15 +4104,21 @@ pub fn counters() -> (u64, u64) {
     })
 }
 
-/// CPU time since boot in nanoseconds: (user processes, kernel threads,
-/// idle).
-pub fn cpu_totals() -> (u64, u64, u64) {
-    let cycles = interrupts::without_interrupts(|| {
-        let guard = SCHEDULER.lock();
-        guard.as_ref().expect("scheduler not initialized").cpu_totals
-    });
-    let nanos = crate::time::cycles_to_nanos;
-    (nanos(cycles[0]), nanos(cycles[1]), nanos(cycles[2]))
+/// Each core's time since boot in nanoseconds: its number, and what user
+/// processes, kernel threads and nothing at all had of it.
+pub fn cpu_times() -> impl Iterator<Item = (usize, [u64; 3])> {
+    this_core::numbers(this_core::used()).map(|number| {
+        let cycles = interrupts::without_interrupts(|| {
+            let guard = SCHEDULER.lock();
+            let state = guard.as_ref().expect("scheduler not initialized");
+            let core = &state.cores[number];
+            let mut totals = core.totals;
+            let now = unsafe { core::arch::x86_64::_rdtsc() };
+            totals[time_kind(state, core.current)] += now.saturating_sub(core.switched_in);
+            totals
+        });
+        (number, cycles.map(crate::time::cycles_to_nanos))
+    })
 }
 
 /// The 1, 5 and 15 minute load averages, fixed point with 11 fraction
@@ -3878,12 +4130,3 @@ pub fn load_averages() -> [u64; 3] {
     })
 }
 
-/// Whether any thread other than the running one wants the CPU. The boot
-/// thread (the idle loop) asks this before halting: everything in the
-/// ready queue is runnable, since a sleeping thread is taken off it.
-pub fn has_runnable_thread() -> bool {
-    interrupts::without_interrupts(|| {
-        let guard = SCHEDULER.lock();
-        guard.as_ref().is_some_and(|state| state.ready_queue.len > 0)
-    })
-}

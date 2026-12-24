@@ -604,9 +604,10 @@ extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> Status
     }
     let stack_top = INFO + (2 + STACK_PAGES) * PAGE;
 
-    // Below 640 KiB, where it's in nobody's way.
+    // Below 640 KiB, where it's in nobody's way. Two, for the kernel to
+    // start the other cores in afterwards.
     let mut leap = 0x9_FFFF;
-    if (firmware.boot().allocate_pages)(1, LOADER_CODE, 1, &mut leap) != 0 || leap == 0 {
+    if (firmware.boot().allocate_pages)(1, LOADER_CODE, 2, &mut leap) != 0 || leap == 0 {
         firmware.fail("no memory below 640 KiB");
     }
     tables.map(leap, leap, 0);
@@ -633,7 +634,7 @@ extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> Status
         asm!("cli", options(nomem, nostack));
         old_interrupts();
         (info as *mut BootInfo).write(BootInfo::new(memory_map(map), None, 0, PHYSICAL_OFFSET));
-        ((info + handoff::OFFSET as u64) as *mut Handoff).write(Handoff { magic: handoff::MAGIC, screen, acpi, files, files_size });
+        ((info + handoff::OFFSET as u64) as *mut Handoff).write(Handoff { magic: handoff::MAGIC, screen, acpi, files, files_size, low_pages: leap });
         // No-execute pages.
         const EFER: u32 = 0xC000_0080;
         write_msr(EFER, read_msr(EFER) | 1 << 11);

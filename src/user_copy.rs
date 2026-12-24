@@ -22,7 +22,22 @@ pub(crate) fn user_range_ok(ptr: u64, len: usize, need_write: bool) -> bool {
         return false;
     }
     match VirtAddr::try_new(ptr) {
-        Ok(addr) => memory::user_range_mapped(memory::physical_memory_offset(), addr, len, need_write),
+        Ok(addr) => {
+            let mapped = || memory::user_range_mapped(memory::physical_memory_offset(), addr, len, need_write);
+            // If not, another of its threads may be putting something else
+            // there just now: then wait for that, and look again. (Both
+            // questions at once, or it might be done in between.)
+            while !mapped() {
+                let wait = x86_64::instructions::interrupts::without_interrupts(|| {
+                    mapped() || scheduler::being_mapped(ptr, len as u64)
+                });
+                if !wait {
+                    return false;
+                }
+                scheduler::yield_now();
+            }
+            true
+        }
         Err(_) => false,
     }
 }
@@ -43,8 +58,30 @@ pub(crate) fn copy_from_user(ptr: u64, out: &mut [u8]) {
     if !user_range_ok(ptr, out.len(), false) {
         scheduler::kill_current_thread("syscall argument pointer not mapped for read");
     }
-    unsafe {
-        core::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), out.len());
+    for (i, part) in out.chunks_mut(CHUNK).enumerate() {
+        let ptr = ptr + (i * CHUNK) as u64;
+        while_mapped(ptr, part.len(), false, || unsafe {
+            core::ptr::copy_nonoverlapping(ptr as *const u8, part.as_mut_ptr(), part.len());
+        });
+    }
+}
+
+/// How much is copied without letting anything come between.
+const CHUNK: usize = 64 * 1024;
+
+/// Do `copy`, of `[ptr, ptr + len)`, with that still mapped: another of the
+/// program's threads may have unmapped it since it was checked, but can't
+/// with interrupts off. If it did, that's as if it had never been mapped.
+fn while_mapped(ptr: u64, len: usize, need_write: bool, copy: impl FnOnce()) {
+    let mapped = x86_64::instructions::interrupts::without_interrupts(|| {
+        let mapped = user_range_ok(ptr, len, need_write);
+        if mapped {
+            copy();
+        }
+        mapped
+    });
+    if !mapped {
+        scheduler::kill_current_thread("syscall argument unmapped while in use");
     }
 }
 
@@ -59,7 +96,10 @@ pub(crate) fn copy_to_user(ptr: u64, data: &[u8]) {
     if !user_range_ok(ptr, data.len(), true) {
         scheduler::kill_current_thread("syscall argument pointer not mapped for write");
     }
-    unsafe {
-        core::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+    for (i, part) in data.chunks(CHUNK).enumerate() {
+        let ptr = ptr + (i * CHUNK) as u64;
+        while_mapped(ptr, part.len(), true, || unsafe {
+            core::ptr::copy_nonoverlapping(part.as_ptr(), ptr as *mut u8, part.len());
+        });
     }
 }

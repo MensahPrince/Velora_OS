@@ -1,0 +1,8 @@
+#!/busybox sh
+# cores: the processor's cores, and what each does. The kernel's list,
+# src/cores.rs.
+if [ $# -gt 0 ]; then
+    echo "usage: cores    the processor's cores, and what each does"
+    exit 2
+fi
+cat /proc/cores
