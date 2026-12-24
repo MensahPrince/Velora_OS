@@ -18,6 +18,10 @@
 // tried, which tells whether the program or the PC is at fault; and if the
 // radio was switched off, both again once it's on.
 //
+// Then it takes commands, in a ring of its own, one at a time here, and
+// answers each. The setup program hands over the card's settings, and
+// calibrates the radio. The daily program will need the results.
+//
 // It isn't given an interrupt yet: this looks at what it would interrupt
 // for.
 // ============================================================
@@ -25,6 +29,7 @@
 use super::super::e1000::{pause, pause_micros};
 use super::super::Mac;
 use super::firmware::{Firmware, Section};
+use super::settings::{self, Radio};
 use crate::memory;
 use crate::pci;
 use crate::scheduler;
@@ -89,6 +94,11 @@ const MAILBOX_SYSTEM_RUNS: u32 = 1 << 5;
 const TO_FIRMWARE_RADIO_OFF: u32 = 1 << 1;
 const TO_FIRMWARE_BLOCKED: u32 = 1 << 2;
 
+/// How far a send queue is filled: the queue from bit 8 on.
+const SEND_TAIL: u32 = 0x460;
+/// The window to the card's memory, which moves on by itself.
+const MEMORY_WRITE_AT: u32 = 0x410;
+const MEMORY_WRITE: u32 = 0x418;
 /// The window to the registers further inside.
 const PERIPHERAL_WRITE_AT: u32 = 0x444;
 const PERIPHERAL_READ_AT: u32 = 0x448;
@@ -133,6 +143,33 @@ const RECEIVE_IDLE: u32 = 1 << 24;
 /// On, whatever its queue says, telling the PC, in buffers of 4 KiB (0),
 /// after 17 units of 32 microseconds, in a ring of 256 (2 to the 8th).
 const RECEIVE_ON: u32 = 1 << 31 | 1 << 2 | 1 << 12 | 0x11 << 4 | 8 << 20;
+// The scheduler of the send queues, by its place inside.
+const SCHEDULER_MEMORY: u32 = 0xA0_2C00;
+const SCHEDULER_LENGTHS: u32 = 0xA0_2C08;
+const SCHEDULER_GROUPED: u32 = 0xA0_2E48;
+const SCHEDULER_ACTIVE: u32 = 0xA0_2E54;
+/// The command queue's, which is queue 0.
+const COMMANDS_HEAD: u32 = 0xA0_2C68;
+const COMMANDS_STATE: u32 = 0xA0_2D0C;
+const COMMANDS_STOPPED: u32 = 1 << 19;
+/// Active, to the commands' own way into the card (7), and what else is
+/// to be set.
+const COMMANDS_RUN: u32 = 0x017F_0000 | 1 << 4 | 1 << 3 | 7;
+/// In the scheduler's memory: from the queues' state to the end of it all.
+const SCHEDULER_STATE: core::ops::Range<u32> = 0x600..0x81C;
+/// 64 at a time, at most.
+const COMMANDS_WINDOW: u32 = 64 << 16 | 64;
+/// Lengths of what's in each queue: 320 of 2 bytes, for 31 queues.
+const LENGTHS_PAGES: u64 = 5;
+/// The 8 ways from memory into the card.
+const SEND_WAYS: core::ops::Range<u32> = 0..8;
+const SEND_WAY_CONFIG: u32 = 0x1D00;
+const SEND_WAY_ON: u32 = 1 << 31 | 1 << 3;
+const SEND_QUIRKS: u32 = 0x1E98;
+const SEND_QUIRK_RETRY: u32 = 1 << 1;
+/// The first piece of a command is this long at most.
+const FIRST_PIECE: usize = 20;
+
 /// Where each send queue's ring is.
 const SEND_QUEUES: usize = 31;
 const fn send_ring_at(queue: usize) -> u32 {
@@ -163,6 +200,15 @@ pub const NO_MESSAGE: u32 = 0x5555_0000;
 const MESSAGE_ALIGN: usize = 64;
 const MESSAGE_ALIVE: u8 = 1;
 const ALIVE_WELL: u16 = 0xCAFE;
+const MESSAGE_REFUSED: u8 = 0x02;
+const MESSAGE_SETUP_DONE: u8 = 0x04;
+const MESSAGE_CALIBRATED: u8 = 0x6B;
+/// In a message's number: it's not an answer.
+const NOT_AN_ANSWER: u16 = 1 << 15;
+const COMMAND_CALIBRATE: u8 = 0x6A;
+const COMMAND_SETTINGS: u8 = 0x88;
+const COMMAND_ANTENNAS: u8 = 0x98;
+const SETUP: &str = "setup";
 /// How often it's tried, if its radio is switched on in between.
 const ROUNDS: usize = 3;
 /// The size of what "alive" says, in the version this firmware speaks: a
@@ -255,6 +301,7 @@ struct Receiver {
 pub struct Message {
     pub command: u8,
     pub group: u8,
+    pub number: u16,
     pub data: Vec<u8>,
 }
 
@@ -292,17 +339,24 @@ impl Receiver {
         registers.write(RECEIVE_TAIL, BUFFERS as u32 - 8);
     }
 
-    /// The messages in the buffers it has filled since the last time. They
-    /// aren't given back: nothing here needs as many as there are.
-    fn take(&mut self) -> Vec<Message> {
+    /// The messages in the buffers it has filled since the last time, which
+    /// it's given back.
+    fn take(&mut self, registers: Registers) -> Vec<Message> {
         let mut messages = Vec::new();
         let filled = unsafe { core::ptr::read_volatile(virt(self.status) as *const u16) } as usize % BUFFERS;
         fence(Ordering::SeqCst);
+        let before = self.next;
         while self.next != filled {
             let start = virt(self.buffers + self.next as u64 * PAGE);
             let buffer = unsafe { core::slice::from_raw_parts(start, PAGE as usize) };
             read_messages(buffer, &mut messages);
+            unsafe { core::ptr::write_bytes(start, 0, PAGE as usize) };
             self.next = (self.next + 1) % BUFFERS;
+        }
+        if self.next / 8 != before / 8 {
+            fence(Ordering::SeqCst);
+            // In eights, and never all of them.
+            registers.write(RECEIVE_TAIL, (self.next / 8 * 8 + BUFFERS - 8) as u32 % BUFFERS as u32);
         }
         messages
     }
@@ -312,24 +366,33 @@ impl Receiver {
 /// command, its group, a number to match answers with, and the rest.
 pub fn read_messages(buffer: &[u8], messages: &mut Vec<Message>) {
     let mut at = 0;
-    while let Some(&[a, b, c, d, command, group, _, _]) = buffer.get(at..at + 8) {
+    while let Some(&[a, b, c, d, command, group, low, high]) = buffer.get(at..at + 8) {
         let word = u32::from_le_bytes([a, b, c, d]);
         // The length doesn't count its own word.
         let end = at + 4 + (word & MESSAGE_SIZE) as usize;
         if word == NO_MESSAGE || end < at + 8 || end > buffer.len() {
             break;
         }
-        messages.push(Message { command, group, data: buffer[at + 8..end].to_vec() });
+        messages.push(Message { command, group, number: u16::from_le_bytes([low, high]), data: buffer[at + 8..end].to_vec() });
         at = end.next_multiple_of(MESSAGE_ALIGN);
     }
+}
+
+/// The ring of commands. There's one at a time, so there's one page for it.
+struct Commands {
+    ring: u64,
+    lengths: u64,
+    command: u64,
+    next: usize,
 }
 
 /// The memory the card uses, allocated once however often it's started.
 struct Buffers {
     receiver: Receiver,
     keep_warm: u64,
-    /// An empty ring for all the send queues: none is used yet.
+    /// An empty ring for the send queues that aren't used yet.
     send_ring: u64,
+    commands: Commands,
     /// What sections are copied through.
     through: u64,
 }
@@ -340,6 +403,7 @@ impl Buffers {
             receiver: Receiver::new()?,
             keep_warm: pages(1)?,
             send_ring: pages(SEND_RING_PAGES)?,
+            commands: Commands { ring: pages(SEND_RING_PAGES)?, lengths: pages(LENGTHS_PAGES)?, command: pages(1)?, next: 0 },
             through: pages((COPY_MOST as u64).div_ceil(PAGE))?,
         })
     }
@@ -371,7 +435,7 @@ pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<Ma
     let mut buffers = Buffers::new()?;
     for round in 1.. {
         let mut radio_was_off = false;
-        for (program, sections) in [("setup", firmware.setup()), ("daily", firmware.daily())] {
+        for (program, sections) in [(SETUP, firmware.setup()), ("daily", firmware.daily())] {
             let result = card.run(firmware, sections, program, revision, &mut buffers);
             radio_was_off |= !card.radio_allowed();
             card.stop();
@@ -421,7 +485,7 @@ impl Card<'_> {
             inside.write(SEND_QUEUES_ON, 0);
             r.write(KEEP_WARM, (buffers.keep_warm >> 4) as u32);
             for queue in 0..SEND_QUEUES {
-                r.write(send_ring_at(queue), (buffers.send_ring >> 8) as u32);
+                r.write(send_ring_at(queue), (if queue == 0 { buffers.commands.ring } else { buffers.send_ring } >> 8) as u32);
             }
             inside.change(SEND_CONTROL, 0, SEND_CONTROL_AS_NEEDED);
         })?;
@@ -440,7 +504,149 @@ impl Card<'_> {
             return Ok(None);
         }
         crate::serial_println!("[wifi]  {}: its {} firmware is alive", self.name, program);
-        self.address().map(Some)
+        let own = self.address()?;
+        if program != SETUP {
+            return Ok(Some(own));
+        }
+        self.open_commands(&mut buffers.commands)?;
+        self.set_up(firmware, own, buffers).map(Some)
+    }
+
+    /// With the setup program running: read the settings, and calibrate the
+    /// radio if it's on. The address the card is to use.
+    fn set_up(&self, firmware: &Firmware, own: Mac, buffers: &mut Buffers) -> Result<Mac, String> {
+        let version = self.settings(settings::SECTION_VERSION, buffers)?.ok_or("it has no settings")?;
+        let radio = self.settings(settings::SECTION_RADIO, buffers)?.ok_or("it has no settings for its radio")?;
+        let radio = Radio::read(&radio, firmware.radio).ok_or("its settings for its radio are cut short")?;
+        let given = self.settings(settings::SECTION_ADDRESS, buffers)?.and_then(|section| settings::address(&section));
+        let version = version.iter().take(4).rev().fold(0u32, |all, byte| all << 8 | *byte as u32);
+        crate::serial_println!("[wifi]  {}: settings {:x}: {}", self.name, version, radio.describe());
+        let mac = given.unwrap_or(own);
+
+        if !self.radio_allowed() {
+            crate::serial_println!("[wifi]  {}: not calibrated: its radio is off", self.name);
+            return Ok(mac);
+        }
+        let begun = uptime_nanos();
+        let mut heard = Vec::new();
+        self.command(COMMAND_ANTENNAS, &(radio.send as u32).to_le_bytes(), buffers, &mut heard)?;
+        let [now, on_events] = firmware.calibrate;
+        let what = [radio.config(firmware.radio), now, on_events].map(u32::to_le_bytes).concat();
+        self.command(COMMAND_CALIBRATE, &what, buffers, &mut heard)?;
+        let done = |heard: &[Message]| heard.iter().any(|m| (m.group, m.command) == (0, MESSAGE_SETUP_DONE));
+        wait(2000, || {
+            heard.extend(buffers.receiver.take(self.registers));
+            done(&heard) || self.has_failed()
+        });
+        let results: Vec<usize> = heard.iter().filter(|m| (m.group, m.command) == (0, MESSAGE_CALIBRATED)).map(|m| m.data.len()).collect();
+        let size: usize = results.iter().sum();
+        if !done(&heard) {
+            return Err(format!("its radio isn't calibrated: {} results, {size} bytes (causes {:08x}, {})", results.len(), self.registers.read(CAUSES), self.state()));
+        }
+        crate::serial_println!(
+            "[wifi]  {}: its radio is calibrated, after {} ms: {} results, {} bytes",
+            self.name, (uptime_nanos() - begun) / 1_000_000, results.len(), size
+        );
+        Ok(mac)
+    }
+
+    /// Its firmware or the card itself has given up.
+    fn has_failed(&self) -> bool {
+        self.registers.read(CAUSES) & (CAUSE_FIRMWARE_ERROR | CAUSE_HARDWARE_ERROR) != 0
+    }
+
+    /// Have the running firmware take commands.
+    fn open_commands(&self, commands: &mut Commands) -> Result<(), String> {
+        let r = self.registers;
+        commands.next = 0;
+        r.awake(|inside| {
+            let memory = inside.read(SCHEDULER_MEMORY);
+            let clear = |from: u32, values: &mut dyn Iterator<Item = u32>| {
+                r.write(MEMORY_WRITE_AT, memory + from);
+                for value in values {
+                    r.write(MEMORY_WRITE, value);
+                }
+            };
+            clear(SCHEDULER_STATE.start, &mut SCHEDULER_STATE.step_by(4).map(|_| 0));
+            inside.write(SCHEDULER_LENGTHS, (commands.lengths >> 10) as u32);
+
+            // The command queue, stopped while it's set up.
+            inside.write(SCHEDULER_ACTIVE, 0);
+            inside.write(COMMANDS_STATE, COMMANDS_STOPPED);
+            inside.change(SCHEDULER_GROUPED, 1, 0);
+            r.write(SEND_TAIL, 0);
+            inside.write(COMMANDS_HEAD, 0);
+            clear(SCHEDULER_STATE.start, &mut [0, COMMANDS_WINDOW].into_iter());
+            inside.write(COMMANDS_STATE, COMMANDS_RUN);
+            inside.write(SCHEDULER_ACTIVE, 1);
+
+            inside.write(SEND_QUEUES_ON, 0xFF);
+            for way in SEND_WAYS {
+                r.write(SEND_WAY_CONFIG + way * 0x20, SEND_WAY_ON);
+            }
+            r.change(SEND_QUIRKS, 0, SEND_QUIRK_RETRY);
+        })
+    }
+
+    /// Give a command and wait for its answer. What else is heard meanwhile
+    /// goes to `heard`.
+    fn command(&self, command: u8, data: &[u8], buffers: &mut Buffers, heard: &mut Vec<Message>) -> Result<Vec<u8>, String> {
+        let r = self.registers;
+        let commands = &mut buffers.commands;
+        let number = commands.next as u16;
+        let bytes = settings::command(command, number, data);
+        assert!(bytes.len() <= PAGE as usize);
+        let first = bytes.len().min(FIRST_PIECE);
+        let pieces = [(commands.command, first), (commands.command + first as u64, bytes.len() - first)];
+        let entry = settings::ring_entry(if bytes.len() > first { &pieces } else { &pieces[..1] });
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), virt(commands.command), bytes.len());
+            core::ptr::copy_nonoverlapping(entry.as_ptr(), virt(commands.ring + commands.next as u64 * entry.len() as u64), entry.len());
+        }
+        fence(Ordering::SeqCst);
+        commands.next = (commands.next + 1) % BUFFERS;
+        let tail = commands.next as u32;
+        let receiver = &mut buffers.receiver;
+        let mut answer = None;
+        // It's kept awake until it has answered.
+        r.awake(|_| {
+            r.write(SEND_TAIL, tail);
+            wait(2000, || {
+                for message in receiver.take(r) {
+                    if message.number & NOT_AN_ANSWER == 0 && message.number == number {
+                        answer = Some(message);
+                    } else {
+                        heard.push(message);
+                    }
+                }
+                answer.is_some() || self.has_failed()
+            })
+        })?;
+        match answer {
+            Some(answer) if answer.command == command => Ok(answer.data),
+            Some(answer) => Err(format!("command {command:02x} got answer {:02x}: {:02x?}", answer.command, &answer.data[..answer.data.len().min(20)])),
+            None => {
+                let refused = heard.iter().find(|m| (m.group, m.command) == (0, MESSAGE_REFUSED));
+                let why = refused.map(|m| format!(", refused {:02x?}", &m.data[..m.data.len().min(20)])).unwrap_or_default();
+                Err(format!("command {command:02x} got no answer{why} (causes {:08x}, {})", r.read(CAUSES), self.state()))
+            }
+        }
+    }
+
+    /// A section of the settings the card was made with, if it has it.
+    fn settings(&self, section: u16, buffers: &mut Buffers) -> Result<Option<Vec<u8>>, String> {
+        let mut whole = Vec::new();
+        while whole.len() < settings::MOST {
+            let from = whole.len() as u16;
+            let answer = self.command(COMMAND_SETTINGS, &settings::ask_for(section, from), buffers, &mut Vec::new())?;
+            let piece = settings::piece(&answer, from).map_err(|why| format!("its settings, section {section}: {why}"))?;
+            let Some(piece) = piece else { break };
+            whole.extend_from_slice(piece);
+            if piece.len() < settings::PIECE as usize {
+                break;
+            }
+        }
+        Ok(Some(whole).filter(|whole| !whole.is_empty()))
     }
 
     fn radio_allowed(&self) -> bool {
@@ -573,14 +779,14 @@ impl Card<'_> {
         let r = self.registers;
         let mut answer = None;
         wait(2000, || {
-            for message in receiver.take() {
+            for message in receiver.take(r) {
                 if (message.group, message.command) == (0, MESSAGE_ALIVE) {
                     answer = Some(message.data);
                 } else {
                     crate::serial_println!("[wifi]  {}: message {:02x}.{:02x}, {} bytes", self.name, message.group, message.command, message.data.len());
                 }
             }
-            answer.is_some() || r.read(CAUSES) & (CAUSE_FIRMWARE_ERROR | CAUSE_HARDWARE_ERROR) != 0
+            answer.is_some() || self.has_failed()
         });
         let status = answer.as_ref().and_then(|data| Some(u16::from_le_bytes(data.get(..2)?.try_into().ok()?)));
         match (answer, status) {

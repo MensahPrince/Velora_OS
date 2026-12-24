@@ -21,7 +21,11 @@ const NAME: Range<usize> = 8..72;
 
 pub const KIND_DAILY: u32 = 19;
 pub const KIND_SETUP: u32 = 20;
+pub const KIND_CALIBRATE: u32 = 22;
 pub const KIND_RADIO: u32 = 23;
+
+/// Which image a `KIND_CALIBRATE` is about.
+const CALIBRATE_SETUP: u32 = 1;
 
 pub const NEXT_PROCESSOR: u32 = 0xFFFF_CCCC;
 pub const FETCHED: u32 = 0xAAAA_BBBB;
@@ -36,8 +40,11 @@ pub struct Section {
 pub struct Firmware {
     file: Vec<u8>,
     pub version: String,
-    /// Which radio it's for: a kind, a step and a dash, of 2 bits each.
+    /// Which radio it's for: a kind, a step and a dash, of 2 bits each; and
+    /// from bits 16 and 20 on, which antennas it can send and receive with.
     pub radio: u32,
+    /// What the setup image is to calibrate: at once, and on events.
+    pub calibrate: [u32; 2],
     setup: Vec<Section>,
     daily: Vec<Section>,
 }
@@ -53,7 +60,7 @@ impl Firmware {
         }
         let name = file[NAME].split(|byte| *byte == 0).next().unwrap_or_default();
         let version = String::from_utf8_lossy(name).into_owned();
-        let (mut radio, mut setup, mut daily) = (None, Vec::new(), Vec::new());
+        let (mut radio, mut calibrate, mut setup, mut daily) = (None, [0; 2], Vec::new(), Vec::new());
         let mut at = HEADER;
         while at < file.len() {
             let (Some(kind), Some(length)) = (word(&file, at), word(&file, at + 4)) else {
@@ -72,12 +79,15 @@ impl Firmware {
                     let section = Section { address: word(&file, start).unwrap_or(0), data: start + 4..end };
                     if kind == KIND_SETUP { setup.push(section) } else { daily.push(section) }
                 }
+                KIND_CALIBRATE if length >= 12 && word(&file, start) == Some(CALIBRATE_SETUP) => {
+                    calibrate = [4, 8].map(|at| word(&file, start + at).unwrap_or(0));
+                }
                 KIND_RADIO if length >= 4 => radio = word(&file, start),
                 _ => {}
             }
             at = end.next_multiple_of(4);
         }
-        let firmware = Firmware { file, version, radio: radio.ok_or("it doesn't say which radio it's for")?, setup, daily };
+        let firmware = Firmware { file, version, radio: radio.ok_or("it doesn't say which radio it's for")?, calibrate, setup, daily };
         for sections in [&firmware.setup, &firmware.daily] {
             if firmware.parts(sections).iter().any(|part| part.is_empty()) {
                 return Err("a part of it is missing");

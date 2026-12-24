@@ -154,3 +154,35 @@ Anything else says where it stopped, with the registers that tell why. The card 
 - **Found on the way:** UEFI had put the card's registers at 448 GB, beyond Velora's map of memory. `memory::map_registers` adds what's missing, for the wired and SATA drivers too. Newer PCs do this; the two laptops don't seem to.
 - **A closed bridge:** the pretend card behind one, whose switch was turned off as the kernel started: opened and logged, and the firmware starts. QEMU may let a device through a closed bridge, so this doesn't show that a closed one gives the error above.
 - **`tests/wifi.rs`:** firmware files cut short at every length, wrong lengths, and the card's messages.
+
+## Step 2: finding networks
+
+On branch `feat/wifi-scan`. **Written so far, and untried on the real card:** the radio's switch, commands, the card's settings, and calibrating the radio. Then come the daily program and the scan itself.
+
+### The radio's switch
+
+The ThinkPad's radio reads as off under Velora and as on under Linux. The laptop's ACPI tables have the likely reason. When a system says that it can use the embedded controller, the firmware's method `_REG` calls `WGIN`, which sets two pins of the chipset: `GD12` for Bluetooth and `GE04` for Wi-Fi. Linux has an interpreter for these methods; Velora doesn't.
+
+- **`src/net/wifi/switch.rs`** has a table of machines, by the maker and model in their ACPI tables, with the pin to set: `GPP_E4`, at `0xFDAE05A0`, for this one.
+- **Only a machine in the table is touched,** and only if the pin's register says that software sets its level.
+- **Other laptops** may need a line of their own. An ACPI interpreter would do it for all of them, and is a big job by itself.
+
+### Commands and settings
+
+- **Commands** go in a ring, with a number that the answer repeats. The scheduler has to be set up for it once the firmware is alive. One is given at a time.
+- **The settings the card was made with** come in sections: version, bands and antennas, and an address the PC's maker may have given it instead of its own.
+- **Calibrating:** the setup program is told which antennas there are and what to calibrate, and sends its results in many messages. The daily program will be given them back.
+
+`dmesg | grep wifi` ends like this if all is well:
+
+    [wifi]  ThinkPad 13, 2nd generation: its radio's pin was ..., is ...
+    [wifi]  Intel 8265: its setup firmware is alive
+    [wifi]  Intel 8265: settings ...: 2.4 and 5 GHz, 2 antennas to send and 2 to receive
+    [wifi]  Intel 8265: its radio is calibrated, after ... ms: ... results, ... bytes
+    [wifi]  Intel 8265: address ...
+
+### Tests
+
+- **The pretend card** checks how the scheduler and ring are set up, takes the commands, and has settings in two pieces. It also refuses commands, doesn't answer, never finishes calibrating, has no settings, or sends 700 results, more than there are buffers.
+- **The switch:** a virtual PC with the ThinkPad's name in its tables is recognised, and one with another isn't touched. Setting the pin can't be tried there.
+- **`tests/wifi.rs`:** commands, ring entries and settings as bytes, wrong ones too.

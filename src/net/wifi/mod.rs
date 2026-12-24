@@ -10,11 +10,13 @@
 // A Wi-Fi card is a computer of its own: it does nothing until it's given
 // a program, its firmware. That takes a while, so it's done beside the
 // rest of the start, in a thread. So far a card is started, asked for its
-// address and stopped again; joining a network is still to come (wifi.md).
+// settings, calibrated and stopped again; joining a network is still to come (wifi.md).
 // ============================================================
 
 pub mod firmware;
 pub mod intel;
+pub mod settings;
+mod switch;
 
 use super::Mac;
 use crate::pci;
@@ -92,7 +94,7 @@ fn run() -> ! {
         match start(&device, model) {
             Ok(mac) => {
                 let mac = mac.map(|byte| format!("{byte:02x}")).join(":");
-                crate::serial_println!("[wifi]  {}: address {}. It works this far; joining a network is still to come", model.name, mac);
+                crate::serial_println!("[wifi]  {}: address {}", model.name, mac);
             }
             Err(why) => { crate::serial_println!("[wifi]  {}: {}", model.name, why); }
         }
@@ -108,6 +110,7 @@ fn start(device: &pci::Device, model: &Model) -> Result<Mac, String> {
     let file = crate::fs::read_file(&path).ok_or_else(|| format!("needs its firmware, {path}, which isn't there"))?;
     let firmware = Firmware::parse(file).map_err(|why| format!("{path} can't be used: {why}"))?;
     crate::serial_println!("[wifi]  {}: firmware {}", model.name, firmware.version);
+    switch::turn_on();
     match model.family {
         Family::Intel8000 => intel::start(device, model.name, &firmware),
     }
