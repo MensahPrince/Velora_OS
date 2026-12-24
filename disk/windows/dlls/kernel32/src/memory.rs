@@ -91,3 +91,27 @@ pub unsafe extern "system" fn GetSystemInfo(information: *mut SystemInfo) {
     };
     unsafe { information.write(one_x86_64_processor) };
 }
+
+// ------------------------------------------------------------
+// Memory for the functions here
+// ------------------------------------------------------------
+
+struct ProcessHeap;
+
+#[global_allocator]
+static ALLOCATOR: ProcessHeap = ProcessHeap;
+
+// SAFETY: that's what a heap is. Its blocks are at multiples of 16, and
+// nothing in here needs more.
+unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if layout.align() > 16 {
+            return core::ptr::null_mut();
+        }
+        unsafe { RtlAllocateHeap(GetProcessHeap(), 0, layout.size() as u64) }
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, _layout: core::alloc::Layout) {
+        unsafe { RtlFreeHeap(GetProcessHeap(), 0, block) };
+    }
+}

@@ -51,6 +51,19 @@ impl Status {
     pub const ENTRYPOINT_NOT_FOUND: Status = Status(0xC000_0139);
     pub const DLL_INIT_FAILED: Status = Status(0xC000_0142);
     pub const PIPE_BROKEN: Status = Status(0xC000_014B);
+    pub const INVALID_DEVICE_REQUEST: Status = Status(0xC000_0010);
+    pub const OBJECT_NAME_INVALID: Status = Status(0xC000_0033);
+    pub const OBJECT_NAME_COLLISION: Status = Status(0xC000_0035);
+    pub const OBJECT_PATH_NOT_FOUND: Status = Status(0xC000_003A);
+    pub const OBJECT_PATH_SYNTAX_BAD: Status = Status(0xC000_003B);
+    pub const SHARING_VIOLATION: Status = Status(0xC000_0043);
+    pub const NOT_SAME_DEVICE: Status = Status(0xC000_00D4);
+    pub const DIRECTORY_NOT_EMPTY: Status = Status(0xC000_0101);
+    pub const NOT_A_DIRECTORY: Status = Status(0xC000_0103);
+    pub const NAME_TOO_LONG: Status = Status(0xC000_0106);
+    pub const TOO_MANY_OPENED_FILES: Status = Status(0xC000_011F);
+    pub const FILE_TOO_LARGE: Status = Status(0xC000_0904);
+    pub const NO_MORE_FILES: Status = Status(0x8000_0006);
     pub const IO_DEVICE_ERROR: Status = Status(0xC000_0185);
 
     pub fn worked(self) -> bool {
@@ -60,11 +73,16 @@ impl Status {
 
 /// What GetLastError gives.
 pub mod error {
+    pub const FILE_NOT_FOUND: u32 = 2;
+    pub const PATH_NOT_FOUND: u32 = 3;
     pub const INVALID_HANDLE: u32 = 6;
     pub const NOT_ENOUGH_MEMORY: u32 = 8;
     pub const NOT_SUPPORTED: u32 = 50;
+    pub const FILE_EXISTS: u32 = 80;
     pub const INVALID_PARAMETER: u32 = 87;
     pub const INSUFFICIENT_BUFFER: u32 = 122;
+    pub const NEGATIVE_SEEK: u32 = 131;
+    pub const ALREADY_EXISTS: u32 = 183;
     pub const NO_MORE_ITEMS: u32 = 259;
     pub const NO_UNICODE_TRANSLATION: u32 = 1113;
 }
@@ -107,6 +125,18 @@ pub struct IoStatus {
     pub information: u64,
 }
 
+/// OBJECT_ATTRIBUTES: what to open.
+#[repr(C)]
+pub struct ObjectAttributes {
+    pub length: u32,
+    pub root: Handle,
+    pub name: *const UnicodeString,
+    /// OBJ_INHERIT is 2.
+    pub attributes: u32,
+    pub security: *const c_void,
+    pub quality: *const c_void,
+}
+
 /// The parts of RTL_USER_PROCESS_PARAMETERS that are used here.
 #[repr(C)]
 pub struct Parameters {
@@ -114,7 +144,8 @@ pub struct Parameters {
     pub standard_input: Handle, // 0x20
     pub standard_output: Handle,
     pub standard_error: Handle,
-    unused2: [u8; 0x60 - 0x38],
+    pub current_directory: UnicodeString, // 0x38
+    unused2: [u8; 0x60 - 0x48],
     pub image_path_name: UnicodeString, // 0x60
     pub command_line: UnicodeString,    // 0x70
     pub environment: *mut u16,          // 0x80
@@ -161,6 +192,8 @@ pub struct Peb {
 const _: () = {
     use core::mem::offset_of;
     assert!(offset_of!(Parameters, standard_input) == 0x20);
+    assert!(size_of::<ObjectAttributes>() == 48);
+    assert!(offset_of!(Parameters, current_directory) == 0x38);
     assert!(offset_of!(Parameters, image_path_name) == 0x60);
     assert!(offset_of!(Parameters, environment) == 0x80);
     assert!(offset_of!(Peb, image_base_address) == 0x10);

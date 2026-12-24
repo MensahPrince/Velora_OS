@@ -2,17 +2,22 @@
 
 What the work on Windows programs has put off, and why. `milestones.md` has the plan for all of Velora, and `windows.md` how what's there works.
 
-## Next: files
+## The rest of files
 
-`fopen` needs files, and files need Windows' paths: `C:\` for the root, `\` for `/`, and names that are the same in capitals or not. This comes first because most programs open something.
+`C:\` paths, `CreateFile`, `FindFirstFile`, `fopen` and `stat` are done. Left out:
 
-- In the kernel: `NtCreateFile`, `NtClose`, file sizes and positions, and listing directories.
-- In `kernel32.dll`: `CreateFileW`, `CloseHandle`, `SetFilePointerEx`, `GetFileSizeEx`, `FindFirstFileW`, `DeleteFileW` and the like.
-- In `msvcrt.dll`: `fopen`, `fclose`, `fseek`, `ftell`, `remove`, `rename`, and `_open` and `_close`. The descriptors are only 0, 1 and 2 now, and there's room for 20 streams.
+- **`OVERLAPPED`:** reading or writing at a place given with the call. With a file that's easy, and databases want it. Going on while it happens is a much bigger thing, for after threads.
+- **`LockFile`,** and refusing others with the sharing flags. Programs that use a file as a lock will all think they have it.
+- **Files mapped into memory** (`CreateFileMapping`, `MapViewOfFile`).
+- **`GetModuleFileName`,** which programs use to find files beside them, `GetFinalPathNameByHandle`, `CreateHardLink`, and symbolic links as such.
+- **Volumes and free space.** MinGW's `ftruncate`, when built for large files, wants these.
+- **`CONOUT$`** opens, but its settings are taken for the keyboard's.
+- **`tmpnam`, `_pipe`, `_locking`, `_utime`,** and wide versions of most of C's file functions.
+- **`FindFirstFile("*.")`,** for names without a dot, finds everything.
 
 ## The rest of `msvcrt.dll`
 
-It has 97 of Microsoft's more than 1,000 names. The others are added as programs ask: a program that needs one is refused with a message that names it.
+It has 148 of Microsoft's more than 1,000 names. The others are added as programs ask: a program that needs one is refused with a message that names it.
 
 - **Small and soon:** a plain C program that I built to see what's missing asked for `atoi`, `strtol`, `strtoul` (and the 64-bit ones), `qsort`, `rand`, `strtok`, `tolower`, `isdigit` and its companions, and `_time64`.
 - **Reading numbers with a fraction** (`strtod`, `scanf`): exact rounding needs care, as printing did.

@@ -134,3 +134,9 @@ pub unsafe extern "system" fn WideCharToMultiByte(
 pub extern "system" fn IsDBCSLeadByteEx(_page: u32, _byte: u8) -> Bool {
     0
 }
+
+/// The code page of bytes that nobody says anything else of.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetACP() -> u32 {
+    UTF_8
+}

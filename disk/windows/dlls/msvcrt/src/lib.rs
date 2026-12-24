@@ -1,11 +1,12 @@
 // ============================================================
 // msvcrt
 // Velora's msvcrt.dll: the C library of programs built with MinGW. It has
-// what C programs need to start, print and read, and not yet the rest: see
-// notes.md at the top of the repository.
+// what C programs need to start, print and use files, and not yet the rest:
+// see notes.md at the top of the repository.
 //
-//   descriptor.rs  0, 1 and 2, with Windows' line endings made C's
+//   descriptor.rs  open files by number, with Windows' line endings made C's
 //   errors.rs      errno, and its messages
+//   files.rs       deleting, renaming, stat, and what's in a directory
 //   float.rs       numbers with a fraction, as text
 //   format.rs      printf
 //   locale.rs      how the user's language writes numbers: always as in C
@@ -26,6 +27,7 @@ extern crate alloc;
 
 mod descriptor;
 mod errors;
+mod files;
 mod float;
 mod format;
 mod kernel32;

@@ -37,6 +37,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Reading for Windows programs: files, pipes and the console.
 - Thread-local variables for Windows programs.
 - A C library for Windows programs, `msvcrt.dll`: ordinary C programs built with MinGW start, print and read.
+- Files for Windows programs: `C:\` paths, names in any capitals, `CreateFile`, `FindFirstFile` and `fopen`.
 
 ## Where we are
 
@@ -63,7 +64,7 @@ None at the moment.
 
 ## The system
 
-- **Windows programs that open files:** `C:\` paths, `CreateFileW` and `fopen` (see `notes.md`, which has the rest too).
+- **More Windows programs:** the rest of the C library, then threads and exceptions (see `notes.md`).
 - **Giving the disk cache's memory to programs** when there's none left, before failing them.
 - **The rest of what language tools ask for:** `waitid`, `pidfd_open`, `copy_file_range`, `statx`, `mremap`, `getrusage`; then a C compiler and Rust's.
 - **Several CPUs:** the APIC, starting the other cores, and per-CPU scheduling and locks.

@@ -103,7 +103,7 @@ const WINDOWS_PROGRAMS: &[(&str, &[&str])] =
     &[("winhello", &["kernel32"]), ("wintest", &["kernel32", "ntdll", "winone", "wintwo"]), ("winmemory", &["kernel32", "ntdll"]), ("wininput", &["kernel32", "ntdll"]), ("winlocals", &["kernel32", "ntdll", "winlocal", "wintwo"]), ("winmissing", &["winmissing"])];
 /// Windows programs that MinGW builds, as people build theirs: with its
 /// startup code, and the C library in `msvcrt.dll`.
-const MINGW_PROGRAMS: &[&str] = &["wincrt", "winwords"];
+const MINGW_PROGRAMS: &[&str] = &["wincrt", "winwords", "winfile"];
 const MINGW: &str = "x86_64-w64-mingw32-gcc";
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's

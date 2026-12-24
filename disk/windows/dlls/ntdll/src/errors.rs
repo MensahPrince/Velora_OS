@@ -25,10 +25,16 @@ pub extern "system" fn RtlSetLastWin32Error(error: u32) {
 pub extern "system" fn RtlNtStatusToDosError(status: Status) -> u32 {
     match status {
         Status::SUCCESS => 0,
-        Status::OBJECT_NAME_NOT_FOUND => 2, // ERROR_FILE_NOT_FOUND
+        Status::INVALID_DEVICE_REQUEST => 1, // ERROR_INVALID_FUNCTION
+        Status::OBJECT_NAME_NOT_FOUND => 2,  // ERROR_FILE_NOT_FOUND
+        Status::OBJECT_PATH_NOT_FOUND => 3,  // ERROR_PATH_NOT_FOUND
+        Status::TOO_MANY_OPENED_FILES => 4,  // ERROR_TOO_MANY_OPEN_FILES
         Status::FILE_IS_A_DIRECTORY | Status::ALREADY_COMMITTED | Status::ACCESS_DENIED => 5, // ERROR_ACCESS_DENIED
         Status::INVALID_HANDLE => 6,        // ERROR_INVALID_HANDLE
         Status::NO_MEMORY => 8,             // ERROR_NOT_ENOUGH_MEMORY
+        Status::NOT_SAME_DEVICE => 17,      // ERROR_NOT_SAME_DEVICE
+        Status::NO_MORE_FILES => 18,        // ERROR_NO_MORE_FILES
+        Status::SHARING_VIOLATION => 32,    // ERROR_SHARING_VIOLATION
         Status::INFO_LENGTH_MISMATCH => 24, // ERROR_BAD_LENGTH
         Status::END_OF_FILE => 38,          // ERROR_HANDLE_EOF
         Status::NOT_SUPPORTED => 50,        // ERROR_NOT_SUPPORTED
@@ -38,6 +44,13 @@ pub extern "system" fn RtlNtStatusToDosError(status: Status) -> u32 {
         | Status::INVALID_PARAMETER => 87, // ERROR_INVALID_PARAMETER
         Status::PIPE_BROKEN => 109,          // ERROR_BROKEN_PIPE
         Status::DISK_FULL => 112,            // ERROR_DISK_FULL
+        Status::OBJECT_NAME_INVALID => 123,  // ERROR_INVALID_NAME
+        Status::DIRECTORY_NOT_EMPTY => 145,  // ERROR_DIR_NOT_EMPTY
+        Status::OBJECT_PATH_SYNTAX_BAD => 161, // ERROR_BAD_PATHNAME
+        Status::OBJECT_NAME_COLLISION => 183, // ERROR_ALREADY_EXISTS
+        Status::NAME_TOO_LONG => 206,        // ERROR_FILENAME_EXCED_RANGE
+        Status::FILE_TOO_LARGE => 223,       // ERROR_FILE_TOO_LARGE
+        Status::NOT_A_DIRECTORY => 267,      // ERROR_DIRECTORY
         Status::INVALID_IMAGE_FORMAT => 193, // ERROR_BAD_EXE_FORMAT
         Status::CONFLICTING_ADDRESSES
         | Status::NOT_COMMITTED

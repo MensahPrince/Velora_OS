@@ -1026,32 +1026,11 @@ fn c_string_is_empty(ptr: u64) -> bool {
 /// open(path, flags, mode): the new descriptor. A FIFO opened only for
 /// reading, or only for writing, waits until somebody opens its other end.
 fn open(path: &str, flags: u64, mode: u64) -> i64 {
-    // Held in an option so that it's dropped under the kernel's page table.
-    let mut handle = None;
-    let mut wait = kernel(|| {
-        let opened = file::open_handle(path, flags, mode)?;
-        let channel = file::must_wait(&opened);
-        handle = Some(opened);
-        Ok(channel.map_or(0, |channel| channel as i64))
-    });
-    // The channel is a kernel address, so negative too: errors are small.
-    if (-4095..0).contains(&wait) {
-        return wait;
+    let opened = with_kernel_page_table(|| file::open_handle(path, flags, mode));
+    match opened.and_then(|handle| descriptor::finish_open(handle, flags)) {
+        Ok(fd) => fd as i64,
+        Err(error) => -error,
     }
-    if wait != 0 {
-        let armed = scheduler::Wait::new(&[wait as u64], None);
-        while wait != 0 {
-            wait = with_kernel_page_table(|| file::must_wait(handle.as_ref().unwrap()).map_or(0, |c| c as i64));
-            if wait != 0 {
-                if process::interrupted() {
-                    with_kernel_page_table(|| drop(handle.take()));
-                    return -ERESTARTSYS;
-                }
-                armed.sleep();
-            }
-        }
-    }
-    kernel(|| file::install(handle.take().unwrap(), flags).map(|fd| fd as i64))
 }
 
 /// struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type;

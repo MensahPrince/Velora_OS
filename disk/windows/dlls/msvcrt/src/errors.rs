@@ -14,9 +14,14 @@ pub const EBADF: i32 = 9;
 pub const ENOMEM: i32 = 12;
 pub const EACCES: i32 = 13;
 pub const EFAULT: i32 = 14;
+pub const EEXIST: i32 = 17;
+pub const EXDEV: i32 = 18;
 pub const EINVAL: i32 = 22;
+pub const EMFILE: i32 = 24;
 pub const ENOSPC: i32 = 28;
 pub const EPIPE: i32 = 32;
+pub const ERANGE: i32 = 34;
+pub const ENOTEMPTY: i32 = 41;
 
 /// In a numbered order: strerror(0) and on.
 const MESSAGES: [&CStr; 43] = [
@@ -109,12 +114,16 @@ pub fn set_errno(error: i32) {
 /// The errno for the last error of Windows'.
 pub fn set_from_last_error() {
     set_errno(match GetLastError() {
-        2 | 3 => ENOENT,
-        5 => EACCES,
+        2 | 3 | 18 | 53 | 161 | 206 => ENOENT,
+        4 => EMFILE,
+        5 | 32 => EACCES,
+        17 => EXDEV,
+        80 | 183 => EEXIST,
         6 => EBADF,
         8 => ENOMEM,
         109 | 232 => EPIPE,
         112 => ENOSPC,
+        145 => ENOTEMPTY,
         998 => EFAULT,
         _ => EINVAL,
     });

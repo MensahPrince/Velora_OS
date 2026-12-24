@@ -20,7 +20,7 @@ use core::panic::PanicInfo;
 use velora_os::elf::{ElfFile, Source};
 use velora_os::error::Error;
 use velora_os::memory::{self, GlobalFrameAllocator};
-use velora_os::personality::windows::{command_line, pe};
+use velora_os::personality::windows::{command_line, pe, velora_path};
 use velora_os::regions::{Region, Regions};
 use x86_64::VirtAddr;
 
@@ -162,6 +162,20 @@ fn puts_a_command_line_together() {
     assert_eq!(line(&["a", "say \"hi\""]), "a \"say \\\"hi\\\"\"");
     assert_eq!(line(&["a", "b c\\"]), "a \"b c\\\\\"");
     assert_eq!(line(&["a", "x\\\"y"]), "a \"x\\\\\\\"y\"");
+}
+
+#[test_case]
+fn turns_windows_paths_into_velora_ones() {
+    let path = |text: &str| velora_path(text.encode_utf16());
+    assert_eq!(path("\\??\\C:\\a\\b c").as_deref(), Ok("/a/b c"));
+    assert_eq!(path("\\??\\c:\\").as_deref(), Ok("/"));
+    assert_eq!(path("\\??\\nul").as_deref(), Ok("/dev/null"));
+    // No such drive, no whole path, names that can't be, and not a path.
+    assert_eq!(path("\\??\\D:\\a"), Err(0xC000_003A));
+    assert_eq!(path("\\??\\C:a"), Err(0xC000_003A));
+    assert_eq!(path("\\??\\C:\\a*"), Err(0xC000_0033));
+    assert_eq!(path("\\??\\C:\\a/b"), Err(0xC000_0033));
+    assert_eq!(path("C:\\a"), Err(0xC000_003B));
 }
 
 #[test_case]
