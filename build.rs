@@ -88,11 +88,13 @@ const MUSL_INTERPRETER: &str = "/lib/ld-musl-x86_64.so.1";
 
 /// Where the sources of what's for Windows programs are.
 const WINDOWS: &str = "disk/windows";
-/// Velora's own Windows DLLs, in the order they're built, each with those it
-/// uses and where it's made to be in memory: ntdll's place must always be
-/// free (see src/personality/windows/mod.rs). They go in /windows/system32.
-const WINDOWS_DLLS: &[(&str, &[&str], &str)] =
-    &[("ntdll", &[], "0x7F7000000000"), ("kernel32", &["ntdll"], "0x7F7100000000")];
+/// Velora's own Windows DLLs, crates in `disk/windows/dlls`. They go in
+/// /windows/system32.
+const WINDOWS_DLLS: &[&str] = &["ntdll", "kernel32"];
+/// Where they're built. It isn't in `OUT_DIR`, of which there are several:
+/// Rust's own library is built for Windows as well, once, and that takes 20
+/// seconds.
+const WINDOWS_TARGET: &str = "target/windows-dlls";
 /// The DLLs `wintest` uses. They ask for the same place, on purpose.
 const WINDOWS_TEST_DLLS: &[(&str, &[&str], &str)] = &[("wintwo", &[], "0x180000000"), ("winone", &["wintwo"], "0x180000000")];
 /// Windows programs, each with the DLLs it uses, by their import libraries.
@@ -437,9 +439,15 @@ fn build_fs_image(
         ),
     }
 
-    match (which("clang"), rust_lld()) {
-        (Some(_), Some(linker)) => build_windows(&disk.join("windows"), out_dir, &linker, &tree)?,
-        _ => println!("cargo:warning=fs.img: skipping the Windows programs (they need `clang`, and rustup's `rust-lld`)."),
+    match rust_lld() {
+        Some(linker) => {
+            let libraries = build_windows_dlls(manifest_dir, &linker, &tree)?;
+            match which("clang") {
+                Some(_) => build_windows_programs(&disk.join("windows"), out_dir, &linker, &libraries, &tree)?,
+                None => println!("cargo:warning=fs.img: skipping the Windows test programs (`clang` not found)."),
+            }
+        }
+        None => println!("cargo:warning=fs.img: skipping Windows' DLLs and programs (rustup's `rust-lld` not found)."),
     }
 
     let busybox = manifest_dir.join(BUSYBOX);
@@ -616,8 +624,43 @@ fn rust_lld() -> Option<PathBuf> {
     linker.is_file().then_some(linker)
 }
 
-/// Velora's Windows DLLs, and the Windows programs, from `sources`.
-fn build_windows(sources: &Path, out_dir: &Path, linker: &Path, tree: &Tree) -> Result<(), String> {
+/// Velora's own Windows DLLs. Returns the directory with them and their
+/// import libraries, which say to a linker what's in each.
+fn build_windows_dlls(manifest_dir: &Path, linker: &Path, tree: &Tree) -> Result<PathBuf, String> {
+    const TARGET: &str = "x86_64-pc-windows-msvc";
+    let target_dir = manifest_dir.join(WINDOWS_TARGET);
+    let mut cargo = Command::new(env::var_os("CARGO").ok_or("CARGO isn't set")?);
+    // Cargo has set these for building the kernel.
+    for (name, _) in env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("CARGO_PROFILE_") || ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"].contains(&&*text) {
+            cargo.env_remove(&name);
+        }
+    }
+    // The core library's sources come with the toolchain: see build-std in
+    // .cargo/config.toml, which counts here too.
+    run(cargo
+        .current_dir(manifest_dir.join(WINDOWS).join("dlls"))
+        .args(["build", "--release", "--locked", "--target", TARGET, "--target-dir"])
+        .arg(&target_dir)
+        .env("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", linker))?;
+    let built = target_dir.join(TARGET).join("release");
+    for name in WINDOWS_DLLS {
+        tree.copy(&built.join(format!("{name}.dll")), &format!("windows/system32/{name}.dll"), 0o644)?;
+    }
+    Ok(built)
+}
+
+/// The Windows test programs, and the DLLs they use, from `sources`. They're
+/// in C, as other people's programs are. Velora's own DLLs' import libraries
+/// are in `velora`.
+fn build_windows_programs(
+    sources: &Path,
+    out_dir: &Path,
+    linker: &Path,
+    velora: &Path,
+    tree: &Tree,
+) -> Result<(), String> {
     let out = out_dir.join("windows");
     std::fs::create_dir_all(&out).map_err(|e| format!("failed to make {}: {e}", out.display()))?;
     let link = || {
@@ -638,29 +681,23 @@ fn build_windows(sources: &Path, out_dir: &Path, linker: &Path, tree: &Tree) -> 
         Ok(object)
     };
     let argument = |name: &str, path: &Path| format!("/{name}:{}", path.display());
-    let libraries = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|name| out.join(format!("{name}.lib"))).collect() };
+    let library = |name: &&str| match WINDOWS_DLLS.contains(name) {
+        true => velora.join(format!("{name}.dll.lib")),
+        false => out.join(format!("{name}.lib")),
+    };
+    let libraries = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(library).collect() };
 
-    for (dlls, directory) in [(WINDOWS_DLLS, "windows/system32/"), (WINDOWS_TEST_DLLS, "")] {
-        for (stem, uses, base) in dlls {
-            let dll = out.join(format!("{stem}.dll"));
-            // ntdll is where a process starts, so that's its entry. Of the
-            // others, those with something to do as they start have `start`.
-            let entry = match *stem {
-                "ntdll" => "/entry:LdrInitializeThunk",
-                "kernel32" => "/noentry",
-                _ => "/entry:start",
-            };
-            run(link()
-                .args(["/dll", "/nodefaultlib", "/Brepro", entry])
-                .arg(format!("/base:{base}"))
-                .arg(argument("def", &sources.join(format!("{stem}.def"))))
-                .arg(argument("implib", &out.join(format!("{stem}.lib"))))
-                .arg(argument("out", &dll))
-                .arg(compile(stem)?)
-                .args(if *stem == "ntdll" { Some(compile("heap")?) } else { None })
-                .args(libraries(uses)))?;
-            tree.copy(&dll, &format!("{directory}{stem}.dll"), 0o644)?;
-        }
+    for (stem, uses, base) in WINDOWS_TEST_DLLS {
+        let dll = out.join(format!("{stem}.dll"));
+        run(link()
+            .args(["/dll", "/nodefaultlib", "/Brepro", "/entry:start"])
+            .arg(format!("/base:{base}"))
+            .arg(argument("def", &sources.join(format!("{stem}.def"))))
+            .arg(argument("implib", &out.join(format!("{stem}.lib"))))
+            .arg(argument("out", &dll))
+            .arg(compile(stem)?)
+            .args(libraries(uses)))?;
+        tree.copy(&dll, &format!("{stem}.dll"), 0o644)?;
     }
     // For a function that isn't there: only its import library.
     run(link()

@@ -1,0 +1,12 @@
+[package]
+name = "ntdll"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+nt = { path = "../nt" }

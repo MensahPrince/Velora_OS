@@ -1,10 +1,10 @@
 // ============================================================
 // nt.h
-// What Velora's Windows DLLs share: Windows' types, by its names, and the
-// few functions of ntdll.dll that kernel32.dll uses.
+// What the Windows test programs share: Windows' types, by its names, and
+// the few functions of ntdll.dll that they use.
 //
 // These are built with clang for Windows, with no C library and none of
-// Microsoft's headers. src/personality/windows/mod.rs is the other side.
+// Microsoft's headers. Velora's own DLLs are in Rust, in dlls/.
 // ============================================================
 
 #pragma once
@@ -123,11 +123,7 @@ static inline PEB *peb(void) {
     return found;
 }
 
-#ifdef BUILDING_NTDLL
-#define NTAPI_FUNCTION
-#else
 #define NTAPI_FUNCTION __declspec(dllimport)
-#endif
 
 NTAPI_FUNCTION NTSTATUS WINAPI NtWriteFile(HANDLE file, HANDLE event, void *apc, void *apc_context, IO_STATUS_BLOCK *status,
                                            const void *buffer, DWORD length, void *offset, void *key);

@@ -10,12 +10,14 @@ A Windows program makes no system calls itself. It calls functions in DLLs, and 
 
 - **`src/personality/windows/pe.rs`** puts an `.exe` or `.dll` (a PE file) in memory, each section with its own protection. That's all it does with one.
 - **`src/personality/windows/mod.rs`** starts a program and answers its calls. It maps the program and ntdll, and makes the blocks Windows programs read about themselves: the thread's (TEB, which GS points at), the process's (PEB), and the parameters, with the command line, environment and standard handles.
-- **`disk/windows/ntdll.c`** gets the program ready, in the program's own address space: loads the DLLs it names, corrects addresses in any that had to move, fills in what's imported, runs each DLL's start, and then the program's. A damaged file can only hurt its own process there.
-- **`disk/windows/kernel32.c`** has the functions programs call: `GetStdHandle`, `WriteFile`, `ExitProcess`, `GetLastError`, `SetLastError` and `GetCommandLineW`.
+- **`disk/windows/dlls/ntdll`** gets the program ready, in the program's own address space: loads the DLLs it names, corrects addresses in any that had to move, fills in what's imported, runs each DLL's start, and then the program's. A damaged file can only hurt its own process there.
+- **`disk/windows/dlls/kernel32`** has the functions programs call: `GetStdHandle`, `WriteFile`, `ExitProcess`, `GetLastError`, `SetLastError` and `GetCommandLineW`.
 
 The calls are `NtTerminateProcess`, `NtWriteFile`, four for memory (below), and one of Velora's own that finds a DLL and maps it. Velora's DLLs are in `/windows/system32`. Others are looked for beside the program.
 
 A program that needs something that isn't there says so: `winmissing.exe: needs NoSuchFunction from kernel32.dll, which isn't in it`.
+
+The DLLs are in Rust, like the kernel (at first they were in C). They're a Cargo workspace of their own, `disk/windows/dlls`, which `build.rs` builds for Windows with the toolchain's own core library and linker: nothing else has to be installed. `nt` has the types both use. Much of it is `unsafe`, as loading programs and handing out memory have to be, but the loader checks every offset in a file against the image's size, so a damaged DLL usually gets a message and not a crash. The test programs stay in C, since they stand for other people's.
 
 Wine and ReactOS were read to learn how this goes. No code comes from them. Their sources are beside this repository, in `../wine` and `../reactos`, only the parts that matter here (`git sparse-checkout add` gets more).
 
@@ -27,7 +29,7 @@ A Windows program gets memory in two steps. It reserves a range of addresses, in
 
 - **`src/regions.rs`** keeps a list, for each process, of which addresses are taken and as what: a program's or DLL's file, or memory it asked for. Linux programs have no such list and don't need one.
 - **`src/personality/windows/virtual_memory.rs`** has the calls: `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory` and `NtQueryVirtualMemory`. A committed page gets its memory when it's first touched, as on Linux.
-- **`disk/windows/heap.c`**, in ntdll, is the heap, which `malloc` will be made of. Small blocks come from ranges it reserves and commits as needed. Blocks of 512 KiB or more get a range of their own, which goes back when they're freed. A pointer that isn't one of the heap's blocks, or was freed already, is refused.
+- **`heap.rs`**, in ntdll, is the heap, which `malloc` will be made of. Small blocks come from ranges it reserves and commits as needed. Blocks of 512 KiB or more get a range of their own, which goes back when they're freed. A pointer that isn't one of the heap's blocks, or was freed already, is refused.
 - **In `kernel32.dll`:** `VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `VirtualQuery`, `GetProcessHeap`, `HeapCreate`, `HeapDestroy`, `HeapAlloc`, `HeapReAlloc`, `HeapFree`, `HeapSize`, `HeapValidate` and `GetSystemInfo`.
 
 Not there yet: guard pages and uncached memory (refused), other processes' memory, `MEM_TOP_DOWN` (accepted, but it changes nothing), and exceptions when a heap is full (`HEAP_GENERATE_EXCEPTIONS`; it returns NULL).
@@ -53,6 +55,7 @@ A program's first page in a region decided what the page tables above it allowed
 
 - **`wintest.exe`** has 30 checks: the blocks, stack, registers, DLLs (moved, by number, forwarded, in order), protections, and writing. All pass on Velora, and the same file passes under Wine 11.0.
 - **`winmemory.exe`** has 67 checks: reserving, committing, freeing, protecting and asking about memory, what's refused, 64 GB reserved at once, and the heap, with 40,000 random changes to it. All pass on Velora. Under Wine 11.0, 63 do. The other four come down to two faults of Wine's: it reports one reserved range as several after a decommit, where its own tests say Windows doesn't, and it can count a block that was made smaller as 16 bytes too large. A copy that allows for just those passes there. `winmemory.exe wrong` gives the calls addresses that are no good.
+- **150 damaged copies of `winone.dll`**, with a number changed in its tables: 114 are refused with a message, 26 still work, 10 crash or fail a check because what they point to is wrong. Only that process ends.
 - **`tests/windows.rs`** gives the kernel damaged files: cut short at every length, and with every header byte changed four ways. It refuses or loads them, goes on, and loses no memory.
 - **By hand:** output to a file, a pipe that's slow to be read, and a TCP connection; `kill`, Ctrl+C and Ctrl+Z; two at once, watching GS, beside `threadtest`.
 - **Seen once, not explained for certain:** Ctrl+C during `while /wintest.exe spin; do echo again; done` ended the loop only after the program had finished. Most likely it came between two runs, when it goes to the shell alone. It didn't happen again; ending a program itself with Ctrl+C worked every time.

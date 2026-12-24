@@ -1,0 +1,4 @@
+[package]
+name = "nt"
+version.workspace = true
+edition.workspace = true

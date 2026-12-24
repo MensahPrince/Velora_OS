@@ -7,7 +7,7 @@
 // the program imports, and never changes a byte of it. Finding the DLLs,
 // connecting them, and correcting addresses in an image that couldn't have
 // the place it was made for are all ntdll's work, in the program's own
-// address space (disk/windows/ntdll.c), where a malformed file can hurt
+// address space (ntdll's loader.rs), where a malformed file can hurt
 // nobody else.
 //
 // Offsets and constants are from Microsoft's published PE format.
