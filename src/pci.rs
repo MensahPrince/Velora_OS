@@ -26,6 +26,8 @@ const COMMAND: u8 = 0x04;
 const REVISION: u8 = 0x08;
 const HEADER_TYPE: u8 = 0x0E;
 const BAR0: u8 = 0x10;
+/// In a bridge: the bus it's on, the one behind it, and the last behind it.
+const BRIDGE_BUSES: u8 = 0x18;
 const SUBSYSTEM_ID: u8 = 0x2E;
 const CAPABILITIES: u8 = 0x34;
 const INTERRUPT_LINE: u8 = 0x3C;
@@ -117,6 +119,45 @@ fn probe(bus: u8, slot: u8, function: u8) -> Option<Device> {
     })
 }
 
+/// The bridge that `bus` is behind; none for one that isn't behind any.
+fn bridge_to(bus: u8) -> Option<(u8, u8, u8)> {
+    // A bridge is on a bus with a lower number than the one behind it.
+    for on in 0..bus {
+        for slot in 0..32 {
+            if read16(on, slot, 0, VENDOR_ID) == 0xFFFF {
+                continue;
+            }
+            let functions = if read8(on, slot, 0, HEADER_TYPE) & 0x80 != 0 { 8 } else { 1 };
+            for function in 0..functions {
+                if read16(on, slot, function, VENDOR_ID) != 0xFFFF
+                    && read8(on, slot, function, HEADER_TYPE) & 0x7F == 1
+                    && read8(on, slot, function, BRIDGE_BUSES + 1) == bus
+                {
+                    return Some((on, slot, function));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Have the bridges between `bus` and memory pass on what devices ask of
+/// memory. The firmware may have done so only for what it used itself.
+fn open_bridges(mut bus: u8) {
+    while let Some((on, slot, function)) = bridge_to(bus) {
+        let command = read16(on, slot, function, COMMAND);
+        if command & COMMAND_BUS_MASTER == 0 {
+            // (The status register, above, isn't cleared by zeroes.)
+            write32(on, slot, function, COMMAND, (command | COMMAND_BUS_MASTER) as u32);
+            crate::serial_println!(
+                "[pci]   bridge {:02x}:{:02x}.{} kept bus {:02x} from memory (command {:04x}): opened",
+                on, slot, function, bus, command
+            );
+        }
+        bus = on;
+    }
+}
+
 /// Every device function on the bus.
 pub fn scan() -> Vec<Device> {
     let mut found = Vec::new();
@@ -187,6 +228,13 @@ impl Device {
         self.write32(at + 0x10, control & !(0b11 | 1 << 8));
     }
 
+    /// Have it not interrupt by message, whatever ran before asked of it.
+    pub fn no_messages(&self) {
+        let Some(at) = self.capability(CAPABILITY_MSI) else { return };
+        let word = self.read32(at);
+        self.write32(at, word & !(1 << 16));
+    }
+
     /// Make sure it has full power: whatever ran before may have put it to
     /// sleep. Waking can cost it its addresses, so they're put back.
     pub fn power_on(&self) {
@@ -242,9 +290,27 @@ impl Device {
         })
     }
 
+    /// Its command and status registers, for saying what went wrong: in the
+    /// status, bit 13 is a request that nothing took, and bit 12 one that
+    /// was refused.
+    pub fn command_and_status(&self) -> (u16, u16) {
+        let word = self.read32(COMMAND);
+        (word as u16, (word >> 16) as u16)
+    }
+
+    /// Which errors a PCI Express device has seen: correctable, not fatal,
+    /// fatal, a request it doesn't know (bits 0-3).
+    pub fn express_status(&self) -> u16 {
+        self.capability(CAPABILITY_EXPRESS).map_or(0, |at| (self.read32(at + 8) >> 16) as u16)
+    }
+
     /// Turn on the command register's `bits` (I/O decoding, memory
-    /// decoding, bus mastering for DMA).
+    /// decoding, bus mastering for DMA, which the bridges on the way have
+    /// to allow too).
     pub fn enable(&self, bits: u16) {
+        if bits & COMMAND_BUS_MASTER != 0 {
+            open_bridges(self.bus);
+        }
         let word = read32(self.bus, self.slot, self.function, COMMAND);
         // The status register shares the word: writing its bits back as 1
         // would clear them, so write 0 there.

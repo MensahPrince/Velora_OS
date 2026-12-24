@@ -432,7 +432,7 @@ pub fn init(devices: &[pci::Device]) -> usize {
 
 fn start_controller(index: usize, device: &pci::Device, disks: &mut Vec<Disk>) {
     let Some(phys) = device.memory_bar(5) else { return };
-    let Some(base) = memory::device_memory(phys, PORTS + 32 * PORT_SIZE) else {
+    let Some(base) = memory::map_registers(phys, PORTS + 32 * PORT_SIZE) else {
         crate::serial_println!("[ahci]  the controller's registers at {:#x} can't be reached", phys);
         return;
     };

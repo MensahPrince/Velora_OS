@@ -111,6 +111,13 @@ const MINGW: &str = "x86_64-w64-mingw32-gcc";
 /// there. It isn't built here (that takes a download and a minute of
 /// compiling); `scripts/build-busybox.sh` builds it and puts it here.
 const BUSYBOX: &str = "disk/busybox";
+/// The firmware for the Wi-Fi cards in src/net/wifi/mod.rs, copied from
+/// this PC's /lib/firmware: it's the makers', so it isn't in Velora's
+/// source. The licence allows passing it on, unchanged and with itself.
+const FIRMWARE: &[&str] = &["intel/iwlwifi/iwlwifi-8265-36.ucode", "intel/iwlwifi/iwlwifi-8000C-36.ucode"];
+const FIRMWARE_LICENCE: &[(&str, &str)] =
+    &[("/usr/share/licenses/iwlwifi-mvm-firmware/LICENCE.iwlwifi_firmware", "lib/firmware/LICENCE.iwlwifi_firmware")];
+
 /// Shell scripts in `disk/` that go in `/bin` on `fs.img`, with BusyBox.
 const SCRIPTS: &[&str] = &["shutdown"];
 /// A prebuilt Neovim, its runtime files and its tree-sitter parsers,
@@ -429,6 +436,18 @@ fn build_fs_image(
     }
     tree.write("bin/netcheck", NETCHECK_SCRIPT.as_bytes(), 0o755)?;
     tree.write("usr/share/udhcpc/default.script", UDHCPC_SCRIPT.as_bytes(), 0o755)?;
+
+    for name in FIRMWARE {
+        copy_firmware(&tree, name)?;
+    }
+    if FIRMWARE_LICENCE.iter().all(|(from, _)| !Path::new(from).exists()) {
+        println!("cargo:warning=fs.img: no licence found for the Wi-Fi firmware: don't give this disk to others.");
+    }
+    for (from, to) in FIRMWARE_LICENCE {
+        if Path::new(from).exists() {
+            tree.copy(Path::new(from), to, 0o644)?;
+        }
+    }
 
     match which("musl-gcc") {
         Some(_) => {
@@ -845,6 +864,28 @@ const ETC_FILES: &[(&str, &str, u32)] = &[
     ("shadow", "root:*:20000:0:99999:7:::\nvelora:*:20000:0:99999:7:::\nsshd:!:20000:0:99999:7:::\nnobody:!:20000:0:99999:7:::\n", 0o600),
     ("shells", "/bin/sh\n", 0o644),
 ];
+
+/// Firmware file `name`, from this PC's own (in a package such as Fedora's
+/// iwlwifi-mvm-firmware), unpacked if it's packed.
+fn copy_firmware(tree: &Tree, name: &str) -> Result<(), String> {
+    let to = format!("lib/firmware/{name}");
+    let plain = Path::new("/lib/firmware").join(name);
+    if plain.exists() {
+        return tree.copy(&plain, &to, 0o644);
+    }
+    for (end, unpack) in [("xz", "xz"), ("zst", "zstd")] {
+        let packed = PathBuf::from(format!("{}.{end}", plain.display()));
+        if packed.exists() && which(unpack).is_some() {
+            let output = Command::new(unpack).arg("-dc").arg(&packed).output().map_err(|e| format!("failed to run {unpack}: {e}"))?;
+            if !output.status.success() {
+                return Err(format!("{unpack} couldn't unpack {}", packed.display()));
+            }
+            return tree.write(&to, &output.stdout, 0o644);
+        }
+    }
+    println!("cargo:warning=fs.img: no {name} in this PC's /lib/firmware: the Wi-Fi cards that need it won't start.");
+    Ok(())
+}
 
 /// A fixed-size, all-zero file: for `mke2fs` to make a volume in, or just
 /// for QEMU to attach as a `-drive` without erroring.

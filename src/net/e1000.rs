@@ -216,7 +216,7 @@ impl E1000 {
         })?;
         device.power_on();
         let phys = device.memory_bar(0)?;
-        let Some(base) = memory::device_memory(phys, 0x20000) else {
+        let Some(base) = memory::map_registers(phys, 0x20000) else {
             crate::serial_println!("[net]   Intel {}: its registers at {:#x} can't be reached", model, phys);
             return None;
         };
