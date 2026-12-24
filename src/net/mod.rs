@@ -23,6 +23,7 @@ pub mod tcp;
 pub mod card;
 mod e1000;
 mod pch;
+mod rtl8168;
 mod virtio_net;
 
 use crate::error::Error;

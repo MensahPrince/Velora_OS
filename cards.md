@@ -15,6 +15,8 @@ At boot, Velora looks at what's on the PCI bus and starts the driver for the fir
 | Intel 8254x ("e1000") | QEMU, VirtualBox and VMware, and older PCs | `src/net/e1000.rs` |
 | Intel 82574, 82583 ("e1000e") | QEMU, VMware, and some PCs and servers | `src/net/e1000.rs` |
 | Intel I219 | Built into PCs with 6th and 7th generation Core | `src/net/e1000.rs` and `src/net/pch.rs`; not tried on a real one yet (`i219.md`) |
+| Realtek RTL8168G and H ("8111") | Built into a great many PCs | `src/net/rtl8168.rs`; not tried on a real one yet (`rtl8168.md`) |
+| Realtek RTL8139C+ | QEMU, and old PCs | `src/net/rtl8168.rs` |
 
 With a card it doesn't know, it says so at boot, with the card's numbers, and has only the loopback.
 

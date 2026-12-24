@@ -40,6 +40,7 @@ pub const COMMAND_NO_LINE: u16 = 1 << 10;
 // Kinds of capability.
 const CAPABILITY_POWER: u8 = 0x01;
 pub const CAPABILITY_MSI: u8 = 0x05;
+const CAPABILITY_EXPRESS: u8 = 0x10;
 
 /// The two ports are one address register and one data register: a read
 /// is two port accesses that mustn't be split by another.
@@ -167,6 +168,15 @@ impl Device {
             at = (word >> 8) as u8 & !3;
         }
         None
+    }
+
+    /// Keep its PCI Express link awake: no naps between uses (ASPM), and no
+    /// turning its clock off. Some devices hang over them.
+    pub fn no_link_naps(&self) {
+        let Some(at) = self.capability(CAPABILITY_EXPRESS) else { return };
+        // The link's control register; its status, above, isn't written.
+        let control = self.read32(at + 0x10) & 0xFFFF;
+        self.write32(at + 0x10, control & !(0b11 | 1 << 8));
     }
 
     /// Make sure it has full power: whatever ran before may have put it to
