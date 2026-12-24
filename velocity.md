@@ -72,4 +72,4 @@ All of it is for root only, since who reads the keyboard reads passwords.
 - **`cargo test`** checks the packets, also cut short and out of step, and the keys' codes.
 - **Not tried yet:** a real touchpad.
 
-`timetest` failed once in the suite ("writing through a shared mapping"), with another project compiling on the PC, and never in 6,600 more runs. It now prints the times it saw. `sigtest` could fail on a busy machine because two signals became one, which is allowed: the test was wrong, and is fixed.
+`timetest` failed once in the suite ("writing through a shared mapping"), with another project compiling on the PC, and never in 6,500 more runs. It now prints the times it saw. `sigtest` could fail on a busy machine because two signals became one, which is allowed: the test was wrong, and is fixed.
