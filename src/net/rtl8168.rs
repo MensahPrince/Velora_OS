@@ -35,6 +35,7 @@ const DEVICES_8168: [u16; 2] = [0x8168, 0x8161];
 // Registers both have.
 const MAC: u64 = 0x00;
 const MULTICAST: u64 = 0x08;
+const COUNTERS: u64 = 0x10;
 const TX_RING: u64 = 0x20;
 const TX_RING_URGENT: u64 = 0x28;
 const COMMAND: u64 = 0x37;
@@ -72,6 +73,8 @@ const TX_MAX_SIZE: u64 = 0xEC;
 const MISC: u64 = 0xF0;
 const MISC_1: u64 = 0xF2;
 
+/// COUNTERS: write them to memory. Clear when that's done.
+const COUNTERS_DUMP: u32 = 1 << 3;
 const COMMAND_RESET: u8 = 1 << 4;
 const COMMAND_RUN: u8 = 1 << 3 | 1 << 2;
 const UNLOCKED: u8 = 0xC0;
@@ -311,6 +314,46 @@ impl Ring {
     }
 }
 
+/// For finding out what's wrong on a PC from a photo of `dmesg`: some time
+/// after the link comes up, what the chip has counted itself; and each new
+/// kind of frame that comes in, up to `SEEN_MAX`.
+struct Notes {
+    /// Where the chip writes its counters.
+    page: u64,
+    /// When to log them next (uptime, in seconds), and how long after that
+    /// again.
+    due: Option<(u64, u64)>,
+    seen: Vec<([u8; 6], u16, u8, u16)>,
+}
+
+const SEEN_MAX: usize = 12;
+
+impl Notes {
+    fn frame(&mut self, frame: &[u8]) {
+        if self.seen.len() >= SEEN_MAX {
+            return;
+        }
+        let word = |at: usize| u16::from_be_bytes([frame[at], frame[at + 1]]);
+        let mut from = [0u8; 6];
+        from.copy_from_slice(&frame[6..12]);
+        let kind = word(12);
+        // IPv4: the protocol, and the port it's for.
+        let (protocol, port) = match kind {
+            0x0800 if frame.len() >= 38 && frame[14] == 0x45 => (frame[23], if matches!(frame[23], 6 | 17) { word(36) } else { 0 }),
+            _ => (0, 0),
+        };
+        if self.seen.contains(&(from, kind, protocol, port)) {
+            return;
+        }
+        self.seen.push((from, kind, protocol, port));
+        let [a, b, c, ..] = from;
+        crate::serial_println!(
+            "[net]   in: {} bytes from {:02x}:{:02x}:{:02x}.. to {}, type {:04x} protocol {} port {}",
+            frame.len(), a, b, c, if frame[0] & 1 != 0 { "all" } else { "me" }, kind, protocol, port
+        );
+    }
+}
+
 pub struct Realtek {
     registers: Registers,
     version: Version,
@@ -319,6 +362,7 @@ pub struct Realtek {
     /// Descriptors given to the chip to send, and not seen sent yet.
     tx_pending: usize,
     link: Link,
+    notes: Notes,
     pub mac: [u8; 6],
     pub model: &'static str,
 }
@@ -385,6 +429,7 @@ impl Realtek {
             tx: Ring::new(TX_COUNT)?,
             tx_pending: 0,
             link: Link::DOWN,
+            notes: Notes { page: memory::allocate_contiguous(1)?.start_address().as_u64(), due: None, seen: Vec::new() },
             mac,
             model,
         };
@@ -487,6 +532,27 @@ impl Realtek {
         true
     }
 
+    /// What the chip has counted since it was started, if it's time.
+    fn log_counters(&mut self) {
+        let now = crate::time::uptime_nanos() / 1_000_000_000;
+        let Some((at, again)) = self.notes.due.filter(|due| now >= due.0) else { return };
+        self.notes.due = (again > 0).then_some((at + again, 0));
+        let (r, page) = (self.registers, self.notes.page);
+        r.write32(COUNTERS + 4, (page >> 32) as u32);
+        r.write32(COUNTERS, page as u32);
+        r.write32(COUNTERS, page as u32 | COUNTERS_DUMP);
+        if !r.wait(10_000, |r| r.read32(COUNTERS) & COUNTERS_DUMP == 0) {
+            crate::serial_println!("[net]   the chip doesn't give its counters");
+            return;
+        }
+        fence(Ordering::SeqCst);
+        let word = |at: u64| unsafe { core::ptr::read_volatile(virt(page + at) as *const u32) };
+        crate::serial_println!(
+            "[net]   the chip counts: sent {} (errors {}, waiting {}), received {} (to me {}, to all {}, errors {}, missed {})",
+            word(0), word(16), self.tx_pending, word(8), word(40), word(48), word(24), word(28) & 0xFFFF
+        );
+    }
+
     /// Take back the send buffers the chip has sent.
     fn reclaim(&mut self) {
         while self.tx_pending > 0 {
@@ -501,7 +567,11 @@ impl Realtek {
     /// Every frame received since last time, copied out; the buffers go
     /// back to the chip.
     pub fn receive(&mut self) -> Vec<Vec<u8>> {
-        if self.link.watch(self.read_link()) && self.version != Version::Plus {
+        let came_up = self.link.watch(self.read_link());
+        if came_up {
+            self.notes.due = Some((crate::time::uptime_nanos() / 1_000_000_000 + 15, 45));
+        }
+        if came_up && self.version != Version::Plus {
             // To see what's wrong from a photo, if nothing comes.
             let r = self.registers;
             crate::serial_println!(
@@ -509,6 +579,7 @@ impl Realtek {
                 self.model, r.read8(COMMAND), r.read8(MCU), r.read32(MISC), r.read32(TX_CONFIG), r.read32(RX_CONFIG), r.read16(CPLUS_COMMAND)
             );
         }
+        self.log_counters();
         let (errors, length_bits) = match self.version {
             Version::Plus => (1 << 20 | 1 << 22, 0x1FFF),
             _ => (1 << 21, 0x3FFF),
@@ -525,6 +596,7 @@ impl Realtek {
             // One in pieces was too long for its buffer.
             if state & errors == 0 && state & WHOLE_FRAME == WHOLE_FRAME && (CHECKSUM + 14..=BUFFER_SIZE as usize).contains(&length) {
                 let data = unsafe { core::slice::from_raw_parts(virt(self.rx.buffers[index]), length - CHECKSUM) };
+                self.notes.frame(data);
                 frames.push(data.to_vec());
             }
             self.rx.give(index, 0, BUFFER_SIZE as usize);
