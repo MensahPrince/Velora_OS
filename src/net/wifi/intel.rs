@@ -1,0 +1,522 @@
+// ============================================================
+// net/wifi/intel.rs
+// Intel's Wi-Fi cards, 8000 series (8260, 8265). Intel publishes no manual
+// for them: what the registers do is known from Linux's iwlwifi, which was
+// read as reference only.
+//
+// The card has registers of its own in BAR 0, among them the "flow
+// handler", which moves data between the PC's memory and the card, and a
+// window (`PERIPHERAL_...`) to a second set further inside. Most of it can
+// doze: `awake` keeps it up for as long as something needs it.
+//
+// Starting it: take it over from the PC's management firmware, reset it,
+// start its clocks, give it buffers for what it has to say, then copy its
+// firmware in, section by section, saying which have arrived. The firmware
+// checks its own signature and answers "alive".
+//
+// It isn't given an interrupt yet: this looks at what it would interrupt
+// for.
+// ============================================================
+
+use super::super::e1000::{pause, pause_micros};
+use super::super::Mac;
+use super::firmware::{Firmware, Section};
+use crate::memory;
+use crate::pci;
+use crate::scheduler;
+use crate::time::uptime_nanos;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{fence, Ordering};
+
+const REGISTERS_SIZE: u64 = 0x2000;
+
+// The card's own registers.
+const CONFIG: u32 = 0x000;
+const COALESCING: u32 = 0x004;
+const CAUSES: u32 = 0x008;
+const CAUSES_WANTED: u32 = 0x00C;
+const FLOW_CAUSES: u32 = 0x010;
+const RESET: u32 = 0x020;
+const CONTROL: u32 = 0x024;
+const REVISION: u32 = 0x028;
+const LINK: u32 = 0x03C;
+const TO_FIRMWARE_CLEAR: u32 = 0x05C;
+const MAILBOX: u32 = 0x088;
+const SHADOWS: u32 = 0x0A8;
+const LINK_QUIRKS: u32 = 0x100;
+const FLOW_WAIT: u32 = 0x240;
+const LINK_POWER: u32 = 0x250;
+
+const CONFIG_STEP: u32 = 0x0000_000F;
+const CONFIG_RADIO: u32 = 0x0000_FC00;
+/// Clock and debug settings that have to be off.
+const CONFIG_OFF: u32 = 0x0000_0300;
+const CONFIG_WAKE_LINK: u32 = 1 << 19;
+const CONFIG_OURS: u32 = 1 << 22;
+const CONFIG_ASK: u32 = 1 << 27;
+
+const CAUSE_ALIVE: u32 = 1 << 0;
+const CAUSE_FIRMWARE_ERROR: u32 = 1 << 25;
+const CAUSE_SENT: u32 = 1 << 27;
+const CAUSE_HARDWARE_ERROR: u32 = 1 << 29;
+const CAUSE_RECEIVED: u32 = 1 << 31;
+
+const RESET_ALL: u32 = 1 << 7;
+const RESET_DMA_STOPPED: u32 = 1 << 8;
+const RESET_STOP_DMA: u32 = 1 << 9;
+
+const CONTROL_CLOCK_READY: u32 = 1 << 0;
+const CONTROL_START: u32 = 1 << 2;
+const CONTROL_KEEP_AWAKE: u32 = 1 << 3;
+const CONTROL_DOZING: u32 = 1 << 4;
+/// Set when the switch or key that turns radios off hasn't.
+const CONTROL_RADIO_ALLOWED: u32 = 1 << 27;
+
+const LINK_NO_L0S: u32 = 1 << 1;
+const LINK_QUIRK_NO_L0S: u32 = 1 << 23;
+const LINK_POWER_OFF: u32 = 1 << 31;
+const MAILBOX_SYSTEM_RUNS: u32 = 1 << 5;
+const TO_FIRMWARE_RADIO_OFF: u32 = 1 << 1;
+const TO_FIRMWARE_BLOCKED: u32 = 1 << 2;
+
+/// The window to the registers further inside.
+const PERIPHERAL_WRITE_AT: u32 = 0x444;
+const PERIPHERAL_READ_AT: u32 = 0x448;
+const PERIPHERAL_WRITE: u32 = 0x44C;
+const PERIPHERAL_READ: u32 = 0x450;
+const PERIPHERAL_MASK: u32 = 0x000F_FFFF;
+const PERIPHERAL_WHOLE: u32 = 3 << 24;
+
+const RELEASE_PROCESSOR: u32 = 0x300C;
+const RELEASE_PROCESSOR_NOW: u32 = 1 << 24;
+const PROCESSOR_1_STATUS: u32 = 0xA0_1E30;
+const PROCESSOR_2_STATUS: u32 = 0xA0_1E34;
+const HIGH_MEMORY: u32 = 0xA0_1FF8;
+const ADDRESS_LOW: u32 = 0xA0_3080;
+const ADDRESS_HIGH: u32 = 0xA0_3084;
+const RESUME_NOTE: u32 = 0xA0_30B4;
+const SEND_QUEUES_ON: u32 = 0xA0_2C10;
+
+// The flow handler's registers.
+const COPY_TO: u32 = 0x19C8;
+const COPY_FROM: u32 = 0x1948;
+const COPY_SIZE: u32 = 0x194C;
+const COPY_CONTROL: u32 = 0x1E20;
+const COPY_STATE: u32 = 0x1E28;
+const COPY_GO: u32 = 1 << 31 | 1 << 20;
+/// One piece, the first, and it's ready.
+const COPY_READY: u32 = 1 << 20 | 1 << 12 | 3;
+const COPY_MOST: usize = 0x2_0000;
+const KEEP_WARM: u32 = 0x197C;
+const RECEIVE_STATUS_AT: u32 = 0x1BC0;
+const RECEIVE_RING_AT: u32 = 0x1BC4;
+const RECEIVE_TAIL: u32 = 0x1BC8;
+const RECEIVE_HEAD: u32 = 0x1BCC;
+const RECEIVE_CONFIG: u32 = 0x1C00;
+const RECEIVE_TAIL_INSIDE: u32 = 0x1C08;
+const RECEIVE_FLUSH: u32 = 0x1C10;
+const RECEIVE_STATE: u32 = 0x1C44;
+const RECEIVE_IDLE: u32 = 1 << 24;
+/// On, whatever its queue says, telling the PC, in buffers of 4 KiB (0),
+/// after 17 units of 32 microseconds, in a ring of 256 (2 to the 8th).
+const RECEIVE_ON: u32 = 1 << 31 | 1 << 2 | 1 << 12 | 0x11 << 4 | 8 << 20;
+/// Which sections have arrived: a bit each, and the second processor's in
+/// the upper half.
+const ARRIVED: u32 = 0x1AF0;
+
+/// Card memory that's only reached with `HIGH_MEMORY` on.
+const HIGH: core::ops::RangeInclusive<u32> = 0x4_0000..=0x5_7FFF;
+
+const PAGE: u64 = 4096;
+const BUFFERS: usize = 256;
+/// The card takes addresses of 36 bits.
+const REACH: u64 = 1 << 36;
+
+const MESSAGE_SIZE: u32 = 0x3FFF;
+pub const NO_MESSAGE: u32 = 0x5555_0000;
+/// Messages start at multiples of this in a buffer.
+const MESSAGE_ALIGN: usize = 64;
+const MESSAGE_ALIVE: u8 = 1;
+const ALIVE_WELL: u16 = 0xCAFE;
+/// The size of what "alive" says, in the version this firmware speaks: a
+/// status and flags, 48 bytes about the first processor, 16 the second.
+const ALIVE_SIZE: usize = 68;
+
+/// `count` pages in a row, zeroed, that the card can reach. Never freed:
+/// allocated once.
+fn pages(count: u64) -> Result<u64, String> {
+    let phys = memory::allocate_contiguous(count).ok_or("no memory for its buffers")?.start_address().as_u64();
+    if phys + count * PAGE > REACH {
+        return Err(String::from("its buffers are beyond its reach"));
+    }
+    unsafe { core::ptr::write_bytes(virt(phys), 0, (count * PAGE) as usize) };
+    Ok(phys)
+}
+
+fn virt(phys: u64) -> *mut u8 {
+    (memory::physical_memory_offset().as_u64() + phys) as *mut u8
+}
+
+/// Look until `done`, for so long at most, letting others run.
+fn wait(milliseconds: u64, mut done: impl FnMut() -> bool) -> bool {
+    let until = uptime_nanos() + milliseconds * 1_000_000;
+    loop {
+        // (In this order, so that being kept from running doesn't count.)
+        let late = uptime_nanos() >= until;
+        if done() {
+            return true;
+        }
+        if late {
+            return false;
+        }
+        scheduler::yield_now();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Registers(u64);
+
+impl Registers {
+    fn read(self, at: u32) -> u32 {
+        unsafe { core::ptr::read_volatile((self.0 + at as u64) as *const u32) }
+    }
+    fn write(self, at: u32, value: u32) {
+        unsafe { core::ptr::write_volatile((self.0 + at as u64) as *mut u32, value) }
+    }
+    fn change(self, at: u32, clear: u32, set: u32) {
+        self.write(at, self.read(at) & !clear | set);
+    }
+
+    /// Keep the inside of the card up while `work` uses it.
+    fn awake<T>(self, work: impl FnOnce(Inside) -> T) -> Result<T, String> {
+        self.change(CONTROL, 0, CONTROL_KEEP_AWAKE);
+        pause_micros(2);
+        let up = wait(15, || self.read(CONTROL) & (CONTROL_CLOCK_READY | CONTROL_DOZING) == CONTROL_CLOCK_READY);
+        let result = if up { Ok(work(Inside(self))) } else { Err(format!("it doesn't wake up (control {:08x})", self.read(CONTROL))) };
+        self.change(CONTROL, CONTROL_KEEP_AWAKE, 0);
+        result
+    }
+}
+
+/// The registers further inside, which there are only while it's awake.
+#[derive(Clone, Copy)]
+struct Inside(Registers);
+
+impl Inside {
+    fn read(self, at: u32) -> u32 {
+        self.0.write(PERIPHERAL_READ_AT, at & PERIPHERAL_MASK | PERIPHERAL_WHOLE);
+        self.0.read(PERIPHERAL_READ)
+    }
+    fn write(self, at: u32, value: u32) {
+        self.0.write(PERIPHERAL_WRITE_AT, at & PERIPHERAL_MASK | PERIPHERAL_WHOLE);
+        self.0.write(PERIPHERAL_WRITE, value);
+    }
+    fn change(self, at: u32, clear: u32, set: u32) {
+        self.write(at, self.read(at) & !clear | set);
+    }
+}
+
+/// What the card has to say: a ring of buffers it fills in order, and a
+/// count of those it's done with.
+struct Receiver {
+    ring: u64,
+    status: u64,
+    buffers: u64,
+    next: usize,
+}
+
+pub struct Message {
+    pub command: u8,
+    pub group: u8,
+    pub data: Vec<u8>,
+}
+
+impl Receiver {
+    fn new() -> Result<Receiver, String> {
+        let page = pages(1)?;
+        let receiver = Receiver { ring: page, status: page + 2048, buffers: pages(BUFFERS as u64)?, next: 0 };
+        for index in 0..BUFFERS {
+            let buffer = receiver.buffers + index as u64 * PAGE;
+            unsafe { core::ptr::write_volatile((virt(receiver.ring) as *mut u32).add(index), (buffer >> 8) as u32) };
+        }
+        Ok(receiver)
+    }
+
+    /// Tell the card where it all is, and turn receiving on.
+    fn start(&self, registers: Registers) {
+        for at in [RECEIVE_CONFIG, RECEIVE_TAIL_INSIDE, RECEIVE_FLUSH, RECEIVE_HEAD, RECEIVE_TAIL] {
+            registers.write(at, 0);
+        }
+        registers.write(RECEIVE_RING_AT, (self.ring >> 8) as u32);
+        registers.write(RECEIVE_STATUS_AT, (self.status >> 4) as u32);
+        fence(Ordering::SeqCst);
+        registers.write(RECEIVE_CONFIG, RECEIVE_ON);
+        registers.change(COALESCING, 0xFF, 0x40);
+        // It counts them in eights; all of them would look like none.
+        registers.write(RECEIVE_TAIL, BUFFERS as u32 - 8);
+    }
+
+    /// The messages in the buffers it has filled since the last time. They
+    /// aren't given back: nothing here needs as many as there are.
+    fn take(&mut self) -> Vec<Message> {
+        let mut messages = Vec::new();
+        let filled = unsafe { core::ptr::read_volatile(virt(self.status) as *const u16) } as usize % BUFFERS;
+        fence(Ordering::SeqCst);
+        while self.next != filled {
+            let start = virt(self.buffers + self.next as u64 * PAGE);
+            let buffer = unsafe { core::slice::from_raw_parts(start, PAGE as usize) };
+            read_messages(buffer, &mut messages);
+            self.next = (self.next + 1) % BUFFERS;
+        }
+        messages
+    }
+}
+
+/// The messages in a buffer: for each, its length and flags, then a
+/// command, its group, a number to match answers with, and the rest.
+pub fn read_messages(buffer: &[u8], messages: &mut Vec<Message>) {
+    let mut at = 0;
+    while let Some(&[a, b, c, d, command, group, _, _]) = buffer.get(at..at + 8) {
+        let word = u32::from_le_bytes([a, b, c, d]);
+        // The length doesn't count its own word.
+        let end = at + 4 + (word & MESSAGE_SIZE) as usize;
+        if word == NO_MESSAGE || end < at + 8 || end > buffer.len() {
+            break;
+        }
+        messages.push(Message { command, group, data: buffer[at + 8..end].to_vec() });
+        at = end.next_multiple_of(MESSAGE_ALIGN);
+    }
+}
+
+struct Card<'a> {
+    registers: Registers,
+    name: &'a str,
+}
+
+/// Start the card with its firmware for setting it up, and find out its
+/// address. It's stopped again either way.
+pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<Mac, String> {
+    device.power_on();
+    device.no_link_naps();
+    device.no_messages();
+    let phys = device.memory_bar(0).ok_or("it has no registers")?;
+    let base = memory::map_registers(phys, REGISTERS_SIZE).ok_or_else(|| format!("its registers at {phys:#x} can't be reached"))?;
+    device.enable(pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_NO_LINE);
+    let card = Card { registers: Registers(base), name };
+
+    let revision = card.registers.read(REVISION);
+    if revision == !0 {
+        return Err(String::from("it doesn't answer"));
+    }
+    crate::serial_println!("[wifi]  {}: chip {:x}", name, revision);
+    let result = card.run(firmware, revision);
+    card.stop();
+    result
+}
+
+impl Card<'_> {
+    fn run(&self, firmware: &Firmware, revision: u32) -> Result<Mac, String> {
+        let r = self.registers;
+        self.take_over()?;
+        r.change(RESET, 0, RESET_ALL);
+        pause(6);
+        self.take_over()?;
+        self.quiet();
+        self.power_up()?;
+        if r.read(CONTROL) & CONTROL_RADIO_ALLOWED == 0 {
+            crate::serial_println!("[wifi]  {}: its radio is switched off, by a key or a switch", self.name);
+        }
+        r.write(TO_FIRMWARE_CLEAR, TO_FIRMWARE_RADIO_OFF | TO_FIRMWARE_BLOCKED);
+
+        // Which chip and radio it is, for the firmware to go by.
+        let radio = firmware.radio;
+        let (kind, step, dash) = (radio & 3, radio >> 2 & 3, radio >> 4 & 3);
+        r.change(CONFIG, CONFIG_STEP | CONFIG_RADIO | CONFIG_OFF, revision & CONFIG_STEP | kind << 10 | dash << 12 | step << 14);
+
+        let mut receiver = Receiver::new()?;
+        r.awake(|_| receiver.start(r))?;
+        let keep_warm = pages(1)?;
+        r.awake(|inside| {
+            inside.write(SEND_QUEUES_ON, 0);
+            r.write(KEEP_WARM, (keep_warm >> 4) as u32);
+        })?;
+        r.change(SHADOWS, 0, 0x800F_FFFF);
+
+        // It notes what it would interrupt for, though it can't.
+        r.write(CAUSES_WANTED, CAUSE_SENT);
+        let begun = uptime_nanos();
+        self.load(firmware)?;
+        crate::serial_println!("[wifi]  {}: its firmware is in, after {} ms", self.name, (uptime_nanos() - begun) / 1_000_000);
+        self.wait_alive(&mut receiver)?;
+        crate::serial_println!("[wifi]  {}: its firmware is alive", self.name);
+        self.address()
+    }
+
+    /// Have it be ours, not the PC's management firmware's.
+    fn take_over(&self) -> Result<(), String> {
+        let r = self.registers;
+        let ours = || {
+            r.change(CONFIG, 0, CONFIG_OURS);
+            let until = uptime_nanos() + 50_000;
+            while r.read(CONFIG) & CONFIG_OURS == 0 {
+                if uptime_nanos() >= until {
+                    return false;
+                }
+            }
+            r.change(MAILBOX, 0, MAILBOX_SYSTEM_RUNS);
+            true
+        };
+        if ours() {
+            return Ok(());
+        }
+        r.change(LINK_POWER, 0, LINK_POWER_OFF);
+        pause(2);
+        for _ in 0..10 {
+            r.change(CONFIG, 0, CONFIG_ASK);
+            if wait(150, ours) {
+                return Ok(());
+            }
+            wait(25, || false);
+        }
+        Err(format!("the PC's management firmware won't let go of it (config {:08x})", r.read(CONFIG)))
+    }
+
+    /// No interrupts, and none waiting.
+    fn quiet(&self) {
+        self.registers.write(CAUSES_WANTED, 0);
+        self.registers.write(CAUSES, !0);
+        self.registers.write(FLOW_CAUSES, !0);
+    }
+
+    fn power_up(&self) -> Result<(), String> {
+        let r = self.registers;
+        // Known troubles with the link's lightest sleep, and under load.
+        r.change(LINK_QUIRKS, 0, LINK_QUIRK_NO_L0S);
+        r.change(FLOW_WAIT, 0, 0xFFFF_0000);
+        r.change(CONFIG, 0, CONFIG_WAKE_LINK);
+        r.change(LINK, 0, LINK_NO_L0S);
+        r.change(CONTROL, 0, CONTROL_START);
+        pause_micros(2);
+        if !wait(25, || r.read(CONTROL) & CONTROL_CLOCK_READY != 0) {
+            return Err(format!("its clocks don't start (control {:08x})", r.read(CONTROL)));
+        }
+        Ok(())
+    }
+
+    fn load(&self, firmware: &Firmware) -> Result<(), String> {
+        let r = self.registers;
+        r.awake(|inside| {
+            inside.write(RESUME_NOTE, 0x0101_0101);
+            inside.write(RELEASE_PROCESSOR, RELEASE_PROCESSOR_NOW);
+        })?;
+        let through = pages((COPY_MOST as u64).div_ceil(PAGE))?;
+        for (processor, sections) in firmware.setup().into_iter().enumerate() {
+            let shift = processor * 16;
+            for (index, section) in sections.iter().enumerate() {
+                self.copy(section, firmware.data(section), through)
+                    .map_err(|why| format!("section {} for processor {} didn't arrive: {why}", index + 1, processor + 1))?;
+                // Bits for this section and those before.
+                let arrived = (1u32 << (index + 1)) - 1;
+                r.awake(|_| r.change(ARRIVED, 0, arrived << shift))?;
+            }
+            r.write(CAUSES_WANTED, CAUSE_SENT | CAUSE_RECEIVED | CAUSE_ALIVE | CAUSE_FIRMWARE_ERROR | CAUSE_HARDWARE_ERROR);
+            r.awake(|_| r.write(ARRIVED, if processor == 0 { 0xFFFF } else { !0 }))?;
+        }
+        Ok(())
+    }
+
+    /// Copy a section into the card, by way of the pages at `through`.
+    fn copy(&self, section: &Section, data: &[u8], through: u64) -> Result<(), String> {
+        let r = self.registers;
+        for (index, piece) in data.chunks(COPY_MOST).enumerate() {
+            let to = section.address + (index * COPY_MOST) as u32;
+            let high = HIGH.contains(&to);
+            unsafe { core::ptr::copy_nonoverlapping(piece.as_ptr(), virt(through), piece.len()) };
+            fence(Ordering::SeqCst);
+            r.write(FLOW_CAUSES, !0);
+            r.write(CAUSES, CAUSE_SENT);
+            r.awake(|inside| {
+                if high {
+                    inside.change(HIGH_MEMORY, 0, 1);
+                }
+                r.write(COPY_CONTROL, 0);
+                r.write(COPY_TO, to);
+                r.write(COPY_FROM, through as u32);
+                r.write(COPY_SIZE, ((through >> 32) as u32) << 28 | piece.len() as u32);
+                r.write(COPY_STATE, COPY_READY);
+                r.write(COPY_CONTROL, COPY_GO);
+            })?;
+            let done = wait(5000, || r.read(CAUSES) & (CAUSE_SENT | CAUSE_HARDWARE_ERROR) != 0);
+            if high {
+                r.awake(|inside| inside.change(HIGH_MEMORY, 1, 0))?;
+            }
+            let causes = r.read(CAUSES);
+            if !done || causes & CAUSE_HARDWARE_ERROR != 0 {
+                return Err(format!("stopped at {to:#x} (causes {causes:08x}, {:08x})", r.read(FLOW_CAUSES)));
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_alive(&self, receiver: &mut Receiver) -> Result<(), String> {
+        let r = self.registers;
+        let mut answer = None;
+        wait(2000, || {
+            for message in receiver.take() {
+                if (message.group, message.command) == (0, MESSAGE_ALIVE) {
+                    answer = Some(message.data);
+                } else {
+                    crate::serial_println!("[wifi]  {}: message {:02x}.{:02x}, {} bytes", self.name, message.group, message.command, message.data.len());
+                }
+            }
+            answer.is_some() || r.read(CAUSES) & (CAUSE_FIRMWARE_ERROR | CAUSE_HARDWARE_ERROR) != 0
+        });
+        let status = answer.as_ref().and_then(|data| Some(u16::from_le_bytes(data.get(..2)?.try_into().ok()?)));
+        match (answer, status) {
+            (Some(data), Some(ALIVE_WELL)) => {
+                if data.len() != ALIVE_SIZE {
+                    crate::serial_println!("[wifi]  {}: it says so in {} bytes, not {}", self.name, data.len(), ALIVE_SIZE);
+                }
+                Ok(())
+            }
+            (Some(_), status) => Err(format!("its firmware started but isn't well (status {:04x})", status.unwrap_or(0))),
+            (None, _) => {
+                let causes = r.read(CAUSES);
+                let processors = r.awake(|inside| (inside.read(PROCESSOR_1_STATUS), inside.read(PROCESSOR_2_STATUS)));
+                let (first, second) = processors.unwrap_or((!0, !0));
+                Err(format!("its firmware doesn't start (causes {causes:08x}, processors {first:08x} and {second:08x})"))
+            }
+        }
+    }
+
+    /// The address it was made with, which it keeps backwards.
+    fn address(&self) -> Result<Mac, String> {
+        let (low, high) = self.registers.awake(|inside| (inside.read(ADDRESS_LOW), inside.read(ADDRESS_HIGH)))?;
+        let ([a, b, c, d], [_, _, e, f]) = (low.to_be_bytes(), high.to_be_bytes());
+        let mac = [a, b, c, d, e, f];
+        if mac == [0; 6] || mac[0] & 1 != 0 {
+            return Err(format!("it has no address of its own ({low:08x} {high:08x})"));
+        }
+        Ok(mac)
+    }
+
+    /// Stop it: it writes nothing more to memory.
+    fn stop(&self) {
+        let r = self.registers;
+        self.quiet();
+        let _ = r.awake(|inside| {
+            inside.write(SEND_QUEUES_ON, 0);
+            r.write(COPY_CONTROL, 0);
+            r.write(RECEIVE_CONFIG, 0);
+        });
+        wait(10, || r.read(RECEIVE_STATE) & RECEIVE_IDLE != 0);
+        r.change(RESET, 0, RESET_STOP_DMA);
+        wait(10, || r.read(RESET) & RESET_DMA_STOPPED != 0);
+        r.change(RESET, 0, RESET_ALL);
+        pause(6);
+        r.change(CONTROL, CONTROL_START, 0);
+        self.quiet();
+    }
+}

@@ -187,6 +187,13 @@ impl Device {
         self.write32(at + 0x10, control & !(0b11 | 1 << 8));
     }
 
+    /// Have it not interrupt by message, whatever ran before asked of it.
+    pub fn no_messages(&self) {
+        let Some(at) = self.capability(CAPABILITY_MSI) else { return };
+        let word = self.read32(at);
+        self.write32(at, word & !(1 << 16));
+    }
+
     /// Make sure it has full power: whatever ran before may have put it to
     /// sleep. Waking can cost it its addresses, so they're put back.
     pub fn power_on(&self) {

@@ -586,6 +586,35 @@ pub fn device_memory(phys: u64, size: u64) -> Option<u64> {
         .then_some(start)
 }
 
+/// Like `device_memory`, for the registers a PCI device was given a place
+/// for: firmware can put them far above all memory, where the map doesn't
+/// reach, so what's missing is added. None if it's too far up even so.
+pub fn map_registers(phys: u64, size: u64) -> Option<u64> {
+    use x86_64::structures::paging::{Mapper, OffsetPageTable, Page, PageTableFlags, Translate};
+    let offset = physical_memory_offset();
+    let end = phys.checked_add(size.max(1))? - 1;
+    // Address spaces share the map through one entry of their top table: in
+    // that, what's added here is in all of them.
+    let window = offset.as_u64() >> 39;
+    if (offset.as_u64().checked_add(end)?) >> 39 != window {
+        return None;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let table = unsafe { &mut *(offset + kernel_l4_frame().start_address().as_u64()).as_mut_ptr() };
+        let mut mapper = unsafe { OffsetPageTable::new(table, offset) };
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH | no_execute();
+        for at in (phys & !0xFFF..=end).step_by(4096) {
+            if mapper.translate_addr(offset + at).is_some() {
+                continue;
+            }
+            let page = Page::<Size4KiB>::containing_address(offset + at);
+            let frame = PhysFrame::containing_address(PhysAddr::new(at));
+            unsafe { mapper.map_to(page, frame, flags, &mut GlobalFrameAllocator) }.ok()?.flush();
+        }
+        Some(offset.as_u64() + phys)
+    })
+}
+
 /// Whether there's anything at `address`, for the kernel's own table: for
 /// the panic handler, so it takes no locks.
 pub fn is_mapped(address: u64) -> bool {

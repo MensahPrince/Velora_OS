@@ -89,3 +89,32 @@ Velora is to run on more than these two laptops, so from the first step:
 - **What a family shares is kept apart from what one chip needs,** and joining a network from both.
 - **An unknown card is never touched.** The log gives its numbers, so that whoever has it can report them.
 - **Firmware is on the stick,** for every card in the table: without it there's no network to download it with. Later, packages can bring more.
+
+## Step 1: the firmware starts
+
+Written, and tried with a pretend card only. **It hasn't run on a real one yet.**
+
+`dmesg | grep wifi` shows how far it came. All is well if it ends with the card's address:
+
+    [wifi]  Intel 8265 (8086:24fd, subsystem 1010)
+    [wifi]  Intel 8265: firmware release/core33::c8e8e144
+    [wifi]  Intel 8265: chip 230
+    [wifi]  Intel 8265: its firmware is in, after 15 ms
+    [wifi]  Intel 8265: its firmware is alive
+    [wifi]  Intel 8265: address ...
+
+Anything else says where it stopped, with the registers that tell why. The card is stopped again after, whichever it is: there's nothing to join a network with yet.
+
+- **`src/net/wifi/mod.rs`:** the table of cards, and the thread that starts one beside the rest of the start.
+- **`src/net/wifi/firmware.rs`:** reads Intel's firmware files, and refuses damaged ones.
+- **`src/net/wifi/intel.rs`:** the 8000 series: taking the card over, its clocks, a ring for what it says, and copying the firmware in.
+- **The table** has the 8265, and its older sisters 8260 and 4165, which should start the same way and need somebody to try.
+- **The firmware files** are copied by `build.rs` from the building PC's `/lib/firmware`, with Intel's licence, so they're on the disk and the stick but not in the source.
+- **The address** is the one the card was made with. A PC's maker can have put another in its settings, which takes commands to read: step 2.
+
+### Tests
+
+- **A pretend 8265:** QEMU 10.1 can have another program play a PCI card (`vfio-user-pci`). A small one, not in the repository, takes the real firmware file as the card would, checks each section byte for byte, and complains of registers used while the card may doze. It shows that the driver does what it's meant to, not that a real card agrees.
+- **What goes wrong:** the management firmware holding on for a while, or for good; no clocks; a piece that never arrives; firmware that stays silent, or says it's unwell; the radio switched off; no firmware file; an unknown card. Each is logged, and the shell and the wired network go on.
+- **Found on the way:** UEFI had put the card's registers at 448 GB, beyond Velora's map of memory. `memory::map_registers` adds what's missing, for the wired and SATA drivers too. Newer PCs do this; the two laptops don't seem to.
+- **`tests/wifi.rs`:** firmware files cut short at every length, wrong lengths, and the card's messages.

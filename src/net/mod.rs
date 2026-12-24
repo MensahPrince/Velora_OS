@@ -25,6 +25,7 @@ mod e1000;
 mod pch;
 mod rtl8168;
 mod virtio_net;
+pub mod wifi;
 
 use crate::error::Error;
 use crate::scheduler::{self, Channel};
@@ -178,12 +179,13 @@ pub fn init() {
         None => {
             iface::init(None);
             crate::serial_println!("[net]   no network card it knows: loopback only");
-            for d in devices.iter().filter(|d| d.class == 2) {
+            for d in devices.iter().filter(|d| d.class == 2 && !wifi::is_radio(d)) {
                 crate::serial_println!("[net]   (there is a {:04x}:{:04x}, which has no driver)", d.vendor, d.device);
             }
         }
     }
     scheduler::spawn(network_thread);
+    wifi::init(devices);
 }
 
 fn network_thread() -> ! {

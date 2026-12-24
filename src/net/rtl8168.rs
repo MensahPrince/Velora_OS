@@ -365,7 +365,7 @@ impl Realtek {
         device.power_on();
         // Its registers are in I/O ports too, and which comes first differs.
         let phys = (0..6).find_map(|index| device.memory_bar(index))?;
-        let Some(base) = memory::device_memory(phys, 4096) else {
+        let Some(base) = memory::map_registers(phys, 4096) else {
             crate::serial_println!("[net]   Realtek {:04x}: its registers at {:#x} can't be reached", device.device, phys);
             return None;
         };
