@@ -65,6 +65,7 @@ lazy_static! {
 
         // Past the PICs' lines: a device's message (src/apic.rs).
         idt[MESSAGE_VECTOR as usize].set_handler_fn(message_handler);
+        idt[USB_VECTOR as usize].set_handler_fn(usb_handler);
         idt[crate::apic::SPURIOUS_VECTOR as usize].set_handler_fn(spurious_handler);
 
         // The syscall gate (src/entry.rs). DPL 3 so ring-3 code is
@@ -419,6 +420,7 @@ macro_rules! unhandled_pic_interrupt {
                 crate::net::wake();
             }
             crate::ahci::interrupt(irq);
+            crate::usb::interrupt(irq);
             unsafe {
                 PICS.lock().notify_end_of_interrupt($vector);
             }
@@ -450,6 +452,15 @@ extern "x86-interrupt" fn message_handler(_stack_frame: InterruptStackFrame) {
     if crate::net::card::interrupt(MESSAGE_LINE) {
         crate::net::wake();
     }
+    crate::apic::end_of_interrupt();
+}
+
+/// Likewise for the USB controllers.
+pub const USB_LINE: u8 = MESSAGE_LINE + 1;
+pub const USB_VECTOR: u8 = PIC_1_OFFSET + USB_LINE;
+
+extern "x86-interrupt" fn usb_handler(_stack_frame: InterruptStackFrame) {
+    crate::usb::interrupt(USB_LINE);
     crate::apic::end_of_interrupt();
 }
 

@@ -67,6 +67,7 @@ pub mod random;
 pub mod pci;
 pub mod apic;
 pub mod net;
+pub mod usb;
 use core::panic::PanicInfo;
 
 // ------------------------------------------------------------------

@@ -418,6 +418,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // The network (src/net): the card, if QEMU gave one, and the thread
     // that handles packets, before anything that might use a socket.
     velora_os::net::init();
+    velora_os::usb::init();
 
     // The interactive shell. With BusyBox on the disk, that's its `sh`,
     // run (and re-run whenever it exits) by `init_loop` below, a kernel

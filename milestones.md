@@ -76,7 +76,7 @@ None at the moment.
 - **A real PC:** Velora starts from a USB stick and runs from memory on two laptops (`stick.md`). The wired port works on one of them (`rtl8168.md`), Wi-Fi finds and joins networks on the other (`wifi.md`). It can't keep files yet.
 - **Power:** the power button, sleep, and an RTC alarm.
 - **More of the disks,** when something needs it: several commands at once (NCQ), disks plugged in while running, 4096-byte sectors, NVMe, and `/dev/sda` itself. See the end of `sata.md`.
-- **USB** (xHCI): keyboards and storage on real hardware.
+- **USB** (`usb.md`): the controller (xHCI) works in QEMU. Next are the devices: sticks, hubs, keyboards, mice.
 
 ## Programs from Linux distributions
 

@@ -1,6 +1,8 @@
 # USB: what it takes
 
-This is a study, before any code, on branch `feat/usb` (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
+**So far (branch `feat/usb`):** the controller works in QEMU, step 1 of the order below. It's not tried on a real PC yet.
+
+What follows was a study, before any code (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
 
 ## How it's divided
 
@@ -67,6 +69,27 @@ If Velora takes the controller, the firmware can no longer imitate an old keyboa
 4. **Keeping files:** a volume of Velora's own on the stick, beside the one it starts from. As with SATA, only a volume named `velora` is mounted, and nothing else is written to.
 5. **Hubs, then keyboards and mice,** plugging in and pulling out at any time.
 6. **Internet from a phone.**
+
+## Step 1: the controller
+
+`src/usb/`, with a thread for each controller:
+
+- **`ring.rs`:** the rings. They touch no hardware, so `tests/usb.rs` plays the controller's part.
+- **`ports.rs`:** which ports are USB 2 and which USB 3, and what a port's register says.
+- **`xhci.rs`:** takes the controller from the firmware, resets it, gives it memory, starts it, sees that it answers a command, and reports what's plugged in and pulled out. It's stopped when Velora shuts down.
+
+`dmesg | grep usb` shows it:
+
+    [usb]   00:03.0: 1b36:000d, xHCI 1.0, 4 USB 2 and 4 USB 3 ports, room for 64 devices, 0 pages for itself
+    [usb]   00:03.0: ready: it answers after 113 us, interrupts on line 11
+    [usb]   00:03.0: port 1 (USB 3): something is plugged in, 5 Gb/s
+
+- **Leaving USB alone:** a file `/etc/no-usb`, or a stick made with `scripts/make-stick.sh -n`, for a PC that has only a USB keyboard.
+- **Interrupts** come by message (MSI) or on a line. If none come, the thread looks by itself, ten times a second. MSI-X isn't used, so a controller that has only that is on its line, or watched.
+- **Tried in QEMU:** both of its xHCI controllers, two at once, a BIOS and UEFI, plugging in and pulling out, an older kind (EHCI: no driver), and beside the pretend Wi-Fi card. With a kernel changed for it: 2000 commands, which go round the ring eight times; a controller that doesn't answer twice, and is started anew; one that never does, and is given up.
+- **QEMU can't show:** firmware that has the controller, one that wants memory for itself, and slow resets.
+
+**The kernel had to move for this.** It was at 2 MiB, and Linux programs are at 4 MiB: it had grown to 16 KiB below that, and with USB the shell no longer started. It's now in the last 2 GiB of addresses, where no program can be, as other systems do it (`.cargo/config.toml`, `new_address_space` in `src/memory.rs`).
 
 ## Trying it
 

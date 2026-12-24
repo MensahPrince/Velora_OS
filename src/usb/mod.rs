@@ -1,0 +1,65 @@
+// ============================================================
+// usb/mod.rs
+// USB: the controllers, and what's plugged in (see usb.md).
+//
+//   ring.rs    the lists in memory by which the controller is talked to
+//   ports.rs   the controller's ports
+//   xhci.rs    the controller itself
+//
+// Each controller has a thread of its own, which does everything in order;
+// the interrupt handler only wakes it.
+//
+// Taking a controller stops the firmware from using it, and with that from
+// passing a USB keyboard off as an old one. There's no USB keyboard driver
+// yet, so a PC that has no other keyboard needs a file /etc/no-usb (or
+// `make-stick.sh -n`), and the controllers are left alone.
+// ============================================================
+
+pub mod ports;
+pub mod ring;
+mod xhci;
+
+use crate::{pci, scheduler};
+use alloc::format;
+use alloc::vec::Vec;
+use spin::Mutex;
+
+pub use xhci::{interrupt, shut_down};
+
+const LEAVE_ALONE: &str = "/etc/no-usb";
+
+/// The controllers that threads are to start, and which number each is.
+static FOUND: Mutex<Vec<(usize, pci::Device)>> = Mutex::new(Vec::new());
+
+/// Look for controllers, and have a thread start each. Once, at boot, when
+/// the files are there.
+pub fn init() {
+    let controllers = pci::scan().into_iter().filter(|d| d.class == 0x0C && d.subclass == 3);
+    let mut count = 0;
+    for device in controllers {
+        let place = format!("{:02x}:{:02x}.{}", device.bus, device.slot, device.function);
+        // The standard interface that all of the last ten years have.
+        if device.interface != 0x30 {
+            crate::serial_println!("[usb]   {}: {:04x}:{:04x} is of an older kind, with no driver", place, device.vendor, device.device);
+        } else if crate::fs::read_file(LEAVE_ALONE).is_some() {
+            crate::serial_println!("[usb]   {}: left alone, because there's {}", place, LEAVE_ALONE);
+        } else if count == xhci::MOST {
+            crate::serial_println!("[usb]   {}: not used, there are {} others", place, count);
+        } else {
+            FOUND.lock().push((count, device));
+            count += 1;
+            scheduler::spawn(run);
+        }
+    }
+}
+
+fn run() -> ! {
+    scheduler::set_current_name(b"usb");
+    let found = FOUND.lock().pop();
+    if let Some((index, device)) = found {
+        xhci::run(index, &device);
+    }
+    loop {
+        scheduler::Wait::new(&[], None).sleep();
+    }
+}
