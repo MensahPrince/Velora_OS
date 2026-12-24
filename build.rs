@@ -120,7 +120,7 @@ const FIRMWARE_LICENCE: &[(&str, &str)] =
     &[("/usr/share/licenses/iwlwifi-mvm-firmware/LICENCE.iwlwifi_firmware", "lib/firmware/LICENCE.iwlwifi_firmware")];
 
 /// Shell scripts in `disk/` that go in `/bin` on `fs.img`, with BusyBox.
-const SCRIPTS: &[&str] = &["shutdown", "wifi"];
+const SCRIPTS: &[&str] = &["shutdown", "usb", "wifi"];
 /// A prebuilt Neovim, its runtime files and its tree-sitter parsers,
 /// copied onto `fs.img` as `/bin/nvim`, `/usr/local/share/nvim/runtime`
 /// and `/usr/local/lib/nvim/parser` (where it looks for them) if they're

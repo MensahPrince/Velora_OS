@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use velora_os::memory::{self, GlobalFrameAllocator};
+use velora_os::usb::describe;
 use velora_os::usb::ports::{self, Group};
 use velora_os::usb::ring::{Entry, Events, Ring, CHAIN, CYCLE, TOGGLE};
 use x86_64::VirtAddr;
@@ -160,7 +161,7 @@ fn a_port_is_not_switched_off_by_writing_to_it() {
     assert_eq!(ports::with(state, 0), 1 << 9 | 1 << 26);
     assert_eq!(ports::with(state, state & ports::CHANGES), 1 << 9 | 1 << 26 | 0x7F << 17);
     assert_eq!(ports::with(!0, 0) & (ports::ENABLED | 1 << 4 | 1 << 16 | 1 << 31 | ports::CHANGES), 0);
-    assert_eq!(ports::speed(state), "480 Mb/s");
+    assert_eq!(ports::speed_name(ports::speed(state)), "480 Mb/s");
     for speed in 0..16 {
         ports::speed(speed << 10);
     }
@@ -189,4 +190,83 @@ fn ports_nobody_describes_or_two_do_are_left_alone() {
     assert_eq!(ports::kinds(&[two, three], 6), [0, 2, 2, 0, 3, 3]);
     assert_eq!(ports::kinds(&[two, two], 4), [0, 2, 2, 2]);
     assert!(ports::kinds(&[], 0).is_empty());
+}
+
+/// A tablet, as QEMU's says it is.
+const ABOUT: [u8; 18] = [18, 1, 0, 2, 0, 0, 0, 64, 0x27, 0x06, 1, 0, 0, 0, 1, 2, 3, 1];
+/// Its parts: a mouse, another setting of it, an endpoint, and storage.
+const PARTS: [u8; 43] = [
+    9, 2, 43, 0, 2, 1, 0, 0xA0, 50, //
+    9, 4, 0, 0, 1, 3, 1, 2, 0, //
+    9, 4, 0, 1, 1, 3, 1, 1, 0, //
+    7, 5, 0x81, 3, 8, 0, 4, //
+    9, 4, 1, 0, 2, 8, 6, 80, 0,
+];
+
+#[test_case]
+fn a_device_says_what_it_is() {
+    let device = describe::device(&ABOUT).unwrap();
+    assert_eq!((device.vendor, device.product, device.maker, device.name), (0x0627, 1, 1, 2));
+    assert_eq!(describe::parts(&PARTS), [[3, 1, 2], [8, 6, 80]]);
+    assert_eq!(describe::kind(device.class, &describe::parts(&PARTS)), "mouse, storage");
+    assert_eq!(describe::kind([0xFF, 0, 0], &[]), "of a kind of its own");
+}
+
+#[test_case]
+fn descriptions_cut_off_or_wrong_are_not_believed() {
+    for length in 0..ABOUT.len() {
+        assert_eq!(describe::device(&ABOUT[..length]), None);
+    }
+    for length in 0..PARTS.len() {
+        // The storage is there only if all of it is.
+        assert!(!describe::parts(&PARTS[..length]).contains(&[8, 6, 80]));
+    }
+    // Any byte wrong: whatever comes of it, it comes to an end.
+    for at in 0..PARTS.len() {
+        for value in 0..=255 {
+            let mut wrong = PARTS;
+            wrong[at] = value;
+            assert!(describe::parts(&wrong).len() <= PARTS.len() / 9);
+        }
+    }
+    // Longer than it is.
+    let mut long = PARTS;
+    long[2..4].copy_from_slice(&[0xFF, 0xFF]);
+    assert_eq!(describe::parts(&long).len(), 2);
+}
+
+#[test_case]
+fn packets_are_as_long_as_the_speed_allows() {
+    let with = |size: u8| [18, 1, 0, 2, 0, 0, 0, size];
+    // 12 Mb/s, 1.5, 480, and USB 3's.
+    for (speed, right) in [(1, &[8u8, 16, 32, 64][..]), (2, &[8]), (3, &[64]), (4, &[9]), (5, &[9])] {
+        for size in 0..=255 {
+            let wanted = right.contains(&size).then_some(if speed >= 4 { 512 } else { size as u32 });
+            assert_eq!(describe::packet(&with(size), speed), wanted);
+        }
+    }
+    assert_eq!(describe::packet(&with(64)[..7], 3), None);
+    assert_eq!(describe::packet(&[0; 8], 3), None);
+}
+
+#[test_case]
+fn texts_do_nothing_to_a_terminal() {
+    let block = |text: &str| {
+        let mut bytes = vec![0, 3];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes[0] = bytes.len() as u8;
+        bytes
+    };
+    assert_eq!(describe::text(&block(" Stick é €\0")).as_deref(), Some("Stick é €"));
+    assert_eq!(describe::text(&block("a\x1b[2J\nb\u{9b}c\u{202e}d")).as_deref(), Some("a[2Jbcd"));
+    assert_eq!(describe::text(&block("\n \0")), None);
+    // Half a pair, half a letter, a wrong length, a wrong kind, nothing.
+    assert_eq!(describe::text(&[4, 3, 0x00, 0xD8]).as_deref(), Some("?"));
+    assert_eq!(describe::text(&[5, 3, b'a', 0, b'b']).as_deref(), Some("a"));
+    assert_eq!(describe::text(&[255, 3, b'a', 0]).as_deref(), Some("a"));
+    assert_eq!(describe::text(&[0, 3, b'a', 0]), None);
+    assert_eq!(describe::text(&[4, 2, b'a', 0]), None);
+    assert_eq!(describe::text(&[]), None);
+    assert_eq!(describe::language(&[4, 3, 9, 4]), Some(0x0409));
+    assert_eq!(describe::language(&[2, 3, 9, 4]), None);
 }

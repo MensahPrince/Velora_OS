@@ -5,16 +5,19 @@
 // specification, 1.2; the register names are the ones there.
 //
 //   1. Take it from the firmware, stop it, and reset it.
-//   2. Give it memory: a list of devices (empty yet), pages of its own if
+//   2. Give it memory: a list of devices, pages of its own if
 //      it wants some, a ring for commands and one for its events.
 //   3. Start it, and see that it answers a command that does nothing.
-//   4. Watch its ports.
+//   4. Watch its ports. What's plugged in is for xhci/devices.rs.
 //
 // One that hangs or reports an error is started anew, a few times.
 // ============================================================
 
+mod devices;
+
 use super::ports::{self, Group};
 use super::ring::{Entry, Events, Ring};
+use devices::Device;
 use crate::scheduler::{self, Channel, Wait};
 use crate::time::uptime_nanos;
 use crate::{memory, pci};
@@ -47,6 +50,8 @@ const PORT_SIZE: u64 = 0x10;
 const CMD_RUN: u32 = 1 << 0;
 const CMD_RESET: u32 = 1 << 1;
 const CMD_INTERRUPTS: u32 = 1 << 2;
+const CRCR_ABORT: u64 = 1 << 2;
+const CRCR_RUNNING: u32 = 1 << 3;
 const STS_HALTED: u32 = 1 << 0;
 const STS_SYSTEM_ERROR: u32 = 1 << 2;
 const STS_EVENT: u32 = 1 << 3;
@@ -81,6 +86,7 @@ const COMMAND_DONE: u32 = 33;
 const PORT_CHANGED: u32 = 34;
 const CONTROLLER_EVENT: u32 = 37;
 const SUCCESS: u32 = 1;
+const ABORTED: u32 = 25;
 
 const PAGE: u64 = 4096;
 const ENTRIES: usize = PAGE as usize / size_of::<Entry>();
@@ -162,6 +168,15 @@ fn virt(phys: u64) -> *mut u8 {
     (memory::physical_memory_offset().as_u64() + phys) as *mut u8
 }
 
+/// Memory that the controller can use, one piece.
+fn pages(count: u64, reach: u64) -> Result<u64, String> {
+    match memory::allocate_contiguous(count).map(|frame| frame.start_address().as_u64()) {
+        Some(at) if at + count * PAGE <= reach => Ok(at),
+        Some(_) => Err(String::from("its memory is out of its reach")),
+        None => Err(String::from("there's no memory for it")),
+    }
+}
+
 /// The memory it uses, allocated once however often it's started: a page
 /// for each, and what it wants for itself.
 struct Buffers {
@@ -173,15 +188,20 @@ struct Buffers {
     /// The list of its own pages, and the pages.
     own_list: u64,
     own: Vec<u64>,
+    /// What it's told about a device, and what a device says: for one at a
+    /// time.
+    input: u64,
+    data: u64,
+    /// The devices' pages, and those of them that aren't used.
+    pool: Vec<u64>,
+    spare: Vec<u64>,
+    /// It can't use memory from here on.
+    reach: u64,
 }
 
 impl Buffers {
     fn new(own: usize, reach: u64) -> Result<Buffers, String> {
-        let pages = |count: u64| match memory::allocate_contiguous(count).map(|frame| frame.start_address().as_u64()) {
-            Some(at) if at + count * PAGE <= reach => Ok(at),
-            Some(_) => Err(String::from("its memory is out of its reach")),
-            None => Err(String::from("there's no memory for it")),
-        };
+        let pages = |count| pages(count, reach);
         Ok(Buffers {
             devices: pages(1)?,
             commands: pages(1)?,
@@ -189,11 +209,31 @@ impl Buffers {
             segments: pages(1)?,
             own_list: pages((own as u64 * 8).div_ceil(PAGE).max(1))?,
             own: (0..own).map(|_| pages(1)).collect::<Result<_, _>>()?,
+            input: pages(1)?,
+            data: pages(1)?,
+            pool: Vec::new(),
+            spare: Vec::new(),
+            reach,
         })
     }
 
+    /// A page of zeros for a device.
+    fn page(&mut self) -> Result<u64, String> {
+        let page = match self.spare.pop() {
+            Some(page) => page,
+            None => {
+                let page = pages(1, self.reach)?;
+                self.pool.push(page);
+                page
+            }
+        };
+        unsafe { core::ptr::write_bytes(virt(page), 0, PAGE as usize) };
+        Ok(page)
+    }
+
     /// As it has to be before a start. The controller has to be stopped.
-    fn prepare(&self) {
+    fn prepare(&mut self) {
+        self.spare = self.pool.clone();
         let pages = [self.devices, self.commands, self.events, self.segments];
         for page in pages.iter().chain(&self.own) {
             unsafe { core::ptr::write_bytes(virt(*page), 0, PAGE as usize) };
@@ -218,6 +258,10 @@ struct Port {
     connected: bool,
     /// When it last changed, until that has been seen to.
     changed: Option<u64>,
+    /// Something has been plugged in or pulled out since: what's there may
+    /// be another one.
+    replaced: bool,
+    device: Option<Device>,
 }
 
 struct Controller<'a> {
@@ -231,6 +275,8 @@ struct Controller<'a> {
     interrupter: Registers,
     doorbells: Registers,
     slots: u32,
+    /// How long each part of what it knows about a device is, in bytes.
+    context_size: usize,
     ports: Vec<Port>,
     legacy: Option<u64>,
     /// Whether its interrupts come.
@@ -256,6 +302,7 @@ pub fn run(index: usize, device: &pci::Device) {
         let begun = uptime_nanos();
         let Err(why) = controller.start().and_then(|()| controller.watch());
         let quiet = controller.stop();
+        super::take_off_list(index, None);
         if STOPPING.load(Ordering::SeqCst) {
             return;
         }
@@ -340,7 +387,8 @@ impl<'a> Controller<'a> {
             interrupter: Registers(all.0 + interrupter),
             doorbells: Registers(all.0 + doorbells),
             slots: slots.min(SLOTS),
-            ports: kinds.into_iter().map(|usb| Port { usb, connected: false, changed: None }).collect(),
+            context_size: if params & 1 << 2 != 0 { 64 } else { 32 },
+            ports: kinds.into_iter().map(|usb| Port { usb, connected: false, changed: None, replaced: false, device: None }).collect(),
             legacy,
             interrupts: false,
             buffers,
@@ -422,7 +470,10 @@ impl<'a> Controller<'a> {
         }
 
         let (asked, before) = (uptime_nanos(), INTERRUPTS[self.index].load(Ordering::SeqCst));
-        self.command(Entry::new(NO_OP, 0, 0, 0))?;
+        let answer = self.command(Entry::new(NO_OP, 0, 0, 0))?;
+        if answer.code() != SUCCESS {
+            return Err(format!("it can't do the simplest command (code {})", answer.code()));
+        }
         let took = (uptime_nanos() - asked) / 1000;
         // (The answer may have been seen before the interrupt came.)
         pause(2);
@@ -438,7 +489,7 @@ impl<'a> Controller<'a> {
 
         for number in 1..=self.ports.len() {
             let port = &mut self.ports[number - 1];
-            port.connected = false;
+            (port.connected, port.replaced, port.device) = (false, false, None);
             if port.usb == 0 {
                 continue;
             }
@@ -451,7 +502,8 @@ impl<'a> Controller<'a> {
         Ok(())
     }
 
-    /// Give it a command, and wait for the answer.
+    /// Give it a command, and wait for the answer, which may be that it
+    /// failed (its code). One that isn't answered is taken back.
     fn command(&mut self, command: Entry) -> Result<Entry, String> {
         let address = self.commands.add(&[command]).ok_or("its commands don't fit")?;
         self.doorbells.write(0, 0);
@@ -465,12 +517,19 @@ impl<'a> Controller<'a> {
                 }
             })?;
             match answer {
-                Some(answer) if answer.code() == SUCCESS => return Ok(answer),
-                Some(answer) => return Err(format!("command {} failed, with code {}", command.kind(), answer.code())),
-                None if uptime_nanos() >= give_up => return Err(format!("no answer to command {}", command.kind())),
+                Some(answer) => return Ok(answer),
+                None if uptime_nanos() >= give_up => break,
                 None => look.sleep(),
             }
         }
+        crate::serial_println!("[usb]   {}: no answer to command {}", self.name, command.kind());
+        self.run.write_address(CRCR, self.commands.start() | CRCR_ABORT);
+        if !self.run.becomes(CRCR, CRCR_RUNNING, 0, 5000) {
+            return Err(format!("it doesn't stop with command {}", command.kind()));
+        }
+        // It goes on after that one, whether it had begun it or not.
+        self.run.write_address(CRCR, self.commands.start());
+        Ok(Entry([0, 0, ABORTED << 24, 0]))
     }
 
     /// Take the events there are. An error if it has stopped working.
@@ -510,7 +569,9 @@ impl<'a> Controller<'a> {
         let at = port_register(number);
         let state = self.run.read(at);
         self.run.write(at, ports::with(state, state & ports::CHANGES));
-        self.ports[number - 1].changed = Some(uptime_nanos());
+        let port = &mut self.ports[number - 1];
+        port.changed = Some(uptime_nanos());
+        port.replaced |= state & ports::PLUGGED != 0;
     }
 
     /// See what's plugged in and pulled out, for as long as it works.
@@ -524,7 +585,7 @@ impl<'a> Controller<'a> {
             let mut seen = self.next_look() != next;
             for number in 1..=self.ports.len() {
                 if self.ports[number - 1].changed.is_some_and(|at| now >= at + STEADY) {
-                    self.look_at_port(number);
+                    self.look_at_port(number)?;
                     seen = true;
                 }
             }
@@ -539,22 +600,24 @@ impl<'a> Controller<'a> {
         self.ports.iter().filter_map(|port| port.changed).map(|at| at + STEADY).min()
     }
 
-    fn look_at_port(&mut self, number: usize) {
-        let state = self.run.read(port_register(number));
+    fn look_at_port(&mut self, number: usize) -> Result<(), String> {
+        let connected = self.run.read(port_register(number)) & ports::CONNECTED != 0;
         let port = &mut self.ports[number - 1];
         port.changed = None;
-        let connected = state & ports::CONNECTED != 0;
-        if connected == port.connected {
-            return;
-        }
-        port.connected = connected;
-        if !connected {
+        let replaced = core::mem::take(&mut port.replaced);
+        if port.connected && (!connected || replaced) {
+            port.connected = false;
+            let device = port.device.take();
             crate::serial_println!("[usb]   {}: port {}: pulled out", self.name, number);
-        } else if port.usb == 3 || state & ports::ENABLED != 0 {
-            crate::serial_println!("[usb]   {}: port {} (USB {}): something is plugged in, {}", self.name, number, port.usb, ports::speed(state));
-        } else {
-            crate::serial_println!("[usb]   {}: port {} (USB {}): something is plugged in", self.name, number, port.usb);
+            if let Some(device) = device {
+                self.forget(device)?;
+            }
         }
+        if connected && !self.ports[number - 1].connected {
+            self.ports[number - 1].connected = true;
+            self.greet(number)?;
+        }
+        Ok(())
     }
 }
 

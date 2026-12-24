@@ -9,7 +9,13 @@ use alloc::vec::Vec;
 
 pub const CONNECTED: u32 = 1 << 0;
 pub const ENABLED: u32 = 1 << 1;
+/// Reset what's plugged in. It's cleared once that's done.
+pub const RESET: u32 = 1 << 4;
 pub const POWER: u32 = 1 << 9;
+/// It has been plugged in or pulled out.
+pub const PLUGGED: u32 = 1 << 17;
+/// Reset it and the connection to it (USB 3 only).
+pub const RESET_ALL: u32 = 1 << 31;
 /// What has changed since it was last looked at. Cleared by writing them.
 pub const CHANGES: u32 = 0x7F << 17;
 /// What stays as it is when it's written back: the power, the light, and
@@ -22,10 +28,14 @@ pub fn with(state: u32, bits: u32) -> u32 {
     state & KEPT | bits
 }
 
-/// How fast what's plugged in is. With USB 2 it's known only once the port
-/// has been reset.
-pub fn speed(state: u32) -> &'static str {
-    match state >> 10 & 0xF {
+/// How fast what's plugged in is, as a number for the controller. With USB 2
+/// it's known only once the port has been reset.
+pub fn speed(state: u32) -> u32 {
+    state >> 10 & 0xF
+}
+
+pub fn speed_name(speed: u32) -> &'static str {
+    match speed {
         1 => "12 Mb/s",
         2 => "1.5 Mb/s",
         3 => "480 Mb/s",

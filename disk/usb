@@ -1,0 +1,10 @@
+#!/busybox sh
+# usb: what's plugged in by USB. The kernel's list, src/usb/mod.rs.
+# (Not `lsusb`: the shell would take BusyBox's, which looks in /sys, and
+# Velora has none.)
+if [ $# -gt 0 ]; then
+    echo "usage: usb      what's plugged in by USB"
+    exit 2
+fi
+list=$(cat /proc/usb) || exit
+echo "${list:-Nothing is plugged in by USB.}"

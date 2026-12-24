@@ -2,9 +2,10 @@
 // usb/mod.rs
 // USB: the controllers, and what's plugged in (see usb.md).
 //
-//   ring.rs    the lists in memory by which the controller is talked to
-//   ports.rs   the controller's ports
-//   xhci.rs    the controller itself
+//   ring.rs       the lists in memory by which the controller is talked to
+//   ports.rs      the controller's ports
+//   describe.rs   what a device says about itself
+//   xhci.rs       the controller itself, and the devices' addresses
 //
 // Each controller has a thread of its own, which does everything in order;
 // the interrupt handler only wakes it.
@@ -15,14 +16,17 @@
 // `make-stick.sh -n`), and the controllers are left alone.
 // ============================================================
 
+pub mod describe;
 pub mod ports;
 pub mod ring;
 mod xhci;
 
 use crate::{pci, scheduler};
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use spin::Mutex;
+use x86_64::instructions::interrupts::without_interrupts;
 
 pub use xhci::{interrupt, shut_down};
 
@@ -30,6 +34,36 @@ const LEAVE_ALONE: &str = "/etc/no-usb";
 
 /// The controllers that threads are to start, and which number each is.
 static FOUND: Mutex<Vec<(usize, pci::Device)>> = Mutex::new(Vec::new());
+
+/// What's plugged in. Only with interrupts off: whoever has it mustn't be
+/// put aside for another who waits for it.
+static LIST: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
+
+/// A device, on the bus that's a controller, with the number that it has
+/// there.
+struct Listed {
+    bus: usize,
+    number: u32,
+    text: String,
+}
+
+/// For /proc/usb: a line for each device.
+pub fn list() -> String {
+    without_interrupts(|| LIST.lock().iter().map(|d| format!("Bus {:03} Device {:03}: {}\n", d.bus + 1, d.number, d.text)).collect())
+}
+
+fn add_to_list(bus: usize, number: u32, text: String) {
+    without_interrupts(|| {
+        let mut list = LIST.lock();
+        list.push(Listed { bus, number, text });
+        list.sort_by_key(|d| (d.bus, d.number));
+    });
+}
+
+/// It has been pulled out. Without a number, everything on that bus has.
+fn take_off_list(bus: usize, number: Option<u32>) {
+    without_interrupts(|| LIST.lock().retain(|d| d.bus != bus || number.is_some_and(|number| d.number != number)));
+}
 
 /// Look for controllers, and have a thread start each. Once, at boot, when
 /// the files are there.

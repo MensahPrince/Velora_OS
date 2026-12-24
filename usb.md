@@ -1,6 +1,6 @@
 # USB: what it takes
 
-**So far (branch `feat/usb`):** the controller works in QEMU, step 1 of the order below. It's not tried on a real PC yet.
+**So far (branch `feat/usb`):** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). It's not tried on a real PC yet.
 
 What follows was a study, before any code (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
 
@@ -64,7 +64,7 @@ If Velora takes the controller, the firmware can no longer imitate an old keyboa
 ## Order
 
 1. **The controller:** find it, take it over, reset it, rings, one command answered, ports listed.
-2. **Devices:** reset, address, descriptions; what's plugged in is listed (`lsusb` in BusyBox reads `/sys`, so there may have to be another way).
+2. **Devices:** reset, address, descriptions; what's plugged in is listed (`usb`).
 3. **Sticks,** first only reading, then writing.
 4. **Keeping files:** a volume of Velora's own on the stick, beside the one it starts from. As with SATA, only a volume named `velora` is mounted, and nothing else is written to.
 5. **Hubs, then keyboards and mice,** plugging in and pulling out at any time.
@@ -90,6 +90,19 @@ If Velora takes the controller, the firmware can no longer imitate an old keyboa
 - **QEMU can't show:** firmware that has the controller, one that wants memory for itself, and slow resets.
 
 **The kernel had to move for this.** It was at 2 MiB, and Linux programs are at 4 MiB: it had grown to 16 KiB below that, and with USB the shell no longer started. It's now in the last 2 GiB of addresses, where no program can be, as other systems do it (`.cargo/config.toml`, `new_address_space` in `src/memory.rs`).
+
+## Step 2: the devices
+
+`usb` lists what's plugged in (from `/proc/usb`), and `dmesg | grep usb` says when it came and went:
+
+    Bus 001 Device 001: ID 46f4:0001 QEMU USB HARDDRIVE (storage, 5 Gb/s)
+
+- **`xhci/devices.rs`:** for each device: reset, a place in the controller, an address, then questions: how long its packets may be, what it is, its parts, and its texts. Nothing is switched on in it yet; that's for the drivers.
+- **`describe.rs`:** reads the answers. It believes no length and passes on nothing that would do something to a terminal; `tests/usb.rs` gives it every wrong byte.
+- **A device that fails** is tried three times and then left alone. A command or question that isn't answered is taken back, so the controller and the other devices go on.
+- **Why not `lsusb`:** the shell uses BusyBox's own, which reads `/sys`, and Velora has none.
+- **Tried in QEMU:** ten kinds of device, at 12 Mb/s, 480 Mb/s and 5 Gb/s, on both controllers; plugged in and pulled out 66 times, more than there are places; one swapped for another within 30 ms. With a kernel changed for it: a command and a question that aren't answered, and 200 refused ones.
+- **Not there yet:** what's behind a hub (step 5). PCs of about 2012 whose sockets are on the older controller until they're switched over (Intel's 7 series) aren't handled.
 
 ## Trying it
 
