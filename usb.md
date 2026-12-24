@@ -1,6 +1,6 @@
 # USB: what it takes
 
-**So far (branch `feat/usb`):** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Of step 3, sticks and the files on them can be read, but not changed. It's not tried on a real PC yet.
+**So far (branch `feat/usb`):** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Of step 3, sticks and the files on them can be read, but not changed. On the ThinkPad (2026-12-24) the commands ran, but no drive showed up, neither the stick nor an old hard disk. What's behind a hub can't be seen yet (step 5), and the stick was in one when Linux was asked, so that may be all it is. A stick straight in the laptop is still to be tried.
 
 What follows was a study, before any code (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
 
