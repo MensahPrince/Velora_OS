@@ -118,6 +118,7 @@ A stick shows up in `/dev/usb` with its partitions, for root only and only to re
 - **A stick that stops answering or loses its place** is reset and set up from the beginning. If it still says that it's the same one, the read is tried again, and the program that reads doesn't notice. One that was swapped for another is never taken for the old one: reading goes on with an error.
 - **Nothing is written** to a stick; Velora has no command for it yet.
 - **Tried in QEMU:** sticks with an MBR, a GPT and neither, one of 3 TB read near its end, at 480 Mb/s and 5 Gb/s, with checksums compared; two reading at once; a bad sector; pulled out and swapped in the middle of a read. With a kernel changed for it: a stick that falls silent, loses its place, and refuses, during reads that still came out right.
+- **Tried in VirtualBox** too, whose stick is stricter: it sends an empty packet before the status if a command without data is said to have some. Both the mistake and the empty packet are dealt with.
 - **Not read:** sectors of 4 KiB, CD drives, disks that know only the faster way (UAS; most know both), and all but the first of several disks in one device (card readers with many slots). A card put in later is seen only once its reader is plugged in again.
 
 ## Trying it

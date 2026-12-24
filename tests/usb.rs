@@ -316,6 +316,7 @@ fn a_stick_has_its_commands_wrapped() {
     let wrapped = storage::wrap(7, 65536, &command[..length]);
     assert_eq!(wrapped[..15], [b'U', b'S', b'B', b'C', 7, 0, 0, 0, 0, 0, 1, 0, 0x80, 0, 10]);
     assert_eq!(wrapped[15..25], command[..10]);
+    assert_eq!(storage::wrap(7, 0, &storage::ARE_YOU_READY)[8..15], [0, 0, 0, 0, 0, 0, 6]);
     // The last one that the short way reaches, and the first it doesn't.
     assert_eq!(storage::read_command(u32::MAX as u64, 1).1, 10);
     let (command, length) = storage::read_command(u32::MAX as u64, 2);

@@ -38,7 +38,9 @@ pub fn wrap(tag: u32, length: u32, command: &[u8]) -> [u8; WRAPPER] {
     wrapper[..4].copy_from_slice(b"USBC");
     wrapper[4..8].copy_from_slice(&tag.to_le_bytes());
     wrapper[8..12].copy_from_slice(&length.to_le_bytes());
-    wrapper[12] = 0x80; // its data comes to us
+    // Its data comes to us. Without any that's not to be said: VirtualBox's
+    // stick would send an empty packet for it.
+    wrapper[12] = if length > 0 { 0x80 } else { 0 };
     wrapper[14] = command.len() as u8;
     wrapper[15..15 + command.len()].copy_from_slice(command);
     wrapper

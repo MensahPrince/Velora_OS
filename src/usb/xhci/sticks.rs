@@ -185,8 +185,11 @@ impl Controller<'_> {
             }
         }
         let mut end = self.bulk(device, true, at + STATUS_AT, storage::STATUS, DATA_TIME)?;
-        if end == Err(REFUSED) {
-            self.unblock(device)?;
+        // An empty packet before it is one too many after the data.
+        if matches!(end, Err(REFUSED) | Ok(0)) {
+            if end.is_err() {
+                self.unblock(device)?;
+            }
             end = self.bulk(device, true, at + STATUS_AT, storage::STATUS, DATA_TIME)?;
         }
         let count = end.map_err(|code| Fault::Device(ended(code)))?;
