@@ -158,7 +158,7 @@ Anything else says where it stopped, with the registers that tell why. The card 
 
 ## Step 2: finding networks
 
-On branch `feat/wifi-scan`. **Works on the ThinkPad's real card** (2026-12-24, first try): the radio's switch, commands, the card's settings, and calibrating the radio. **Written, and untried on the real card:** the daily program and the search for networks.
+On branch `feat/wifi-scan`. **Works on the ThinkPad's real card** (2026-12-24, first try): the radio's switch, commands, the card's settings, and calibrating the radio. The daily program and the search for networks work there too (2026-12-24, first try): 4.5 seconds, and the same networks as Linux finds on that laptop. It doesn't know the country then.
 
 ### The radio's switch
 
