@@ -92,7 +92,7 @@ Velora is to run on more than these two laptops, so from the first step:
 
 ## Step 1: the firmware starts
 
-Written, and works with a pretend card. **On the ThinkPad's real one it hasn't yet.**
+**Done: it works on the ThinkPad's real card** (2026-12-24, third try).
 
 **First try (2026-12-24):** the card was found, taken over and its clocks started, and then the first 712 bytes of firmware didn't arrive:
 
@@ -110,12 +110,20 @@ That cause is an error in the card's hardware, and this is the first time the ca
     [wifi]  Intel 8265: its firmware is in, after 5 ms
     [wifi]  Intel 8265: its firmware doesn't start (causes 08000000, processors 00000003 and 00002849)
 
-The cause is only that the last piece arrived: no "alive", and no error. **Why isn't known.** Compared step by step with Linux, which runs the same file on the same laptop, two things differed:
+The cause is only that the last piece arrived: no "alive", and no error. Compared step by step with Linux, which runs the same file on the same laptop, two things differed:
 
 - **The radio.** Linux finds it switched on, Velora off. Linux starts the setup program with the radio off too, so it shouldn't matter, but that's untried here.
 - **The send queues.** Linux gives the card their rings before the firmware; Velora left that for later. It does it now.
 
-The third try finds out more from one start:
+**Third try (2026-12-24): alive,** at the first go, and the address is the one Linux gives:
+
+    [wifi]  Intel 8265: its radio is switched off, by a key or a switch
+    [wifi]  Intel 8265: its setup firmware is in, after 6 ms
+    [wifi]  Intel 8265: its setup firmware is alive
+
+So the radio being off wasn't it. **Most likely it was the send queues:** the rings, or the switch that has queues start by themselves. They weren't tried apart, and that build also asked for a few more causes. The radio still reads as off, which has to be solved before scanning.
+
+What that build has for when nothing is said stays, for other people's cards:
 
 - **The daily program is tried** if the setup one says nothing. If it speaks, the trouble is with that program; if not, with how the card is set up.
 - **If the radio is off,** Velora watches the switch (F8 on the ThinkPad), and tries both again when it comes on: three rounds at most, in case the switch reads otherwise while the card is stopped.
