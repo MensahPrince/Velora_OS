@@ -17,13 +17,15 @@ use crate::descriptor::{self, APPEND, CREATE, EXCLUSIVE, NO_INHERIT, READ_WRITE,
 use crate::errors::{EBADF, EEXIST, EINVAL, EMFILE, _errno, set_errno};
 use crate::format::{Arguments, format};
 use crate::kernel32::GetTempPathA;
+use crate::locks::{self, Held, Lock, Locked};
 use crate::memory::{free, malloc};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::arch::naked_asm;
 use core::ffi::{CStr, c_char};
 use core::ptr::null_mut;
+use core::sync::atomic::AtomicI32;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 #[repr(C)]
 pub struct File {
@@ -52,6 +54,8 @@ const FAILED: i32 = 0x20;
 /// For both. READ or WRITE is there too once the program has done one, and
 /// has to seek before it does the other.
 const BOTH: i32 = 0x80;
+/// It's about to be opened, or closed.
+const RESERVED: i32 = 0x10_0000;
 
 const EOF: i32 = -1;
 const SIZE: usize = 4096;
@@ -80,28 +84,78 @@ pub fn standard(which: usize) -> *mut File {
     unsafe { __iob_func().add(which) }
 }
 
-struct More(UnsafeCell<Vec<*mut File>>);
-// SAFETY: a process has one thread. (With more, this needs a lock.)
-unsafe impl Sync for More {}
-/// Those that didn't fit in there. They stay, to be used again.
-static MORE: More = More(UnsafeCell::new(Vec::new()));
-
-/// Every stream there is, open or not.
-fn all() -> impl Iterator<Item = *mut File> {
-    // SAFETY: one thread. By number, as the program may open more meanwhile.
-    let more = |i| unsafe { &*MORE.0.get() }.get(i).copied();
-    (0..20).map(standard).chain((0..).map_while(more))
+/// One that didn't fit in there. A program only gets to see its first part.
+#[repr(C)]
+struct Extra {
+    file: File,
+    lock: Lock,
 }
 
-/// One that isn't in use.
-fn unused() -> *mut File {
-    // SAFETY: they're all there for good.
-    all().find(|&file| unsafe { (*file).flags } & (READ | WRITE | BOTH) == 0).unwrap_or_else(|| {
-        let new = Box::into_raw(Box::new(file(-1, 0)));
-        // SAFETY: as in `all`.
-        unsafe { (*MORE.0.get()).push(new) };
-        new
-    })
+/// Those. They stay, to be used again.
+static MORE: Locked<Vec<*mut Extra>> = Locked::new(Vec::new());
+
+/// Number `index` of every stream there is, open or not.
+fn number(index: usize) -> Option<*mut File> {
+    if index < 20 {
+        return Some(standard(index));
+    }
+    MORE.with(|more| more.get(index - 20).map(|extra| extra.cast()))
+}
+
+fn all() -> impl Iterator<Item = *mut File> {
+    // By number, as the program may open more meanwhile.
+    (0..).map_while(number)
+}
+
+/// Only one thread at a time uses a stream. This is for as long as it's kept.
+unsafe fn hold<'a>(file: *mut File) -> Held<'a> {
+    unsafe { lock_of(file) }.hold()
+}
+
+unsafe fn lock_of<'a>(file: *mut File) -> &'a Lock {
+    let first = __iob_func();
+    if (first..first.wrapping_add(20)).contains(&file) {
+        // SAFETY: both are within `_iob`.
+        return locks::numbered(locks::STREAMS + unsafe { file.offset_from(first) } as usize);
+    }
+    unsafe { &(*file.cast::<Extra>()).lock }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _lock_file(file: *mut File) {
+    unsafe { lock_of(file) }.enter();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _unlock_file(file: *mut File) {
+    unsafe { lock_of(file) }.leave();
+}
+
+/// A stream's flags, for looking at one that another thread may be using.
+unsafe fn flags_of<'a>(file: *mut File) -> &'a AtomicI32 {
+    unsafe { AtomicI32::from_ptr(&raw mut (*file).flags) }
+}
+
+/// One that wasn't in use. It's the caller's from now on, who opens it or gives
+/// it back.
+fn reserve() -> *mut File {
+    for file in all() {
+        // SAFETY: they're all there for good.
+        if unsafe { flags_of(file) }.compare_exchange(0, RESERVED, Acquire, Relaxed).is_ok() {
+            return file;
+        }
+    }
+    let new = Box::into_raw(Box::new(Extra { file: file(-1, RESERVED), lock: Lock::new() }));
+    MORE.with(|more| more.push(new));
+    new.cast()
+}
+
+/// It isn't in use any more. Nothing here may touch it after this.
+unsafe fn release(file: *mut File) {
+    unsafe {
+        file.write(self::file(-1, RESERVED));
+        flags_of(file).store(0, Release);
+    }
 }
 
 impl File {
@@ -237,6 +291,7 @@ impl File {
 
 /// Write to a stream. False after an error.
 pub unsafe fn put(file: *mut File, mut bytes: &[u8]) -> bool {
+    let _held = unsafe { hold(file) };
     let file = unsafe { &mut *file };
     unsafe {
         if !file.begin(WRITE) {
@@ -251,7 +306,8 @@ pub unsafe fn put(file: *mut File, mut bytes: &[u8]) -> bool {
             return worked;
         }
         while !bytes.is_empty() {
-            if file.count <= 0 && !file.flush() {
+            // One that's for reading too is for neither after that.
+            if file.count <= 0 && !(file.flush() && file.begin(WRITE)) {
                 return false;
             }
             let (now, later) = bytes.split_at(bytes.len().min(file.count as usize));
@@ -263,14 +319,30 @@ pub unsafe fn put(file: *mut File, mut bytes: &[u8]) -> bool {
     true
 }
 
-pub fn flush_all() {
+/// Those with something to write, using `lock` for each. One that's read from
+/// isn't waited for: that may take until somebody types something.
+fn flush_with(lock: impl Fn(&'static Lock) -> Option<Held<'static>>) {
     for file in all() {
         // SAFETY: they're all there for good.
-        let file = unsafe { &mut *file };
-        if file.flags & WRITE != 0 {
-            unsafe { file.flush() };
+        unsafe {
+            if flags_of(file).load(Relaxed) & WRITE != 0
+                && let Some(_held) = lock(lock_of(file))
+                && (*file).flags & WRITE != 0
+            {
+                (*file).flush();
+            }
         }
     }
+}
+
+pub fn flush_all() {
+    flush_with(|lock| Some(lock.hold()));
+}
+
+/// The same with the other threads gone: what one was in the middle of writing
+/// is lost, and mustn't be waited for.
+pub fn flush_what_can_be() {
+    flush_with(Lock::try_hold);
 }
 
 // ------------------------------------------------------------
@@ -283,6 +355,7 @@ pub unsafe extern "C" fn fflush(file: *mut File) -> i32 {
         flush_all();
         return 0;
     }
+    let _held = unsafe { hold(file) };
     if unsafe { (*file).flush() } { 0 } else { EOF }
 }
 
@@ -305,6 +378,7 @@ pub unsafe extern "C" fn putchar(c: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _flsbuf(c: i32, file: *mut File) -> i32 {
     unsafe {
+        let _held = hold(file);
         (*file).count = 0;
         fputc(c, file)
     }
@@ -318,6 +392,7 @@ pub unsafe extern "C" fn fputs(text: *const c_char, file: *mut File) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn puts(text: *const c_char) -> i32 {
     let out = standard(1);
+    let _held = unsafe { hold(out) };
     if unsafe { put(out, CStr::from_ptr(text).to_bytes()) && put(out, b"\n") } { 0 } else { EOF }
 }
 
@@ -337,6 +412,7 @@ pub unsafe extern "C" fn fwrite(items: *const u8, size: usize, count: usize, fil
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fgetc(file: *mut File) -> i32 {
     unsafe {
+        let _held = hold(file);
         let file = &mut *file;
         let Some(&[c, ..]) = file.ready() else { return EOF };
         file.take(1);
@@ -358,6 +434,7 @@ pub unsafe extern "C" fn getchar() -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _filbuf(file: *mut File) -> i32 {
     unsafe {
+        let _held = hold(file);
         (*file).count = 0;
         fgetc(file)
     }
@@ -367,6 +444,7 @@ pub unsafe extern "C" fn _filbuf(file: *mut File) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ungetc(c: i32, file: *mut File) -> i32 {
     unsafe {
+        let _held = hold(file);
         let file = &mut *file;
         if c == EOF || !file.begin(READ) {
             return EOF;
@@ -395,6 +473,7 @@ pub unsafe extern "C" fn fgets(buffer: *mut u8, size: i32, file: *mut File) -> *
     }
     let (room, mut have) = (size as usize - 1, 0);
     unsafe {
+        let _held = hold(file);
         let file = &mut *file;
         while have < room {
             let Some(ready) = file.ready() else {
@@ -423,6 +502,7 @@ pub unsafe extern "C" fn fread(items: *mut u8, size: usize, count: usize, file: 
     let total = size.saturating_mul(count);
     let mut have = 0;
     unsafe {
+        let _held = hold(file);
         let file = &mut *file;
         while have < total {
             let Some(ready) = file.ready() else { break };
@@ -465,14 +545,17 @@ fn mode_of(mode: &[u8]) -> Option<(i32, i32)> {
     Some((stream, open))
 }
 
+/// `file` is reserved. If it can't be opened, it's given back.
 unsafe fn open_as(file: *mut File, path: *const c_char, mode: *const c_char) -> *mut File {
     unsafe {
         let Some((flags, open)) = mode_of(CStr::from_ptr(mode).to_bytes()) else {
+            release(file);
             set_errno(EINVAL);
             return null_mut();
         };
         let fd = descriptor::open(path, open, 0o600);
         if fd < 0 {
+            release(file);
             return null_mut();
         }
         file.write(self::file(fd, flags));
@@ -482,7 +565,7 @@ unsafe fn open_as(file: *mut File, path: *const c_char, mode: *const c_char) -> 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut File {
-    unsafe { open_as(unused(), path, mode) }
+    unsafe { open_as(reserve(), path, mode) }
 }
 
 #[unsafe(no_mangle)]
@@ -494,7 +577,8 @@ pub unsafe extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> *mut Fil
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, file: *mut File) -> *mut File {
     unsafe {
-        fclose(file);
+        let _held = hold(file);
+        close(file);
         open_as(file, path, mode)
     }
 }
@@ -512,13 +596,25 @@ pub unsafe extern "C" fn _fdopen(fd: i32, mode: *const c_char) -> *mut File {
     if open & 0xC000 != 0 {
         descriptor::_setmode(fd, open & 0xC000);
     }
-    let file = unused();
+    let file = reserve();
     unsafe { file.write(self::file(fd, flags)) };
     file
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fclose(file: *mut File) -> i32 {
+    unsafe {
+        let _held = hold(file);
+        let result = close(file);
+        if (*file).flags == RESERVED {
+            release(file);
+        }
+        result
+    }
+}
+
+/// Close it, but keep it reserved. The caller has its lock.
+unsafe fn close(file: *mut File) -> i32 {
     unsafe {
         let stream = &mut *file;
         if stream.flags & (READ | WRITE | BOTH) == 0 {
@@ -530,7 +626,7 @@ pub unsafe extern "C" fn fclose(file: *mut File) -> i32 {
             free(stream.base);
         }
         let closed = descriptor::close(stream.fd);
-        file.write(self::file(-1, 0));
+        file.write(self::file(-1, RESERVED));
         if written && closed { 0 } else { EOF }
     }
 }
@@ -552,7 +648,7 @@ pub unsafe extern "C" fn tmpfile() -> *mut File {
         unsafe {
             let fd = descriptor::open(path.as_ptr().cast(), flags, 0o600);
             if fd >= 0 {
-                let file = unused();
+                let file = reserve();
                 file.write(self::file(fd, BOTH));
                 return file;
             }
@@ -572,6 +668,7 @@ pub unsafe extern "C" fn tmpfile() -> *mut File {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _fseeki64(file: *mut File, mut distance: i64, mut from: i32) -> i32 {
     unsafe {
+        let _held = hold(file);
         let file = &mut *file;
         if !(0..=2).contains(&from) {
             set_errno(EINVAL);
@@ -594,7 +691,10 @@ pub unsafe extern "C" fn fseek(file: *mut File, distance: i32, from: i32) -> i32
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _ftelli64(file: *mut File) -> i64 {
-    unsafe { (*file).position().unwrap_or(-1) }
+    unsafe {
+        let _held = hold(file);
+        (*file).position().unwrap_or(-1)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -605,6 +705,7 @@ pub unsafe extern "C" fn ftell(file: *mut File) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rewind(file: *mut File) {
     unsafe {
+        let _held = hold(file);
         _fseeki64(file, 0, 0);
         clearerr(file);
     }
@@ -645,7 +746,10 @@ pub unsafe extern "C" fn ferror(file: *mut File) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clearerr(file: *mut File) {
-    unsafe { (*file).flags &= !(AT_END | FAILED) }
+    unsafe {
+        let _held = hold(file);
+        (*file).flags &= !(AT_END | FAILED);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -664,6 +768,7 @@ pub unsafe extern "C" fn setvbuf(file: *mut File, buffer: *mut u8, mode: i32, si
         return -1;
     }
     unsafe {
+        let _held = hold(file);
         let file = &mut *file;
         file.flush();
         if file.flags & OWN_BUFFER != 0 {
@@ -698,6 +803,7 @@ pub unsafe extern "C" fn vfprintf(file: *mut File, text: *const c_char, argument
     let mut piece = [0; 512];
     let mut used = 0;
     unsafe {
+        let _held = hold(file);
         let count = format(CStr::from_ptr(text).to_bytes(), arguments, &mut |bytes| {
             if used + bytes.len() > piece.len() {
                 let worked = put(file, &piece[..used]);

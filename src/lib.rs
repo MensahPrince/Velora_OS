@@ -34,6 +34,7 @@ pub mod scheduler;
 pub mod userspace;
 pub mod spawn;
 pub mod user_copy;
+pub mod waitable;
 pub mod elf;
 pub mod acpi;
 pub mod ahci;

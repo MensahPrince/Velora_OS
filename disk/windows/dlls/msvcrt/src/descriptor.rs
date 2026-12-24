@@ -9,12 +9,14 @@
 
 use crate::errors::{EBADF, EINVAL, EMFILE, set_errno, set_from_last_error};
 use crate::kernel32::*;
+use crate::locks::Locked;
 use crate::{start, text};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::c_char;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use nt::Handle;
 
 const TEXT: i32 = 0x4000;
@@ -33,72 +35,93 @@ pub const CREATE: i32 = 0x100;
 pub const TRUNCATE: i32 = 0x200;
 pub const EXCLUSIVE: i32 = 0x400;
 
-#[derive(Clone, Copy)]
+/// Something open.
 struct Descriptor {
     handle: Handle,
-    text: bool,
     /// The console, or another device.
     device: bool,
     /// A file, whose position can be changed.
     disk: bool,
+    text: AtomicBool,
+    /// One thread at a time reads, writes or moves in it.
+    reading: Locked<Reading>,
+}
+
+/// How far reading it is.
+#[derive(Clone, Copy, Default)]
+struct Reading {
     /// Read, but for the next time. A file goes back instead.
     kept: Option<u8>,
     /// Ctrl+Z ended it.
     ended: bool,
     /// How many of the file's bytes the last read took.
     taken: usize,
+    /// Another thread closed it. Its handle may be something else's by now.
+    closed: bool,
 }
 
-struct Global(UnsafeCell<Vec<Option<Descriptor>>>);
-// SAFETY: a process has one thread. (With more, this needs a lock.)
-unsafe impl Sync for Global {}
-static DESCRIPTORS: Global = Global(UnsafeCell::new(Vec::new()));
+/// They're shared, so that one thread can close what another still reads.
+static DESCRIPTORS: Locked<Vec<Option<Arc<Descriptor>>>> = Locked::new(Vec::new());
 
-/// SAFETY: nothing may keep it across another call of this.
-fn all() -> &'static mut Vec<Option<Descriptor>> {
-    unsafe { &mut *DESCRIPTORS.0.get() }
-}
-
-fn descriptor(fd: i32) -> Option<&'static mut Descriptor> {
-    let found = usize::try_from(fd).ok().and_then(|fd| all().get_mut(fd)).and_then(Option::as_mut);
+fn descriptor(fd: i32) -> Option<Arc<Descriptor>> {
+    let fd = usize::try_from(fd).ok();
+    let found = fd.and_then(|fd| DESCRIPTORS.with(|all| all.get(fd).cloned().flatten()));
     if found.is_none() {
         set_errno(EBADF);
     }
     found
 }
 
+/// Use one, while no other thread does.
+fn using<R>(fd: i32, f: impl FnOnce(&Descriptor, &mut Reading) -> Option<R>) -> Option<R> {
+    let descriptor = descriptor(fd)?;
+    descriptor.reading.with(|reading| {
+        if reading.closed {
+            set_errno(EBADF);
+            return None;
+        }
+        f(&descriptor, reading)
+    })
+}
+
 fn describe(handle: Handle, text: bool) -> Descriptor {
     let kind = GetFileType(handle);
-    Descriptor { handle, text, device: kind == 2, disk: kind == 1, kept: None, ended: false, taken: 0 }
+    let reading = Locked::new(Reading::default());
+    Descriptor { handle, device: kind == 2, disk: kind == 1, text: AtomicBool::new(text), reading }
 }
 
 pub fn set_up() {
-    for which in [-10, -11, -12] {
-        all().push(Some(describe(GetStdHandle(which as u32), true)));
-    }
+    let standard = [-10, -11, -12].map(|which| Some(Arc::new(describe(GetStdHandle(which as u32), true))));
+    DESCRIPTORS.with(|all| all.extend(standard));
 }
 
-/// Put it at number `fd`. The standard ones are the process's as well.
-fn install(fd: usize, descriptor: Descriptor) {
-    if all().len() <= fd {
-        all().resize(fd + 1, None);
+/// Put it at number `fd`. What was there before. The standard ones are the
+/// process's as well.
+fn install(all: &mut Vec<Option<Arc<Descriptor>>>, fd: usize, descriptor: Descriptor) -> Option<Arc<Descriptor>> {
+    if all.len() <= fd {
+        all.resize(fd + 1, None);
     }
-    all()[fd] = Some(descriptor);
     if fd < 3 {
         SetStdHandle((-10 - fd as i32) as u32, descriptor.handle);
     }
+    all[fd].replace(Arc::new(descriptor))
 }
 
 /// Give it the lowest number that's free. If there's none, close it.
 fn add(descriptor: Descriptor) -> i32 {
-    let fd = all().iter().position(Option::is_none).unwrap_or(all().len());
-    if fd >= MOST {
-        CloseHandle(descriptor.handle);
+    let handle = descriptor.handle;
+    let fd = DESCRIPTORS.with(|all| {
+        let fd = all.iter().position(Option::is_none).unwrap_or(all.len());
+        (fd < MOST).then(|| {
+            install(all, fd, descriptor);
+            fd as i32
+        })
+    });
+    fd.unwrap_or_else(|| {
+        CloseHandle(handle);
         set_errno(EMFILE);
-        return -1;
-    }
-    install(fd, descriptor);
-    fd as i32
+        -1
+    })
 }
 
 /// Whether a file is text, by the flags, or by what the program has set for
@@ -181,21 +204,21 @@ impl Descriptor {
     }
 
     /// The last byte that was read is for the next time.
-    fn put_back(&mut self, byte: u8) {
+    fn put_back(&self, reading: &mut Reading, byte: u8) {
         if self.disk && self.seek(-1, 1).is_some() {
-            self.taken -= 1;
+            reading.taken -= 1;
         } else {
-            self.kept = Some(byte);
+            reading.kept = Some(byte);
         }
     }
 
-    fn read_text(&mut self, buffer: &mut [u8]) -> Option<usize> {
-        self.taken = 0;
-        if self.ended {
+    fn read_text(&self, reading: &mut Reading, buffer: &mut [u8]) -> Option<usize> {
+        reading.taken = 0;
+        if reading.ended {
             return Some(0);
         }
         let mut have = 0;
-        if let Some(byte) = self.kept.take() {
+        if let Some(byte) = reading.kept.take() {
             buffer[0] = byte;
             have = 1;
         }
@@ -204,14 +227,14 @@ impl Descriptor {
         if have == 0 || buffer[0] == b'\r' && buffer.len() > 1 {
             have += self.fill(&mut buffer[have..])?;
         }
-        self.taken = have;
+        reading.taken = have;
         let mut out = 0;
         let mut at = 0;
         while at < have {
             let byte = buffer[at];
             at += 1;
             if byte == CTRL_Z && !self.device {
-                self.ended = true;
+                reading.ended = true;
                 break;
             }
             if byte == b'\r' {
@@ -220,18 +243,18 @@ impl Descriptor {
                         continue;
                     }
                 } else if out > 0 {
-                    self.put_back(byte); // whether an LF comes is for the next time
+                    self.put_back(reading, byte); // whether an LF comes is for the next time
                     break;
                 } else {
                     // Nothing else to return, so this has to know now.
                     let mut next = [0];
                     if self.fill(&mut next)? == 1 {
-                        self.taken += 1;
+                        reading.taken += 1;
                         if next[0] == b'\n' {
                             buffer[0] = b'\n';
                             return Some(1);
                         }
-                        self.put_back(next[0]);
+                        self.put_back(reading, next[0]);
                     }
                 }
             }
@@ -277,20 +300,21 @@ impl Descriptor {
 
 /// How many were read, 0 at the end, or None after an error, which is in errno.
 pub fn read(fd: i32, buffer: &mut [u8]) -> Option<usize> {
-    let descriptor = descriptor(fd)?;
-    if buffer.is_empty() {
-        return Some(0);
-    }
-    if descriptor.text { descriptor.read_text(buffer) } else { descriptor.fill(buffer) }
+    using(fd, |descriptor, reading| {
+        if buffer.is_empty() {
+            return Some(0);
+        }
+        if descriptor.is_text() { descriptor.read_text(reading, buffer) } else { descriptor.fill(buffer) }
+    })
 }
 
 /// Write all of it. False after an error, which is in errno.
 pub fn write(fd: i32, bytes: &[u8]) -> bool {
-    match descriptor(fd) {
-        Some(descriptor) if descriptor.text => descriptor.send_text(bytes),
-        Some(descriptor) => descriptor.send(bytes),
-        None => false,
-    }
+    using(fd, |descriptor, _| {
+        let worked = if descriptor.is_text() { descriptor.send_text(bytes) } else { descriptor.send(bytes) };
+        worked.then_some(())
+    })
+    .is_some()
 }
 
 /// To the error output, whatever state the streams are in.
@@ -298,61 +322,81 @@ pub fn say(text: &[u8]) {
     write(2, text);
 }
 
-pub fn close(fd: i32) -> bool {
-    let Some(descriptor) = descriptor(fd) else { return false };
-    let handle = descriptor.handle;
-    all()[fd as usize] = None;
-    if CloseHandle(handle) == 0 {
-        set_from_last_error();
-        return false;
+impl Descriptor {
+    fn is_text(&self) -> bool {
+        self.text.load(Relaxed)
     }
-    true
+
+    /// Once whoever uses it is done. It has no number any more.
+    fn close(&self) -> bool {
+        self.reading.with(|reading| {
+            reading.closed = true;
+            if CloseHandle(self.handle) == 0 {
+                set_from_last_error();
+                return false;
+            }
+            true
+        })
+    }
+}
+
+pub fn close(fd: i32) -> bool {
+    let taken = usize::try_from(fd).ok().and_then(|fd| DESCRIPTORS.with(|all| all.get_mut(fd)?.take()));
+    match taken {
+        Some(descriptor) => descriptor.close(),
+        None => {
+            set_errno(EBADF);
+            false
+        }
+    }
 }
 
 /// Move to somewhere else in the file.
 pub fn seek(fd: i32, distance: i64, from: i32) -> Option<i64> {
-    let descriptor = descriptor(fd)?;
-    if !(0..=2).contains(&from) {
-        set_errno(EINVAL);
-        return None;
-    }
-    let position = descriptor.seek(distance, from)?;
-    descriptor.ended = false;
-    descriptor.kept = None;
-    Some(position)
+    using(fd, |descriptor, reading| {
+        if !(0..=2).contains(&from) {
+            set_errno(EINVAL);
+            return None;
+        }
+        let position = descriptor.seek(distance, from)?;
+        reading.ended = false;
+        reading.kept = None;
+        Some(position)
+    })
 }
 
 /// Where it is.
 pub fn seek_nowhere(fd: i32) -> Option<i64> {
-    descriptor(fd)?.seek(0, 1)
+    using(fd, |descriptor, _| descriptor.seek(0, 1))
 }
 
 pub fn text_of(fd: i32) -> bool {
-    descriptor(fd).is_some_and(|descriptor| descriptor.text)
+    descriptor(fd).is_some_and(|descriptor| descriptor.is_text())
 }
 
 /// How many of the file's bytes the first `count` characters of the last read
 /// were, and how many it took in all. For text that has to be looked up in
 /// the file again: some of the lines may have ended with only an LF.
 pub fn bytes_of(fd: i32, count: usize) -> Option<(usize, usize)> {
-    let descriptor = descriptor(fd)?;
-    let taken = descriptor.taken;
-    let after = descriptor.seek(0, 1)?;
-    let mut raw = alloc::vec![0; taken];
-    descriptor.seek(-(taken as i64), 1)?;
-    let mut have = 0;
-    while have < taken {
-        match descriptor.fill(&mut raw[have..])? {
-            0 => break,
-            count => have += count,
+    using(fd, |descriptor, reading| {
+        let taken = reading.taken;
+        let after = descriptor.seek(0, 1)?;
+        let mut raw = alloc::vec![0; taken];
+        descriptor.seek(-(taken as i64), 1)?;
+        let mut have = 0;
+        while have < taken {
+            match descriptor.fill(&mut raw[have..])? {
+                0 => break,
+                count => have += count,
+            }
         }
-    }
-    descriptor.seek(after, 0)?;
-    let mut at = 0;
-    for _ in 0..count {
-        at += if raw[at.min(have)..have].starts_with(b"\r\n") { 2 } else { 1 };
-    }
-    Some((at.min(taken), taken))
+        descriptor.seek(after, 0)?;
+        let mut at = 0;
+        for _ in 0..count {
+            at += if raw[at.min(have)..have].starts_with(b"\r\n") { 2 } else { 1 };
+        }
+        Some((at.min(taken), taken))
+    })
 }
 
 pub fn handle_of(fd: i32) -> Option<Handle> {
@@ -401,15 +445,19 @@ pub extern "C" fn _close(fd: i32) -> i32 {
 
 /// Another number for the same open file.
 fn copy(fd: i32) -> Option<Descriptor> {
-    let mut copy = *descriptor(fd)?;
-    let process = GetCurrentProcess();
-    const SAME_ACCESS: u32 = 2;
-    // SAFETY: the new handle goes in `copy`.
-    if unsafe { DuplicateHandle(process, copy.handle, process, &mut copy.handle, 0, 1, SAME_ACCESS) } == 0 {
-        set_from_last_error();
-        return None;
-    }
-    Some(copy)
+    using(fd, |descriptor, reading| {
+        let mut handle = null_mut();
+        let process = GetCurrentProcess();
+        const SAME_ACCESS: u32 = 2;
+        // SAFETY: the new handle goes where it says.
+        if unsafe { DuplicateHandle(process, descriptor.handle, process, &mut handle, 0, 1, SAME_ACCESS) } == 0 {
+            set_from_last_error();
+            return None;
+        }
+        let &Descriptor { device, disk, .. } = descriptor;
+        let text = AtomicBool::new(descriptor.is_text());
+        Some(Descriptor { handle, device, disk, text, reading: Locked::new(*reading) })
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -428,10 +476,9 @@ pub extern "C" fn _dup2(fd: i32, to: i32) -> i32 {
         return if descriptor(fd).is_some() { 0 } else { -1 };
     }
     let Some(copy) = copy(fd) else { return -1 };
-    if all().get(to as usize).is_some_and(Option::is_some) {
-        close(to);
+    if let Some(before) = DESCRIPTORS.with(|all| install(all, to as usize, copy)) {
+        before.close();
     }
-    install(to as usize, copy);
     0
 }
 
@@ -497,17 +544,17 @@ pub extern "C" fn _filelength(fd: i32) -> i32 {
 /// Make the file so long, cutting it off or adding zeros. The position stays.
 #[unsafe(no_mangle)]
 pub extern "C" fn _chsize(fd: i32, size: i32) -> i32 {
-    let Some(descriptor) = descriptor(fd) else { return -1 };
-    let Some(before) = descriptor.seek(0, 1) else { return -1 };
-    if descriptor.seek(size as i64, 0).is_none() {
-        return -1;
-    }
-    let worked = SetEndOfFile(descriptor.handle) != 0;
-    if !worked {
-        set_from_last_error();
-    }
-    descriptor.seek(before, 0);
-    if worked { 0 } else { -1 }
+    let worked = using(fd, |descriptor, _| {
+        let before = descriptor.seek(0, 1)?;
+        descriptor.seek(size as i64, 0)?;
+        let worked = SetEndOfFile(descriptor.handle) != 0;
+        if !worked {
+            set_from_last_error();
+        }
+        descriptor.seek(before, 0);
+        worked.then_some(())
+    });
+    if worked.is_some() { 0 } else { -1 }
 }
 
 #[unsafe(no_mangle)]
@@ -547,7 +594,7 @@ pub extern "C" fn _setmode(fd: i32, mode: i32) -> i32 {
         set_errno(EINVAL);
         return -1;
     }
-    let before = core::mem::replace(&mut descriptor.text, mode == TEXT);
+    let before = descriptor.text.swap(mode == TEXT, Relaxed);
     if before { TEXT } else { BINARY }
 }
 

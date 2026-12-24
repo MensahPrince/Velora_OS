@@ -12,7 +12,7 @@
 // Linux, that holds for root as well.
 // ============================================================
 
-use super::{Failure, TO_1970, descriptor_of, handle_of, is_self, read, read_u64, stack_argument, status, wide, windows_path, write};
+use super::{threads, Failure, TO_1970, descriptor_of, handle_of, is_self, read, read_u64, stack_argument, status, wide, windows_path, write};
 use crate::entry::SyscallFrame;
 use crate::error::Error;
 use crate::ext2::{S_IFDIR, S_IFREG, Time};
@@ -20,6 +20,7 @@ use crate::file::{self, Stat, Target};
 use crate::scheduler::{self, with_kernel_page_table};
 use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
 use crate::descriptor;
+use crate::waitable::Kind;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -31,13 +32,21 @@ const DIRECTORY: u32 = 0x10;
 const ARCHIVE: u32 = 0x20;
 
 /// A path as the program gave it.
-struct Name {
+pub struct Name {
     bytes: [u8; LONGEST * 2],
     length: usize,
 }
 
+impl Name {
+    /// As it is, or None if it isn't UTF-16. Under the kernel's page table.
+    pub fn text(&self) -> Option<String> {
+        let units = self.bytes[..self.length].chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
+        char::decode_utf16(units).collect::<Result<_, _>>().ok()
+    }
+}
+
 /// The UNICODE_STRING at `address`.
-fn name_at(address: u64) -> Result<Name, Failure> {
+pub fn name_at(address: u64) -> Result<Name, Failure> {
     let string: [u8; 16] = read(address)?;
     let length = u16::from_le_bytes([string[0], string[1]]) as usize;
     let buffer = u64::from_le_bytes(string[8..].try_into().unwrap());
@@ -308,11 +317,19 @@ pub fn create(frame: &SyscallFrame) -> Result<(), Failure> {
 
 /// NtClose(handle).
 pub fn close(handle: u64) -> Result<(), Failure> {
-    if is_self(handle) {
+    // The process and the thread themselves aren't really open.
+    if is_self(handle) || handle == -2i64 as u64 {
         return Ok(());
     }
     let fd = descriptor_of(handle).ok_or(Error::NotOpen)?;
-    Ok(with_kernel_page_table(|| file::close(fd))?)
+    with_kernel_page_table(|| {
+        let thread = scheduler::fd_get(fd).and_then(|open| file::waitable_of(&open)).is_some_and(|object| object.kind == Kind::Thread);
+        file::close(fd)?;
+        if thread {
+            threads::clear_up();
+        }
+        Ok(())
+    })
 }
 
 /// NtDuplicateObject(process, handle, process, &new, access, flags, options):
@@ -328,9 +345,11 @@ pub fn duplicate(frame: &SyscallFrame) -> Result<(), Failure> {
     if !user_range_ok(frame.r9, 8, true) {
         return Err(Error::BadAddress.into());
     }
-    let fd = descriptor_of(frame.rdx).ok_or(Error::NotOpen)?;
     let new = with_kernel_page_table(|| {
-        let handle = scheduler::fd_get(fd).ok_or(Error::NotOpen)?;
+        let this_thread = threads::this_thread(frame.rdx);
+        let options = if this_thread.is_some() { 0 } else { options };
+        let fd = descriptor_of(frame.rdx).ok_or(Error::NotOpen)?;
+        let handle = this_thread.or_else(|| scheduler::fd_get(fd)).ok_or(Error::NotOpen)?;
         let new = scheduler::fd_install(handle, flags & INHERIT == 0, 0).ok_or(Error::TooManyOpen)?;
         if options & CLOSE_SOURCE != 0 {
             file::close(fd)?;

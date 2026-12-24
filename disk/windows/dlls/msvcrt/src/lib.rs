@@ -10,11 +10,13 @@
 //   float.rs       numbers with a fraction, as text
 //   format.rs      printf
 //   locale.rs      how the user's language writes numbers: always as in C
+//   locks.rs       what keeps threads out of each other's way
 //   memory.rs      malloc
 //   signals.rs     signal and raise
 //   start.rs       arguments, and starting and ending
 //   stream.rs      FILE
 //   text.rs        strings
+//   threads.rs     starting threads, and setjmp
 //
 // What C leaves open is done as Microsoft's does it, which programs come to
 // rely on. That's known from its documentation and from Wine's tests, which
@@ -32,11 +34,13 @@ mod float;
 mod format;
 mod kernel32;
 mod locale;
+mod locks;
 mod memory;
 mod signals;
 mod start;
 mod stream;
 mod text;
+mod threads;
 
 /// A mistake in here.
 #[panic_handler]
@@ -50,6 +54,8 @@ extern "system" fn DllMain(_base: *mut u8, reason: u32, _reserved: *mut u8) -> i
     match reason {
         0 => start::process_ends(),
         1 => {
+            errors::set_up();
+            threads::set_up();
             descriptor::set_up();
             start::set_up();
         }

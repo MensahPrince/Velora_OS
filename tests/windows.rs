@@ -1,7 +1,8 @@
 // ============================================================
 // tests/windows.rs
 // The kernel's part of loading Windows programs, which needs a heap: the
-// program files' headers, damaged ones above all, and command lines.
+// program files' headers, damaged ones above all, and command lines. And what
+// its threads wait for.
 // disk/windows/wintest.c checks the rest, from inside a program.
 // ============================================================
 
@@ -14,6 +15,7 @@
 extern crate alloc;
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use bootloader::{BootInfo, entry_point};
 use core::panic::PanicInfo;
@@ -22,6 +24,7 @@ use velora_os::error::Error;
 use velora_os::memory::{self, GlobalFrameAllocator};
 use velora_os::personality::windows::{command_line, pe, velora_path};
 use velora_os::regions::{Region, Regions};
+use velora_os::waitable::{Waitable, Waited, Waiter};
 use x86_64::VirtAddr;
 
 entry_point!(main);
@@ -184,7 +187,7 @@ fn turns_windows_paths_into_velora_ones() {
 
 #[test_case]
 fn keeps_regions_apart() {
-    let region = |start, end| Region { start, end, image: false, protection: 4 };
+    let region = |start, end| Region { start, end, image: false, protection: 4, thread: 0 };
     let mut regions = Regions::new();
     assert!(regions.add(region(0x30, 0x40)));
     assert!(regions.add(region(0x10, 0x20)));
@@ -200,4 +203,65 @@ fn keeps_regions_apart() {
     regions.remove(0x20);
     assert_eq!(regions.first_in(0x20, 0x31), Some(region(0x30, 0x40)));
     assert_eq!(regions.first_in(0x20, 0x30), None);
+}
+
+// ------------------------------------------------------------
+// What threads wait for (src/waitable.rs)
+// ------------------------------------------------------------
+
+/// Thread `number`, which nobody else has the pid of: waking it does nothing.
+fn waiter(number: u64, objects: &[&Arc<Waitable>], all: bool) -> Arc<Waiter> {
+    let pid = number << 40;
+    Waiter::new(Waitable::thread(pid), pid, objects.iter().map(|&object| object.clone()).collect(), all)
+}
+
+const GOT: Option<Waited> = Some(Waited::Got { index: 0, abandoned: false });
+
+#[test_case]
+fn hands_over_as_often_as_it_is_set() {
+    // Two threads wait for an event that lets one go on each time. Neither runs
+    // in between.
+    let event = Waitable::event(false, false);
+    let (first, second) = (waiter(1, &[&event], false), waiter(2, &[&event], false));
+    first.join();
+    second.join();
+    event.set(true);
+    assert_eq!((first.result(), second.result()), (GOT, None));
+    event.set(true);
+    assert_eq!(second.result(), GOT);
+    // Nobody is left to take the third.
+    assert!(!event.set(true));
+    assert!(event.set(false));
+    // Who has left gets nothing.
+    let third = waiter(3, &[&event], false);
+    third.join();
+    third.leave();
+    event.set(true);
+    assert_eq!(third.result(), None);
+}
+
+#[test_case]
+fn takes_all_or_nothing() {
+    let (semaphore, mutex, event) = (Waitable::semaphore(1, 2), Waitable::mutex(), Waitable::event(true, false));
+    let thread = Waitable::thread(1 << 40);
+    let all = Waiter::new(thread.clone(), 1 << 40, alloc::vec![semaphore.clone(), mutex.clone(), event.clone()], true);
+    all.join();
+    // It has none of them yet, so another can have the semaphore.
+    let other = waiter(2, &[&semaphore], false);
+    other.join();
+    assert_eq!((all.result(), other.result()), (None, GOT));
+    event.set(true);
+    assert_eq!(all.result(), None);
+    assert_eq!(semaphore.add(1), Some(0));
+    assert_eq!(all.result(), GOT);
+    let (next, late) = (waiter(3, &[&semaphore, &mutex], false), waiter(4, &[&mutex], false));
+    next.join();
+    late.join();
+    assert_eq!(next.result(), None);
+    // It ends without giving the mutex back, and the next one hears of that.
+    thread.ended();
+    assert_eq!(next.result(), Some(Waited::Got { index: 1, abandoned: true }));
+    assert_eq!(late.result(), None);
+    assert_eq!(semaphore.add(3), None);
+    assert_eq!(semaphore.add(2), Some(0));
 }

@@ -34,6 +34,15 @@ pub struct Security {
     inherit: Bool,
 }
 
+impl Security {
+    /// Whether programs that this one starts get the handle too. NULL is for no.
+    ///
+    /// SAFETY: the caller's.
+    pub unsafe fn inherits(security: *const Security) -> bool {
+        unsafe { security.as_ref() }.is_some_and(|security| security.inherit != 0)
+    }
+}
+
 /// The new handle, and what had to be done for it: 1 opened, 2 made, 3
 /// emptied.
 fn create(path: &[u16], access: u32, attributes: u32, disposition: u32, options: u32, inherit: bool) -> Option<(Handle, u64)> {
@@ -138,6 +147,40 @@ pub unsafe extern "system" fn DuplicateHandle(
     let attributes = if inherit != 0 { 2 } else { 0 };
     // SAFETY: the kernel checks where it writes.
     worked(unsafe { NtDuplicateObject(from, handle, to, new, access, attributes, options) }) as Bool
+}
+
+/// Whether programs that this one starts get the handle too.
+const FLAG_INHERIT: u32 = 1;
+/// Whether it's kept from being closed.
+const FLAG_PROTECT: u32 = 2;
+/// OBJECT_HANDLE_FLAG_INFORMATION: a byte for each.
+const HANDLE_FLAGS: u32 = 4;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetHandleInformation(handle: Handle, flags: *mut u32) -> Bool {
+    let mut has = [0u8; 2];
+    // SAFETY: that's how large they are, and `flags` is the caller's.
+    unsafe {
+        if !worked(NtQueryObject(handle, HANDLE_FLAGS, has.as_mut_ptr().cast(), 2, null_mut())) {
+            return 0;
+        }
+        *flags = has[0] as u32 * FLAG_INHERIT | has[1] as u32 * FLAG_PROTECT;
+    }
+    1
+}
+
+/// Only those in `which` change.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetHandleInformation(handle: Handle, which: u32, flags: u32) -> Bool {
+    let mut now = 0;
+    // SAFETY: `now` is where it says.
+    if unsafe { GetHandleInformation(handle, &mut now) } == 0 {
+        return 0;
+    }
+    let new = now & !which | flags & which;
+    let new = [(new & FLAG_INHERIT != 0) as u8, (new & FLAG_PROTECT != 0) as u8];
+    // SAFETY: that's how large they are.
+    worked(unsafe { NtSetInformationObject(handle, HANDLE_FLAGS, new.as_ptr().cast(), 2) }) as Bool
 }
 
 // ------------------------------------------------------------

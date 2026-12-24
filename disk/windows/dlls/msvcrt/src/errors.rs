@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 pub const ENOENT: i32 = 2;
 pub const EBADF: i32 = 9;
+pub const EAGAIN: i32 = 11;
 pub const ENOMEM: i32 = 12;
 pub const EACCES: i32 = 13;
 pub const EFAULT: i32 = 14;
@@ -70,7 +71,7 @@ const MESSAGES: [&CStr; 43] = [
     c"Illegal byte sequence",
 ];
 
-/// The slot each thread's errno is in, and 1 more: 0 is none yet.
+/// The slot each thread's errno is in, and 1 more: 0 is none.
 static SLOT: AtomicU32 = AtomicU32::new(0);
 /// For a thread there's no memory left for.
 static mut SPARE: i32 = 0;
@@ -80,15 +81,16 @@ unsafe extern "system" fn thread_ends(errno: *mut c_void) {
     unsafe { memory::free(errno.cast()) }
 }
 
+/// While there's only one thread.
+pub fn set_up() {
+    SLOT.store(FlsAlloc(Some(thread_ends)).wrapping_add(1), Relaxed);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _errno() -> *mut i32 {
     // Getting at a slot changes the last error, which isn't ours to lose.
     let last_error = GetLastError();
-    let mut slot = SLOT.load(Relaxed);
-    if slot == 0 {
-        slot = FlsAlloc(Some(thread_ends)).wrapping_add(1);
-        SLOT.store(slot, Relaxed);
-    }
+    let slot = SLOT.load(Relaxed);
     let mut errno = &raw mut SPARE;
     if slot != 0 {
         let mut value = FlsGetValue(slot - 1).cast::<i32>();

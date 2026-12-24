@@ -204,7 +204,7 @@ cargo test    # execute the integration test suite (headless)
 | Isolated address spaces (per-process paging) | Implemented |
 | System-call interface | Implemented (Velora's own over `int 0x80`: `read`, `write`, `exit`, `open`, `close`, `spawn`, `wait`, `set_echo`) |
 | Linux system-call interface | Partial (enough for static musl programs, threaded ones included, and BusyBox: I/O, files and directories, `brk`/`mmap` memory, threads and futexes, TLS, time; see `src/personality/linux/mod.rs`) |
-| Windows programs | Started (64-bit text programs, among them simple C ones built with MinGW, on Velora's own `kernel32.dll` and `msvcrt.dll`; they can use files, but not threads yet; see `windows.md`) |
+| Windows programs | Started (64-bit text programs, among them simple C ones built with MinGW, on Velora's own `kernel32.dll` and `msvcrt.dll`; they can use files and threads; see `windows.md`) |
 | ELF64 loading | Implemented (static, static-PIE and dynamically linked executables, with musl's dynamic linker; unaligned segments; Linux initial stack) |
 | Disk I/O | Implemented (PIO sector reads and writes, primary + secondary drive) |
 | Filesystem | Implemented (our own ext2 driver: permissions, owners, symbolic and hard links, device files, FIFOs, sparse files; a shared page cache in front of it, written back every 2 seconds) |
@@ -216,7 +216,7 @@ cargo test    # execute the integration test suite (headless)
 ## Known Limitations
 
 - **ELF loader constraints.** No address randomisation: PIE programs, the interpreter, the stack and `mmap` are always at the same addresses. Dynamic programs need musl's dynamic linker; glibc-linked programs aren't expected to run (they use many more syscalls). The kernel applies no relocations itself (static-PIE code and the dynamic linker do their own), and musl's linker looks for libraries in `/lib`, `/usr/local/lib` and `/usr/lib` (its default with no `/etc/ld-musl-x86_64.path`), and wherever `LD_LIBRARY_PATH` says.
-- **Linux interface gaps.** One CPU: threads take turns rather than running at once. Another thread notices a stop or the end of its process at its next syscall or timer tick. An open directory keeps the path it was opened by, so after renaming it, `*at` calls through it look in the old place. The console has no wide or combining characters, italics or mouse, and on a display it doesn't know it's 80x25 with VGA's 16 colours.
+- **Linux interface gaps.** The kernel itself runs on one core at a time (see `cores.md`). Another thread notices a stop or the end of its process at its next syscall or timer tick. An open directory keeps the path it was opened by, so after renaming it, `*at` calls through it look in the old place. The console has no wide or combining characters, italics or mouse, and on a display it doesn't know it's 80x25 with VGA's 16 colours.
 - **Filesystem constraints.** ext2 has no journal: if the machine stops without shutting down, the last 2 seconds or so of changes can be lost, and the volume should be checked with `e2fsck` on the host. Access times aren't updated by reading. See `ext2.md`.
 
 ## Future Work

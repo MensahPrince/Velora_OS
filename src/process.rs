@@ -217,7 +217,16 @@ fn new_thread(frame: &SyscallFrame, flags: u64, child_stack: u64, parent_tid: u6
             let offset = memory::physical_memory_offset();
             let mut kernel_mapper = unsafe { memory::mapper_for(scheduler::kernel_page_table(), offset) };
             let mut mapper = unsafe { memory::mapper_for(table, offset) };
-            scheduler::spawn_thread(registers, tls, clear, &mut kernel_mapper, &mut mapper, &mut memory::GlobalFrameAllocator)
+            let new = scheduler::NewThread {
+                frame: registers,
+                fs_base: tls,
+                gs_base: None,
+                clear_child_tid: clear,
+                clean_fpu: false,
+                suspended: false,
+                waitable: None,
+            };
+            scheduler::spawn_thread(new, &mut kernel_mapper, &mut mapper, &mut memory::GlobalFrameAllocator)
                 .map(|tid| tid as i64)
                 .ok_or(EAGAIN)
         });
@@ -911,14 +920,21 @@ pub fn stop(sig: u8) {
 }
 
 /// Another thread stopped the process (a stop signal stops all of its
-/// threads): sleep until it's continued.
+/// threads), or suspended this one: sleep until it's continued. Doesn't come
+/// back if the thread is told to end meanwhile.
 pub fn wait_while_stopped() {
-    if !scheduler::current_stopped() {
+    if !scheduler::current_stopped() && !scheduler::current_suspended() {
         return;
     }
     let wait = scheduler::Wait::new(&[], None);
-    while scheduler::current_stopped() {
+    // A suspended thread may be the one that a signal came to. One that ends
+    // the process is dealt with by the caller.
+    while scheduler::current_stopped() || scheduler::current_suspended() && !interrupted() {
         wait.sleep();
+    }
+    drop(wait);
+    if scheduler::current_zapped() {
+        scheduler::exit_thread(None);
     }
 }
 

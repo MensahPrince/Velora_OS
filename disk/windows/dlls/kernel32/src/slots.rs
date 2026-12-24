@@ -11,6 +11,8 @@ use crate::ntdll::*;
 use crate::{Bool, SetLastError, worked};
 use core::ffi::c_void;
 use core::ptr::null_mut;
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use nt::heap::ZERO_MEMORY;
 use nt::{TLS_MORE_SLOTS, TLS_SLOTS, error};
 
@@ -48,41 +50,35 @@ fn place(index: u32, make: bool) -> Result<Option<*mut *mut c_void>, u32> {
 }
 
 /// The bits that say which slots are taken: the word slot `index`'s is in, and
-/// the bit. (With more than one thread, changing them needs a lock.)
-fn taken(index: u32) -> Option<(*mut u32, u32)> {
+/// the bit.
+fn taken(index: u32) -> Option<(&'static AtomicU32, u32)> {
     let slot = index as usize;
     // SAFETY: the kernel makes the process's block, and both are within it.
     let word = unsafe {
         let peb = nt::peb();
-        match slot.checked_sub(TLS_SLOTS) {
+        AtomicU32::from_ptr(match slot.checked_sub(TLS_SLOTS) {
             None => (&raw mut (*peb).tls_taken).cast::<u32>().add(slot / 32),
             Some(more) if more < TLS_MORE_SLOTS => (&raw mut (*peb).tls_more_taken).cast::<u32>().add(more / 32),
             Some(_) => return None,
-        }
+        })
     };
     Some((word, 1 << (slot % 32)))
 }
 
+/// It's NULL in every thread: TlsFree sees to that.
 #[unsafe(no_mangle)]
 pub extern "system" fn TlsAlloc() -> u32 {
     // Not slot 0, which programs may take for none.
     for index in 1.. {
         let Some((word, bit)) = taken(index) else { break };
-        // SAFETY: `taken` gives a word of the process's block, and `place` one
-        // of this thread's slots.
-        unsafe {
-            if *word & bit != 0 {
-                continue;
-            }
-            match place(index, true) {
-                Ok(Some(value)) => *value = null_mut(),
-                Ok(None) => {}
-                Err(error) => {
-                    SetLastError(error);
-                    return NONE_LEFT;
-                }
-            }
-            *word |= bit;
+        // Whoever's first to set the bit has it.
+        if word.load(Relaxed) & bit != 0 || word.fetch_or(bit, Acquire) & bit != 0 {
+            continue;
+        }
+        if let Err(error) = place(index, true) {
+            word.fetch_and(!bit, Release);
+            SetLastError(error);
+            return NONE_LEFT;
         }
         return index;
     }
@@ -92,17 +88,17 @@ pub extern "system" fn TlsAlloc() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn TlsFree(index: u32) -> Bool {
-    // SAFETY: as in TlsAlloc.
-    unsafe {
-        match taken(index) {
-            Some((word, bit)) if *word & bit != 0 => *word &= !bit,
-            _ => {
-                SetLastError(error::INVALID_PARAMETER);
-                return 0;
-            }
+    match taken(index) {
+        Some((word, bit)) if word.load(Relaxed) & bit != 0 => {
+            RtlVeloraClearTls(index);
+            word.fetch_and(!bit, Release);
+            1
+        }
+        _ => {
+            SetLastError(error::INVALID_PARAMETER);
+            0
         }
     }
-    1
 }
 
 /// NULL may be the value: then the last error is 0.
@@ -138,8 +134,8 @@ pub extern "system" fn TlsSetValue(index: u32, value: *mut c_void) -> Bool {
     }
 }
 
-/// `callback`, which may be NULL, gets the value when the slot is freed or the
-/// program ends, unless that's NULL.
+/// `callback`, which may be NULL, gets the value when the slot is freed, or the
+/// thread or the program ends, unless that's NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn FlsAlloc(callback: *const c_void) -> u32 {
     let mut index = 0;

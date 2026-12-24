@@ -103,6 +103,8 @@ enum Object {
     Inotify(Arc<inotify::Instance>),
     /// An eventfd: a 64-bit counter. Boxed for the same reason.
     EventFd(alloc::boxed::Box<EventFd>),
+    /// An event, a mutex, a semaphore or a thread (src/waitable.rs).
+    Waitable(Arc<crate::waitable::Waitable>),
     /// A Unix-domain socket (src/socket.rs).
     Socket(Arc<crate::socket::Core>),
     /// An IPv4 socket (src/net/inet.rs).
@@ -747,6 +749,20 @@ pub fn eventfd(count: u64, flags: u64, semaphore: bool) -> Handle {
     new_handle(Object::EventFd(alloc::boxed::Box::new(state)), O_RDWR | (flags & O_NONBLOCK), String::from("anon_inode:[eventfd]"))
 }
 
+/// A description for something that's only waited for.
+pub fn waitable(object: Arc<crate::waitable::Waitable>) -> Handle {
+    let name = alloc::format!("anon_inode:[{}]", object.kind.name());
+    new_handle(Object::Waitable(object), O_RDWR, name)
+}
+
+/// What `handle` is, if it's one of those.
+pub fn waitable_of(handle: &Handle) -> Option<Arc<crate::waitable::Waitable>> {
+    match &*handle.object.lock() {
+        Object::Waitable(object) => Some(object.clone()),
+        _ => None,
+    }
+}
+
 /// A description for a socket, open for reading and writing, with
 /// O_NONBLOCK from `flags`.
 pub fn socket(core: Arc<crate::socket::Core>, flags: u64) -> Handle {
@@ -1140,7 +1156,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, Error> {
         Object::Dir(_) => Err(Error::IsADirectory),
         // No read operation: InvalidArgument, as Linux's `vfs_read`. Sockets are
         // read through src/socket.rs.
-        Object::Epoll(_) | Object::Socket(_) | Object::Inet(_) => Err(Error::InvalidArgument),
+        Object::Epoll(_) | Object::Waitable(_) | Object::Socket(_) | Object::Inet(_) => Err(Error::InvalidArgument),
         Object::Inotify(instance) => instance.read(buf)?.ok_or(Error::MustWait),
         // As Linux's `eventfd_read`: 8 bytes, the count (or 1 for a
         // semaphore), taken from it; nothing to take waits.
@@ -1297,7 +1313,7 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, Error> {
             scheduler::wake(end.channel()); // data for a waiting reader
             Ok(Written::Count(count))
         }
-        Object::Epoll(_) => Err(Error::InvalidArgument),
+        Object::Epoll(_) | Object::Waitable(_) => Err(Error::InvalidArgument),
         // Only TCP: what sendfile is used with.
         Object::Inet(sock) if sock.sock().is_stream() => match crate::net::tcp::write(sock.sock(), data)? {
             Some(count) => Ok(Written::Count(count)),
@@ -1350,7 +1366,7 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, Error> {
         Object::Dir(d) => (&mut d.next, d.entries.len()),
         // Seeking does nothing and gives the position, always 0, as
         // Linux's `noop_llseek`.
-        Object::Epoll(_) | Object::EventFd(_) | Object::Inotify(_) => return Ok(0),
+        Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Inotify(_) => return Ok(0),
         _ => return Err(Error::NoPosition),
     };
     let base = match whence {
@@ -1444,7 +1460,7 @@ pub fn fstat(fd: u64) -> Result<Stat, Error> {
             Stat::other(ext2::S_IFIFO | 0o600, Arc::as_ptr(&end.pipe) as u64)
         }
         // Linux's "anonymous inode", the same one for all, with no type.
-        Object::Epoll(_) | Object::EventFd(_) | Object::Inotify(_) => Stat::other(0o600, 3),
+        Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Inotify(_) => Stat::other(0o600, 3),
         Object::Socket(core) => Stat::other(ext2::S_IFSOCK | 0o777, Arc::as_ptr(core) as u64),
         Object::Inet(sock) => Stat::other(ext2::S_IFSOCK | 0o777, Arc::as_ptr(sock.sock()) as u64),
     })
@@ -1553,6 +1569,8 @@ pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
             ..status
         },
         Object::Epoll(epoll) => epoll.status(depth),
+        // Only for Windows programs, which don't wait for it like this.
+        Object::Waitable(_) => status,
         Object::Socket(core) => crate::socket::poll_status(core),
         Object::Inet(sock) => crate::net::inet::poll_status(sock.sock()),
     }
@@ -1595,7 +1613,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, Error> {
         Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),
         Object::Inet(sock) => crate::net::inet::bytes_ready(sock.sock()),
         Object::Inotify(instance) => Ok(instance.bytes_ready()),
-        Object::Dir(_) | Object::Epoll(_) | Object::EventFd(_) => Err(Error::NotForThisFile),
+        Object::Dir(_) | Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) => Err(Error::NotForThisFile),
     }
 }
 
@@ -1631,6 +1649,7 @@ pub fn channels_of(handle: &Description, push: &mut dyn FnMut(scheduler::Channel
         Object::EventFd(event) => push(event.channel()),
         Object::Inotify(instance) => push(instance.channel()),
         Object::Epoll(epoll) => epoll.channels(push),
+        Object::Waitable(_) => {}
         Object::Socket(core) => crate::socket::channels(core, push),
         Object::Inet(sock) => push(crate::net::inet::channel_of(sock.sock())),
         Object::File(_) | Object::Dir(_) => {}

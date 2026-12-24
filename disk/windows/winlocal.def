@@ -4,3 +4,5 @@ local_number
 local_add
 local_address
 local_order
+local_came
+local_went

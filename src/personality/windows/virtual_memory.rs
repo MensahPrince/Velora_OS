@@ -58,6 +58,17 @@ fn pages_of(address: u64, size: u64) -> Option<(u64, u64)> {
     Some((page_down(address), page_down(end)))
 }
 
+/// A process's regions, for one of its threads at a time. Whoever has them may
+/// be reading a file into memory, so the others let it go on.
+pub fn lock(regions: &spin::Mutex<Regions>) -> spin::MutexGuard<'_, Regions> {
+    loop {
+        if let Some(guard) = regions.try_lock() {
+            return guard;
+        }
+        scheduler::yield_now();
+    }
+}
+
 /// Where `size` bytes are free, for whatever has no place of its own to be.
 pub fn find_space(table: PhysFrame, regions: &Regions, from: u64, to: u64, size: u64) -> Option<u64> {
     // A place that isn't at such a multiple is refused too, up to the next.
@@ -70,7 +81,7 @@ pub fn find_space(table: PhysFrame, regions: &Regions, from: u64, to: u64, size:
 
 /// Give the pages from `start` to `end` memory, with `protection`. Those that
 /// have some keep what's in it. All or nothing.
-fn commit(table: PhysFrame, start: u64, end: u64, protection: Protection) -> Result<(), Failure> {
+pub fn commit(table: PhysFrame, start: u64, end: u64, protection: Protection) -> Result<(), Failure> {
     let offset = memory::physical_memory_offset();
     if end - start > memory::memory_stats().0 {
         return Err(Failure::Status(status::COMMITMENT_LIMIT));
@@ -139,7 +150,7 @@ pub fn allocate(frame: &SyscallFrame) -> Result<(), Failure> {
         let table = scheduler::current_page_table();
         let offset = memory::physical_memory_offset();
         let regions = scheduler::current_regions().ok_or(invalid)?;
-        let mut regions = regions.lock();
+        let mut regions = lock(&regions);
         if !reserve {
             let region = regions.around(start, end).ok_or(Failure::Status(status::CONFLICTING_ADDRESSES))?;
             if region.image {
@@ -165,7 +176,7 @@ pub fn allocate(frame: &SyscallFrame) -> Result<(), Failure> {
         if kind & MEM_COMMIT != 0 {
             commit(table, start, end, protection)?;
         }
-        regions.add(Region { start, end, image: false, protection: protection_asked });
+        regions.add(Region { start, end, image: false, protection: protection_asked, thread: 0 });
         Ok(())
     })?;
     write(address_at, &start.to_le_bytes())?;
@@ -189,7 +200,7 @@ pub fn free(frame: &SyscallFrame) -> Result<(), Failure> {
     let (start, mut end) = pages_of(address, size).ok_or(Failure::Status(status::INVALID_PARAMETER))?;
     with_kernel_page_table(|| {
         let regions = scheduler::current_regions().ok_or(Failure::Status(status::INVALID_PARAMETER))?;
-        let mut regions = regions.lock();
+        let mut regions = lock(&regions);
         let region = regions.at(start).ok_or(Failure::Status(status::MEMORY_NOT_ALLOCATED))?;
         if region.image {
             return Err(Failure::Status(status::INVALID_PARAMETER));
@@ -236,7 +247,7 @@ pub fn protect(frame: &SyscallFrame) -> Result<(), Failure> {
     }
     let before = with_kernel_page_table(|| {
         let regions = scheduler::current_regions().ok_or(Failure::Status(status::INVALID_PARAMETER))?;
-        let regions = regions.lock();
+        let regions = lock(&regions);
         let region = regions.around(start, end).ok_or(Failure::Status(status::CONFLICTING_ADDRESSES))?;
         if !region.image {
             private_protection(frame.r9 as u32)?;
@@ -278,7 +289,7 @@ pub fn query(frame: &SyscallFrame) -> Result<(), Failure> {
     let start = page_down(address);
     let (region, end, committed) = with_kernel_page_table(|| {
         let regions = scheduler::current_regions().ok_or(Failure::Status(status::INVALID_PARAMETER))?;
-        let regions = regions.lock();
+        let regions = lock(&regions);
         let Some(region) = regions.at(start) else {
             let end = regions.first_in(start, HIGHEST).map_or(HIGHEST, |next| next.start);
             return Ok((None, end, None));

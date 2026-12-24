@@ -24,6 +24,7 @@ mod console;
 mod files;
 pub mod pe;
 mod status;
+mod threads;
 mod virtual_memory;
 
 pub use files::velora_path;
@@ -35,6 +36,7 @@ use crate::error::Error;
 use crate::regions::{Region, Regions};
 use crate::scheduler::{self, with_kernel_page_table};
 use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
+use crate::waitable::Kind;
 use crate::{descriptor, file, memory, process};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -74,6 +76,40 @@ const NT_QUERY_FULL_ATTRIBUTES_FILE: u32 = 17;
 const NT_VELORA_NAME: u32 = 18;
 const NT_QUERY_SYSTEM_TIME: u32 = 19;
 const NT_DUPLICATE_OBJECT: u32 = 20;
+const NT_CREATE_EVENT: u32 = 21;
+const NT_SET_EVENT: u32 = 22;
+const NT_RESET_EVENT: u32 = 23;
+const NT_PULSE_EVENT: u32 = 24;
+const NT_CREATE_MUTANT: u32 = 25;
+const NT_RELEASE_MUTANT: u32 = 26;
+const NT_CREATE_SEMAPHORE: u32 = 27;
+const NT_RELEASE_SEMAPHORE: u32 = 28;
+const NT_OPEN_EVENT: u32 = 29;
+const NT_OPEN_MUTANT: u32 = 30;
+const NT_OPEN_SEMAPHORE: u32 = 31;
+const NT_WAIT_FOR_SINGLE_OBJECT: u32 = 32;
+const NT_WAIT_FOR_MULTIPLE_OBJECTS: u32 = 33;
+/// Velora's own: NtCreateThreadEx, but for where in ntdll a thread starts,
+/// which ntdll says itself.
+const NT_VELORA_CREATE_THREAD: u32 = 34;
+const NT_TERMINATE_THREAD: u32 = 35;
+const NT_SUSPEND_THREAD: u32 = 36;
+const NT_RESUME_THREAD: u32 = 37;
+const NT_QUERY_INFORMATION_THREAD: u32 = 38;
+const NT_SET_INFORMATION_THREAD: u32 = 39;
+const NT_OPEN_THREAD: u32 = 40;
+const NT_YIELD_EXECUTION: u32 = 41;
+/// It has no status: it answers with the number.
+const NT_GET_CURRENT_PROCESSOR_NUMBER: u32 = 42;
+/// Velora's own, for ntdll's locks: wait until somebody says that what's at an
+/// address has changed, and say so.
+const NT_VELORA_WAIT_ON_ADDRESS: u32 = 43;
+const NT_VELORA_WAKE: u32 = 44;
+const NT_QUERY_PERFORMANCE_COUNTER: u32 = 45;
+const NT_QUERY_OBJECT: u32 = 46;
+const NT_SET_INFORMATION_OBJECT: u32 = 47;
+const NT_QUERY_INFORMATION_PROCESS: u32 = 48;
+const NT_SET_INFORMATION_PROCESS: u32 = 49;
 
 /// From the start of 1601, where Windows counts time from, to that of 1970,
 /// in seconds.
@@ -189,15 +225,13 @@ fn descriptor_of(handle: u64) -> Option<u64> {
     (handle / 4).checked_sub(1)
 }
 
+/// The first thread's.
 fn thread_block() -> Block {
     let mut teb = Block::new(TEB, TEB_SIZE);
-    teb.put_u64(0x08, STACK_END); // StackBase
-    // StackLimit: how far down the stack is in use. All of it, as far as the
-    // program needs to know: the kernel gives it pages wherever it's touched.
-    teb.put_u64(0x10, STACK_END - STACK_LIMIT);
-    teb.put_u64(0x30, TEB); // Self
-    teb.put_u64(0x60, PEB); // ProcessEnvironmentBlock
-    teb.put_u64(0x1478, STACK_END - STACK_LIMIT); // DeallocationStack
+    let low = STACK_END - STACK_LIMIT;
+    for (at, value) in threads::block_fields(TEB, low, low, STACK_END, 0) {
+        teb.put_u64(at as usize, value);
+    }
     teb
 }
 
@@ -239,7 +273,7 @@ fn parameters(start: &StartInfo) -> Result<Block, Error> {
 
 /// Memory the kernel made for the program: PAGE_READWRITE.
 fn add_private(regions: &mut Regions, start: u64, end: u64) {
-    regions.add(Region { start, end, image: false, protection: 0x04 });
+    regions.add(Region { start, end, image: false, protection: 0x04, thread: 0 });
 }
 
 /// Load the program in `file`: see the top of this file.
@@ -343,6 +377,38 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         NT_VELORA_NAME => files::change_name(frame.r10 as u32, frame.rdx, frame.r8),
         NT_QUERY_SYSTEM_TIME => query_time(frame.r10),
         NT_DUPLICATE_OBJECT => files::duplicate(frame),
+        NT_CREATE_EVENT => threads::create_event(frame),
+        NT_SET_EVENT => threads::change_event(frame.r10, frame.rdx, threads::Change::Set),
+        NT_RESET_EVENT => threads::change_event(frame.r10, frame.rdx, threads::Change::Reset),
+        NT_PULSE_EVENT => threads::change_event(frame.r10, frame.rdx, threads::Change::Pulse),
+        NT_CREATE_MUTANT => threads::create_mutex(frame),
+        NT_RELEASE_MUTANT => threads::release_mutex(frame.r10, frame.rdx),
+        NT_CREATE_SEMAPHORE => threads::create_semaphore(frame),
+        NT_RELEASE_SEMAPHORE => threads::release_semaphore(frame.r10, frame.rdx as u32, frame.r8),
+        NT_OPEN_EVENT => threads::open(frame, Kind::Event { stays: false }),
+        NT_OPEN_MUTANT => threads::open(frame, Kind::Mutex),
+        NT_OPEN_SEMAPHORE => threads::open(frame, Kind::Semaphore { most: 0 }),
+        NT_WAIT_FOR_SINGLE_OBJECT => threads::wait_for_one(frame.r10, frame.r8),
+        NT_WAIT_FOR_MULTIPLE_OBJECTS => threads::wait_for_several(frame),
+        NT_VELORA_CREATE_THREAD => threads::create_thread(frame),
+        NT_TERMINATE_THREAD => threads::terminate(frame.r10, frame.rdx as u32),
+        NT_SUSPEND_THREAD => threads::suspend(frame.r10, frame.rdx, true),
+        NT_RESUME_THREAD => threads::suspend(frame.r10, frame.rdx, false),
+        NT_QUERY_INFORMATION_THREAD => threads::query(frame),
+        NT_SET_INFORMATION_THREAD => threads::set(frame),
+        NT_OPEN_THREAD => threads::open_thread(frame),
+        NT_YIELD_EXECUTION => {
+            scheduler::yield_now();
+            Ok(())
+        }
+        NT_GET_CURRENT_PROCESSOR_NUMBER => Err(Failure::Status(crate::this_core::number() as u32)),
+        NT_VELORA_WAIT_ON_ADDRESS => threads::wait_on_address(frame.r10, frame.rdx, frame.r8, frame.r9),
+        NT_VELORA_WAKE => threads::wake(frame.r10, frame.rdx as u32),
+        NT_QUERY_PERFORMANCE_COUNTER => threads::query_counter(frame.r10, frame.rdx),
+        NT_QUERY_OBJECT => threads::query_object(frame),
+        NT_SET_INFORMATION_OBJECT => threads::set_object(frame),
+        NT_QUERY_INFORMATION_PROCESS => threads::query_process(frame),
+        NT_SET_INFORMATION_PROCESS => threads::set_process(frame),
         number => {
             crate::serial_println!("[windows] unknown call {}", number);
             Err(Failure::Core(Error::NoSuchCall))
@@ -398,20 +464,16 @@ fn is_self(handle: u64) -> bool {
     handle == u64::MAX
 }
 
-/// NtTerminateProcess(process, status). A Unix parent sees the lowest 8 bits
-/// of the status, so one that isn't 0 but would look like it becomes 1.
+/// NtTerminateProcess(process, status). A process of 0 is for ending this
+/// one's other threads.
 fn terminate_process(process: u64, status: u32) -> Result<(), Failure> {
-    // 0 is for ending the process's other threads. There are none yet.
     if process == 0 {
-        return Ok(());
+        return threads::end_others();
     }
     if !is_self(process) {
         return Err(Error::NotOpen.into());
     }
-    process::exit(match status {
-        0 => 0,
-        status => (status as u64 & 0xFF).max(1),
-    })
+    process::exit(threads::unix_code(status))
 }
 
 /// NtWriteFile(file, event, apc, apc_context, status_block, buffer, length,
@@ -496,15 +558,7 @@ fn query_time(out: u64) -> Result<(), Failure> {
 /// NtDelayExecution(alertable, &time): sleep. The time is in units of 100 ns:
 /// how long if it's negative, or until when, since the start of 1601.
 fn delay(time: u64) -> Result<(), Failure> {
-    let time = i64::from_le_bytes(read(time)?);
-    let now = crate::time::uptime_nanos();
-    let length = if time <= 0 {
-        time.unsigned_abs().saturating_mul(100)
-    } else {
-        let (seconds, nanos) = crate::time::now();
-        (time as u64).saturating_sub(system_time(seconds, nanos)).saturating_mul(100)
-    };
-    let deadline = now.saturating_add(length);
+    let deadline = threads::deadline(time)?.ok_or(Error::BadAddress)?;
     let wait = scheduler::Wait::new(&[], Some(deadline));
     while crate::time::uptime_nanos() < deadline {
         // Only something that ends the program does this: a stop is over when
@@ -635,7 +689,7 @@ fn map_dll(name: u64, base: u64) -> Result<(), Failure> {
             return Err(Error::NotAProgram);
         }
         let regions = scheduler::current_regions().ok_or(Error::InvalidArgument)?;
-        let mut regions = regions.lock();
+        let mut regions = virtual_memory::lock(&regions);
         pe::map(&dll, &image, table, &mut regions)
     })?;
     Ok(write(base, &mapped.base.to_le_bytes())?)

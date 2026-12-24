@@ -10,6 +10,7 @@
 // ============================================================
 
 use crate::ntdll::*;
+use crate::sync::Lock;
 use crate::{Bool, SetLastError, file, worked};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering::Relaxed};
@@ -41,6 +42,8 @@ static LINE_FEED_LEFT: AtomicBool = AtomicBool::new(false);
 static HALF_LEFT: AtomicU16 = AtomicU16::new(0);
 /// The first half of a character that's being written in two calls, or 0.
 static HALF_WRITTEN: AtomicU16 = AtomicU16::new(0);
+/// One text at a time, or they'd be mixed.
+static WRITING: Lock = Lock::new();
 
 /// The kernel's settings for `file`, or why it has none: it isn't the
 /// console.
@@ -314,7 +317,7 @@ pub unsafe extern "system" fn WriteConsoleW(
     _reserved: *mut u8,
 ) -> Bool {
     // SAFETY: the caller's.
-    unsafe {
+    WRITING.with(|| unsafe {
         if !written.is_null() {
             *written = 0;
         }
@@ -358,7 +361,7 @@ pub unsafe extern "system" fn WriteConsoleW(
             *written = length;
         }
         1
-    }
+    })
 }
 
 #[unsafe(no_mangle)]

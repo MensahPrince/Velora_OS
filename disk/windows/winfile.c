@@ -316,6 +316,22 @@ static void streams(void) {
     file = fopen("text", "rb");
     check("binary", fread(line, 1, 64, file) == 12 && !memcmp(line, "one\r\n", 5) && feof(file));
     fclose(file);
+    // More than a buffer holds, with one that's for both.
+    file = fopen("text", "wb+");
+    int written = 0, same = 0;
+    while (written < 20000 && fputc(written % 251, file) != EOF) {
+        written++;
+    }
+    check("much, one by one", written == 20000 && ftell(file) == 20000);
+    static char much[10000];
+    memset(much, 'm', sizeof much);
+    check("and at once", fwrite(much, 1, sizeof much, file) == sizeof much && ftell(file) == 30000);
+    rewind(file);
+    while (same < 20000 && fgetc(file) == same % 251) {
+        same++;
+    }
+    check("it's all there", same == 20000 && fread(much, 1, sizeof much, file) == sizeof much && much[0] == 'm' && much[9999] == 'm' && fgetc(file) == EOF);
+    fclose(file);
     // Lines that end both ways.
     make("text", "a\nb\r\nc\rd\r\r\ne");
     file = fopen("text", "r");

@@ -4,7 +4,7 @@
 // ============================================================
 
 use core::ffi::c_void;
-use nt::{Handle, IoStatus, ObjectAttributes, Status, UnicodeString};
+use nt::{AnsiString, CriticalSection, Handle, IoStatus, ObjectAttributes, Status, UnicodeString};
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -125,4 +125,95 @@ unsafe extern "system" {
         parameters: *mut u8,
     ) -> Handle;
     pub fn RtlDestroyHeap(heap: Handle) -> Handle;
+    pub fn NtCreateEvent(event: *mut Handle, access: u32, object: *const ObjectAttributes, kind: u32, set: u8) -> Status;
+    pub fn NtSetEvent(event: Handle, before: *mut i32) -> Status;
+    pub fn NtResetEvent(event: Handle, before: *mut i32) -> Status;
+    pub fn NtPulseEvent(event: Handle, before: *mut i32) -> Status;
+    pub fn NtCreateMutant(mutex: *mut Handle, access: u32, object: *const ObjectAttributes, taken: u8) -> Status;
+    pub fn NtReleaseMutant(mutex: Handle, before: *mut i32) -> Status;
+    pub fn NtCreateSemaphore(
+        semaphore: *mut Handle,
+        access: u32,
+        object: *const ObjectAttributes,
+        count: i32,
+        most: i32,
+    ) -> Status;
+    pub fn NtReleaseSemaphore(semaphore: Handle, count: i32, before: *mut i32) -> Status;
+    pub fn NtOpenEvent(event: *mut Handle, access: u32, object: *const ObjectAttributes) -> Status;
+    pub fn NtOpenMutant(mutex: *mut Handle, access: u32, object: *const ObjectAttributes) -> Status;
+    pub fn NtOpenSemaphore(semaphore: *mut Handle, access: u32, object: *const ObjectAttributes) -> Status;
+    pub fn NtWaitForSingleObject(object: Handle, alertable: u8, time: *const i64) -> Status;
+    pub fn NtWaitForMultipleObjects(
+        count: u32,
+        objects: *const Handle,
+        any: u32,
+        alertable: u8,
+        time: *const i64,
+    ) -> Status;
+    pub fn NtTerminateThread(thread: Handle, status: Status) -> Status;
+    pub fn NtSuspendThread(thread: Handle, before: *mut u32) -> Status;
+    pub fn NtResumeThread(thread: Handle, before: *mut u32) -> Status;
+    pub fn NtOpenThread(thread: *mut Handle, access: u32, object: *const ObjectAttributes, id: *const [u64; 2]) -> Status;
+    pub fn NtQueryInformationThread(
+        thread: Handle,
+        what: u32,
+        buffer: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> Status;
+    pub fn NtSetInformationThread(thread: Handle, what: u32, buffer: *const c_void, length: u32) -> Status;
+    pub fn NtQueryInformationProcess(
+        process: Handle,
+        what: u32,
+        buffer: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> Status;
+    pub fn NtSetInformationProcess(process: Handle, what: u32, buffer: *const c_void, length: u32) -> Status;
+    pub fn NtQueryObject(object: Handle, what: u32, buffer: *mut c_void, length: u32, returned: *mut u32) -> Status;
+    pub fn NtSetInformationObject(object: Handle, what: u32, buffer: *const c_void, length: u32) -> Status;
+    pub fn NtYieldExecution() -> Status;
+    pub fn NtGetCurrentProcessorNumber() -> u32;
+    pub fn NtQueryPerformanceCounter(counter: *mut i64, frequency: *mut i64) -> Status;
+    pub fn RtlVeloraCreateThread(
+        thread: *mut Handle,
+        function: *mut c_void,
+        argument: *mut c_void,
+        flags: u32,
+        stack: u64,
+        is_size: u8,
+        id: *mut u32,
+    ) -> Status;
+    pub safe fn RtlExitUserThread(status: Status) -> !;
+    pub safe fn RtlVeloraClearTls(index: u32);
+    pub fn RtlInitializeCriticalSectionAndSpinCount(section: *mut CriticalSection, spins: u32) -> Status;
+    pub fn RtlSleepConditionVariableCS(
+        variable: *mut *mut c_void,
+        section: *mut CriticalSection,
+        time: *const i64,
+    ) -> Status;
+    pub fn RtlSleepConditionVariableSRW(
+        variable: *mut *mut c_void,
+        lock: *mut *mut c_void,
+        time: *const i64,
+        flags: u32,
+    ) -> Status;
+    pub fn RtlAcquireSRWLockExclusive(lock: *mut *mut c_void);
+    pub fn RtlReleaseSRWLockExclusive(lock: *mut *mut c_void);
+    pub fn RtlRunOnceExecuteOnce(
+        once: *mut u64,
+        function: *const c_void,
+        argument: *mut c_void,
+        context: *mut *mut c_void,
+    ) -> Status;
+    pub fn RtlRunOnceBeginInitialize(once: *mut u64, flags: u32, context: *mut *mut c_void) -> Status;
+    pub fn RtlRunOnceComplete(once: *mut u64, flags: u32, context: *mut c_void) -> Status;
+    pub fn LdrGetDllHandle(
+        path: *const u16,
+        characteristics: *const u32,
+        name: *const UnicodeString,
+        base: *mut *mut u8,
+    ) -> Status;
+    pub fn LdrGetProcedureAddress(base: *mut u8, name: *const AnsiString, number: u32, address: *mut *mut u8) -> Status;
+    pub safe fn LdrDisableThreadCalloutsForDll(base: *mut u8) -> Status;
 }

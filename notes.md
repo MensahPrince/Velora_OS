@@ -6,7 +6,7 @@ What the work on Windows programs has put off, and why. `milestones.md` has the 
 
 `C:\` paths, `CreateFile`, `FindFirstFile`, `fopen` and `stat` are done. Left out:
 
-- **`OVERLAPPED`:** reading or writing at a place given with the call. With a file that's easy, and databases want it. Going on while it happens is a much bigger thing, for after threads.
+- **`OVERLAPPED`:** reading or writing at a place given with the call. With a file that's easy, and databases want it. Going on while it happens is a much bigger thing.
 - **`LockFile`,** and refusing others with the sharing flags. Programs that use a file as a lock will all think they have it.
 - **Files mapped into memory** (`CreateFileMapping`, `MapViewOfFile`).
 - **`GetModuleFileName`,** which programs use to find files beside them, `GetFinalPathNameByHandle`, `CreateHardLink`, and symbolic links as such.
@@ -17,9 +17,9 @@ What the work on Windows programs has put off, and why. `milestones.md` has the 
 
 ## The rest of `msvcrt.dll`
 
-It has 148 of Microsoft's more than 1,000 names. The others are added as programs ask: a program that needs one is refused with a message that names it.
+It has 157 of Microsoft's more than 1,000 names. The others are added as programs ask: a program that needs one is refused with a message that names it.
 
-- **Small and soon:** a plain C program that I built to see what's missing asked for `atoi`, `strtol`, `strtoul` (and the 64-bit ones), `qsort`, `rand`, `strtok`, `tolower`, `isdigit` and its companions, and `_time64`.
+- **Small and soon:** a plain C program that I built to see what's missing asked for `strtol`, `strtoul` (and the 64-bit ones), `qsort`, `rand`, `strtok`, `tolower`, `isdigit` and its companions, and `_time64`.
 - **Reading numbers with a fraction** (`strtod`, `scanf`): exact rounding needs care, as printing did.
 - **Maths:** MinGW puts some of it in the program, but not all. `__setusermatherr` does nothing until then.
 - **Wide `printf`** (`wprintf`, `swprintf`), and `wmain` programs' `__wgetmainargs`.
@@ -27,15 +27,17 @@ It has 148 of Microsoft's more than 1,000 names. The others are added as program
 - **Other locales and code pages.** There's only C's, and UTF-8.
 - **`*.c` in arguments.** Velora's shell expands it already, so this matters only for programs started some other way.
 
-## Waiting for threads
+## The rest of threads
 
-There's one thread in a Windows program, so these do nothing or don't lock. All of them must change in the round that brings threads:
+Threads, events, mutexes, semaphores, critical sections, `SRWLOCK`, condition variables and MinGW's pthreads are done (see `windows.md`). Left out:
 
-- Critical sections in `ntdll` only count. Entering one has to wait.
-- `_lock` and `_unlock` are empty, and the streams, descriptors, the `atexit` list and the heap have no locks of their own.
-- Thread-local variables need a copy for each thread, freed as it ends.
-- MinGW's own `_Thread_local` goes through `libwinpthread`, which wants events, semaphores, threads, `GetProcAddress` and `QueryPerformanceCounter`: about 55 functions in all. C++ programs probably need much the same.
-- Go programs need threads, `GetProcAddress`, events, waiting and completion ports.
+- **`WaitOnAddress`** is in ntdll, but programs ask for it from `api-ms-win-core-synch-l1-2-0.dll`, a name Velora doesn't know yet.
+- **Timers** (`CreateWaitableTimer`), **thread pools**, and **calls queued to a thread** (`QueueUserAPC`). Waits that can be interrupted by one just wait.
+- **`SignalObjectAndWait`.**
+- **Another thread's registers** (`GetThreadContext`), which debuggers and garbage collectors use. Refused.
+- **Times:** what ended threads used isn't counted, and the kernel's part isn't told apart.
+- **Priorities** are kept and change nothing.
+- **C++ and Go programs** haven't been tried. Go also needs completion ports.
 
 ## Waiting for exceptions
 
@@ -45,7 +47,7 @@ There's one thread in a Windows program, so these do nothing or don't lock. All 
 ## Bigger, and later
 
 - **`ucrtbase.dll`**, the C library of programs built with newer Visual Studio. It can share most of `msvcrt`'s code, but its `printf` rounds and prints infinity differently.
-- **Loading DLLs while running** (`LoadLibrary`, `GetProcAddress`).
+- **Loading DLLs while running** (`LoadLibrary`).
 - **Windows on the screen** (`user32.dll`, `gdi32.dll`). Whether to write those or adapt Wine's isn't decided.
 
 ## The machine's readings

@@ -29,6 +29,11 @@ __declspec(dllimport) DWORD local_number(void);
 __declspec(dllimport) int local_add(int more);
 __declspec(dllimport) int local_address(void);
 __declspec(dllimport) int local_order(void);
+__declspec(dllimport) int local_came(void);
+__declspec(dllimport) int local_went(void);
+__declspec(dllimport) HANDLE WINAPI CreateThread(void *security, ULONG64 stack, DWORD(WINAPI *function)(void *), void *argument, DWORD flags, DWORD *id);
+__declspec(dllimport) DWORD WINAPI WaitForSingleObject(HANDLE object, DWORD milliseconds);
+__declspec(dllimport) BOOL WINAPI GetExitCodeThread(HANDLE thread, DWORD *code);
 
 static int plain = 5;
 static _Thread_local int number = 1234;
@@ -115,6 +120,34 @@ static void slots(void) {
     check("Tls: nor freed", !TlsFree(1088) && !TlsFree(NONE));
 }
 
+static DWORD WINAPI look(void *argument) {
+    // As they are in the file, whatever the first thread has made of its own.
+    BYTE *block = blocks()[_tls_index];
+    DWORD size = (BYTE *)_tls_used.end - (BYTE *)_tls_used.start, right = 0;
+    right |= number == 1234 && zero == 0 && address == &plain && text[10] == 'e' ? 1 : 0;
+    right |= aligned == 64 && (ULONG64)&aligned % 64 == 0 ? 2 : 0;
+    right |= &number != argument && (BYTE *)&number > block && (BYTE *)&number < block + size ? 4 : 0;
+    right |= !block[size] && !block[size + ZEROS - 1] ? 8 : 0;
+    right |= local_add(0) == 41 && local_address() == 555 ? 16 : 0;
+    number = zero = 1;
+    local_add(9);
+    return right;
+}
+
+static void threads(void) {
+    int count = 0, right = 0;
+    for (int i = 0; i < 20; i++) {
+        DWORD code = 0;
+        HANDLE thread = CreateThread(NULL, 0, look, &number, 0, NULL);
+        count += thread && WaitForSingleObject(thread, 20000) == 0 && GetExitCodeThread(thread, &code);
+        right += code == 31;
+    }
+    check("threads started", count == 20);
+    check("each with variables of its own, as in the file", right == 20 && number == 1235);
+    check("the DLL was told of each: the callback, then the start", local_came() == 20020);
+    check("and as they ended", local_went() == 20020);
+}
+
 static int cleared;
 static void WINAPI clear(void *value) { cleared += *(int *)value; }
 
@@ -153,6 +186,7 @@ void start(void) {
         ExitProcess(0);
     }
     variables();
+    threads();
     slots();
     fiber_slots();
     print(failed ? "winlocals: some FAILED\n" : "winlocals: all passed\n");

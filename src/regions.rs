@@ -11,6 +11,7 @@
 // how each may be used, is still in the page table.
 // ============================================================
 
+use crate::scheduler::Pid;
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,6 +22,8 @@ pub struct Region {
     pub image: bool,
     /// The protection it was made with, as its system numbers them.
     pub protection: u32,
+    /// The thread it's for, and goes with, or 0.
+    pub thread: Pid,
 }
 
 /// A process's regions, in order, none overlapping another.
@@ -60,6 +63,19 @@ impl Regions {
         }
         self.0.insert(self.position(region.start), region);
         true
+    }
+
+    /// Take out those that are for threads which aren't there any more, if
+    /// `there` says so.
+    pub fn take_ended(&mut self, there: impl Fn(Pid) -> bool) -> Vec<Region> {
+        self.0.extract_if(.., |region| region.thread != 0 && !there(region.thread)).collect()
+    }
+
+    /// The one that starts at `start` is for `thread`.
+    pub fn give_to(&mut self, start: u64, thread: Pid) {
+        if let Some(region) = self.0.iter_mut().find(|region| region.start == start) {
+            region.thread = thread;
+        }
     }
 
     /// Take out the one that starts at `start`.

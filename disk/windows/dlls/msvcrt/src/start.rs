@@ -5,11 +5,11 @@
 // ============================================================
 
 use crate::kernel32::{ExitProcess, GetCommandLineW};
+use crate::locks::{self, Locked};
 use crate::{descriptor, signals, stream, text};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_void};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -167,35 +167,38 @@ pub unsafe extern "C" fn _initterm(mut from: *const Option<Function>, to: *const
     }
 }
 
-struct Global(UnsafeCell<Vec<Function>>);
-// SAFETY: a process has one thread. (With more, this needs a lock.)
-unsafe impl Sync for Global {}
 /// What to call at the end, the last first.
-static AT_EXIT: Global = Global(UnsafeCell::new(Vec::new()));
+static AT_EXIT: Locked<Vec<Function>> = Locked::new(Vec::new());
 /// The end has been seen to.
 static ENDED: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn atexit(function: Function) -> i32 {
-    // SAFETY: one thread, and nothing keeps a reference.
-    unsafe { (*AT_EXIT.0.get()).push(function) };
+    AT_EXIT.with(|functions| functions.push(function));
     0
 }
 
-/// All there is to do at the end, without ending.
-#[unsafe(no_mangle)]
-pub extern "C" fn _cexit() {
+fn call_at_exit() {
     ENDED.store(true, Relaxed);
     // One may add another, or end the program itself.
-    // SAFETY: as in atexit.
-    while let Some(function) = unsafe { (*AT_EXIT.0.get()).pop() } {
+    while let Some(function) = AT_EXIT.with(Vec::pop) {
         function();
     }
+}
+
+/// All there is to do at the end, without ending. If two threads do it at once,
+/// the second waits for the first.
+#[unsafe(no_mangle)]
+pub extern "C" fn _cexit() {
+    let _exit = locks::numbered(locks::EXIT).hold();
+    call_at_exit();
     stream::flush_all();
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn exit(code: i32) -> ! {
+    // Never given back: whoever else gets here has nothing left to do.
+    locks::numbered(locks::EXIT).enter();
     _cexit();
     ExitProcess(code as u32)
 }
@@ -215,7 +218,8 @@ pub extern "C" fn _exit(code: i32) -> ! {
 /// still gets written.
 pub fn process_ends() {
     if !ENDED.load(Relaxed) {
-        _cexit();
+        call_at_exit();
+        stream::flush_what_can_be();
     }
 }
 
@@ -249,13 +253,6 @@ pub extern "C" fn __set_app_type(_kind: i32) {}
 /// What to call for errors in maths functions, of which there are none yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn __setusermatherr(_function: *mut c_void) {}
-
-/// The library's own locks. (With more than one thread, these have to lock.)
-#[unsafe(no_mangle)]
-pub extern "C" fn _lock(_which: i32) {}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn _unlock(_which: i32) {}
 
 /// Finds what's to handle an exception in C code. Programs name it in their
 /// tables, but nothing calls it until there are exceptions. 1: look further.

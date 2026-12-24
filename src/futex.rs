@@ -50,7 +50,7 @@ const CHANNEL_FUTEX: Channel = 0xF7 << 56;
 
 /// The channel waiters on the word at `addr` sleep on (see the top of this
 /// file).
-fn channel(addr: u64) -> Channel {
+pub fn channel(addr: u64) -> Channel {
     let key = match crate::memory::shared_physical_address(VirtAddr::new_truncate(addr)) {
         Some(physical) => physical ^ 0x5348_4152_4544, // "SHARED": apart from private keys
         None => scheduler::current_page_table().start_address().as_u64().rotate_left(23) ^ addr,

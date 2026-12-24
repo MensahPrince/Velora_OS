@@ -11,8 +11,9 @@
 //   fls.rs      slots for values with a function to clear them up
 //   heap.rs     the heaps, which malloc is made of
 //   loader.rs   starting a program: its DLLs, and connecting them
-//   locks.rs    critical sections
+//   locks.rs    critical sections, and the other locks that aren't handles
 //   message.rs  saying why a program can't start
+//   threads.rs  starting and ending threads
 //
 // Written from Microsoft's description of the PE format, and from learning
 // how Wine and ReactOS go about it. No code is theirs.
@@ -29,6 +30,7 @@ mod heap;
 mod loader;
 mod locks;
 mod message;
+mod threads;
 
 use nt::Status;
 
