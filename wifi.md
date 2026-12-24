@@ -80,3 +80,12 @@ At first: 20 MHz channels, 2.4 GHz and simple speeds, so slower than under Linux
 - **Lending the card to QEMU** may not work; then it's the stick each time.
 - **The time event and speeds** are where OpenBSD's driver had to be careful too.
 - **Radio rules:** channels and power depend on the country. The firmware enforces them on the Intel card; Velora must not work around that.
+
+## Other people's machines
+
+Velora is to run on more than these two laptops, so from the first step:
+
+- **A table of cards,** by PCI number, says which driver and which firmware file each one needs. A new card of a known family should be a new line, and a try on a real one.
+- **What a family shares is kept apart from what one chip needs,** and joining a network from both.
+- **An unknown card is never touched.** The log gives its numbers, so that whoever has it can report them.
+- **Firmware is on the stick,** for every card in the table: without it there's no network to download it with. Later, packages can bring more.

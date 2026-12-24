@@ -72,7 +72,17 @@ None at the moment.
 - **More of the filesystem:** a journal (ext3) or `fsck` on Velora itself, mounting a second disk, indexed directories.
 - **Loading programs by mapping their page-cache pages** instead of copying them.
 - **Address space randomisation** for PIE programs, the stack and `mmap`.
-- **A real PC:** Velora starts from a USB stick and runs from memory on two laptops (`stick.md`). It has no network there yet, and can't keep files.
+- **A real PC:** Velora starts from a USB stick and runs from memory on two laptops (`stick.md`). The wired port works on one of them (`rtl8168.md`), Wi-Fi is being worked on (`wifi.md`), and it can't keep files yet.
 - **Power:** the power button, sleep, and an RTC alarm.
 - **More of the disks,** when something needs it: several commands at once (NCQ), disks plugged in while running, 4096-byte sectors, NVMe, and `/dev/sda` itself. See the end of `sata.md`.
 - **USB** (xHCI): keyboards and storage on real hardware.
+
+## Programs from Linux distributions
+
+The aim is to install and run other distributions' programs, in this order:
+
+1. **Keeping files on a real PC,** or nothing installed is there after a restart.
+2. **A package manager with Alpine's packages (`apk`):** they're built for musl, which Velora already runs.
+3. **glibc programs,** which is what Fedora, Arch, Debian and most others have: its dynamic linker, and the syscalls it wants.
+4. **A distribution in a folder of its own,** with its own libraries and package manager (`chroot`, then mounts and namespaces), so that they don't mix.
+5. **AppImage:** glibc, and FUSE or unpacking it first. Most are graphical, so they also need the desktop.
