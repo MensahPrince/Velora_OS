@@ -586,6 +586,16 @@ pub fn device_memory(phys: u64, size: u64) -> Option<u64> {
         .then_some(start)
 }
 
+/// Whether there's anything at `address`, for the kernel's own table: for
+/// the panic handler, so it takes no locks.
+pub fn is_mapped(address: u64) -> bool {
+    use x86_64::structures::paging::{OffsetPageTable, Translate};
+    let Some(offset) = PHYSICAL_MEMORY_OFFSET.try_lock().and_then(|offset| *offset) else { return false };
+    let (frame, _) = x86_64::registers::control::Cr3::read();
+    let table = unsafe { &mut *(offset + frame.start_address().as_u64()).as_mut_ptr() };
+    unsafe { OffsetPageTable::new(table, offset) }.translate_addr(VirtAddr::new(address)).is_some()
+}
+
 /// Have the processor gather writes to a device's memory, `size` bytes at
 /// physical address `phys`, and send many at once ("write-combining"): right
 /// for a screen's pixels, and wrong for registers. In the map of physical

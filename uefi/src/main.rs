@@ -12,6 +12,11 @@
 //   stack after that.
 // - 0xA0000 to 0x100000 at the same addresses, for VGA's memory.
 //
+// Built for a USB stick (scripts/make-stick.sh), it also reads the files into
+// memory, from \VELORA\FILES.PAK on the volume it was itself started from,
+// and tells the kernel where they are. The kernel then leaves every disk
+// alone.
+//
 // It calls the firmware directly, by the offsets and numbers in the UEFI
 // specification: it needs too few of its functions for a library.
 // ============================================================
@@ -29,6 +34,9 @@ use core::ptr::null_mut;
 use handoff::{Handoff, Screen};
 
 static KERNEL: &[u8] = include_bytes!(env!("VELORA_KERNEL"));
+
+/// Whether this is the loader for a USB stick.
+const STICK: bool = option_env!("VELORA_STICK").is_some();
 
 const PAGE: u64 = 4096;
 const LARGE_PAGE: u64 = 2 << 20;
@@ -57,6 +65,8 @@ const LOADER_CODE: u32 = 1;
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
 const GRAPHICS: Guid = Guid(0x9042a9de, 0x23dc, 0x4a38, [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a]);
+const LOADED_IMAGE: Guid = Guid(0x5b1b31a1, 0x9562, 0x11d2, [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+const FILE_SYSTEM: Guid = Guid(0x964e5b22, 0x6459, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 const ACPI_2: Guid = Guid(0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81]);
 
 #[repr(C)]
@@ -95,13 +105,41 @@ struct BootServices {
     allocate_pages: extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
     _free_pages: usize,
     memory_map: extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status,
-    _5_to_25: [usize; 21],
+    _5_to_15: [usize; 11],
+    handle_protocol: extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status,
+    _17_to_25: [usize; 9],
     exit: extern "efiapi" fn(Handle, usize) -> Status,
     _27: usize,
     stall: extern "efiapi" fn(usize) -> Status,
     watchdog: extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
     _30_to_36: [usize; 7],
     locate_protocol: extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
+}
+
+/// About this program.
+#[repr(C)]
+struct LoadedImage {
+    _revision_to_system: [usize; 3],
+    /// What it was read from.
+    device: Handle,
+}
+
+#[repr(C)]
+struct FileSystem {
+    revision: u64,
+    open_volume: extern "efiapi" fn(*mut FileSystem, *mut *mut File) -> Status,
+}
+
+/// An open file or directory.
+#[repr(C)]
+struct File {
+    revision: u64,
+    /// (this; the new one; its name; how: 1 to read; attributes)
+    open: extern "efiapi" fn(*mut File, *mut *mut File, *const u16, u64, u64) -> Status,
+    close: extern "efiapi" fn(*mut File) -> Status,
+    _delete: usize,
+    /// (this; how much, and how much it was; where to)
+    read: extern "efiapi" fn(*mut File, *mut usize, *mut u8) -> Status,
 }
 
 #[repr(C)]
@@ -290,6 +328,121 @@ fn find_acpi(firmware: &Firmware) -> u64 {
         .map_or(0, |table| table.table)
 }
 
+/// CRC-32, as zlib has it, over what `add` is given.
+struct Checksum {
+    table: [u32; 256],
+    value: u32,
+}
+
+impl Checksum {
+    fn new() -> Checksum {
+        let table = core::array::from_fn(|i| (0..8).fold(i as u32, |value, _| value >> 1 ^ if value & 1 != 0 { 0xEDB8_8320 } else { 0 }));
+        Checksum { table, value: !0 }
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.value = self.value >> 8 ^ self.table[(self.value as u8 ^ byte) as usize];
+        }
+    }
+}
+
+/// The files' volume, read from the USB stick into memory: where, and how
+/// big. The file has only the parts that aren't zeros:
+///
+/// - `PACK_MAGIC`; the CRC-32 of all that comes after it (4 bytes); how many
+///   parts there are (4); the volume's size (8);
+/// - each part's place in the volume and its length (8 each);
+/// - the parts, one after another.
+fn load_files(firmware: &Firmware, image: Handle) -> (u64, u64) {
+    const PACK_MAGIC: &[u8] = b"VELORA FILES v01";
+    const HEADER: usize = 32;
+    // Some firmware can't read much at once.
+    const MOST: u64 = 1 << 20;
+
+    let protocol = |handle: Handle, which: &Guid| {
+        let mut found: *mut c_void = null_mut();
+        if (firmware.boot().handle_protocol)(handle, which, &mut found) != 0 || found.is_null() {
+            firmware.fail("the firmware can't read the USB stick");
+        }
+        found
+    };
+    // The stick itself, not whatever else has files.
+    let device = unsafe { (*(protocol(image, &LOADED_IMAGE) as *const LoadedImage)).device };
+    let volume = protocol(device, &FILE_SYSTEM) as *mut FileSystem;
+    let (mut root, mut file): (*mut File, *mut File) = (null_mut(), null_mut());
+    if unsafe { ((*volume).open_volume)(volume, &mut root) } != 0 {
+        firmware.fail("the firmware can't read the USB stick");
+    }
+    let mut name = [0u16; 32];
+    for (to, from) in name.iter_mut().zip("\\VELORA\\FILES.PAK".encode_utf16()) {
+        *to = from;
+    }
+    if unsafe { ((*root).open)(root, &mut file, name.as_ptr(), 1, 0) } != 0 {
+        firmware.fail("there's no \\VELORA\\FILES.PAK on the USB stick");
+    }
+
+    let mut checksum = Checksum::new();
+    // Safety, for all of these: `to` is memory got for this, with room.
+    let read = |to: u64, length: u64| {
+        let mut done = 0;
+        while done < length {
+            let mut count = (length - done).min(MOST) as usize;
+            if unsafe { ((*file).read)(file, &mut count, (to + done) as *mut u8) } != 0 || count == 0 {
+                firmware.fail("FILES.PAK can't be read, or part of it is missing");
+            }
+            done += count as u64;
+        }
+    };
+    let bytes = |at: u64, length: u64| unsafe { core::slice::from_raw_parts(at as *const u8, length as usize) };
+    let field = |at: u64| unsafe { (at as *const u64).read() };
+
+    let header = firmware.pages(1);
+    read(header, HEADER as u64);
+    let start = bytes(header, HEADER as u64);
+    let sum = u32::from_le_bytes([start[16], start[17], start[18], start[19]]);
+    let parts = u32::from_le_bytes([start[20], start[21], start[22], start[23]]) as u64;
+    let size = field(header + 24);
+    if start[..16] != *PACK_MAGIC || parts > 1 << 20 || size > 1 << 40 {
+        firmware.fail("FILES.PAK isn't one of Velora's");
+    }
+    checksum.add(&start[20..]);
+    let list = firmware.pages((parts * 16).div_ceil(PAGE).max(1));
+    read(list, parts * 16);
+    checksum.add(bytes(list, parts * 16));
+
+    let memory = firmware.pages(size.div_ceil(PAGE).max(1));
+    let part = |i: u64| (field(list + i * 16), field(list + i * 16 + 8));
+    let total = (0..parts).map(|i| part(i).1).fold(0, u64::saturating_add).max(1);
+    let (mut done, mut dots) = (0u64, 0);
+    firmware.print("Velora: reading the files into memory ");
+    for (at, length) in (0..parts).map(part) {
+        if at.checked_add(length).is_none_or(|end| end > size) {
+            firmware.fail("FILES.PAK is damaged");
+        }
+        // A long part takes a while: say how far it is as it goes.
+        for from in (0..length).step_by(MOST as usize) {
+            let count = (length - from).min(MOST);
+            read(memory + at + from, count);
+            checksum.add(bytes(memory + at + from, count));
+            done += count;
+            while dots < done * 20 / total {
+                firmware.print(".");
+                dots += 1;
+            }
+        }
+    }
+    if !checksum.value != sum {
+        firmware.fail("FILES.PAK is damaged: copy it to the USB stick again");
+    }
+    unsafe {
+        ((*file).close)(file);
+        ((*root).close)(root);
+    }
+    firmware.print(" done\r\n");
+    (memory, size)
+}
+
 /// Room for the firmware's memory map: PCs' have a few hundred entries.
 #[repr(C, align(16))]
 struct MapBuffer([u8; 128 << 10]);
@@ -420,6 +573,13 @@ extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> Status
     let (screen, screen_size) = find_screen(&firmware);
     let acpi = find_acpi(&firmware);
 
+    let (files, files_size) = if STICK { load_files(&firmware, image) } else { (0, 0) };
+    if STICK {
+        // It stays on the screen until the kernel draws there: if this is
+        // the last that's seen, that never happened.
+        firmware.print("Velora: starting the kernel\r\n");
+    }
+
     let tables = Tables { firmware: &firmware, root: firmware.pages(1) };
     let entry = load_kernel(&firmware, &tables);
 
@@ -473,7 +633,7 @@ extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> Status
         asm!("cli", options(nomem, nostack));
         old_interrupts();
         (info as *mut BootInfo).write(BootInfo::new(memory_map(map), None, 0, PHYSICAL_OFFSET));
-        ((info + handoff::OFFSET as u64) as *mut Handoff).write(Handoff { magic: handoff::MAGIC, screen, acpi });
+        ((info + handoff::OFFSET as u64) as *mut Handoff).write(Handoff { magic: handoff::MAGIC, screen, acpi, files, files_size });
         // No-execute pages.
         const EFER: u32 = 0xC000_0080;
         write_msr(EFER, read_msr(EFER) | 1 << 11);

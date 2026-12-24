@@ -51,4 +51,3 @@ There's one thread in a Windows program, so these do nothing or don't lock. All 
 ## Not certain
 
 - Nothing here has been tried on real Windows. What Wine and Microsoft's documentation disagree on is listed under "Tests" in `windows.md`.
-- If the disk image can't be built, because a DLL or a test program doesn't compile, `build.rs` leaves a blank `fs.img` until the next build that works. It should keep the old one.

@@ -13,6 +13,11 @@
 // channel 2 (the one wired to the PC speaker, so using it disturbs
 // nothing else). The RTC is assumed to hold UTC, which is what QEMU gives
 // it by default.
+//
+// Many PCs since about 2016 have the PIT switched off to save power. They
+// have an HPET, a newer timer whose place ACPI says, which can stand in for
+// the PIT's channel 0 on the same interrupt line. `settle` turns to it if
+// the PIT doesn't count, or its interrupt doesn't come.
 // ============================================================
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -69,16 +74,131 @@ pub fn now() -> (u64, u64) {
     )
 }
 
-/// Measure the TSC's rate and read the date and time from the RTC. Call
+/// Measure the TSC's rate (if the PIT counts: otherwise `settle` does) and read the date and time from the RTC. Call
 /// once, early in boot.
 pub fn init() {
-    let hz = measure_tsc_hz();
+    let hz = measure_tsc_hz().unwrap_or(0);
     BOOT_TSC.store(rdtsc(), Ordering::Relaxed);
     TSC_HZ.store(hz, Ordering::Relaxed);
     BOOT_EPOCH_SECONDS.store(read_rtc_epoch_seconds(), Ordering::Relaxed);
     set_timer_rate(TIMER_HZ);
-    crate::serial_println!("[time]  TSC runs at {} MHz; timer at {} Hz", hz / 1_000_000, TIMER_HZ);
+    if hz == 0 {
+        crate::serial_println!("[time]  the PIT doesn't count");
+    } else {
+        crate::serial_println!("[time]  TSC runs at {} MHz; timer at {} Hz", hz / 1_000_000, TIMER_HZ);
+    }
 }
+
+/// Timer interrupts so far, as `settle` counts them.
+static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Called for each timer interrupt.
+pub fn count_tick() {
+    TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Make sure the clock runs and the timer interrupt comes, with the HPET's
+/// help if the PIT is no use. Without one or the other nothing that waits
+/// would ever go on, so this says so and stops. Call once, when interrupts
+/// are on and the ACPI tables have been read.
+pub fn settle() {
+    let ticks_come = || {
+        let (ticks, start) = (TICKS.load(Ordering::Relaxed), uptime_nanos());
+        while uptime_nanos() - start < 100_000_000 {
+            if TICKS.load(Ordering::Relaxed) > ticks + 2 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    };
+    if tsc_hz() != 0 && ticks_come() {
+        return;
+    }
+    let hpet = Hpet::find().expect("this machine has no timer that Velora knows");
+    if tsc_hz() == 0 {
+        let hz = hpet.measure_tsc_hz();
+        BOOT_TSC.store(rdtsc(), Ordering::Relaxed);
+        TSC_HZ.store(hz, Ordering::Relaxed);
+    }
+    hpet.replace_pit(TIMER_HZ);
+    assert!(ticks_come(), "the timer's interrupts don't come, from the PIT or the HPET");
+    crate::serial_println!("[time]  TSC runs at {} MHz; timer at {} Hz, from the HPET", tsc_hz() / 1_000_000, TIMER_HZ);
+}
+
+/// The HPET: a counter in memory, and timers that compare theirs with it.
+struct Hpet {
+    base: *mut u8,
+    /// How long one count takes, in millionths of a nanosecond.
+    period: u64,
+}
+
+impl Hpet {
+    const ABOUT: usize = 0;
+    const CONFIG: usize = 0x10;
+    const COUNTER: usize = 0xF0;
+    const TIMER_CONFIG: usize = 0x100;
+    const TIMER_WHEN: usize = 0x108;
+
+    fn find() -> Option<Hpet> {
+        let base = crate::memory::device_memory(crate::acpi::hpet()?, 1024)? as *mut u8;
+        let about = unsafe { (base.add(Hpet::ABOUT) as *const u64).read_volatile() };
+        let period = about >> 32;
+        // At most 100 ns, says its specification. And it must be able to
+        // stand in for the PIT.
+        const CAN_REPLACE: u64 = 1 << 15;
+        ((1..=100_000_000).contains(&period) && about & CAN_REPLACE != 0).then_some(Hpet { base, period })
+    }
+
+    fn read(&self, register: usize) -> u64 {
+        unsafe { (self.base.add(register) as *const u64).read_volatile() }
+    }
+
+    fn write(&self, register: usize, value: u64) {
+        unsafe { (self.base.add(register) as *mut u64).write_volatile(value) };
+    }
+
+    /// Counts in `nanos`.
+    fn counts(&self, nanos: u64) -> u64 {
+        nanos * 1_000_000 / self.period
+    }
+
+    /// Count TSC cycles for 10 ms.
+    fn measure_tsc_hz(&self) -> u64 {
+        self.write(Hpet::CONFIG, 1); // count, and nothing else
+        // The counter may have only 32 bits.
+        let now = || self.read(Hpet::COUNTER) as u32;
+        let (first, start) = (now(), rdtsc());
+        let wanted = self.counts(10_000_000);
+        loop {
+            let (counted, cycles) = (now().wrapping_sub(first) as u64, rdtsc() - start);
+            if counted >= wanted {
+                return (cycles as u128 * 1_000_000_000_000_000 / (counted as u128 * self.period as u128)) as u64;
+            }
+            assert!(cycles < STUCK, "the HPET doesn't count");
+        }
+    }
+
+    /// Interrupt `hz` times a second, on the PIT's line.
+    fn replace_pit(&self, hz: u64) {
+        const INTERRUPT: u64 = 1 << 2;
+        const AGAIN: u64 = 1 << 3;
+        const SET_BOTH: u64 = 1 << 6;
+        const ONLY_32_BITS: u64 = 1 << 8;
+        const COUNT: u64 = 1;
+        const REPLACE: u64 = 1 << 1;
+        let every = self.counts(1_000_000_000 / hz);
+        self.write(Hpet::CONFIG, 0);
+        self.write(Hpet::COUNTER, 0);
+        self.write(Hpet::TIMER_CONFIG, INTERRUPT | AGAIN | SET_BOTH | ONLY_32_BITS);
+        self.write(Hpet::TIMER_WHEN, every); // the first time
+        self.write(Hpet::TIMER_WHEN, every); // and how long to the next
+        self.write(Hpet::CONFIG, COUNT | REPLACE);
+    }
+}
+
+/// More TSC cycles than 10 ms can be: over a tenth of a second.
+const STUCK: u64 = 1_000_000_000;
 
 /// How often the timer interrupt fires, and so how often the scheduler
 /// switches. The PC's default is 18.2 Hz, which left a waiting program up
@@ -100,8 +220,9 @@ fn set_timer_rate(hz: u64) {
     }
 }
 
-/// Count TSC cycles across a 10 ms countdown on PIT channel 2.
-fn measure_tsc_hz() -> u64 {
+/// Count TSC cycles across a 10 ms countdown on PIT channel 2. `None` if it
+/// never ends, or ends at once: there's no PIT, or it's switched off.
+fn measure_tsc_hz() -> Option<u64> {
     let mut control: Port<u8> = Port::new(0x61); // channel 2 gate (bit 0), speaker (bit 1), output (bit 5)
     let mut mode: Port<u8> = Port::new(0x43);
     let mut channel2: Port<u8> = Port::new(0x42);
@@ -118,10 +239,11 @@ fn measure_tsc_hz() -> u64 {
         // Raising the gate starts the countdown.
         control.write((original & !0x02) | 0x01);
         let start = rdtsc();
-        while control.read() & 0x20 == 0 {}
-        let end = rdtsc();
+        while control.read() & 0x20 == 0 && rdtsc() - start < STUCK {}
+        let cycles = rdtsc() - start;
         control.write(original);
-        (end - start) * CALIBRATION_DIVISOR
+        // No processor with 64 bits is slower than 100 MHz.
+        (1_000_000..STUCK).contains(&cycles).then_some(cycles * CALIBRATION_DIVISOR)
     }
 }
 
@@ -139,7 +261,12 @@ fn cmos_read(register: u8) -> u8 {
 /// progress and reads until two passes agree.
 fn read_rtc_epoch_seconds() -> u64 {
     let read_all = || {
-        while cmos_read(0x0A) & 0x80 != 0 {} // update in progress
+        // Not while it's changing them, which takes 2 ms at most.
+        for _ in 0..100_000 {
+            if cmos_read(0x0A) & 0x80 == 0 {
+                break;
+            }
+        }
         [cmos_read(0x00), cmos_read(0x02), cmos_read(0x04), cmos_read(0x07), cmos_read(0x08), cmos_read(0x09)]
     };
     let mut values = read_all();

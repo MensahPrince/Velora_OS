@@ -1,7 +1,8 @@
 // ============================================================
 // acpi.rs
-// The little of ACPI that's needed to turn the machine off: which register
-// does it, and what to write there. Both differ between machines, and the
+// The little of ACPI that's needed: where the HPET is, a clock that
+// src/time.rs may have to use, and how to turn the machine off, which is
+// which register does it, and what to write there. These differ between machines, and the
 // firmware's tables say: UEFI gives the address of the first one (see
 // src/handoff.rs), and a BIOS leaves it where it can be searched for.
 //
@@ -13,6 +14,7 @@
 
 use alloc::vec::Vec;
 use conquer_once::spin::OnceCell;
+use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::instructions::port::Port;
 
 struct PowerOff {
@@ -25,6 +27,13 @@ struct PowerOff {
     enable: Option<(u16, u8)>,
 }
 
+/// The HPET's physical address, or 0.
+static HPET: AtomicU64 = AtomicU64::new(0);
+
+pub fn hpet() -> Option<u64> {
+    Some(HPET.load(Ordering::Relaxed)).filter(|address| *address != 0)
+}
+
 static POWER_OFF: OnceCell<PowerOff> = OnceCell::uninit();
 
 /// In a control register: ACPI is on; and go to sleep now.
@@ -33,7 +42,14 @@ const SLEEP: u16 = 1 << 13;
 
 /// Read the tables. `root` is the first one's address, if the loader said.
 pub fn init(root: Option<u64>) {
-    match root.or_else(search).and_then(read_tables) {
+    let tables = root.or_else(search).and_then(read_tables).unwrap_or_default();
+    if let Some(address) = tables.iter().find(|table| table.starts_with(b"HPET")).and_then(|table| {
+        // Its address, after what kind that is: 0 for memory.
+        number::<8>(table, 44).filter(|_| table.get(40) == Some(&0))
+    }) {
+        HPET.store(address, Ordering::Relaxed);
+    }
+    match how_to_power_off(&tables) {
         Some(found) => {
             crate::serial_println!("[acpi]  power off: ports {:x?}, sleep types {:?}", found.controls, found.types);
             POWER_OFF.init_once(|| found);
@@ -121,7 +137,8 @@ fn table(address: u64) -> Option<Vec<u8>> {
     read(address, size).filter(|table| adds_up(table))
 }
 
-fn read_tables(root: u64) -> Option<PowerOff> {
+/// Every table that the one at `root` leads to.
+fn read_tables(root: u64) -> Option<Vec<Vec<u8>>> {
     let pointer = read(root, 20).filter(|root| root.starts_with(ROOT_SIGNATURE) && adds_up(root))?;
     // The list of tables: from revision 2 on there's one with 64-bit
     // addresses.
@@ -130,7 +147,10 @@ fn read_tables(root: u64) -> Option<PowerOff> {
         Some(list) => list[36..].chunks_exact(8).filter_map(|entry| number::<8>(entry, 0)).collect(),
         None => table(number::<4>(&pointer, 16)?)?[36..].chunks_exact(4).filter_map(|entry| number::<4>(entry, 0)).collect(),
     };
-    let tables: Vec<Vec<u8>> = tables.into_iter().filter_map(table).collect();
+    Some(tables.into_iter().filter_map(table).collect())
+}
+
+fn how_to_power_off(tables: &[Vec<u8>]) -> Option<PowerOff> {
     let fixed = tables.iter().find(|table| table.starts_with(b"FACP"))?;
 
     // The registers: by port number, or in newer tables also by an address

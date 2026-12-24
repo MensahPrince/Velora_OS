@@ -105,6 +105,7 @@ const SYS_GETPID: u64 = 39;
 const SYS_SENDFILE: u64 = 40;
 const SYS_EXIT: u64 = 60;
 const SYS_UNAME: u64 = 63;
+const SYS_SYSLOG: u64 = 103;
 const SYS_FCNTL: u64 = 72;
 const SYS_FLOCK: u64 = 73;
 const SYS_FSYNC: u64 = 74;
@@ -457,6 +458,7 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         SYS_UMASK => scheduler::set_current_umask(a1 as u16 & 0o777) as i64,
         SYS_ARCH_PRCTL => linux_arch_prctl(a1, a2),
         SYS_UNAME => linux_uname(a1),
+        SYS_SYSLOG => linux_syslog(a1, a2, a3),
         SYS_EXIT => process::exit_thread(a1),
         SYS_EXIT_GROUP => process::exit(a1),
 
@@ -2200,6 +2202,34 @@ fn linux_uname(buf: u64) -> i64 {
     }
     copy_to_user(buf, &out);
     0
+}
+
+/// syslog(type, buf, len), for `dmesg`: the kernel's own messages. Reading
+/// all that's kept (3), and how much that can be (10), are for anyone, as
+/// on Linux by default; what the console shows (6 to 8) is accepted and
+/// changes nothing. There's no reading as they come, and no clearing.
+fn linux_syslog(kind: u64, buf: u64, len: u64) -> i64 {
+    match kind as u32 {
+        3 => {
+            if buf == 0 || (len as i32) < 0 {
+                return -EINVAL;
+            }
+            let end = crate::serial::messages_end();
+            let start = end - end.min(len as usize).min(crate::serial::LOG_SIZE);
+            // In parts, as the kernel's stack is small.
+            let mut part = [0u8; 1024];
+            let mut at = start;
+            while at < end {
+                let count = crate::serial::read_messages(at, &mut part[..(end - at).min(1024)]);
+                copy_to_user(buf + (at - start) as u64, &part[..count]);
+                at += count;
+            }
+            (end - start) as i64
+        }
+        6..=8 => 0,
+        10 => crate::serial::LOG_SIZE as i64,
+        _ => -EINVAL,
+    }
 }
 
 /// The clocks there are, by id (a `clockid_t`, an int), as Linux's

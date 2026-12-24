@@ -3,12 +3,17 @@
 // The machine's disks, whichever way they're attached: to an old IDE
 // controller (src/ata.rs) or by SATA (src/ahci.rs). src/fs.rs only sees
 // this.
+//
+// Or there's a single one that isn't a disk: memory, which the UEFI loader
+// has filled from a USB stick (see stick.md). Then the drivers for real
+// disks are never started, so nothing on this machine's own can change.
 // ============================================================
 
 use crate::error::Error;
 use crate::{ahci, ata, pci};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 pub const SECTOR_SIZE: usize = 512;
@@ -21,7 +26,12 @@ pub enum Drive {
     Ide(ata::Drive),
     /// Counting from 0.
     Sata(usize),
+    Memory,
 }
+
+/// Where `Drive::Memory` is, in the map of physical memory.
+static MEMORY: AtomicU64 = AtomicU64::new(0);
+static MEMORY_SECTORS: AtomicU64 = AtomicU64::new(0);
 
 /// A disk, and how many sectors of it can be reached.
 #[derive(Debug, Clone, Copy)]
@@ -32,9 +42,26 @@ pub struct Disk {
 
 static DISKS: Mutex<Vec<Disk>> = Mutex::new(Vec::new());
 
-/// Find the disks: once, at boot.
-pub fn init() {
+/// Find the disks: once, at boot. If the files are in memory, at `files`
+/// (the physical address, and the size), that's the only one, and nothing
+/// is asked of any other.
+pub fn init(files: Option<(u64, u64)>) {
     let mut disks = Vec::new();
+    if let Some((address, size)) = files {
+        match crate::memory::device_memory(address, size) {
+            Some(at) => {
+                MEMORY.store(at, Ordering::Relaxed);
+                MEMORY_SECTORS.store(size / SECTOR_SIZE as u64, Ordering::Relaxed);
+                disks.push(Disk { drive: Drive::Memory, sectors: size / SECTOR_SIZE as u64 });
+                crate::serial_println!("[disk]  {} MiB of files in memory; this machine's disks are left alone", size >> 20);
+            }
+            None => {
+                crate::serial_println!("[disk]  FAILED: the files are out of reach, at {:#x}", address);
+            }
+        }
+        *DISKS.lock() = disks;
+        return;
+    }
     for drive in [ata::Drive::Primary, ata::Drive::Secondary] {
         if let Some(sectors) = ata::sectors(drive) {
             disks.push(Disk { drive: Drive::Ide(drive), sectors: (sectors as u64).min(IDE_END) });
@@ -64,6 +91,14 @@ impl Drive {
                 Ok(())
             }
             Drive::Sata(index) => ahci::read(index, lba, buffers),
+            Drive::Memory => {
+                let mut from = in_memory(lba, buffers.iter().map(|buffer| buffer.len()).sum())?;
+                for buffer in buffers {
+                    unsafe { core::ptr::copy_nonoverlapping(from, buffer.as_mut_ptr(), buffer.len()) };
+                    from = unsafe { from.add(buffer.len()) };
+                }
+                Ok(())
+            }
         }
     }
 
@@ -76,6 +111,14 @@ impl Drive {
                 Ok(())
             }
             Drive::Sata(index) => ahci::write(index, lba, buffers),
+            Drive::Memory => {
+                let mut to = in_memory(lba, buffers.iter().map(|buffer| buffer.len()).sum())?;
+                for buffer in buffers {
+                    unsafe { core::ptr::copy_nonoverlapping(buffer.as_ptr(), to, buffer.len()) };
+                    to = unsafe { to.add(buffer.len()) };
+                }
+                Ok(())
+            }
         }
     }
 
@@ -87,16 +130,19 @@ impl Drive {
                 Ok(())
             }
             Drive::Sata(index) => ahci::flush(index),
+            Drive::Memory => Ok(()),
         }
     }
 
     /// Linux's number for partition `partition` of it (0 for all of it):
-    /// 3 and 0 to 127 for /dev/hda and hdb, 8 and 0 to 255 for /dev/sda on.
+    /// 3 and 0 to 127 for /dev/hda and hdb, 8 and 0 to 255 for /dev/sda on,
+    /// 1 and 0 for /dev/ram0.
     pub fn number(self, partition: u64) -> (u64, u64) {
         match self {
             Drive::Ide(ata::Drive::Primary) => (3, partition),
             Drive::Ide(ata::Drive::Secondary) => (3, 64 + partition),
             Drive::Sata(index) => (8, 16 * index as u64 + partition),
+            Drive::Memory => (1, partition),
         }
     }
 
@@ -106,8 +152,20 @@ impl Drive {
             Drive::Ide(ata::Drive::Primary) => ("hd", 0),
             Drive::Ide(ata::Drive::Secondary) => ("hd", 1),
             Drive::Sata(index) => ("sd", index as u8),
+            Drive::Memory => return String::from("ram0"),
         };
         let letter = (b'a' + index) as char;
         if partition == 0 { alloc::format!("{kind}{letter}") } else { alloc::format!("{kind}{letter}{partition}") }
     }
+}
+
+/// Where sector `lba` of `Drive::Memory` is, with `bytes` from there on all
+/// inside it.
+fn in_memory(lba: u64, bytes: usize) -> Result<*mut u8, Error> {
+    let sectors = MEMORY_SECTORS.load(Ordering::Relaxed);
+    let end = lba.checked_add(bytes.div_ceil(SECTOR_SIZE) as u64).ok_or(Error::DeviceFailed)?;
+    if end > sectors {
+        return Err(Error::DeviceFailed);
+    }
+    Ok((MEMORY.load(Ordering::Relaxed) + lba * SECTOR_SIZE as u64) as *mut u8)
 }

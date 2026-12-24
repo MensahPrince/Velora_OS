@@ -22,11 +22,12 @@
 // or `mke2fs`/`debugfs` (e2fsprogs): `cargo test`'s QEMU invocation never
 // attaches the second drive at all (see Cargo.toml's `test-args` vs
 // `run-args`), so tests must keep working with no `fs.img` present.
-// `cargo run` does attach it unconditionally, so a placeholder
-// (unformatted, all-zero) image is still written even when the real
-// toolchain is missing — QEMU needs *a* file to exist there regardless,
-// and src/fs.rs treats a drive without an ext2 superblock as having no
-// files rather than panicking.
+// `cargo run` does attach it unconditionally, so if there's no image from
+// before, a placeholder (unformatted, all-zero) is still written even when
+// the real toolchain is missing — QEMU needs *a* file to exist there
+// regardless, and src/fs.rs treats a drive without an ext2 superblock as
+// having no files rather than panicking. An image that's there stays as it
+// is when a new one can't be made.
 // ============================================================
 
 use std::env;
@@ -226,12 +227,14 @@ fn main() {
 
     if let Err(reason) = build_fs_image(&manifest_dir, &link_script, &out_dir, &fs_image) {
         println!(
-            "cargo:warning=fs.img: skipping the disk image build ({reason}); \
-             writing a blank placeholder instead. Install `as`/`ld` (binutils) \
-             and `mke2fs`/`debugfs` (e2fsprogs) and rebuild to get a \
-             real filesystem `cargo run` can load from (see src/fs.rs)."
+            "cargo:warning=fs.img: couldn't make a new disk image, so {} ({})",
+            if fs_image.exists() { "the OLD one stays, without what has changed" } else { "it's blank" },
+            // A warning is one line.
+            reason.replace('\n', " | ")
         );
-        write_placeholder_image(&fs_image);
+        if !fs_image.exists() {
+            write_image(&fs_image);
+        }
         return;
     }
     // A copy that nobody runs, and so changes: what scripts/make-disk.sh
@@ -550,7 +553,10 @@ fn build_fs_image(
         tree.copy_dir(&neovim_parsers, "usr/local/lib/nvim/parser")?;
     }
 
-    tree.make_volume(fs_image, out_dir)
+    // Made elsewhere first: whatever fails, there's a whole image there.
+    let new = manifest_dir.join("target/fs-new.img");
+    tree.make_volume(&new, out_dir)?;
+    std::fs::rename(&new, fs_image).map_err(|e| format!("failed to put {} in its place: {e}", new.display()))
 }
 
 /// The commands the BusyBox at `busybox` has, by its own account: it's a
@@ -809,13 +815,8 @@ const ETC_FILES: &[(&str, &str, u32)] = &[
     ("shells", "/bin/sh\n", 0o644),
 ];
 
-/// An empty image: not a volume, but enough for QEMU to attach as a
-/// `-drive` without erroring.
-fn write_placeholder_image(path: &Path) {
-    write_image(path);
-}
-
-/// A fixed-size, all-zero file, for `mke2fs` to make a volume in.
+/// A fixed-size, all-zero file: for `mke2fs` to make a volume in, or just
+/// for QEMU to attach as a `-drive` without erroring.
 fn write_image(path: &Path) {
     let file = std::fs::File::create(path)
         .unwrap_or_else(|e| panic!("fs.img: failed to create {}: {e}", path.display()));

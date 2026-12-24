@@ -29,7 +29,7 @@ The kernel took some things as given that a BIOS sets up and UEFI firmware needn
 ## Where it falls short
 
 - **Secure Boot** has to be off: the loader isn't signed.
-- **No files on a real PC started from a USB stick,** since there's no USB driver. A small filesystem in memory, loaded with the kernel, is next. A laptop's own keyboard usually works as the old kind; a USB one works only if the firmware imitates that.
+- **No USB driver.** From a USB stick, the files are read into memory by the loader instead (`stick.md`). A laptop's own keyboard usually works as the old kind; a USB one works only if the firmware imitates that.
 - **The screen's size** is the firmware's choice.
 - **5-level page tables** (some servers) aren't supported: the loader says so and stops.
 - **The pixels of a red-first screen** have only been checked by the test, as none of these machines has one.
