@@ -1483,7 +1483,150 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if with_kernel_page_table(|| file::is_random_device(fd)) == Ok(true) {
         return random_ioctl(request, arg);
     }
+    if let Some(device) = with_kernel_page_table(|| file::drawing_device(fd)) {
+        return match &*KernelOwned::new(device) {
+            file::DrawingDevice::Input(reader) => input_ioctl(reader, request, arg),
+            file::DrawingDevice::Screen(screen) => screen_ioctl(screen, request, arg),
+        };
+    }
     terminal_ioctl(fd, request, arg)
+}
+
+/// The keyboard's and the mouse's, as Linux's `evdev_do_ioctl`: a question
+/// has the size of its answer in it.
+fn input_ioctl(reader: &alloc::sync::Arc<crate::input::Reader>, request: u64, arg: u64) -> i64 {
+    const EVIOCGRAB: u64 = 0x4004_4590;
+    const EVIOCSCLOCKID: u64 = 0x4004_45A0;
+    const ANSWERS: u64 = 2; // in the top two bits
+    match request {
+        EVIOCGRAB => return kernel(|| reader.take(arg != 0).map(|()| 0)),
+        EVIOCSCLOCKID => {
+            if !user_range_ok(arg, 4, false) {
+                return -EFAULT;
+            }
+            let mut clock = [0; 4];
+            copy_from_user(arg, &mut clock);
+            return kernel(|| reader.set_clock(u32::from_le_bytes(clock) as u64).map(|()| 0));
+        }
+        _ => {}
+    }
+    if request >> 30 != ANSWERS || request >> 8 & 0xFF != b'E' as u64 {
+        return -EINVAL;
+    }
+    let (number, size) = (request as u8, (request >> 16 & 0x3FFF) as usize);
+    let mut answer = [0; 256];
+    let count = kernel(|| reader.ask(number, &mut answer).map(|count| count as i64));
+    if count < 0 {
+        return count;
+    }
+    let count = size.min(count as usize);
+    if count > 0 && !user_range_ok(arg, count, true) {
+        return -EFAULT;
+    }
+    copy_to_user(arg, &answer[..count]);
+    // The version, the maker's numbers and the repeat rate are of one size.
+    if number < 6 { 0 } else { count as i64 }
+}
+
+/// The screen's, as Linux's `do_fb_ioctl`. It has one size, which nothing
+/// changes.
+fn screen_ioctl(screen: &crate::display::Screen, request: u64, arg: u64) -> i64 {
+    const FBIOGET_VSCREENINFO: u64 = 0x4600;
+    const FBIOPUT_VSCREENINFO: u64 = 0x4601;
+    const FBIOGET_FSCREENINFO: u64 = 0x4602;
+    const FBIOPAN_DISPLAY: u64 = 0x4606;
+    const TRUE_COLOUR: u32 = 2;
+    // struct fb_var_screeninfo
+    let mut changing = [0; 160];
+    let mut put = |index: usize, value: u32| changing[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    for (index, value) in [(0, screen.width), (1, screen.height), (2, screen.width), (3, screen.height), (6, 32)] {
+        put(index, value);
+    }
+    let (red, blue) = if screen.red_first { (0, 16) } else { (16, 0) };
+    for (colour, offset) in [red, 8, blue].into_iter().enumerate() {
+        put(8 + 3 * colour, offset);
+        put(9 + 3 * colour, 8);
+    }
+    put(22, u32::MAX); // its size in millimetres: not known
+    put(23, u32::MAX);
+    match request {
+        FBIOGET_VSCREENINFO => {
+            if !user_range_ok(arg, changing.len(), true) {
+                return -EFAULT;
+            }
+            copy_to_user(arg, &changing);
+            0
+        }
+        // What it is already is fine.
+        FBIOPUT_VSCREENINFO | FBIOPAN_DISPLAY => {
+            let mut asked = [0; 160];
+            if !user_range_ok(arg, asked.len(), false) {
+                return -EFAULT;
+            }
+            copy_from_user(arg, &mut asked);
+            // (Panning only looks at the offsets.)
+            let compared = if request == FBIOPAN_DISPLAY { 16..24 } else { 0..28 };
+            if asked[compared.clone()] == changing[compared] { 0 } else { -EINVAL }
+        }
+        FBIOGET_FSCREENINFO => {
+            // struct fb_fix_screeninfo
+            let mut fixed = [0; 80];
+            fixed[..6].copy_from_slice(b"velora");
+            fixed[16..24].copy_from_slice(&screen.address.to_le_bytes());
+            fixed[24..28].copy_from_slice(&(screen.bytes() as u32).to_le_bytes());
+            fixed[36..40].copy_from_slice(&TRUE_COLOUR.to_le_bytes());
+            fixed[48..52].copy_from_slice(&screen.pitch.to_le_bytes());
+            if !user_range_ok(arg, fixed.len(), true) {
+                return -EFAULT;
+            }
+            copy_to_user(arg, &fixed);
+            0
+        }
+        _ => -ENOTTY,
+    }
+}
+
+/// The console's own requests: who draws on the screen (KDSETMODE), and
+/// whether what's typed goes to the terminal (KDSKBMODE). As on Linux, for
+/// whoever has the console as its terminal, or root; unlike there, all of it
+/// is undone when the process ends. None for any other request.
+fn console_ioctl(request: u64, arg: u64) -> Option<i64> {
+    const KDGKBTYPE: u64 = 0x4B33;
+    const KDSETMODE: u64 = 0x4B3A;
+    const KDGETMODE: u64 = 0x4B3B;
+    const KDGKBMODE: u64 = 0x4B44;
+    const KDSKBMODE: u64 = 0x4B45;
+    const K_UNICODE: u32 = 3;
+    const K_OFF: u32 = 4;
+    let give = |answer: &[u8]| {
+        if !user_range_ok(arg, answer.len(), true) {
+            return -EFAULT;
+        }
+        copy_to_user(arg, answer);
+        0
+    };
+    let allowed = || {
+        with_kernel_page_table(|| {
+            matches!(crate::tty::controlling(scheduler::current_sid()), Some(crate::tty::Line::Console))
+                || cred::current().capable(cred::CAP_SYS_TTY_CONFIG)
+        })
+    };
+    Some(match request {
+        KDGKBTYPE => give(&[2]), // an ordinary one
+        KDGETMODE => give(&(crate::display::taken() as u32).to_le_bytes()),
+        KDGKBMODE => give(&if crate::display::terminal_typed() { K_UNICODE } else { K_OFF }.to_le_bytes()),
+        KDSETMODE | KDSKBMODE if !allowed() => -EPERM,
+        KDSETMODE => match arg {
+            0 | 1 => kernel(|| crate::display::set_graphics(arg == 1).map(|()| 0)),
+            _ => -EINVAL,
+        },
+        KDSKBMODE => match arg {
+            1 | 3 => kernel(|| crate::display::set_terminal_typed(true).map(|()| 0)),
+            4 => kernel(|| crate::display::set_terminal_typed(false).map(|()| 0)),
+            _ => -EINVAL, // the keyboard's bytes as they are: see /dev/input
+        },
+        _ => return None,
+    })
 }
 
 /// The terminal requests, on a terminal or a pty's master, which for most
@@ -1524,6 +1667,12 @@ fn terminal_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         Ok((false, true)) => return if request == TIOCSPGRP { -ENOTTY } else { -EIO },
         Ok((master, _)) => master,
     };
+    if request >> 8 == b'K' as u64
+        && on(fd, |terminal, _| Ok(terminal.pty().is_none())) == Ok(true)
+        && let Some(result) = console_ioctl(request, arg)
+    {
+        return result;
+    }
     let (size, writes) = match request {
         TCGETS => (TERMIOS_SIZE, true),
         TCSETS | TCSETSW | TCSETSF => (TERMIOS_SIZE, false),
@@ -2676,12 +2825,18 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
     });
     // Checked before MAP_FIXED unmaps anything, so a refused mapping
     // leaves the old one in place.
-    if let file::MmapSource::File(_, writable_fd) = &*source {
+    if let file::MmapSource::File(_, writable_fd) | file::MmapSource::Screen(_, writable_fd) = &*source {
         if shared && prot & PROT_WRITE != 0 && !*writable_fd {
             return -EACCES;
         }
     }
     let Some(length) = page_align_up(length) else { return -ENOMEM };
+    if let file::MmapSource::Screen(screen, _) = &*source {
+        let end = offset.checked_add(length);
+        if !shared || end.is_none_or(|end| end > screen.bytes().next_multiple_of(PAGE_SIZE)) {
+            return -EINVAL;
+        }
+    }
     let table = scheduler::current_page_table();
     let physical = crate::memory::physical_memory_offset();
     let pages = length / PAGE_SIZE;
@@ -2748,6 +2903,22 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
             }
             let extra = crate::memory::SHARED_MAPPING | crate::memory::MAY_WRITE | executable;
             if crate::memory::map_user_pages_with(table, start, pages, physical, extra) { Ok(()) } else { Err(ENOMEM) }
+        }
+        file::MmapSource::Screen(screen, writable_fd) => {
+            let flags = crate::memory::SHARED_MAPPING
+                | crate::memory::GATHERED
+                | crate::memory::no_execute()
+                | if *writable_fd { crate::memory::MAY_WRITE } else { PageTableFlags::empty() }
+                | if prot & PROT_WRITE != 0 { PageTableFlags::WRITABLE } else { PageTableFlags::empty() };
+            for i in 0..pages {
+                let at = x86_64::PhysAddr::new(screen.address + offset + i * PAGE_SIZE);
+                let frame = x86_64::structures::paging::PhysFrame::containing_address(at);
+                if !crate::memory::map_user_frame(table, start + i * PAGE_SIZE, frame, flags, physical) {
+                    crate::memory::unmap_user_pages(table, start, i, physical);
+                    return Err(ENOMEM);
+                }
+            }
+            Ok(())
         }
         file::MmapSource::File(inode, writable_fd) => {
             let write = prot & PROT_WRITE != 0;

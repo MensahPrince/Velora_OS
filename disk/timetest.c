@@ -25,7 +25,9 @@ static time_t mtime(const char *path) {
 }
 static int recent(time_t t) {
     time_t now = time(NULL);
-    return t >= now - 3 && t <= now;
+    if (t >= now - 3 && t <= now) return 1;
+    printf("timetest: it's %lld, and the file's time is %lld\n", (long long)now, (long long)t);
+    return 0;
 }
 static int put(const char *path, int flags, const char *text) {
     int fd = open(path, O_WRONLY | O_CREAT | flags, 0644);

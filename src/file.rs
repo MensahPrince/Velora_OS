@@ -36,6 +36,7 @@ use crate::cred::{self, Credentials};
 use crate::cache;
 use crate::ext2::{self, Inode, Time};
 use crate::inotify;
+use crate::input;
 use crate::fs::{self, Last, Locked, Walk};
 use crate::procfs;
 use crate::pty;
@@ -101,6 +102,8 @@ enum Object {
     Epoll(alloc::boxed::Box<crate::epoll::Epoll>),
     /// An inotify instance (src/inotify.rs).
     Inotify(Arc<inotify::Instance>),
+    /// The keyboard or the mouse (src/input.rs).
+    Input(Arc<input::Reader>),
     /// An eventfd: a 64-bit counter. Boxed for the same reason.
     EventFd(alloc::boxed::Box<EventFd>),
     /// An event, a mutex, a semaphore or a thread (src/waitable.rs).
@@ -164,6 +167,8 @@ enum Contents {
     Random { blocking: bool },
     /// /dev/wifi (src/net/wifi/control.rs): what it said when it was opened.
     Wifi(Vec<u8>),
+    /// /dev/fb0: the screen's pixels, which can only be mapped.
+    Screen(crate::display::Screen),
     /// A stick, or a partition of one: /dev/usb/sda and so on.
     Disk(Place),
     /// A file on a stick, in /usb.
@@ -178,6 +183,7 @@ const DEV_RANDOM: u64 = makedev(1, 8);
 const DEV_URANDOM: u64 = makedev(1, 9);
 /// Velora's own, with a number that Linux leaves for local use.
 const DEV_WIFI: u64 = makedev(10, 240);
+const DEV_SCREEN: u64 = makedev(29, 0);
 
 /// A device number from its major and minor, as glibc's and musl's
 /// `makedev` make one.
@@ -200,6 +206,7 @@ fn memory_device(device: u64) -> Option<Contents> {
         DEV_RANDOM => Contents::Random { blocking: true },
         DEV_URANDOM => Contents::Random { blocking: false },
         DEV_WIFI => Contents::Wifi(crate::net::wifi::control::text()),
+        DEV_SCREEN => Contents::Screen(crate::display::screen()?),
         _ => return None,
     })
 }
@@ -213,6 +220,7 @@ impl Contents {
             Contents::Random { blocking: true } => Some(DEV_RANDOM),
             Contents::Random { blocking: false } => Some(DEV_URANDOM),
             Contents::Wifi(_) => Some(DEV_WIFI),
+            Contents::Screen(_) => Some(DEV_SCREEN),
             // (It has a position, unlike the others.)
             Contents::Disk(_) | Contents::Stick(_) => None,
             Contents::Cached(_) | Contents::Memory(_) => None,
@@ -227,7 +235,7 @@ impl RegularFile {
             Contents::Memory(data) => data.len(),
             Contents::Disk(place) => place.bytes() as usize,
             Contents::Stick(file) => file.found().item.size as usize,
-            Contents::Null | Contents::Zero | Contents::Random { .. } | Contents::Wifi(_) => 0,
+            Contents::Null | Contents::Zero | Contents::Random { .. } | Contents::Wifi(_) | Contents::Screen(_) => 0,
         }
     }
 }
@@ -948,6 +956,7 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, Error> {
             None => return Err(Error::NothingThere),
         },
         ext2::S_IFCHR if inode.device() == pty::PTMX => Object::Master(pty::Master::new(who.user.file)?),
+        ext2::S_IFCHR if let Some(device) = input::Device::numbered(inode.device()) => Object::Input(input::Reader::new(device)),
         ext2::S_IFCHR => {
             let contents = memory_device(inode.device()).ok_or(Error::NothingThere)?;
             Object::File(RegularFile { path: String::new(), contents, offset: 0, readable, writable })
@@ -1138,6 +1147,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, Error> {
                 }
                 Contents::Disk(place) => place.read(f.offset as u64, buf)?,
                 Contents::Stick(file) => file.read(f.offset as u64, buf)?,
+                Contents::Screen(_) => return Err(Error::InvalidArgument),
                 // A device has no position: reading doesn't move it.
                 Contents::Null => return Ok(0),
                 Contents::Zero => {
@@ -1158,6 +1168,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, Error> {
         // read through src/socket.rs.
         Object::Epoll(_) | Object::Waitable(_) | Object::Socket(_) | Object::Inet(_) => Err(Error::InvalidArgument),
         Object::Inotify(instance) => instance.read(buf)?.ok_or(Error::MustWait),
+        Object::Input(reader) => reader.read(buf)?.ok_or(Error::MustWait),
         // As Linux's `eventfd_read`: 8 bytes, the count (or 1 for a
         // semaphore), taken from it; nothing to take waits.
         Object::EventFd(event) => {
@@ -1274,6 +1285,7 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, Error> {
                 match f.contents {
                     Contents::Random { .. } => crate::random::mix(data),
                     Contents::Wifi(_) => crate::net::wifi::control::write(data)?,
+                    Contents::Screen(_) => return Err(Error::InvalidArgument),
                     _ => {}
                 }
                 return Ok(Written::Count(data.len())); // a device
@@ -1366,7 +1378,7 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, Error> {
         Object::Dir(d) => (&mut d.next, d.entries.len()),
         // Seeking does nothing and gives the position, always 0, as
         // Linux's `noop_llseek`.
-        Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Inotify(_) => return Ok(0),
+        Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Inotify(_) | Object::Input(_) => return Ok(0),
         _ => return Err(Error::NoPosition),
     };
     let base = match whence {
@@ -1460,7 +1472,7 @@ pub fn fstat(fd: u64) -> Result<Stat, Error> {
             Stat::other(ext2::S_IFIFO | 0o600, Arc::as_ptr(&end.pipe) as u64)
         }
         // Linux's "anonymous inode", the same one for all, with no type.
-        Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Inotify(_) => Stat::other(0o600, 3),
+        Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Inotify(_) | Object::Input(_) => Stat::other(0o600, 3),
         Object::Socket(core) => Stat::other(ext2::S_IFSOCK | 0o777, Arc::as_ptr(core) as u64),
         Object::Inet(sock) => Stat::other(ext2::S_IFSOCK | 0o777, Arc::as_ptr(sock.sock()) as u64),
     })
@@ -1560,6 +1572,10 @@ pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
             let (readable, events) = instance.status();
             PollStatus { readable, writable: false, events, ..status }
         }
+        Object::Input(reader) => {
+            let (readable, events) = reader.status();
+            PollStatus { readable, events, ..status }
+        }
         // As Linux's `eventfd_poll`.
         Object::EventFd(event) => PollStatus {
             readable: event.count > 0,
@@ -1607,13 +1623,13 @@ pub fn bytes_ready(fd: u64) -> Result<usize, Error> {
             // Linux's FIONREAD only answers for regular files, leaving the
             // rest to the device: /dev/null and /dev/zero have no ioctl
             // (NotForThisFile), and the random devices' say InvalidArgument.
-            Contents::Null | Contents::Zero | Contents::Wifi(_) | Contents::Disk(_) => return Err(Error::NotForThisFile),
+            Contents::Null | Contents::Zero | Contents::Wifi(_) | Contents::Screen(_) | Contents::Disk(_) => return Err(Error::NotForThisFile),
             Contents::Random { .. } => return Err(Error::InvalidArgument),
         }),
         Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),
         Object::Inet(sock) => crate::net::inet::bytes_ready(sock.sock()),
         Object::Inotify(instance) => Ok(instance.bytes_ready()),
-        Object::Dir(_) | Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) => Err(Error::NotForThisFile),
+        Object::Dir(_) | Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Input(_) => Err(Error::NotForThisFile),
     }
 }
 
@@ -1648,6 +1664,7 @@ pub fn channels_of(handle: &Description, push: &mut dyn FnMut(scheduler::Channel
         Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => push(end.channel()),
         Object::EventFd(event) => push(event.channel()),
         Object::Inotify(instance) => push(instance.channel()),
+        Object::Input(reader) => push(reader.channel()),
         Object::Epoll(epoll) => epoll.channels(push),
         Object::Waitable(_) => {}
         Object::Socket(core) => crate::socket::channels(core, push),
@@ -1675,6 +1692,20 @@ pub fn is_random_device(fd: u64) -> Result<bool, Error> {
     let handle = handle(fd)?;
     let object = handle.object.lock();
     Ok(matches!(&*object, Object::File(RegularFile { contents: Contents::Random { .. }, .. })))
+}
+
+/// The keyboard or mouse, or the screen, that `fd` is, for their ioctls.
+pub enum DrawingDevice {
+    Input(Arc<input::Reader>),
+    Screen(crate::display::Screen),
+}
+
+pub fn drawing_device(fd: u64) -> Option<DrawingDevice> {
+    match &*scheduler::fd_get(fd)?.object.lock() {
+        Object::Input(reader) => Some(DrawingDevice::Input(reader.clone())),
+        Object::File(RegularFile { contents: Contents::Screen(screen), .. }) => Some(DrawingDevice::Screen(*screen)),
+        _ => None,
+    }
 }
 
 /// What's at `path` on the disk: NotFound if nothing is, NotADirectory if it's no
@@ -2074,6 +2105,7 @@ pub fn close(fd: u64) -> Result<(), Error> {
 /// killed.
 pub fn close_all() {
     locks::process_ended(scheduler::current_tgid());
+    crate::display::process_ended(scheduler::current_tgid());
     drop(scheduler::fd_take_all());
     cache::sync_shared();
 }
@@ -2085,6 +2117,8 @@ pub enum MmapSource {
     File(Arc<cache::Inode>, bool),
     /// /dev/zero: the same as anonymous memory.
     Zero,
+    /// /dev/fb0, and whether the descriptor is open for writing.
+    Screen(crate::display::Screen, bool),
 }
 
 /// The file behind `fd`, for `mmap`. AccessDenied if it isn't open for reading,
@@ -2099,6 +2133,7 @@ pub fn mmap_source(fd: u64) -> Result<MmapSource, Error> {
             _ if access == O_WRONLY => Err(Error::AccessDenied),
             Contents::Cached(inode) => Ok(MmapSource::File(inode.clone(), access == O_RDWR)),
             Contents::Zero => Ok(MmapSource::Zero),
+            Contents::Screen(screen) => Ok(MmapSource::Screen(*screen, access == O_RDWR)),
             _ => Err(Error::NoSuchDevice),
         },
         _ => Err(Error::NoSuchDevice),

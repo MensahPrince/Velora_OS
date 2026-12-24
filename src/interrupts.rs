@@ -402,6 +402,16 @@ impl InterruptIndex {
 /// as devices share them, and the PICs have to be told; a BIOS does that,
 /// and UEFI firmware needn't.
 pub fn unmask_irq(irq: u8) {
+    unmask(irq, true);
+}
+
+/// The same for a line that isn't PCI's but one old device's alone, whose
+/// interrupts are edges: the mouse's.
+pub fn unmask_own_irq(irq: u8) {
+    unmask(irq, false);
+}
+
+fn unmask(irq: u8, level: bool) {
     if irq >= 16 {
         return;
     }
@@ -419,8 +429,8 @@ pub fn unmask_irq(irq: u8) {
         if !matches!(irq, 0 | 1 | 2 | 8 | 13) {
             let mut levels = x86_64::instructions::port::Port::<u8>::new(if irq < 8 { 0x4D0 } else { 0x4D1 });
             unsafe {
-                let set = levels.read() | 1 << (irq % 8);
-                levels.write(set);
+                let (set, bit) = (levels.read(), 1 << (irq % 8));
+                levels.write(if level { set | bit } else { set & !bit });
             }
         }
         unsafe { pics.write_masks(first, second) };
@@ -459,7 +469,27 @@ unhandled_pic_interrupt!(irq8_handler, PIC_2_OFFSET);
 unhandled_pic_interrupt!(irq9_handler, PIC_2_OFFSET + 1);
 unhandled_pic_interrupt!(irq10_handler, PIC_2_OFFSET + 2);
 unhandled_pic_interrupt!(irq11_handler, PIC_2_OFFSET + 3);
-unhandled_pic_interrupt!(irq12_handler, PIC_2_OFFSET + 4);
+
+/// The mouse's. (A PCI device may have been given the line instead.)
+extern "x86-interrupt" fn irq12_handler(stack_frame: InterruptStackFrame) {
+    use x86_64::instructions::port::Port;
+    let _kernel = Interrupt::enter(stack_frame.code_segment);
+    if unsafe { Port::<u8>::new(0x64).read() } & FROM_MOUSE == FROM_MOUSE {
+        crate::mouse::add_byte(unsafe { Port::<u8>::new(0x60).read() });
+    }
+    if crate::net::card::interrupt(12) {
+        crate::net::wake();
+    }
+    crate::ahci::interrupt(12);
+    crate::usb::interrupt(12);
+    unsafe {
+        PICS.lock().notify_end_of_interrupt(PIC_2_OFFSET + 4);
+    }
+}
+
+/// In the keyboard controller's status: there's a byte, and it's the mouse's.
+const FROM_MOUSE: u8 = 1 | 1 << 5;
+
 unhandled_pic_interrupt!(irq13_handler, PIC_2_OFFSET + 5);
 unhandled_pic_interrupt!(irq14_handler, PIC_2_OFFSET + 6);
 unhandled_pic_interrupt!(irq15_handler, PIC_2_OFFSET + 7);
@@ -680,9 +710,14 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(
         unsafe { Cr3::write(kernel_page_table, page_table_flags) };
     }
 
+    let from_mouse = unsafe { Port::<u8>::new(0x64).read() } & FROM_MOUSE == FROM_MOUSE;
     let mut port = Port::new(0x60);
     let scancode: u8 = unsafe { port.read() };
-    crate::task::keyboard::add_scancode(scancode);
+    if from_mouse {
+        crate::mouse::add_byte(scancode);
+    } else {
+        crate::task::keyboard::add_scancode(scancode);
+    }
 
     if interrupted_page_table != kernel_page_table {
         unsafe { Cr3::write(interrupted_page_table, page_table_flags) };

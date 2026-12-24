@@ -1,0 +1,13 @@
+# Velocity, Velora's desktop: see velocity.md. An ordinary program, built for
+# Linux (with musl), which is how Velora runs Rust programs.
+[package]
+name = "velocity"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+strip = true

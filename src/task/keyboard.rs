@@ -62,7 +62,8 @@ pub fn init_queue() {
 /// keyboard on, with interrupts, and its codes translated to the older set
 /// this decodes. A BIOS leaves it like that; UEFI firmware needn't, and may
 /// leave a byte in it that would keep the next interrupt from ever coming.
-/// The mouse is off: nothing uses it. Called before interrupts are enabled.
+/// The mouse stays off until src/mouse.rs gets it going. Called before
+/// interrupts are enabled.
 pub fn init_controller() {
     use x86_64::instructions::port::Port;
     const FULL: u8 = 1; // there's a byte to read
@@ -114,7 +115,9 @@ pub fn init_controller() {
         wait(BUSY, false);
         command.write(WRITE_CONFIG);
         wait(BUSY, false);
-        data.write(config & !(MOUSE_INTERRUPT | STOPPED) | INTERRUPT | MOUSE_STOPPED | TRANSLATE);
+        let settings = config & !(MOUSE_INTERRUPT | STOPPED) | INTERRUPT | MOUSE_STOPPED | TRANSLATE;
+        data.write(settings);
+        crate::mouse::found_controller(settings);
         wait(BUSY, false);
         command.write(KEYBOARD_ON);
         wait(BUSY, false);
@@ -172,7 +175,9 @@ pub async fn print_keypresses() {
     // Shift for the backslash workaround below; Ctrl and Alt for
     // Ctrl+Alt+Del.
     let (mut shift_down, mut ctrl_down, mut alt_down) = (false, false, false);
+    let mut keys = crate::input::Keys::default();
     while let Some(scancode) = scancodes.next().await {
+        keys.report(scancode); // for programs that want them as they are
         if let Ok(Some(key_event)) = keyboard.add_byte(scancode) {
             let down = key_event.state != KeyState::Up;
             match key_event.code {
@@ -182,6 +187,17 @@ pub async fn print_keypresses() {
                 _ => {}
             }
             let code = key_event.code;
+            // For a program that has the screen and hangs, as X has it.
+            if down && ctrl_down && alt_down && code == KeyCode::Backspace && crate::display::end_program() {
+                continue;
+            }
+            if !crate::display::terminal_typed() {
+                if down && ctrl_down && alt_down && code == KeyCode::Delete {
+                    crate::power::ctrl_alt_del();
+                }
+                keyboard.process_keyevent(key_event); // Shift and Caps Lock still count
+                continue;
+            }
             // Shift+PageUp and Shift+PageDown look back through what
             // scrolled off the top of the screen, as on the Linux console;
             // the program reading the terminal doesn't see them. Any other

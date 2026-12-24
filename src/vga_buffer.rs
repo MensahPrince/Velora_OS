@@ -242,6 +242,7 @@ pub struct Writer {
     drawn: *mut Cell,       // the same, as the display shows it now
     dirty: (usize, usize),  // the rows that may differ between them: from, up to
     display: Display,
+    hidden: bool,           // a program draws on the screen itself (src/display.rs)
     drawn_at: u64,          // when it was last drawn on, by the uptime clock
     escape: EscapeState,    // how far into an escape sequence we are (see below)
     csi: CsiParams,         // the parameters of that sequence so far
@@ -1006,6 +1007,20 @@ impl Writer {
         unsafe { core::slice::from_raw_parts(line, self.width) }
     }
 
+    /// Take the screen back from a program that drew on it.
+    fn show(&mut self) {
+        self.hidden = false;
+        if let Display::Pixels(screen) = &self.display {
+            screen.clear(); // the edges too, where there are no cells
+        }
+        for i in 0..self.width * self.height {
+            // Safety: there are as many.
+            unsafe { *self.drawn.add(i) = Cell::NEVER };
+        }
+        self.dirty = (0, self.height);
+        self.draw();
+    }
+
     /// The rows that may need drawing, for the caller to draw now. What
     /// changes from here on is for the next time.
     fn take_dirty(&mut self) -> (usize, usize) {
@@ -1027,6 +1042,9 @@ impl Writer {
 
     /// Draw the cells in rows `from..to` that differ from what's shown.
     fn draw_rows(&mut self, from: usize, to: usize) {
+        if self.hidden {
+            return; // all of it is drawn when it's back
+        }
         let live = !self.viewing_scrollback();
         let cursor = (self.cursor_visible && live).then_some((self.row, self.column_position.min(self.width - 1)));
         for row in from..to {
@@ -1137,8 +1155,31 @@ pub fn use_framebuffer(screen: Framebuffer) {
         writer.dirty = (0, height);
         writer.draw();
     });
+    if let Some(pixels) = screen.for_programs() {
+        crate::memory::set_pixels(pixels.address, pixels.bytes());
+    }
     let (x, y) = screen.size();
     crate::tty::CONSOLE.set_window([height as u16, width as u16, x as u16, y as u16]);
+}
+
+/// The screen's pixels, if it has any.
+pub fn framebuffer() -> Option<Framebuffer> {
+    x86_64::instructions::interrupts::without_interrupts(|| match WRITER.lock().display {
+        Display::Pixels(screen) => Some(screen),
+        Display::Text => None,
+    })
+}
+
+/// Stop drawing, as a program does from now on, or show everything again.
+pub fn set_hidden(hidden: bool) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut writer = WRITER.lock();
+        if hidden || !writer.hidden {
+            writer.hidden = hidden;
+            return;
+        }
+        writer.show();
+    });
 }
 
 /// Whether the screen shows any colour, not just VGA's 16.
@@ -1408,6 +1449,7 @@ lazy_static! {
             drawn: drawn.as_mut_ptr(),
             dirty: (0, BUFFER_HEIGHT),
             display: Display::Text,
+            hidden: false,
             drawn_at: 0,
             escape: EscapeState::Ground,
             csi: CsiParams::EMPTY,
@@ -1503,6 +1545,10 @@ pub fn unlock_for_panic() {
     unsafe {
         SCROLLBACK.force_unlock();
         WRITER.force_unlock();
+    }
+    let mut writer = WRITER.lock();
+    if writer.hidden {
+        writer.show();
     }
 }
 
