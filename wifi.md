@@ -157,11 +157,11 @@ Anything else says where it stopped, with the registers that tell why. The card 
 
 ## Step 2: finding networks
 
-On branch `feat/wifi-scan`. **Written so far, and untried on the real card:** the radio's switch, commands, the card's settings, and calibrating the radio. Then come the daily program and the scan itself.
+On branch `feat/wifi-scan`. **Works on the ThinkPad's real card** (2026-12-24, first try): the radio's switch, commands, the card's settings, and calibrating the radio. Still to come: the daily program and the scan itself.
 
 ### The radio's switch
 
-The ThinkPad's radio reads as off under Velora and as on under Linux. The laptop's ACPI tables have the likely reason. When a system says that it can use the embedded controller, the firmware's method `_REG` calls `WGIN`, which sets two pins of the chipset: `GD12` for Bluetooth and `GE04` for Wi-Fi. Linux has an interpreter for these methods; Velora doesn't.
+The ThinkPad's radio reads as off under Velora and as on under Linux. The laptop's ACPI tables have the reason. When a system says that it can use the embedded controller, the firmware's method `_REG` calls `WGIN`, which sets two pins of the chipset: `GD12` for Bluetooth and `GE04` for Wi-Fi. Linux has an interpreter for these methods; Velora doesn't.
 
 - **`src/net/wifi/switch.rs`** has a table of machines, by the maker and model in their ACPI tables, with the pin to set: `GPP_E4`, at `0xFDAE05A0`, for this one.
 - **Only a machine in the table is touched,** and only if the pin's register says that software sets its level.
@@ -173,16 +173,16 @@ The ThinkPad's radio reads as off under Velora and as on under Linux. The laptop
 - **The settings the card was made with** come in sections: version, bands and antennas, and an address the PC's maker may have given it instead of its own.
 - **Calibrating:** the setup program is told which antennas there are and what to calibrate, and sends its results in many messages. The daily program will be given them back.
 
-`dmesg | grep wifi` ends like this if all is well:
+On the ThinkPad, `dmesg | grep wifi` has:
 
-    [wifi]  ThinkPad 13, 2nd generation: its radio's pin was ..., is ...
+    [wifi]  ThinkPad 13, 2nd generation: its radio's pin was 44000200, is 44000201
     [wifi]  Intel 8265: its setup firmware is alive
-    [wifi]  Intel 8265: settings ...: 2.4 and 5 GHz, 2 antennas to send and 2 to receive
-    [wifi]  Intel 8265: its radio is calibrated, after ... ms: ... results, ... bytes
+    [wifi]  Intel 8265: settings 101b: 2.4 and 5 GHz, 2 antennas to send and 2 to receive
+    [wifi]  Intel 8265: its radio is calibrated, after 61 ms: 17 results, 27420 bytes
     [wifi]  Intel 8265: address ...
 
 ### Tests
 
 - **The pretend card** checks how the scheduler and ring are set up, takes the commands, and has settings in two pieces. It also refuses commands, doesn't answer, never finishes calibrating, has no settings, or sends 700 results, more than there are buffers.
-- **The switch:** a virtual PC with the ThinkPad's name in its tables is recognised, and one with another isn't touched. Setting the pin can't be tried there.
+- **The switch:** a virtual PC with the ThinkPad's name in its tables is recognised, and one with another isn't touched. Setting the pin can't be tried there; on the ThinkPad it turns the radio on.
 - **`tests/wifi.rs`:** commands, ring entries and settings as bytes, wrong ones too.
