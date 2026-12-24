@@ -738,11 +738,11 @@ unsafe fn privatize_table(
 /// RAM — so a frame belonging to the *new* table can still be reached
 /// through the alias that's already active under the *current* one.
 ///
-/// Two entries are copied in from the kernel's own L4 table before
-/// anything else touches the new one: the one covering low memory (where
-/// the kernel image itself, and identity-mapped regions like the VGA
-/// buffer, live) and the one covering the physical-memory-offset window
-/// itself (`OffsetPageTable` needs that mapping present in whichever table
+/// Three entries are copied in from the kernel's own L4 table before
+/// anything else touches the new one: the one covering the kernel's image,
+/// the one covering low memory (identity-mapped regions like the VGA
+/// buffer) and the one covering the physical-memory-offset window itself
+/// (`OffsetPageTable` needs that mapping present in whichever table
 /// is active in order to walk into it at all). Everything else — the
 /// heap, every existing demo mapping — is deliberately left out: that's
 /// what makes this a genuinely separate address space rather than just a
@@ -752,8 +752,7 @@ unsafe fn privatize_table(
 /// Low memory is shared one level more carefully than the offset window:
 /// the L3 table under L4 entry 0, and the L2 table for its first GiB, are
 /// private copies (`privatize_table`). Ordinary Linux executables load at
-/// 0x400000, inside that first GiB, right next to the kernel image at
-/// 0x200000. Without the copies, mapping such a program would write its
+/// 0x400000, inside that first GiB. Without the copies, mapping such a program would write its
 /// pages into the kernel's own tables, and from there into every other
 /// address space too. With them, the kernel's mappings are still all
 /// there (the copies point at the same lower-level tables), but a new
@@ -782,7 +781,7 @@ pub unsafe fn new_address_space(
 
     let kernel_l4_table = unsafe { table_at(kernel_l4_frame(), physical_memory_offset) };
 
-    // Index 0: low memory / the kernel image itself, with private copies of
+    // Index 0: low memory, with private copies of
     // the two levels below it that user programs map into (see above).
     new_l4_table[0] = kernel_l4_table[0].clone();
     if let Some(l3) = unsafe { privatize_table(&mut new_l4_table[0], physical_memory_offset, frame_allocator) } {
@@ -796,8 +795,18 @@ pub unsafe fn new_address_space(
     let offset_p4_index = usize::from(physical_memory_offset.p4_index());
     new_l4_table[offset_p4_index] = kernel_l4_table[offset_p4_index].clone();
 
+    let image = kernel_image_index();
+    new_l4_table[image] = kernel_l4_table[image].clone();
+
     let mapper = unsafe { OffsetPageTable::new(new_l4_table, physical_memory_offset) };
     (new_l4_frame, mapper)
+}
+
+/// Which L4 entry the kernel's image is under: the last one, from
+/// 0xFFFFFFFF80000000 on (.cargo/config.toml has the address), far from
+/// anything a program may use.
+fn kernel_image_index() -> usize {
+    usize::from(VirtAddr::from_ptr(&FRAME_ALLOCATOR as *const _).p4_index())
 }
 
 /// Whether the kernel's own page tables map anything in the 2 MiB region
@@ -1426,8 +1435,9 @@ pub fn populate_stack_page(addr: VirtAddr) -> bool {
 /// reuse. Called from `scheduler::reap_zombie` once an isolated thread has
 /// exited for good.
 ///
-/// The L4 entry covering `physical_memory_offset`, cloned in from the
-/// kernel's own table, is deliberately skipped rather than walked into;
+/// The L4 entries covering `physical_memory_offset` and the kernel's image,
+/// cloned in from the kernel's own table, are deliberately skipped rather
+/// than walked into;
 /// so is everything under entry 0 that still matches the kernel's own
 /// tables (`free_private_copy` — only the private L3/L2 copies and
 /// whatever the process itself mapped beneath them are freed). Those
@@ -1484,7 +1494,7 @@ pub unsafe fn free_address_space(
     }
 
     for (i, entry) in l4_table.iter().enumerate() {
-        if i == 0 || i == offset_p4_index {
+        if i == 0 || i == offset_p4_index || i == kernel_image_index() {
             continue; // handled above / shared with the kernel's own address space
         }
         if !entry.flags().contains(PageTableFlags::PRESENT) {
@@ -1805,8 +1815,7 @@ const TRACKED_FRAMES: usize = 1 << 20;
 /// Not on the heap: the page-fault handler reads it while a process's
 /// page table, which doesn't map the heap, is active. It's 256 frames of
 /// memory reached through the map of all physical memory, which every
-/// address space has; not a static, which made the kernel's image a
-/// megabyte bigger, into the 2 MiB region programs load at (0x400000).
+/// address space has.
 /// One byte per frame is enough: at most `MAX_THREADS` (256) address
 /// spaces exist, and a page they all had would just be copied for the
 /// last. Until it's set up (`init_shares`) nothing is shared.

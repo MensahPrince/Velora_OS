@@ -3,9 +3,11 @@
 # runs from memory: the PC's own disks aren't touched, and what's saved is
 # gone when it stops. See stick.md.
 #
-#   scripts/make-stick.sh [-s SIZE]
+#   scripts/make-stick.sh [-s SIZE] [-n]
 #
 #   -s SIZE   how big the volume in memory is, such as 1G (default: 256M)
+#   -n        leave USB alone: for a PC that has only a USB keyboard, which
+#             Velora has no driver for yet, but the firmware may help with
 #
 # It makes two things, for either way of getting it on a stick:
 #
@@ -15,15 +17,16 @@
 #
 # This only makes files. It never writes to a stick or any other device.
 #
-# Needs sfdisk, mtools, python3, and for -s e2fsprogs.
+# Needs sfdisk, mtools, python3, and for -s and -n e2fsprogs.
 set -euo pipefail
 
 fail() { echo "make-stick.sh: $*" >&2; exit 1; }
 
-size=
+size= no_usb=
 while [ $# -gt 0 ]; do
     case $1 in
         -s) [ $# -ge 2 ] || fail "-s needs a size"; size=$2; shift ;;
+        -n) no_usb=1 ;;
         -h | --help) sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"; exit ;;
         *) fail "no such option: $1" ;;
     esac
@@ -45,6 +48,10 @@ if [ "$size" ]; then
     [ "$bytes" -ge "$(stat -c %s "$work/files")" ] || fail "-s has to be at least $(stat -c %s $files | numfmt --to=iec)"
     truncate -s "$bytes" "$work/files"
     resize2fs "$work/files" >/dev/null 2>&1 || fail "resize2fs failed"
+fi
+if [ "$no_usb" ]; then
+    debugfs -w -R "write /dev/null /etc/no-usb" "$work/files" >/dev/null 2>&1
+    debugfs -R "stat /etc/no-usb" "$work/files" 2>/dev/null | grep -q Inode || fail "debugfs failed"
 fi
 e2fsck -fn "$work/files" >/dev/null 2>&1 || fail "the files' volume is damaged: $files"
 

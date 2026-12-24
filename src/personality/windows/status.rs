@@ -68,6 +68,7 @@ pub fn of(error: Error) -> u32 {
         Error::IsADirectory => FILE_IS_A_DIRECTORY,
         Error::DeviceFailed => IO_DEVICE_ERROR,
         Error::DiskFull => DISK_FULL,
+        Error::ReadOnly => ACCESS_DENIED,
         Error::NoReader => PIPE_BROKEN,
         Error::NoSuchCall => INVALID_SYSTEM_SERVICE,
         Error::NotSupported => NOT_SUPPORTED,

@@ -120,7 +120,7 @@ const FIRMWARE_LICENCE: &[(&str, &str)] =
     &[("/usr/share/licenses/iwlwifi-mvm-firmware/LICENCE.iwlwifi_firmware", "lib/firmware/LICENCE.iwlwifi_firmware")];
 
 /// Shell scripts in `disk/` that go in `/bin` on `fs.img`, with BusyBox.
-const SCRIPTS: &[&str] = &["shutdown", "wifi"];
+const SCRIPTS: &[&str] = &["shutdown", "usb", "wifi"];
 /// A prebuilt Neovim, its runtime files and its tree-sitter parsers,
 /// copied onto `fs.img` as `/bin/nvim`, `/usr/local/share/nvim/runtime`
 /// and `/usr/local/lib/nvim/parser` (where it looks for them) if they're
@@ -403,6 +403,8 @@ fn build_fs_image(
     set_mode(&tree.root.join("tmp"), 0o1777)?;
     set_mode(&tree.dir(HOME.0)?, 0o700)?;
     tree.dir("dev/pts")?; // the kernel fills it in (src/pty.rs)
+    tree.dir("dev/usb")?; // and this (src/usb/storage.rs)
+    tree.dir("usb")?; // and this (src/usb/files.rs)
 
     for (stem, name) in DISK_PROGRAMS {
         let object = out_dir.join(format!("{stem}.o"));

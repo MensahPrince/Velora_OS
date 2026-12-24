@@ -53,6 +53,7 @@ errnos! {
     ENOTTY = 25, NotForThisFile;
     EFBIG = 27, FileTooLarge;
     ENOSPC = 28, DiskFull;
+    EROFS = 30, ReadOnly;
     ESPIPE = 29, NoPosition;
     EMLINK = 31, TooManyLinks;
     EPIPE = 32, NoReader;

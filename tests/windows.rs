@@ -120,8 +120,12 @@ fn refuses_damaged_headers() {
 fn moves_an_image_that_cannot_have_its_place() {
     let mut file = smallest();
     assert_eq!(map(&file), Ok(0x1_4000_0000));
-    // The kernel's own place, address 0, and past where programs go.
-    for taken in [0x20_0000u64, 0, 0xFFFF_8000_0000_0000] {
+    // Where the kernel was until it outgrew that, and is in nobody's way now.
+    file[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    assert_eq!(map(&file), Ok(0x20_0000));
+    // Beside VGA's memory, address 0, past where programs go, and the
+    // kernel's own place.
+    for taken in [0x10_0000u64, 0, 0xFFFF_8000_0000_0000, 0xFFFF_FFFF_8000_0000] {
         file[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&taken.to_le_bytes());
         let base = map(&file).expect("it can go elsewhere");
         assert!(base != taken && base % 0x1_0000 == 0);

@@ -11,9 +11,11 @@
 //   filesystems
 //   /proc/<pid>/fd/   a link per descriptor, to what it was opened as
 //   /proc/net/     dev, route (src/net/iface.rs)
+//   /proc/usb      what's plugged in by USB, for `usb` (Linux has none)
 //
 // And /dev/pts, which has a terminal for each pty (src/pty.rs): it's looked
-// up the same way.
+// up the same way. So is /dev/usb, with the sticks (src/usb/storage.rs), and
+// /usb, with the files on them (src/usb/files.rs).
 //
 // The formats are the ones documented in proc(5), so programs written for
 // Linux parse them unchanged. Times are in clock ticks of 1/100 s (what
@@ -28,6 +30,9 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::fs::DirEntry;
+use crate::error::Error;
+use crate::usb::files;
+use crate::usb::storage::Place;
 use crate::scheduler::{self, Pid, ProcessInfo};
 use crate::tty::{self, Terminal};
 
@@ -43,6 +48,20 @@ pub enum Node {
     Link(String),
     /// /dev/pts/N.
     Terminal(Arc<Terminal>),
+    /// /dev/usb/sda and so on.
+    Disk(Place),
+    /// A file or directory in /usb.
+    Stick(files::Found),
+}
+
+impl Node {
+    pub fn is_dir(&self) -> bool {
+        match self {
+            Node::Dir(_) => true,
+            Node::Stick(found) => found.item.is_dir,
+            _ => false,
+        }
+    }
 }
 
 /// Where the ptys are.
@@ -55,6 +74,17 @@ pub fn pty_inode(index: u32) -> u32 {
 
 pub fn pty_path(terminal: &Terminal) -> String {
     format!("{PTS}/{}", terminal.pty().map_or(0, |pty| pty.index))
+}
+
+/// Look up `rest` in /dev/usb: the sticks, and their partitions.
+fn lookup_stick(rest: &str) -> Option<Node> {
+    let places = crate::usb::storage::disks().into_iter().flat_map(|disk| disk.places());
+    let name = rest.trim_matches('/');
+    if name.is_empty() {
+        return Some(Node::Dir(places.map(|(name, _)| DirEntry { name, inode: 0, kind: crate::ext2::S_IFBLK }).collect()));
+    }
+    let mut places = places;
+    places.find(|(place, _)| place == name).map(|(_, place)| Node::Disk(place))
 }
 
 /// Look up `rest` in /dev/pts.
@@ -104,18 +134,31 @@ fn may_look_into(pid: Pid) -> bool {
         })
 }
 
-const SYSTEM_FILES: [&str; 8] = ["meminfo", "stat", "uptime", "loadavg", "mounts", "cpuinfo", "version", "filesystems"];
+const SYSTEM_FILES: [&str; 9] = ["meminfo", "stat", "uptime", "loadavg", "mounts", "cpuinfo", "version", "filesystems", "usb"];
 const NET_FILES: [&str; 10] = ["arp", "dev", "raw", "raw6", "route", "tcp", "tcp6", "udp", "udp6", "unix"];
 /// What the ones for IPv6 have, of which there are no sockets.
 const NO_SOCKETS: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 const PROCESS_FILES: [&str; 5] = ["stat", "status", "statm", "cmdline", "comm"];
 
 /// Look up `path` (/proc, or a path inside it: see `fs::Walk::proc`), producing its listing
-/// or contents. `None` if it doesn't exist. Allocates: call under the
+/// or contents. NotFound if it doesn't exist. Allocates: call under the
 /// kernel's page table.
-pub fn lookup(path: &str) -> Option<Node> {
+pub fn lookup(path: &str) -> Result<Node, Error> {
+    match path.strip_prefix(files::PATH) {
+        Some(rest) => Ok(match files::look(rest)? {
+            files::Look::Volumes(volumes) => Node::Dir(volumes),
+            files::Look::Found(found) => Node::Stick(found),
+        }),
+        None => made_up(path).ok_or(Error::NotFound),
+    }
+}
+
+fn made_up(path: &str) -> Option<Node> {
     if let Some(rest) = path.strip_prefix(PTS) {
         return lookup_pty(rest);
+    }
+    if let Some(rest) = path.strip_prefix("/dev/usb") {
+        return lookup_stick(rest);
     }
     let rest = path.strip_prefix("/proc").unwrap_or("").trim_start_matches('/');
     let mut parts = rest.split('/').filter(|p| !p.is_empty());
@@ -165,6 +208,7 @@ pub fn lookup(path: &str) -> Option<Node> {
         "cpuinfo" => cpuinfo(),
         "version" => format!("Velora OS version {} (rustc, no_std)\n", env!("CARGO_PKG_VERSION")),
         "filesystems" => String::from("\text2\nnodev\tproc\nnodev\tdevpts\n"),
+        "usb" => crate::usb::list(),
         _ => return None,
     };
     Some(Node::File(text.into_bytes()))

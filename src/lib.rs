@@ -46,6 +46,7 @@ pub mod framebuffer;
 pub mod handoff;
 pub mod fs;
 pub mod cache;
+pub mod fat;
 pub mod file;
 pub mod locks;
 pub mod personality;
@@ -64,9 +65,11 @@ pub mod error;
 pub mod inotify;
 pub mod socket;
 pub mod random;
+pub mod partitions;
 pub mod pci;
 pub mod apic;
 pub mod net;
+pub mod usb;
 use core::panic::PanicInfo;
 
 // ------------------------------------------------------------------
