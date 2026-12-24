@@ -711,8 +711,7 @@ impl ReadyQueue {
 unsafe impl Send for Thread {}
 
 struct SchedulerState {
-    /// The thread table, `MAX_THREADS` slots. Not in the kernel's image,
-    /// which it would push past where programs load (0x400000), nor on the
+    /// The thread table, `MAX_THREADS` slots. Not on the
     /// heap, which a process's page table doesn't map: in frames of its own,
     /// reached through the map of all physical memory (as
     /// `memory::SHARES`).

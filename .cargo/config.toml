@@ -12,6 +12,9 @@ target = "x86_64-velora_os.json"
 
 [target.x86_64-velora_os]
 runner = "bootimage runner"
+# The kernel's place: the last 2 GiB of addresses, away from those that
+# programs use. (Linux programs load at 4 MiB, and it had grown up to there.)
+rustflags = ["-C", "link-arg=--image-base=0xffffffff80000000"]
 
 
 

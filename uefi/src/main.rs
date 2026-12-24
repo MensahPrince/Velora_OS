@@ -5,7 +5,7 @@
 // It does what the `bootloader` crate does when started by a BIOS, so the
 // kernel can't tell the difference (apart from src/handoff.rs):
 //
-// - The kernel's segments at the addresses it's linked for (from 0x200000),
+// - The kernel's segments at the addresses it's linked for (at the top of all),
 //   with their permissions.
 // - All of physical memory from `PHYSICAL_OFFSET`, in 2 MiB pages.
 // - A `BootInfo` at `INFO`, with the memory the kernel may use, and its
