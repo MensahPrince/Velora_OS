@@ -163,6 +163,8 @@ pub const NO_MESSAGE: u32 = 0x5555_0000;
 const MESSAGE_ALIGN: usize = 64;
 const MESSAGE_ALIVE: u8 = 1;
 const ALIVE_WELL: u16 = 0xCAFE;
+/// How often it's tried, if its radio is switched on in between.
+const ROUNDS: usize = 3;
 /// The size of what "alive" says, in the version this firmware speaks: a
 /// status and flags, 48 bytes about the first processor, 16 the second.
 const ALIVE_SIZE: usize = 68;
@@ -367,23 +369,30 @@ pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<Ma
     crate::serial_println!("[wifi]  {}: chip {:x}", name, revision);
     crate::serial_println!("[wifi]  {}: as found: {}", name, card.state());
     let mut buffers = Buffers::new()?;
-    loop {
+    for round in 1.. {
+        let mut radio_was_off = false;
         for (program, sections) in [("setup", firmware.setup()), ("daily", firmware.daily())] {
             let result = card.run(firmware, sections, program, revision, &mut buffers);
+            radio_was_off |= !card.radio_allowed();
             card.stop();
             if let Some(mac) = result? {
                 return Ok(mac);
             }
         }
-        if card.radio_allowed() {
-            return Err(String::from("none of its firmware starts"));
+        // Stopped, it still tells how its switch is, if it's ours.
+        card.take_over()?;
+        let control = card.registers.read(CONTROL);
+        // (Not for ever: the switch may read otherwise while it's stopped.)
+        if round == ROUNDS || !radio_was_off {
+            return Err(format!("none of its firmware starts (control {control:08x})"));
         }
-        crate::serial_println!("[wifi]  {}: none of its firmware starts. It's tried again if its radio is switched on", name);
+        crate::serial_println!("[wifi]  {}: none of its firmware starts. It's tried again if its radio is switched on (control {:08x})", name, control);
         while !card.radio_allowed() {
             scheduler::Wait::new(&[], Some(uptime_nanos() + 500_000_000)).sleep();
         }
         crate::serial_println!("[wifi]  {}: its radio is on now", name);
     }
+    unreachable!()
 }
 
 impl Card<'_> {

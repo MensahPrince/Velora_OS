@@ -118,7 +118,7 @@ The cause is only that the last piece arrived: no "alive", and no error. **Why i
 The third try finds out more from one start:
 
 - **The daily program is tried** if the setup one says nothing. If it speaks, the trouble is with that program; if not, with how the card is set up.
-- **If the radio is off,** Velora watches the switch (F8 on the ThinkPad), and tries both again when it comes on.
+- **If the radio is off,** Velora watches the switch (F8 on the ThinkPad), and tries both again when it comes on: three rounds at most, in case the switch reads otherwise while the card is stopped.
 - **More is logged** when nothing is said: the card's registers as found and after, which sections it thinks have arrived, whether it receives, and PCI errors.
 
 `dmesg | grep wifi` shows how far it came. All is well if it ends with the card's address:
