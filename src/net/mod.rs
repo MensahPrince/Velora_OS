@@ -22,6 +22,7 @@ pub mod packet;
 pub mod tcp;
 pub mod card;
 mod e1000;
+mod pch;
 mod virtio_net;
 
 use crate::error::Error;
@@ -160,8 +161,13 @@ pub fn init() {
             let mac = card.mac();
             let irq = card.irq_line();
             crate::serial_println!(
-                "[net]   {}: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, IRQ {}, link {}",
-                card.name(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], irq,
+                "[net]   {}: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, {}, link {}",
+                card.name(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                match irq {
+                    crate::interrupts::MESSAGE_LINE => alloc::string::String::from("MSI"),
+                    0..16 => alloc::format!("IRQ {irq}"),
+                    _ => alloc::string::String::from("no interrupts"),
+                },
                 if card.link_up() { "up" } else { "down" }
             );
             iface::init(Some(mac));

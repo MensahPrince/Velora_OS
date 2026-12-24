@@ -1,6 +1,6 @@
 # Starting on a real PC, from a USB stick
 
-This is branch `feat/usb-start`: Velora starts from a USB stick and runs from memory, without touching the PC's own disk. **It runs on a real PC:** the ThinkPad it's developed on (2026-12-24).
+Velora starts from a USB stick and runs from memory, without touching the PC's own disk. **It runs on a real PC:** the ThinkPad it's developed on (2026-12-24).
 
 ## Making the stick
 
@@ -31,6 +31,8 @@ If the last line on the screen is "Velora: starting the kernel", it stopped befo
 
 **On the ThinkPad:** the shell, with the laptop's own keyboard and its 1366x768 screen, all 8 GB of memory, the right date, and `sleep 5` taking 5.00 seconds. The old timer works there, so the HPET wasn't needed. Neovim and the Windows programs run, and `poweroff` switches it off. The network cards have no driver yet.
 
+**On an HP laptop** (2026-12-24): the shell, its own keyboard and 1366x768 screen, 16 GB of memory, `sleep 5` in 5.00 seconds, Neovim and a Windows program. Its network chips are Realtek's (`10ec:8168` wired, `10ec:c822` Wi-Fi), which have no driver.
+
 **In QEMU:**
 
 - **The PC's disk isn't touched.** A virtual PC had a second disk with a Velora volume on it, which the drivers would have mounted. From the kernel's first message to the end, the disk's counters and its controller's registers didn't change, and neither did its contents. With the ordinary loader the same check does see the disk being used.
@@ -45,4 +47,4 @@ If the last line on the screen is "Velora: starting the kernel", it stopped befo
 ## Not there yet
 
 - Keeping files, which needs USB drivers.
-- The network: this laptop's card (Intel I219-V) is next.
+- The network: there's a driver for this laptop's wired port (Intel I219-V), not tried on it yet (`i219.md`).

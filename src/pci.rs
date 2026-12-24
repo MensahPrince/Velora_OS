@@ -27,12 +27,19 @@ const REVISION: u8 = 0x08;
 const HEADER_TYPE: u8 = 0x0E;
 const BAR0: u8 = 0x10;
 const SUBSYSTEM_ID: u8 = 0x2E;
+const CAPABILITIES: u8 = 0x34;
 const INTERRUPT_LINE: u8 = 0x3C;
 
 // Command register bits.
 pub const COMMAND_IO: u16 = 1 << 0;
 pub const COMMAND_MEMORY: u16 = 1 << 1;
 pub const COMMAND_BUS_MASTER: u16 = 1 << 2;
+/// Don't use the interrupt line.
+pub const COMMAND_NO_LINE: u16 = 1 << 10;
+
+// Kinds of capability.
+const CAPABILITY_POWER: u8 = 0x01;
+pub const CAPABILITY_MSI: u8 = 0x05;
 
 /// The two ports are one address register and one data register: a read
 /// is two port accesses that mustn't be split by another.
@@ -131,6 +138,57 @@ pub fn scan() -> Vec<Device> {
 }
 
 impl Device {
+    pub fn read32(&self, offset: u8) -> u32 {
+        read32(self.bus, self.slot, self.function, offset)
+    }
+    pub fn read16(&self, offset: u8) -> u16 {
+        read16(self.bus, self.slot, self.function, offset)
+    }
+    pub fn write32(&self, offset: u8, value: u32) {
+        write32(self.bus, self.slot, self.function, offset, value);
+    }
+
+    /// Where its capability of this kind is, in its configuration space.
+    pub fn capability(&self, kind: u8) -> Option<u8> {
+        const HAS_LIST: u32 = 1 << 20; // (of the status register's half)
+        if self.read32(COMMAND) & HAS_LIST == 0 {
+            return None;
+        }
+        let mut at = self.read32(CAPABILITIES) as u8 & !3;
+        // No more than fit, in case the list goes round.
+        for _ in 0..48 {
+            if at < 0x40 {
+                return None;
+            }
+            let word = self.read32(at);
+            if word as u8 == kind {
+                return Some(at);
+            }
+            at = (word >> 8) as u8 & !3;
+        }
+        None
+    }
+
+    /// Make sure it has full power: whatever ran before may have put it to
+    /// sleep. Waking can cost it its addresses, so they're put back.
+    pub fn power_on(&self) {
+        let Some(at) = self.capability(CAPABILITY_POWER) else { return };
+        let state = self.read32(at + 4);
+        if state & 3 == 0 {
+            return;
+        }
+        let bars: [u32; 6] = core::array::from_fn(|index| self.bar(index as u8));
+        // (Bit 15 is cleared by writing it as 1: leave that.)
+        self.write32(at + 4, state & !(3 | 1 << 15));
+        let until = crate::time::uptime_nanos() + 10_000_000;
+        while crate::time::uptime_nanos() < until {
+            core::hint::spin_loop();
+        }
+        for (index, bar) in bars.into_iter().enumerate() {
+            self.write32(BAR0 + index as u8 * 4, bar);
+        }
+    }
+
     /// Base address register `index` (0-5), as it reads.
     pub fn bar(&self, index: u8) -> u32 {
         read32(self.bus, self.slot, self.function, BAR0 + index * 4)

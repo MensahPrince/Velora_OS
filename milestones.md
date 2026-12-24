@@ -72,7 +72,7 @@ None at the moment.
 - **More of the filesystem:** a journal (ext3) or `fsck` on Velora itself, mounting a second disk, indexed directories.
 - **Loading programs by mapping their page-cache pages** instead of copying them.
 - **Address space randomisation** for PIE programs, the stack and `mmap`.
-- **A real PC:** Velora starts from a USB stick and runs from memory on one laptop (`stick.md`). It has no network there yet, and can't keep files.
+- **A real PC:** Velora starts from a USB stick and runs from memory on two laptops (`stick.md`). It has no network there yet, and can't keep files.
 - **Power:** the power button, sleep, and an RTC alarm.
 - **More of the disks,** when something needs it: several commands at once (NCQ), disks plugged in while running, 4096-byte sectors, NVMe, and `/dev/sda` itself. See the end of `sata.md`.
 - **USB** (xHCI): keyboards and storage on real hardware.

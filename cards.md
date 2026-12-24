@@ -14,6 +14,7 @@ At boot, Velora looks at what's on the PCI bus and starts the driver for the fir
 | virtio-net | QEMU, as `cargo run` starts it | `src/net/virtio_net.rs` |
 | Intel 8254x ("e1000") | QEMU, VirtualBox and VMware, and older PCs | `src/net/e1000.rs` |
 | Intel 82574, 82583 ("e1000e") | QEMU, VMware, and some PCs and servers | `src/net/e1000.rs` |
+| Intel I219 | Built into PCs with 6th and 7th generation Core | `src/net/e1000.rs` and `src/net/pch.rs`; not tried on a real one yet (`i219.md`) |
 
 With a card it doesn't know, it says so at boot, with the card's numbers, and has only the loopback.
 
@@ -31,6 +32,6 @@ The PC this is developed on has an Intel Wireless 8265, an Intel I219-V wired po
 
 1. **Starting from a USB stick.** Velora has a loader for UEFI now (`uefi.md`), and starts on this PC from a stick (`stick.md`). Secure Boot has to be off.
 2. **A disk.** The PC's is SATA, which Velora has a driver for now (`sata.md`), but that's the PC's own disk. So the files are held in memory, loaded with the kernel, and the disk drivers stay off (`stick.md`).
-3. **The wired port** (I219-V), a relative of the cards above, to have a network and to see what goes wrong.
+3. **The wired port** (I219-V), a relative of the cards above, to have a network and to see what goes wrong. The driver is written, and waits for its first try (`i219.md`).
 4. **The Wi-Fi card:** loading Intel's firmware into it, then commands to it, then scanning.
 5. **Joining a network:** 802.11, and WPA2 or WPA3, probably by building `wpa_supplicant` for Velora.
