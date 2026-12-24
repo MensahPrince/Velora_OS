@@ -27,6 +27,16 @@ wait_while() {
     return 1
 }
 
+# It didn't work, and why.
+failed() {
+    printf 'Failed to connect to %s: %s\n' "$name" "$1" >&2
+    exit 1
+}
+
+address() {
+    ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p'
+}
+
 stop_dhcp() {
     [ -f /var/run/udhcpc.wlan0.pid ] && kill "$(cat /var/run/udhcpc.wlan0.pid)" 2>/dev/null
     rm -f /var/run/udhcpc.wlan0.pid
@@ -56,21 +66,38 @@ join)
     echo
     # (printf is the shell's own, so the password isn't in a process's
     # arguments, where others could read it.)
-    printf 'join\n%s\n%s\n' "$name" "$password" > /dev/wifi || exit 1
+    if ! printf 'join\n%s\n%s\n' "$name" "$password" 2>/dev/null > /dev/wifi; then
+        failed "the card doesn't take the request ($(state))"
+    fi
     password=
     echo "Joining $name..."
-    wait_while 90 joining starting
-    state
-    case "$(state)" in
+    if ! wait_while 90 joining starting; then
+        # (Or it might still connect after we've said that it failed.)
+        printf 'leave\n' > /dev/wifi
+        failed "it takes too long"
+    fi
+    now=$(state)
+    case "$now" in
     connected*) ;;
-    *) exit 1 ;;
+    *) failed "${now#not connected: }" ;;
     esac
+    printf 'Successfully %s\n' "$now"
     stop_dhcp
     ifconfig wlan0 up
     echo "Asking for an address..."
     mkdir -p /var/run
-    udhcpc -i wlan0 -b -t 5 -T 3 -p /var/run/udhcpc.wlan0.pid -x hostname:velora 2>&1 | grep -v 'started\|broadcasting'
-    ifconfig wlan0 | grep 'inet addr'
+    udhcpc -i wlan0 -b -t 5 -T 3 -p /var/run/udhcpc.wlan0.pid -x hostname:velora 2>&1 | grep -v 'started\|broadcasting\|lease of\|forking'
+    now=$(state)
+    case "$now" in
+    connected*) ;;
+    *) failed "the connection was lost again ($now)" ;;
+    esac
+    if [ -n "$(address)" ]; then
+        echo "Ready to use. Your address is $(address)"
+    else
+        echo "Connected, but the network hasn't given an address yet, so nothing can be reached. Velora goes on asking." >&2
+        exit 1
+    fi
     ;;
 leave)
     [ $# -eq 1 ] || usage

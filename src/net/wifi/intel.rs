@@ -718,10 +718,10 @@ impl Running<'_, '_> {
                         }
                         give_up_if_tried(goal, &why);
                     }
-                    // (Something else is wished.)
+                    // (Something else is wished, which sets the state: "not
+                    // connected" in between would look like a failure.)
                     None => {
                         *goal = None;
-                        control::set(State::Idle);
                         self.wish(goal);
                     }
                 }

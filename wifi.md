@@ -225,7 +225,7 @@ On branch `feat/wifi-join`. **Works with a pretend card and router; not tried on
     wifi join NAME    connect to one (it asks for the password)
     wifi leave        disconnect
 
-`wifi join` also asks for an address by DHCP. The password isn't kept: after a restart it's asked for again.
+`wifi join` ends by saying `Successfully connected to NAME`, or `Failed to connect to NAME:` and why (a wrong password, no such network, no answer...), with exit status 1. Once connected, it also asks for an address by DHCP, and says which it got or that there's none yet. The password isn't kept: after a restart it's asked for again.
 
 ### How it's divided
 
