@@ -20,7 +20,9 @@
 //
 // Then it takes commands, in a ring of its own, one at a time here, and
 // answers each. The setup program hands over the card's settings, and
-// calibrates the radio. The daily program will need the results.
+// calibrates the radio. The daily program is given the results and the
+// rest of what it needs (daily.rs), and looks for networks. If it gives up
+// over a command it can do without, it's started again without that one.
 //
 // It isn't given an interrupt yet: this looks at what it would interrupt
 // for.
@@ -28,8 +30,11 @@
 
 use super::super::e1000::{pause, pause_micros};
 use super::super::Mac;
+use super::daily::{self, Rules, Step};
 use super::firmware::{Firmware, Section};
+use super::networks::{self, Heard, Network, Networks};
 use super::settings::{self, Radio};
+use super::Started;
 use crate::memory;
 use crate::pci;
 use crate::scheduler;
@@ -37,6 +42,7 @@ use crate::time::uptime_nanos;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::sync::atomic::{fence, Ordering};
 
 const REGISTERS_SIZE: u64 = 0x2000;
@@ -97,6 +103,8 @@ const TO_FIRMWARE_BLOCKED: u32 = 1 << 2;
 /// How far a send queue is filled: the queue from bit 8 on.
 const SEND_TAIL: u32 = 0x460;
 /// The window to the card's memory, which moves on by itself.
+const MEMORY_READ_AT: u32 = 0x40C;
+const MEMORY_READ: u32 = 0x41C;
 const MEMORY_WRITE_AT: u32 = 0x410;
 const MEMORY_WRITE: u32 = 0x418;
 /// The window to the registers further inside.
@@ -167,8 +175,8 @@ const SEND_WAY_CONFIG: u32 = 0x1D00;
 const SEND_WAY_ON: u32 = 1 << 31 | 1 << 3;
 const SEND_QUIRKS: u32 = 0x1E98;
 const SEND_QUIRK_RETRY: u32 = 1 << 1;
-/// The first piece of a command is this long at most.
-const FIRST_PIECE: usize = 20;
+/// Room for the longest command.
+const COMMAND_PAGES: u64 = 2;
 
 /// Where each send queue's ring is.
 const SEND_QUEUES: usize = 31;
@@ -205,15 +213,24 @@ const MESSAGE_SETUP_DONE: u8 = 0x04;
 const MESSAGE_CALIBRATED: u8 = 0x6B;
 /// In a message's number: it's not an answer.
 const NOT_AN_ANSWER: u16 = 1 << 15;
-const COMMAND_CALIBRATE: u8 = 0x6A;
-const COMMAND_SETTINGS: u8 = 0x88;
-const COMMAND_ANTENNAS: u8 = 0x98;
+// (The setup program's, which have no group.)
+const COMMAND_CALIBRATE: (u8, u8) = (0, 0x6A);
+const COMMAND_SETTINGS: (u8, u8) = (0, 0x88);
+const COMMAND_ANTENNAS: (u8, u8) = (0, 0x98);
 const SETUP: &str = "setup";
+const DAILY: &str = "daily";
+/// How long a search may take, in milliseconds.
+const SEARCH: u64 = 20_000;
 /// How often it's tried, if its radio is switched on in between.
 const ROUNDS: usize = 3;
 /// The size of what "alive" says, in the version this firmware speaks: a
 /// status and flags, 48 bytes about the first processor, 16 the second.
 const ALIVE_SIZE: usize = 68;
+/// In "alive": where in the card each processor's report is if it gives up.
+const REPORTS_AT: [usize; 2] = [20, 60];
+/// In a report, by words: what happened, three words about it, and the last
+/// command. The first word says whether there is one.
+const REPORTS: [[usize; 5]; 2] = [[1, 7, 8, 9, 23], [1, 6, 7, 8, 13]];
 
 /// `count` pages in a row, zeroed, that the card can reach. Never freed:
 /// allocated once.
@@ -395,6 +412,9 @@ struct Buffers {
     commands: Commands,
     /// What sections are copied through.
     through: u64,
+    /// What stays here of the daily program, once it's needed: its
+    /// signature and the program, and how many pages that has.
+    fetched: Option<(u64, u64, u64)>,
 }
 
 impl Buffers {
@@ -403,8 +423,9 @@ impl Buffers {
             receiver: Receiver::new()?,
             keep_warm: pages(1)?,
             send_ring: pages(SEND_RING_PAGES)?,
-            commands: Commands { ring: pages(SEND_RING_PAGES)?, lengths: pages(LENGTHS_PAGES)?, command: pages(1)?, next: 0 },
+            commands: Commands { ring: pages(SEND_RING_PAGES)?, lengths: pages(LENGTHS_PAGES)?, command: pages(COMMAND_PAGES)?, next: 0 },
             through: pages((COPY_MOST as u64).div_ceil(PAGE))?,
+            fetched: None,
         })
     }
 }
@@ -413,20 +434,35 @@ struct Card<'a> {
     device: &'a pci::Device,
     registers: Registers,
     name: &'a str,
+    revision: u32,
+    /// Where the running program's reports are.
+    reports: Cell<[u32; 2]>,
 }
 
-/// Start the card with its firmware for setting it up, and find out its
-/// address. It's stopped again either way.
-pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<Mac, String> {
+/// What the setup program found out.
+struct Found {
+    mac: Mac,
+    version: u32,
+    radio: Radio,
+    /// The settings' section on channels.
+    rules: Vec<u8>,
+    /// Calibration results, or none if the radio is off.
+    calibration: Option<Vec<Vec<u8>>>,
+}
+
+/// Start the card with its firmware for setting it up, find out its address
+/// and calibrate it; then with the one for daily use, and look for
+/// networks. It's stopped again either way.
+pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<Started, String> {
     device.power_on();
     device.no_link_naps();
     device.no_messages();
     let phys = device.memory_bar(0).ok_or("it has no registers")?;
     let base = memory::map_registers(phys, REGISTERS_SIZE).ok_or_else(|| format!("its registers at {phys:#x} can't be reached"))?;
     device.enable(pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_NO_LINE);
-    let card = Card { device, registers: Registers(base), name };
-
-    let revision = card.registers.read(REVISION);
+    let registers = Registers(base);
+    let revision = registers.read(REVISION);
+    let card = Card { device, registers, name, revision, reports: Cell::new([0; 2]) };
     if revision == !0 {
         return Err(String::from("it doesn't answer"));
     }
@@ -435,13 +471,18 @@ pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<Ma
     let mut buffers = Buffers::new()?;
     for round in 1.. {
         let mut radio_was_off = false;
-        for (program, sections) in [(SETUP, firmware.setup()), ("daily", firmware.daily())] {
-            let result = card.run(firmware, sections, program, revision, &mut buffers);
-            radio_was_off |= !card.radio_allowed();
-            card.stop();
-            if let Some(mac) = result? {
-                return Ok(mac);
-            }
+        let result = card.run(firmware, SETUP, &mut buffers, |own, buffers| card.set_up(firmware, own, buffers));
+        radio_was_off |= !card.radio_allowed();
+        card.stop();
+        if let Some(found) = result? {
+            let networks = card.search(firmware, &found, &mut buffers);
+            return Ok(Started { mac: found.mac, networks });
+        }
+        let result = card.run(firmware, DAILY, &mut buffers, |own, _| Ok(own));
+        radio_was_off |= !card.radio_allowed();
+        card.stop();
+        if let Some(mac) = result? {
+            return Ok(Started { mac, networks: Err(String::from("only its daily firmware starts")) });
         }
         // Stopped, it still tells how its switch is, if it's ours.
         card.take_over()?;
@@ -460,9 +501,12 @@ pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<Ma
 }
 
 impl Card<'_> {
-    /// Start it with one of its programs. None if that says nothing.
-    fn run(&self, firmware: &Firmware, sections: [&[Section]; 2], program: &str, revision: u32, buffers: &mut Buffers) -> Result<Option<Mac>, String> {
+    /// Start it with one of its programs, and do `work` once that's alive,
+    /// with the address it was made with. None if it says nothing.
+    fn run<T>(&self, firmware: &Firmware, program: &str, buffers: &mut Buffers, work: impl FnOnce(Mac, &mut Buffers) -> Result<T, String>) -> Result<Option<T>, String> {
         let r = self.registers;
+        let revision = self.revision;
+        let sections = if program == SETUP { firmware.setup() } else { firmware.daily() };
         self.take_over()?;
         r.change(RESET, 0, RESET_ALL);
         pause(6);
@@ -505,27 +549,25 @@ impl Card<'_> {
         }
         crate::serial_println!("[wifi]  {}: its {} firmware is alive", self.name, program);
         let own = self.address()?;
-        if program != SETUP {
-            return Ok(Some(own));
-        }
         self.open_commands(&mut buffers.commands)?;
-        self.set_up(firmware, own, buffers).map(Some)
+        work(own, buffers).map(Some)
     }
 
     /// With the setup program running: read the settings, and calibrate the
-    /// radio if it's on. The address the card is to use.
-    fn set_up(&self, firmware: &Firmware, own: Mac, buffers: &mut Buffers) -> Result<Mac, String> {
+    /// radio if it's on.
+    fn set_up(&self, firmware: &Firmware, own: Mac, buffers: &mut Buffers) -> Result<Found, String> {
         let version = self.settings(settings::SECTION_VERSION, buffers)?.ok_or("it has no settings")?;
         let radio = self.settings(settings::SECTION_RADIO, buffers)?.ok_or("it has no settings for its radio")?;
         let radio = Radio::read(&radio, firmware.radio).ok_or("its settings for its radio are cut short")?;
         let given = self.settings(settings::SECTION_ADDRESS, buffers)?.and_then(|section| settings::address(&section));
+        let rules = self.settings(settings::SECTION_RULES, buffers)?.unwrap_or_default();
         let version = version.iter().take(4).rev().fold(0u32, |all, byte| all << 8 | *byte as u32);
         crate::serial_println!("[wifi]  {}: settings {:x}: {}", self.name, version, radio.describe());
         let mac = given.unwrap_or(own);
 
         if !self.radio_allowed() {
             crate::serial_println!("[wifi]  {}: not calibrated: its radio is off", self.name);
-            return Ok(mac);
+            return Ok(Found { mac, version, radio, rules, calibration: None });
         }
         let begun = uptime_nanos();
         let mut heard = Vec::new();
@@ -538,8 +580,8 @@ impl Card<'_> {
             heard.extend(buffers.receiver.take(self.registers));
             done(&heard) || self.has_failed()
         });
-        let results: Vec<usize> = heard.iter().filter(|m| (m.group, m.command) == (0, MESSAGE_CALIBRATED)).map(|m| m.data.len()).collect();
-        let size: usize = results.iter().sum();
+        let results: Vec<&[u8]> = heard.iter().filter(|m| (m.group, m.command) == (0, MESSAGE_CALIBRATED)).map(|m| &m.data[..]).collect();
+        let size: usize = results.iter().map(|result| result.len()).sum();
         if !done(&heard) {
             return Err(format!("its radio isn't calibrated: {} results, {size} bytes (causes {:08x}, {})", results.len(), self.registers.read(CAUSES), self.state()));
         }
@@ -547,7 +589,158 @@ impl Card<'_> {
             "[wifi]  {}: its radio is calibrated, after {} ms: {} results, {} bytes",
             self.name, (uptime_nanos() - begun) / 1_000_000, results.len(), size
         );
-        Ok(mac)
+        let calibration = daily::calibration(results.into_iter()).map_err(|why| format!("its calibration can't be used: {why}"))?;
+        Ok(Found { mac, version, radio, rules, calibration: Some(calibration) })
+    }
+
+    /// Start its daily program and look for networks, without the commands
+    /// it can't take and doesn't need.
+    fn search(&self, firmware: &Firmware, found: &Found, buffers: &mut Buffers) -> Result<Vec<Network>, String> {
+        let calibration = found.calibration.as_ref().ok_or("its radio is off")?;
+        if !firmware.is_understood() {
+            return Err(String::from("its firmware wants commands in another format"));
+        }
+        let mut without = Vec::new();
+        loop {
+            let mut failed = None;
+            let result = self.run(firmware, DAILY, buffers, |_, buffers| self.search_now(firmware, found, calibration, buffers, &without, &mut failed));
+            self.stop();
+            match (result, failed) {
+                // (Each can be left out once, so this ends.)
+                (Err(why), Some(id)) => {
+                    crate::serial_println!("[wifi]  {}: {}. It's tried again without that", self.name, why);
+                    without.push(id);
+                }
+                (result, _) => return result?.ok_or_else(|| String::from("its daily firmware doesn't start")),
+            }
+        }
+    }
+
+    /// With the daily program running: tell it all it needs, and search. If
+    /// a command fails that isn't needed, it's put in `failed`.
+    fn search_now(
+        &self, firmware: &Firmware, found: &Found, calibration: &[Vec<u8>], buffers: &mut Buffers,
+        without: &[(u8, u8)], failed: &mut Option<(u8, u8)>,
+    ) -> Result<Vec<Network>, String> {
+        let mut heard = Vec::new();
+        let mut tell = |step: Step, buffers: &mut Buffers| {
+            if without.contains(&step.id) {
+                return Ok(Vec::new());
+            }
+            let answer = self.command(step.id, &step.data, buffers, &mut heard);
+            if answer.is_err() && !step.needed {
+                *failed = Some(step.id);
+            }
+            answer.map_err(|why| format!("{}: {why}", step.what))
+        };
+
+        if let Some(sections) = firmware.fetched() {
+            let step = self.keep_fetched(sections.map(|section| firmware.data(section)), buffers)?;
+            tell(step, buffers)?;
+        }
+        for step in daily::before_calibration(&found.radio) {
+            tell(step, buffers)?;
+        }
+        for result in calibration {
+            tell(Step { what: "its calibration", id: daily::CALIBRATION, data: result.clone(), needed: true }, buffers)?;
+        }
+        self.registers.write(SEND_TAIL, daily::SEARCH_QUEUE_EMPTY);
+        for step in daily::after_calibration(&found.radio, firmware.radio, firmware.calibrate_daily) {
+            let id = step.id;
+            let answer = tell(step, buffers)?;
+            if id == daily::ADD_STATION && !daily::station_added(&answer) {
+                return Err(format!("it doesn't take the station for searching: {:02x?}", answer));
+            }
+        }
+        let rules = match Rules::from_settings(&found.rules, found.version) {
+            Some(rules) => rules,
+            None => {
+                let answer = tell(Rules::ask(), buffers)?;
+                Rules::from_answer(&answer).ok_or_else(|| format!("it says nothing of channels: {:02x?}", &answer[..answer.len().min(20)]))?
+            }
+        };
+        let steps = daily::search(found.mac, &found.radio, &rules, firmware.channels).ok_or("it may not use any channel here")?;
+        let country = rules.country.as_ref().and_then(|letters| core::str::from_utf8(letters).ok()).unwrap_or("not known");
+        crate::serial_println!("[wifi]  {}: ready to search. Country: {}", self.name, country);
+        let begun = uptime_nanos();
+        for step in steps {
+            tell(step, buffers)?;
+        }
+
+        let (mut networks, mut how, mut frames, mut over) = (Networks::default(), None, 0, None);
+        let mut listen = |messages: Vec<Message>| {
+            for message in messages {
+                match (message.group, message.command) {
+                    (0, networks::HOW_HEARD) => how = Heard::read(&message.data),
+                    (0, networks::FRAME) => {
+                        frames += 1;
+                        let network = how.and_then(|how| Network::read(networks::frame(&message.data)?, how));
+                        network.into_iter().for_each(|network| networks.add(network));
+                    }
+                    (group, command) if daily::is_search_over(group, command) => over = Some(daily::search_went_well(&message.data)),
+                    _ => {}
+                }
+            }
+            over
+        };
+        // (Some may have come with the answers.)
+        listen(heard);
+        let ended = wait(SEARCH, || listen(buffers.receiver.take(self.registers)).is_some() || self.has_failed());
+        let took = (uptime_nanos() - begun) / 1_000_000;
+        let networks = networks.sorted();
+        crate::serial_println!("[wifi]  {}: searched for {} ms: {} frames, {} networks", self.name, took, frames, networks.len());
+        match over {
+            Some(true) => {}
+            // What was found is still worth having.
+            _ if !networks.is_empty() => { crate::serial_println!("[wifi]  {}: the search didn't end well{}", self.name, self.report()); }
+            Some(false) => return Err(String::from("the search was broken off")),
+            None if ended => return Err(format!("it gave up while searching{}", self.report())),
+            None => return Err(format!("the search doesn't end ({})", self.state())),
+        }
+        Ok(networks)
+    }
+
+    /// Put the part of the daily program that stays in memory where the
+    /// card can fetch it, and where it is in a command. It may be written
+    /// to, so it's put there anew each time.
+    fn keep_fetched(&self, [signature, program]: [&[u8]; 2], buffers: &mut Buffers) -> Result<Step, String> {
+        let count = (program.len() as u64).div_ceil(PAGE).max(1);
+        let (first, second, room) = match buffers.fetched {
+            Some(places) => places,
+            None => *buffers.fetched.insert((pages(1)?, pages(count)?, count)),
+        };
+        if signature.len() > PAGE as usize || count > room {
+            return Err(String::from("the part of its firmware that stays in memory is too big"));
+        }
+        for (from, to) in [(signature, first), (program, second)] {
+            unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), virt(to), from.len()) };
+        }
+        daily::fetched(first, second, program.len()).map_err(String::from)
+    }
+
+    /// What its processors say about giving up, if they have.
+    fn report(&self) -> String {
+        let r = self.registers;
+        let mut all = String::new();
+        if !self.has_failed() {
+            return all;
+        }
+        for (at, (processor, places)) in self.reports.get().into_iter().zip(["first", "second"].into_iter().zip(REPORTS)) {
+            if at == 0 {
+                continue;
+            }
+            let read = r.awake(|_| {
+                r.write(MEMORY_READ_AT, at);
+                let mut words = [0; 24];
+                words.iter_mut().for_each(|word| *word = r.read(MEMORY_READ));
+                words
+            });
+            if let Ok(words) = read && words[0] != 0 {
+                let [what, a, b, c, command] = places.map(|place| words[place]);
+                all += &format!("; its {processor} processor: error {what:08x} ({a:08x} {b:08x} {c:08x}), last command {command:08x}");
+            }
+        }
+        all
     }
 
     /// Its firmware or the card itself has given up.
@@ -590,15 +783,15 @@ impl Card<'_> {
 
     /// Give a command and wait for its answer. What else is heard meanwhile
     /// goes to `heard`.
-    fn command(&self, command: u8, data: &[u8], buffers: &mut Buffers, heard: &mut Vec<Message>) -> Result<Vec<u8>, String> {
+    fn command(&self, (group, command): (u8, u8), data: &[u8], buffers: &mut Buffers, heard: &mut Vec<Message>) -> Result<Vec<u8>, String> {
         let r = self.registers;
         let commands = &mut buffers.commands;
         let number = commands.next as u16;
-        let bytes = settings::command(command, number, data);
-        assert!(bytes.len() <= PAGE as usize);
-        let first = bytes.len().min(FIRST_PIECE);
-        let pieces = [(commands.command, first), (commands.command + first as u64, bytes.len() - first)];
-        let entry = settings::ring_entry(if bytes.len() > first { &pieces } else { &pieces[..1] });
+        let bytes = settings::command((group, command), number, data);
+        if bytes.len() > (COMMAND_PAGES * PAGE) as usize {
+            return Err(format!("command {group:02x}.{command:02x} is too long: {} bytes", bytes.len()));
+        }
+        let entry = settings::ring_entry(&settings::pieces(commands.command, bytes.len()));
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), virt(commands.command), bytes.len());
             core::ptr::copy_nonoverlapping(entry.as_ptr(), virt(commands.ring + commands.next as u64 * entry.len() as u64), entry.len());
@@ -624,11 +817,14 @@ impl Card<'_> {
         })?;
         match answer {
             Some(answer) if answer.command == command => Ok(answer.data),
-            Some(answer) => Err(format!("command {command:02x} got answer {:02x}: {:02x?}", answer.command, &answer.data[..answer.data.len().min(20)])),
+            Some(answer) => Err(format!("command {group:02x}.{command:02x} got answer {:02x}: {:02x?}", answer.command, &answer.data[..answer.data.len().min(20)])),
             None => {
                 let refused = heard.iter().find(|m| (m.group, m.command) == (0, MESSAGE_REFUSED));
                 let why = refused.map(|m| format!(", refused {:02x?}", &m.data[..m.data.len().min(20)])).unwrap_or_default();
-                Err(format!("command {command:02x} got no answer{why} (causes {:08x}, {})", r.read(CAUSES), self.state()))
+                // (Its own report tells more, and there's only so much screen.)
+                let report = self.report();
+                let state = if report.is_empty() { format!(" ({})", self.state()) } else { report };
+                Err(format!("command {group:02x}.{command:02x} got no answer{why}, causes {:08x}{state}", r.read(CAUSES)))
             }
         }
     }
@@ -794,6 +990,8 @@ impl Card<'_> {
                 if data.len() != ALIVE_SIZE {
                     crate::serial_println!("[wifi]  {}: it says so in {} bytes, not {}", self.name, data.len(), ALIVE_SIZE);
                 }
+                let word = |at: usize| data.get(at..at + 4).map_or(0, |bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                self.reports.set(if data.len() == ALIVE_SIZE { REPORTS_AT.map(word) } else { [0; 2] });
                 Ok(true)
             }
             (Some(_), status) => Err(format!("its firmware started but isn't well (status {:04x})", status.unwrap_or(0))),

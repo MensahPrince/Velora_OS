@@ -16,8 +16,12 @@ use alloc::vec::Vec;
 use bootloader::{BootInfo, entry_point};
 use core::panic::PanicInfo;
 use velora_os::memory::{self, GlobalFrameAllocator};
-use velora_os::net::wifi::firmware::{Firmware, FETCHED, HEADER, KIND_CALIBRATE, KIND_DAILY, KIND_RADIO, KIND_SETUP, MAGIC, NEXT_PROCESSOR};
+use velora_os::net::wifi::daily::{self, Rules};
+use velora_os::net::wifi::firmware::{
+    Firmware, FETCHED, HEADER, KIND_ABILITIES, KIND_CALIBRATE, KIND_CHANNELS, KIND_DAILY, KIND_FORMATS, KIND_RADIO, KIND_SETUP, MAGIC, NEXT_PROCESSOR,
+};
 use velora_os::net::wifi::intel::{read_messages, NO_MESSAGE};
+use velora_os::net::wifi::networks::{self, Heard, Network, Networks, Security};
 use velora_os::net::wifi::settings::{self, Radio};
 use x86_64::VirtAddr;
 
@@ -71,6 +75,7 @@ fn whole() -> Vec<u8> {
         section(&mut file, kind, 0x40_5000, b"three");
         section(&mut file, kind, FETCHED, &[0; 4]);
         section(&mut file, kind, 0x44_0000, b"four");
+        section(&mut file, kind, 0x100_0000, b"five");
     }
     file
 }
@@ -80,7 +85,9 @@ fn firmware_is_read() {
     let firmware = Firmware::parse(whole()).unwrap();
     assert_eq!(firmware.version, "test/1");
     assert_eq!(firmware.radio, 0x0033_0018);
-    assert_eq!(firmware.calibrate, [6, 9]);
+    assert_eq!((firmware.calibrate, firmware.calibrate_daily), ([6, 9], [5, 9]));
+    assert_eq!(firmware.fetched().unwrap().map(|s| firmware.data(s)), [&b"four"[..], b"five"]);
+    assert!(!firmware.is_understood());
     assert_eq!(firmware.daily().map(|part| part.len()), [2, 1]);
     let [first, second] = firmware.setup();
     assert_eq!(first.iter().map(|s| (s.address, firmware.data(s))).collect::<Vec<_>>(), [(0x40_4000, &b"one"[..]), (0, b"two two")]);
@@ -133,7 +140,7 @@ fn messages_are_read() {
 
 #[test_case]
 fn commands_are_written() {
-    assert_eq!(settings::command(0x98, 0x0102, &[3, 0, 0, 0]), [0x98, 0, 2, 1, 3, 0, 0, 0]);
+    assert_eq!(settings::command((0, 0x98), 0x0102, &[3, 0, 0, 0]), [0x98, 0, 2, 1, 3, 0, 0, 0]);
     let entry = settings::ring_entry(&[(0xA_1234_5678, 20), (0x1000, 100)]);
     assert_eq!(entry[..16], [0, 0, 0, 2, 0x78, 0x56, 0x34, 0x12, 0x4A, 0x01, 0, 0x10, 0, 0, 0x40, 0x06]);
     assert!(entry[16..].iter().all(|byte| *byte == 0));
@@ -162,4 +169,180 @@ fn settings_are_read() {
     assert_eq!(settings::address(&[0, 0, 1, 4, 6, 8, 10, 12]), None);
     assert_eq!(settings::address(&[0; 8]), None);
     assert_eq!(settings::address(&[0, 0, 2]), None);
+}
+
+#[test_case]
+fn firmware_formats_are_checked() {
+    let with = |formats: [u32; 2], abilities: u32, channels: u32| {
+        let mut file = whole();
+        for (kind, place, flags) in [(KIND_FORMATS, 0, formats[0]), (KIND_FORMATS, 1, formats[1]), (KIND_ABILITIES, 0, abilities), (KIND_ABILITIES, 7, 0)] {
+            item(&mut file, kind, &[place, flags].map(u32::to_le_bytes).concat());
+        }
+        item(&mut file, KIND_CHANNELS, &channels.to_le_bytes());
+        Firmware::parse(file).unwrap().is_understood()
+    };
+    // The 8265's own, and with a later kind of search.
+    assert!(with([0xDD9A_FFFB, 0x1CF], 0x9DDF_133F, 52));
+    assert!(!with([0xDD9A_FFFB, 0x5CF], 0x9DDF_133F, 52));
+    assert!(!with([0xDD9A_FFFB, 0x1CF], 0x9DDF_133B, 52));
+    assert!(!with([0xDD9A_FFFB, 0x1CF], 0x9DDF_133F, 0));
+}
+
+#[test_case]
+fn long_commands_are_written() {
+    assert_eq!(settings::command((1, 0x77), 5, &[7; 3]), [0x77, 1, 5, 0, 3, 0, 0, 0, 7, 7, 7]);
+    assert_eq!(settings::pieces(0x1000, 8), [(0x1000, 8)]);
+    assert_eq!(settings::pieces(0x1000, 20), [(0x1000, 20)]);
+    assert_eq!(settings::pieces(0x1000, 21), [(0x1000, 20), (0x1014, 1)]);
+    assert_eq!(settings::pieces(0x1000, 4096), [(0x1000, 20), (0x1014, 2048), (0x1814, 2028)]);
+}
+
+#[test_case]
+fn fetched_part_is_described() {
+    let step = daily::fetched(0x5000, 0x10_0000, 159_744).unwrap();
+    let words: Vec<u32> = step.data.chunks_exact(4).map(|four| u32::from_le_bytes(four.try_into().unwrap())).collect();
+    assert_eq!(words[..9], [0x307, 15, 5, 5, 0x100, 0x108, 0x110, 0x118, 0x120]);
+    assert!(words.len() == 36 && words[9..].iter().all(|word| *word == 0));
+    assert!(daily::fetched(0, 0, 32 << 15).is_ok());
+    for length in [0, 5000, 33 << 15] {
+        assert!(daily::fetched(0, 0, length).is_err());
+    }
+}
+
+#[test_case]
+fn calibration_is_sorted() {
+    let results: [&[u8]; 7] = [
+        &[1, 0, 1, 0, 9], &[4, 0, 2, 0, 1, 0], &[2, 0, 1, 0, 8, 0xEE], &[4, 0, 2, 0, 0, 0],
+        &[3, 0, 0, 0], &[5, 0, 3, 0, 0, 0, 1], &[4, 0, 3, 0, 1, 0, 7],
+    ];
+    let sorted = daily::calibration(results.into_iter()).unwrap();
+    assert_eq!(sorted, [&[1, 0, 1, 0, 9][..], &[2, 0, 1, 0, 8], &[4, 0, 2, 0, 0, 0], &[4, 0, 3, 0, 1, 0, 7], &[5, 0, 3, 0, 0, 0, 1]]);
+    assert!(daily::calibration(results[..2].iter().copied()).is_err());
+    for bad in [&[1u8, 0, 5, 0, 9][..], &[1, 0], &[]] {
+        assert!(daily::calibration([results[0], results[2], bad].into_iter()).is_err());
+    }
+}
+
+const RADIO: Radio = Radio { send: 3, receive: 3, low_band: true, high_band: true };
+
+/// The channels a search asks for.
+fn searched(rules: &Rules, radio: &Radio, most: usize) -> Vec<u8> {
+    let Some([_, _, search]) = daily::search([2; 6], radio, rules, most) else { return Vec::new() };
+    let count = search.data[45] as usize;
+    search.data[48..48 + 8 * count].chunks_exact(8).map(|channel| channel[4]).collect()
+}
+
+#[test_case]
+fn rules_are_read() {
+    // Channels 1, 14, 36 and 181 may be used.
+    let flags = |index: usize| matches!(index, 0 | 13 | 14 | 50) as u32 | 0x100;
+    let mut answer = [0u32, u32::from_le_bytes([b'E', b'D', 0, 0]), 0, 51].map(u32::to_le_bytes).concat();
+    answer.extend((0..51).flat_map(|index| flags(index).to_le_bytes()));
+    let rules = Rules::from_answer(&answer).unwrap();
+    assert_eq!(rules.country, Some(*b"DE"));
+    assert_eq!(searched(&rules, &RADIO, 52), [1, 14, 36, 181]);
+    assert_eq!(searched(&rules, &RADIO, 2), [1, 14]);
+    assert_eq!(searched(&rules, &Radio { high_band: false, ..RADIO }, 52), [1, 14]);
+    assert_eq!(searched(&rules, &Radio { low_band: false, ..RADIO }, 52), [36, 181]);
+    assert!(Rules::from_answer(&answer[..answer.len() - 1]).is_none());
+    assert!(Rules::from_answer(&answer[..14]).is_none());
+    answer[4..6].copy_from_slice(&[0x1B, b'A']);
+    assert_eq!(Rules::from_answer(&answer).unwrap().country, None);
+
+    // In the settings, if the firmware doesn't keep them.
+    let mut section: Vec<u8> = (0..51).flat_map(|index| (flags(index) as u16).to_le_bytes()).collect();
+    assert_eq!(searched(&Rules::from_settings(&section, 0x101B).unwrap(), &RADIO, 52), [1, 14, 36, 181]);
+    section.resize(3000, 0);
+    section[2 * 0x507] = 7;
+    assert!(Rules::from_settings(&section, 0x101B).is_none());
+    assert!(Rules::from_settings(&section, 0xE38).is_some());
+    assert!(daily::search([2; 6], &RADIO, &Rules::from_settings(&[], 0x101B).unwrap(), 52).is_none());
+}
+
+const HEARD: Heard = Heard { channel: 10, strength: -50 };
+
+fn beacon(ability: u8, items: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut frame = alloc::vec![0; 36];
+    frame[0] = 0x80;
+    frame[16..22].copy_from_slice(&[2, 4, 6, 8, 10, 12]);
+    frame[34] = ability;
+    for (kind, data) in items {
+        frame.extend([*kind, data.len() as u8]);
+        frame.extend(*data);
+    }
+    frame
+}
+
+#[test_case]
+fn networks_are_read() {
+    let mut how = [0u8; 68];
+    how[22] = 36;
+    how[28..30].copy_from_slice(&[60, 55]);
+    assert_eq!(Heard::read(&how), Some(Heard { channel: 36, strength: -55 }));
+    how[28..30].copy_from_slice(&[0, 200]);
+    assert_eq!(Heard::read(&how).unwrap().strength, -200);
+    assert!(Heard::read(&how[..67]).is_none());
+
+    assert_eq!(networks::frame(&[2, 0, 0, 0, 8, 9, 3, 0, 0, 0]), Some(&[8u8, 9][..]));
+    assert_eq!(networks::frame(&[2, 0, 0, 0, 8, 9, 1, 0, 0, 0]), None);
+    assert_eq!(networks::frame(&[3, 0, 0, 0, 8, 9, 3, 0, 0, 0]), None);
+
+    let wpa2 = [1, 0, 0, 15, 0xAC, 4, 1, 0, 0, 15, 0xAC, 4, 1, 0, 0, 15, 0xAC, 2];
+    let frame = beacon(0x11, &[(0, b"home"), (3, &[11]), (48, &wpa2)]);
+    let network = Network::read(&frame, HEARD).unwrap();
+    assert_eq!(network, Network { access_point: [2, 4, 6, 8, 10, 12], name: b"home".to_vec(), channel: 11, strength: -50, security: Security::Wpa2 });
+    // Cut anywhere, it's nothing or what's there.
+    for length in 0..frame.len() {
+        if let Some(network) = Network::read(&frame[..length], HEARD) {
+            assert!(length >= 36 && (network.name.is_empty() || network.name == b"home"));
+        }
+    }
+    for (last, security) in [(8, Security::Wpa3), (1, Security::Company), (99, Security::Other)] {
+        let mut item = wpa2;
+        item[17] = last;
+        assert_eq!(Network::read(&beacon(0x11, &[(48, &item)]), HEARD).unwrap().security, security);
+    }
+    let read = |ability, items: &[(u8, &[u8])]| Network::read(&beacon(ability, items), HEARD).unwrap();
+    assert_eq!(read(1, &[]).security, Security::Open);
+    assert_eq!(read(0x11, &[]).security, Security::Wep);
+    assert_eq!(read(0x11, &[(221, &[0, 0x50, 0xF2, 1, 1, 0])]).security, Security::Wpa);
+    assert_eq!(read(0x11, &[(48, &[1, 0, 0, 15, 0xAC, 4, 0xFF, 0xFF])]).security, Security::Other);
+    assert_eq!((read(1, &[]).channel, read(1, &[(3, &[])]).channel, read(1, &[(61, &[36, 5])]).channel), (10, 10, 36));
+    // Something else than a beacon.
+    let mut other = frame;
+    other[0] = 0x40;
+    assert!(Network::read(&other, HEARD).is_none());
+}
+
+#[test_case]
+fn names_cannot_harm() {
+    let named = |name: &[u8]| Network::read(&beacon(1, &[(0, name)]), HEARD).unwrap().shown_name();
+    assert_eq!(named(b""), "(hidden)");
+    assert_eq!(named(&[0; 8]), "(hidden)");
+    assert_eq!(named(&[b'x'; 33]), "(hidden)");
+    assert_eq!(named(b"\x1b[2J\r\nx\x7f"), "?[2J??x?");
+    assert_eq!(named("\u{9b}1mé".as_bytes()), "?1mé");
+    assert_eq!(named(b"a\xffb"), "a\u{FFFD}b");
+}
+
+#[test_case]
+fn networks_are_kept_once() {
+    let mut networks = Networks::default();
+    let one = Network::read(&beacon(1, &[]), HEARD).unwrap();
+    let mut other = one.clone();
+    other.access_point[5] = 1;
+    other.strength = -40;
+    networks.add(one.clone());
+    networks.add(other.clone());
+    networks.add(Network { name: b"late".to_vec(), strength: -45, ..one.clone() });
+    networks.add(Network { name: b"later".to_vec(), strength: -70, ..one.clone() });
+    let sorted = networks.sorted();
+    assert_eq!(sorted, [other, Network { name: b"late".to_vec(), strength: -45, ..one.clone() }]);
+
+    let mut many = Networks::default();
+    for number in 0..Networks::MOST as u16 + 9 {
+        let [a, b] = number.to_le_bytes();
+        many.add(Network { access_point: [0, 0, 0, 0, a, b], ..one.clone() });
+    }
+    assert_eq!(many.sorted().len(), Networks::MOST);
 }

@@ -10,6 +10,8 @@ use alloc::vec::Vec;
 
 /// The sections of settings that are used.
 pub const SECTION_VERSION: u16 = 1;
+/// Which channels may be used.
+pub const SECTION_RULES: u16 = 3;
 pub const SECTION_ADDRESS: u16 = 11;
 pub const SECTION_RADIO: u16 = 12;
 /// How much of a section is asked for at a time.
@@ -17,11 +19,26 @@ pub const PIECE: u16 = 2048;
 /// No card has as much as this.
 pub const MOST: usize = 32 << 10;
 
-/// A command: what it is, its group (0: none), a number that its answer
-/// repeats, and what it says.
-pub fn command(command: u8, number: u16, data: &[u8]) -> Vec<u8> {
+/// A command: its group and what it is, a number that its answer repeats,
+/// and what it says. Those of a group (not 0) have a longer header, with
+/// the length.
+pub fn command((group, command): (u8, u8), number: u16, data: &[u8]) -> Vec<u8> {
     let [low, high] = number.to_le_bytes();
-    [&[command, 0, low, high], data].concat()
+    let [short, long] = (data.len() as u16).to_le_bytes();
+    let header = [command, group, low, high, short, long, 0, 0];
+    [&header[..if group == 0 { 4 } else { 8 }], data].concat()
+}
+
+/// The first piece of a command is this long at most, and the others.
+const FIRST_PIECE: usize = 20;
+const NEXT_PIECES: usize = 2048;
+
+/// The pieces a command of so many bytes at `at` is sent in.
+pub fn pieces(at: u64, length: usize) -> Vec<(u64, usize)> {
+    let mut pieces = alloc::vec![(at, length.min(FIRST_PIECE))];
+    let rest = (FIRST_PIECE..length).step_by(NEXT_PIECES);
+    pieces.extend(rest.map(|from| (at + from as u64, NEXT_PIECES.min(length - from))));
+    pieces
 }
 
 /// An entry of a send ring: where the pieces of what's to be sent are.

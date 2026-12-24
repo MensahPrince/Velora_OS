@@ -157,7 +157,7 @@ Anything else says where it stopped, with the registers that tell why. The card 
 
 ## Step 2: finding networks
 
-On branch `feat/wifi-scan`. **Works on the ThinkPad's real card** (2026-12-24, first try): the radio's switch, commands, the card's settings, and calibrating the radio. Still to come: the daily program and the scan itself.
+On branch `feat/wifi-scan`. **Works on the ThinkPad's real card** (2026-12-24, first try): the radio's switch, commands, the card's settings, and calibrating the radio. **Written, and untried on the real card:** the daily program and the search for networks.
 
 ### The radio's switch
 
@@ -181,8 +181,35 @@ On the ThinkPad, `dmesg | grep wifi` has:
     [wifi]  Intel 8265: its radio is calibrated, after 61 ms: 17 results, 27420 bytes
     [wifi]  Intel 8265: address ...
 
+### The daily program
+
+It's started after the setup program, and told what it needs, in Linux's order (`src/net/wifi/daily.rs`):
+
+1. **The rest of itself:** 160 KB stay in the PC's memory, and the card fetches pages of it as needed.
+2. **The calibration** the setup program gave, sorted by kind and group of channels.
+3. **Its radio, sharing with Bluetooth, a queue and a "station" to search as, heat, power.**
+4. **The country's rules:** the firmware keeps them, and says which channels may be used. If the card's settings say it doesn't, theirs are used.
+
+- **If it gives up,** its own report is read from its memory and logged: the error, and the last command.
+- **Commands it can do without** (saving up, Bluetooth, heat, power) are left out if they fail, and it's started again.
+- **Firmware with other formats** is recognised by its flags, and not told anything.
+
+### The search
+
+- **It only listens,** for 0.1 seconds or more on each channel: access points send a "beacon" ten times a second. Nothing is sent, so nothing can break a country's rules. Asking as well would be faster, and is for later.
+- **`src/net/wifi/networks.rs`** reads the beacons: name, channel, strength, and what it takes to join. All of it comes from strangers, so lengths are checked and control characters in names aren't shown.
+- **The list** is in `dmesg`, the 30 strongest first, one line for each access point:
+
+      [wifi]  Intel 8265: ready to search. Country: ...
+      [wifi]  Intel 8265: searched for ... ms: ... frames, ... networks
+      [wifi]   -48 dBm  channel   6  WPA2       home
+
+- **After it the card is stopped again.** Before anything is sent in step 4, the PC maker's limits on sending power (in its ACPI tables) have to be looked at.
+
 ### Tests
 
+- **The daily commands** are compared, byte for byte, with what a C program makes of Linux's own headers (kept outside the repository). It found a field 4 bytes off.
+- **What goes wrong there:** the firmware giving up over a command, needed or not; commands refused; a search that never ends or is broken off; no networks, and 300; damaged beacons, and names made to control the terminal.
 - **The pretend card** checks how the scheduler and ring are set up, takes the commands, and has settings in two pieces. It also refuses commands, doesn't answer, never finishes calibrating, has no settings, or sends 700 results, more than there are buffers.
 - **The switch:** a virtual PC with the ThinkPad's name in its tables is recognised, and one with another isn't touched. Setting the pin can't be tried there; on the ThinkPad it turns the radio on.
 - **`tests/wifi.rs`:** commands, ring entries and settings as bytes, wrong ones too.
