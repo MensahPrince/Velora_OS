@@ -45,7 +45,8 @@ From Linux's `mvm/fw.c` and OpenBSD's `iwm_init_hw`, `iwm_auth` and `iwm_run`, w
 ## Encryption
 
 - **WPA2 with AES (CCMP)** is the goal. The card does the encryption. Velora needs the handshake: PBKDF2, HMAC-SHA1 and AES key unwrapping, which have published test values.
-- **TKIP is a trap.** A router set to "WPA/WPA2 mixed" encrypts what it sends to everybody with TKIP, the old broken one, even for a WPA2 device. ARP requests come that way, and DHCP offers can. Supporting it is extra work for something insecure. A router set to WPA2 only, with AES, doesn't have the problem.
+- **TKIP, only for reading.** A router set to "WPA/WPA2 mixed" encrypts what it sends to everybody with TKIP, the old broken one, even for a WPA2 device. ARP requests come that way, and DHCP offers can. `tkip.rs` reads that, and can't send; our own traffic is always in AES. It's tested with published values and a pretend access point, and once with Wireshark's recording of a real network of this kind: it read all 73 such frames. Still to do when joining: tell the router of forged frames, as the standard wants.
+- **The handshake is written** (`crypto.rs`, `handshake.rs`), but nothing carries its frames to a router yet. It's tested with published values and with a pretend access point (`tests/access_point.py`). Tried once with aircrack-ng's recordings of two real routers too, which aren't kept here: it believed all four handshakes, and gave the same answers as the real laptop, but for header fields that may differ.
 - **WPA3** needs elliptic curves, and comes later if at all.
 - **Our own, or `wpa_supplicant`?** That speaks to Linux through an interface (nl80211) that would be a big job by itself. WPA2 with a password is small enough to write in Rust.
 
@@ -154,3 +155,63 @@ Anything else says where it stopped, with the registers that tell why. The card 
 - **Found on the way:** UEFI had put the card's registers at 448 GB, beyond Velora's map of memory. `memory::map_registers` adds what's missing, for the wired and SATA drivers too. Newer PCs do this; the two laptops don't seem to.
 - **A closed bridge:** the pretend card behind one, whose switch was turned off as the kernel started: opened and logged, and the firmware starts. QEMU may let a device through a closed bridge, so this doesn't show that a closed one gives the error above.
 - **`tests/wifi.rs`:** firmware files cut short at every length, wrong lengths, and the card's messages.
+
+## Step 2: finding networks
+
+On branch `feat/wifi-scan`. **Works on the ThinkPad's real card** (2026-12-24, first try): the radio's switch, commands, the card's settings, and calibrating the radio. The daily program and the search for networks work there too (2026-12-24, first try): 4.5 seconds, and the same networks as Linux finds on that laptop. It doesn't know the country then.
+
+### The radio's switch
+
+The ThinkPad's radio reads as off under Velora and as on under Linux. The laptop's ACPI tables have the reason. When a system says that it can use the embedded controller, the firmware's method `_REG` calls `WGIN`, which sets two pins of the chipset: `GD12` for Bluetooth and `GE04` for Wi-Fi. Linux has an interpreter for these methods; Velora doesn't.
+
+- **`src/net/wifi/switch.rs`** has a table of machines, by the maker and model in their ACPI tables, with the pin to set: `GPP_E4`, at `0xFDAE05A0`, for this one.
+- **Only a machine in the table is touched,** and only if the pin's register says that software sets its level.
+- **Other laptops** may need a line of their own. An ACPI interpreter would do it for all of them, and is a big job by itself.
+
+### Commands and settings
+
+- **Commands** go in a ring, with a number that the answer repeats. The scheduler has to be set up for it once the firmware is alive. One is given at a time.
+- **The settings the card was made with** come in sections: version, bands and antennas, and an address the PC's maker may have given it instead of its own.
+- **Calibrating:** the setup program is told which antennas there are and what to calibrate, and sends its results in many messages. The daily program will be given them back.
+
+On the ThinkPad, `dmesg | grep wifi` has:
+
+    [wifi]  ThinkPad 13, 2nd generation: its radio's pin was 44000200, is 44000201
+    [wifi]  Intel 8265: its setup firmware is alive
+    [wifi]  Intel 8265: settings 101b: 2.4 and 5 GHz, 2 antennas to send and 2 to receive
+    [wifi]  Intel 8265: its radio is calibrated, after 61 ms: 17 results, 27420 bytes
+    [wifi]  Intel 8265: address ...
+
+### The daily program
+
+It's started after the setup program, and told what it needs, in Linux's order (`src/net/wifi/daily.rs`):
+
+1. **The rest of itself:** 160 KB stay in the PC's memory, and the card fetches pages of it as needed.
+2. **The calibration** the setup program gave, sorted by kind and group of channels.
+3. **Its radio, sharing with Bluetooth, a queue and a "station" to search as, heat, power.**
+4. **The country's rules:** the firmware keeps them, and says which channels may be used. If the card's settings say it doesn't, theirs are used.
+
+- **If it gives up,** its own report is read from its memory and logged: the error, and the last command.
+- **Commands it can do without** (saving up, Bluetooth, heat, power) are left out if they fail, and it's started again.
+- **Firmware with other formats** is recognised by its flags, and not told anything.
+
+### The search
+
+- **It only listens,** for 0.1 seconds or more on each channel: access points send a "beacon" ten times a second. Nothing is sent, so nothing can break a country's rules. Asking as well would be faster, and is for later.
+- **`src/net/wifi/networks.rs`** reads the beacons: name, channel, strength, and what it takes to join. All of it comes from strangers, so lengths are checked and control characters in names aren't shown.
+- **The list** is in `dmesg`, the 30 strongest first, one line for each access point:
+
+      [wifi]  Intel 8265: ready to search. Country: ...
+      [wifi]  Intel 8265: searched for ... ms: ... frames, ... networks
+      [wifi]   -48 dBm  channel   6  WPA2       home
+
+- **After it the card is stopped again.**
+- **Sending power, for step 4:** a PC's maker can set limits in its ACPI tables. The ThinkPad's have no table of them (`WRDS` is there, and empty; no `EWRD` or `WGDS`), so the card's own and the country's are what counts. Another laptop's may have some.
+
+### Tests
+
+- **The daily commands** are compared, byte for byte, with what a C program makes of Linux's own headers (kept outside the repository). It found a field 4 bytes off.
+- **What goes wrong there:** the firmware giving up over a command, needed or not; commands refused; a search that never ends or is broken off; no networks, and 300; damaged beacons, and names made to control the terminal.
+- **The pretend card** checks how the scheduler and ring are set up, takes the commands, and has settings in two pieces. It also refuses commands, doesn't answer, never finishes calibrating, has no settings, or sends 700 results, more than there are buffers.
+- **The switch:** a virtual PC with the ThinkPad's name in its tables is recognised, and one with another isn't touched. Setting the pin can't be tried there; on the ThinkPad it turns the radio on.
+- **`tests/wifi.rs`:** commands, ring entries and settings as bytes, wrong ones too.

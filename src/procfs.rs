@@ -226,7 +226,7 @@ fn name_of(process: &ProcessInfo) -> String {
 
 /// How many pages the process has mapped (all of them resident).
 fn pages_of(process: &ProcessInfo) -> u64 {
-    process.page_table.map_or(0, crate::memory::count_user_pages)
+    scheduler::mapped_pages(process.pid)
 }
 
 fn process_file(process: &ProcessInfo, name: &str) -> Option<Vec<u8>> {

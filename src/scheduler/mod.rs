@@ -3831,6 +3831,25 @@ pub fn processes() -> Vec<ProcessInfo> {
     })
 }
 
+/// How many pages process `pid` has mapped now: none if it's gone, or is a
+/// kernel thread.
+pub fn mapped_pages(pid: Pid) -> u64 {
+    // All of it with interrupts off: a process that isn't running can't end,
+    // and one that has isn't found.
+    interrupts::without_interrupts(|| {
+        let table = {
+            let guard = SCHEDULER.lock();
+            let state = guard.as_ref().expect("scheduler not initialized");
+            state.threads[..state.top].iter().enumerate().find_map(|(slot, thread)| {
+                let thread = thread.as_ref().filter(|_| state.zombie != Some(slot))?;
+                let own = if thread.tgid != 0 { thread.tgid } else { pack_pid(slot, state.slot_generations[slot]) };
+                thread.page_table.filter(|_| own == pid)
+            })
+        };
+        table.map_or(0, memory::count_user_pages)
+    })
+}
+
 /// (thread switches since boot, threads ever created), for `/proc/stat`.
 pub fn counters() -> (u64, u64) {
     interrupts::without_interrupts(|| {

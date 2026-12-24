@@ -17,7 +17,7 @@ At boot, Velora looks at what's on the PCI bus and starts the driver for the fir
 | Intel I219 | Built into PCs with 6th and 7th generation Core | `src/net/e1000.rs` and `src/net/pch.rs`; not tried on a real one yet (`i219.md`) |
 | Realtek RTL8168G and H ("8111") | Built into a great many PCs | `src/net/rtl8168.rs`; works on a real RTL8168H, the HP laptop's (`rtl8168.md`) |
 | Realtek RTL8139C+ | QEMU, and old PCs | `src/net/rtl8168.rs` |
-| Intel Wireless 8265 and 8260 | Laptops of about 2015 to 2018 | `src/net/wifi/`: only started so far: the firmware runs on a real 8265, but there's no joining a network yet (`wifi.md`) |
+| Intel Wireless 8265 and 8260 | Laptops of about 2015 to 2018 | `src/net/wifi/`: on a real 8265 it finds the networks nearby; there's no joining one yet (`wifi.md`) |
 
 With a card it doesn't know, it says so at boot, with the card's numbers, and has only the loopback.
 

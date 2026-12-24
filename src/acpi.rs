@@ -34,6 +34,14 @@ pub fn hpet() -> Option<u64> {
     Some(HPET.load(Ordering::Relaxed)).filter(|address| *address != 0)
 }
 
+/// Who made the machine, and which model it is to them.
+type Model = ([u8; 6], [u8; 8]);
+static MODEL: OnceCell<Model> = OnceCell::uninit();
+
+pub fn model() -> Option<Model> {
+    MODEL.try_get().ok().copied()
+}
+
 static POWER_OFF: OnceCell<PowerOff> = OnceCell::uninit();
 
 /// In a control register: ACPI is on; and go to sleep now.
@@ -48,6 +56,11 @@ pub fn init(root: Option<u64>) {
         number::<8>(table, 44).filter(|_| table.get(40) == Some(&0))
     }) {
         HPET.store(address, Ordering::Relaxed);
+    }
+    if let Some(table) = tables.iter().find(|table| table.starts_with(b"FACP"))
+        && let (Ok(maker), Ok(model)) = (table[10..16].try_into(), table[16..24].try_into())
+    {
+        MODEL.init_once(|| (maker, model));
     }
     match how_to_power_off(&tables) {
         Some(found) => {
