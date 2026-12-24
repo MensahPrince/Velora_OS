@@ -12,7 +12,7 @@
 //
 // To start a program, the kernel maps it and ntdll, makes the blocks where
 // Windows programs find things (TEB, PEB and the parameters), and starts
-// ntdll, which loads the other DLLs and then the program (see ntdll.c).
+// ntdll, which loads the other DLLs and then the program (see its loader.rs).
 //
 // The calls follow Windows' convention: the number in RAX, arguments in R10,
 // RDX, R8, R9 and then on the stack, and an NTSTATUS back in EAX. Layouts
@@ -42,7 +42,7 @@ pub static PERSONALITY: Personality = Personality { name: "windows", recognizes,
 /// Where Velora's own Windows DLLs are.
 const SYSTEM: &str = "/windows/system32";
 
-// The calls, as disk/windows/ntdll.c has them. Windows' names, Velora's
+// The calls, as ntdll's calls.rs has them. Windows' names, Velora's
 // numbers.
 const NT_TERMINATE_PROCESS: u32 = 0;
 const NT_WRITE_FILE: u32 = 1;

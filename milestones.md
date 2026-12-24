@@ -33,6 +33,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - A personality for each process, Linux's or Velora's own, and errors that aren't Linux's in the core (see `personality.md`).
 - A first Windows program: a loader for its format, and Velora's own `ntdll.dll` and `kernel32.dll` (see `windows.md`).
 - Memory for Windows programs: `VirtualAlloc` and the heap functions.
+- Velora's Windows DLLs in Rust, like the kernel.
 
 ## Where we are
 
