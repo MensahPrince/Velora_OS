@@ -148,7 +148,7 @@ pub fn same(a: &[u8], b: &[u8]) -> bool {
 const ROUNDS: usize = 10;
 
 /// Twice `a`, in the field AES counts in.
-const fn double(a: u8) -> u8 {
+pub const fn double(a: u8) -> u8 {
     a << 1 ^ if a & 0x80 != 0 { 0x1B } else { 0 }
 }
 
@@ -165,7 +165,7 @@ const fn times(mut a: u8, mut b: u8) -> u8 {
 }
 
 /// What each byte is replaced by, and back: worked out from the definition.
-const BOXES: ([u8; 256], [u8; 256]) = {
+static BOXES: ([u8; 256], [u8; 256]) = {
     let (mut there, mut back) = ([0; 256], [0; 256]);
     // `power` goes through all of the field but 0, and `inverse` with it:
     // 3 and 0xF6 are each other's inverse.
@@ -184,6 +184,11 @@ const BOXES: ([u8; 256], [u8; 256]) = {
     back[0x63] = 0;
     (there, back)
 };
+
+/// What AES replaces `byte` by.
+pub fn replaced(byte: u8) -> u8 {
+    BOXES.0[byte as usize]
+}
 
 struct Aes([[u8; 16]; ROUNDS + 1]);
 

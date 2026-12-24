@@ -21,9 +21,10 @@ use velora_os::net::wifi::daily::{self, Rules};
 use velora_os::net::wifi::firmware::{
     Firmware, FETCHED, HEADER, KIND_ABILITIES, KIND_CALIBRATE, KIND_CHANNELS, KIND_DAILY, KIND_FORMATS, KIND_RADIO, KIND_SETUP, MAGIC, NEXT_PROCESSOR,
 };
-use velora_os::net::wifi::handshake::{self, GroupKey, Handshake, MasterKey};
+use velora_os::net::wifi::handshake::{self, GroupKey, Handshake, MasterKey, Secret};
 use velora_os::net::wifi::intel::{read_messages, NO_MESSAGE};
 use velora_os::net::wifi::networks::{self, Heard, Network, Networks, Security};
+use velora_os::net::wifi::tkip::{self, Refused, Tkip};
 use velora_os::net::wifi::settings::{self, Radio};
 use x86_64::VirtAddr;
 
@@ -410,7 +411,7 @@ fn security_is_chosen() {
         assert!(handshake::choose(&offer[..length]).is_err());
     }
     for bad in [
-        "0100000fac020200000fac04000fac020100000fac020000", // TKIP for the group
+        "0100000fac010200000fac04000fac020100000fac020000", // WEP for the group
         "0100000fac020100000fac020100000fac020000",         // TKIP for all
         "0100000fac040100000fac040100000fac080000",         // WPA3 only
         "0100000fac040100000fac040100000fac010000",         // a company's
@@ -419,6 +420,66 @@ fn security_is_chosen() {
         "0100000fac04ffff000fac040100000fac020000",
     ] {
         assert!(handshake::choose(&hex(bad)).is_err(), "{}", bad);
+    }
+}
+
+/// Published values: 802.11's annex for the frame key and Michael, and
+/// everybody's for RC4 (its key repeated) and CRC-32.
+#[test_case]
+fn tkip_is_right() {
+    let key = core::array::from_fn(|at| at as u8);
+    let sender = [0x10, 0x22, 0x33, 0x44, 0x55, 0x66];
+    assert_eq!(tkip::frame_key(&key, sender, 0)[..], hex("00200033ea8d2f60ca6d1374234a660b"));
+    let mut sum = [0; 8];
+    for (text, right) in [
+        ("", "82925c1ca1d130b8"), ("M", "434721ca40639b3f"), ("Mi", "e8f9becae97e5d29"),
+        ("Mic", "90038fc6cf13c1db"), ("Mich", "d55e100510128986"), ("Michael", "0a942b124ecaa546"),
+    ] {
+        sum = tkip::checksum(&sum, &[text.as_bytes()]);
+        assert_eq!(sum[..], hex(right), "{}", text);
+    }
+    assert_eq!(tkip::crc(b"123456789"), 0xCBF4_3926);
+    let mut text = *b"pedia";
+    tkip::rc4(b"WikiWikiWikiWiki", &mut text);
+    assert_eq!(text[..], hex("1021bf0420"));
+}
+
+/// A "WPA/WPA2 mixed" network: our traffic in AES, everybody's in TKIP.
+#[test_case]
+fn mixed_networks_work() {
+    let offer = hex(MIXED_ITEM);
+    let item = handshake::choose(&offer).unwrap();
+    assert_eq!(item, hex("30140100000fac020100000fac040100000fac020000"));
+    let master = MasterKey::new(b"correct horse", b"home").unwrap();
+    let mut ours = Handshake::new(master, [2, 0, 0, 0, 0, 2], [2, 0, 0, 0, 0, 1], item, offer);
+    ours.hear(&hex(FIRST), || [0x22; 32]).unwrap();
+    // (An AES key isn't what was agreed on.)
+    assert!(ours.hear(&hex(MIXED_THIRD_AES), NOBODY).is_err());
+    let answer = ours.hear(&hex(MIXED_THIRD), NOBODY).unwrap();
+    assert_eq!(answer.own.unwrap()[..], hex(TRAFFIC));
+    let group = answer.group.unwrap();
+    let Secret::Tkip(key) = group.key else { panic!("not TKIP") };
+
+    let new = || Tkip::new(group.index, &key, group.counter);
+    let mut tkip = new();
+    let frame = hex(TKIP_FRAME);
+    assert_eq!(tkip.open(&frame), Ok(b"\xaa\xaa\x03\0\0\0\x08\x06who has it?".to_vec()));
+    assert_eq!(tkip.open(&frame), Err(Refused::Old));
+    assert_eq!(new().open(&hex(TKIP_PRIORITY)), Ok(b"urgent".to_vec()));
+    assert_eq!(new().open(&hex(TKIP_FORGED)), Err(Refused::Forged));
+    assert_eq!(new().open(&hex(TKIP_OLD)), Err(Refused::Old));
+    for length in 0..frame.len() {
+        assert!(new().open(&frame[..length]).is_err());
+    }
+    for at in 0..frame.len() {
+        for bit in 0..8 {
+            let mut changed = frame.clone();
+            changed[at] ^= 1 << bit;
+            // What nothing protects: how long it takes, that it's sent
+            // again, sleeping, the sequence number, and the number's copy.
+            let open = matches!(at, 2 | 3 | 23 | 25) || at == 1 && matches!(bit, 3..=5 | 7) || at == 22 && bit > 3 || at == 27 && bit < 5;
+            assert_eq!(new().open(&changed).is_ok(), open, "byte {} bit {}", at, bit);
+        }
     }
 }
 
@@ -444,7 +505,7 @@ fn handshake_is_done() {
     let answer = ours.hear(&[hex(THIRD), [9; 5].to_vec()].concat(), NOBODY).unwrap();
     assert_eq!(answer.reply, hex(FOURTH));
     assert_eq!(answer.own.unwrap()[..], hex(TRAFFIC));
-    assert!(answer.group == Some(GroupKey { index: 1, key: [0xA1; 16], counter: [7, 1, 0, 0, 0, 0] }) && ours.is_done());
+    assert!(answer.group == Some(GroupKey { index: 1, key: Secret::Aes([0xA1; 16]), counter: [7, 1, 0, 0, 0, 0] }) && ours.is_done());
 
     // The same frame isn't believed twice. Sent anew, it's answered, but no
     // key is installed again.
@@ -455,7 +516,7 @@ fn handshake_is_done() {
 
     let answer = ours.hear(&hex(GROUP), NOBODY).unwrap();
     assert_eq!(answer.reply, hex(GROUP_ANSWER));
-    assert!(answer.own.is_none() && answer.group.is_some_and(|group| group.index == 2 && group.key == [0xA2; 16]));
+    assert!(answer.own.is_none() && answer.group.is_some_and(|group| group.index == 2 && group.key == Secret::Aes([0xA2; 16])));
     assert!(ours.hear(&hex(GROUP), NOBODY).is_err());
 
     // All over again, with new numbers: a new key, and the group's stays.
@@ -516,3 +577,10 @@ const NEW_THIRD: &str = "0203009f0213ca00100000000000000006444444444444444444444
 const NEW_FOURTH: &str = "0103005f02030a0000000000000000000600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ec4a5242e4045a01c29ebd888147dde80000";
 const TRAFFIC: &str = "d4d6cdf71da75fbfab2cba7a5b73f9f3";
 const NEW_TRAFFIC: &str = "1bb6f4dc8235cbf11e31a274b5d66c91";
+const MIXED_ITEM: &str = "0100000fac020200000fac04000fac020100000fac020000";
+const MIXED_THIRD: &str = "020300b70213ca00100000000000000002111111111111111111111111111111111111111111111111111111111111111100000000000000000000000000000000070100000000000000000000000000000eaab2a3d8d67d7c1f12fb2ac99c891d0058e1e929a844809c7168b2f61e19c9cf6dd1db7351e0edb89d69421bedb3e091c458136b7fb9a16526598252f87f7bff302aa2d7220924053331b60ca33b735e969a664df40a4c8105bd104761edbbb88437ac760a50df2234";
+const MIXED_THIRD_AES: &str = "0203009f0213ca0010000000000000000211111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000007010000000000000000000000000000973061ee53e3d5727021be64287ee1500040dff73cccf89ed9c9677fe894ab7e7d39fe4cb7dac8de99ebeced7d2005a0685947d08e0832ce2e177d233042c685b066bda649cf6177ef23582eed9ed49c26bc";
+const TKIP_FRAME: &str = "08420000ffffffffffff02000000000102000000000910000121086000000000979421f4c21ed3f49b2713af7a6e5446961f58263b84d88cbdb8dfea20fae5";
+const TKIP_PRIORITY: &str = "88420000ffffffffffff0200000000010200000000091000050068689060452301008951e78f37651a715d1aff9bef4977bd3e84";
+const TKIP_FORGED: &str = "08420000ffffffffffff020000000001020000000009100001210860000000005b515093a77ae8d0be06096f17642c74d675";
+const TKIP_OLD: &str = "08420000ffffffffffff02000000000102000000000910000121076000000000d1b80bece5836c4e74714fd1ebdc5d";

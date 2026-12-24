@@ -22,6 +22,7 @@ pub mod intel;
 pub mod networks;
 pub mod settings;
 mod switch;
+pub mod tkip;
 
 use super::Mac;
 use crate::pci;

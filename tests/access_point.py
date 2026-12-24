@@ -43,3 +43,77 @@ out('GROUP_ANSWER', frame(k[0], 0x0302, 0, 4, edition=1))
 out('NEW_FIRST', frame(None, 0x008A, 16, 5, AN2))
 out('NEW_THIRD', third(6, k2, AN2, g=gtk(2, G2))); out('NEW_FOURTH', fourth(6, k2))
 out('TRAFFIC', k[2]); out('NEW_TRAFFIC', k2[2])
+
+# A "WPA/WPA2 mixed" one: what's for everybody in TKIP (this is its own
+# writing of it, from the 802.11 standard's description).
+import zlib
+MIXED = bytes.fromhex('0100000fac020200000fac04000fac020100000fac020000')
+GT = bytes(range(0x50, 0x70))
+mixed_item = b'\x30' + bytes([len(MIXED)]) + MIXED
+out('MIXED_ITEM', MIXED)
+out('MIXED_THIRD', third(2, k, AN, mixed_item + b'\xdd\x06\x00\x50\xf2\x01\x01\x00', gtk(1, GT)))
+out('MIXED_THIRD_AES', third(2, k, AN, mixed_item, gtk(1, G1)))
+def sbox():
+    p = q = 1; s = [0] * 256; s[0] = 0x63
+    while True:
+        p = p ^ (p << 1 & 0xff) ^ (0x1b if p & 0x80 else 0)
+        for n in 1, 2, 4: q ^= q << n & 0xff
+        if q & 0x80: q ^= 9
+        r = lambda n: (q << n | q >> 8 - n) & 0xff
+        s[p] = q ^ r(1) ^ r(2) ^ r(3) ^ r(4) ^ 0x63
+        if p == 1: return s
+SB = sbox(); x2 = lambda a: a << 1 & 0xff ^ (0x1b if a & 0x80 else 0)
+def S(v):
+    l, h = SB[v & 255], SB[v >> 8]
+    a = x2(l) << 8 | x2(l) ^ l; b = x2(h) << 8 | x2(h) ^ h
+    return a ^ (b >> 8 | (b & 255) << 8)
+def frame_key(tk, ta, tsc):
+    w = lambda b, i: b[i] | b[i + 1] << 8
+    lo, hi = tsc & 0xffff, tsc >> 16
+    t = [hi & 0xffff, hi >> 16, w(ta, 0), w(ta, 2), w(ta, 4)]; m = 0xffff
+    for i in range(8):
+        j = 2 * (i & 1)
+        t[0] = t[0] + S(t[4] ^ w(tk, 0 + j)) & m
+        t[1] = t[1] + S(t[0] ^ w(tk, 4 + j)) & m
+        t[2] = t[2] + S(t[1] ^ w(tk, 8 + j)) & m
+        t[3] = t[3] + S(t[2] ^ w(tk, 12 + j)) & m
+        t[4] = t[4] + S(t[3] ^ w(tk, 0 + j)) + i & m
+    p = t + [t[4] + lo & m]
+    p[0] = p[0] + S(p[5] ^ w(tk, 0)) & m
+    for i in range(1, 6): p[i] = p[i] + S(p[i - 1] ^ w(tk, 2 * i)) & m
+    ror = lambda v: v >> 1 | (v & 1) << 15
+    p[0] = p[0] + ror(p[5] ^ w(tk, 12)) & m
+    p[1] = p[1] + ror(p[0] ^ w(tk, 14)) & m
+    for i in range(2, 6): p[i] = p[i] + ror(p[i - 1]) & m
+    return bytes([lo >> 8, (lo >> 8 | 0x20) & 0x7f, lo & 255, (p[5] ^ w(tk, 0)) >> 1 & 255]) + struct.pack('<6H', *p)
+def rc4(key, data):
+    s = list(range(256)); j = 0
+    for i in range(256): j = j + s[i] + key[i % len(key)] & 255; s[i], s[j] = s[j], s[i]
+    i = j = 0; o = []
+    for b in data:
+        i = i + 1 & 255; j = j + s[i] & 255; s[i], s[j] = s[j], s[i]; o.append(b ^ s[s[i] + s[j] & 255])
+    return bytes(o)
+def michael(key, data):
+    l, r = struct.unpack('<2I', key); m = 0xffffffff
+    rol = lambda v, n: (v << n | v >> 32 - n) & m
+    data += b'\x5a' + bytes(4); data += bytes(-len(data) % 4)
+    for (w,) in struct.iter_unpack('<I', data):
+        l ^= w; r ^= rol(l, 17); l = l + r & m
+        r ^= (l & 0xff00ff00) >> 8 | (l & 0x00ff00ff) << 8; l = l + r & m
+        r ^= rol(l, 3); l = l + r & m
+        r ^= rol(l, 30); l = l + r & m
+    return struct.pack('<2I', l, r)
+def tkip(tsc, text, priority=None, wrong=0):
+    everybody, server = b'\xff' * 6, bytes.fromhex('020000000009')
+    h = bytes([0x08 if priority is None else 0x88, 0x42, 0, 0]) + everybody + AP + server + b'\x10\0'
+    if priority is not None: h += bytes([priority, 0])
+    mic = michael(GT[16:24], everybody + server + bytes([priority or 0, 0, 0, 0]) + text)
+    text += bytes([mic[0] ^ wrong]) + mic[1:]
+    text += struct.pack('<I', zlib.crc32(text))
+    n = struct.pack('<Q', tsc)
+    return h + bytes([n[1], (n[1] | 0x20) & 0x7f, n[0], 0x20 | 1 << 6]) + n[2:6] + rc4(frame_key(GT[:16], AP, tsc), text)
+LAST = int.from_bytes(RSC[:6], 'little')
+out('TKIP_FRAME', tkip(LAST + 1, b'\xaa\xaa\x03\0\0\0\x08\x06who has it?'))
+out('TKIP_PRIORITY', tkip(LAST + 0x123456789, b'urgent', 5))
+out('TKIP_FORGED', tkip(LAST + 1, b'forged', wrong=1))
+out('TKIP_OLD', tkip(LAST, b'old'))

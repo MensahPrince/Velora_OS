@@ -45,7 +45,7 @@ From Linux's `mvm/fw.c` and OpenBSD's `iwm_init_hw`, `iwm_auth` and `iwm_run`, w
 ## Encryption
 
 - **WPA2 with AES (CCMP)** is the goal. The card does the encryption. Velora needs the handshake: PBKDF2, HMAC-SHA1 and AES key unwrapping, which have published test values.
-- **TKIP is a trap.** A router set to "WPA/WPA2 mixed" encrypts what it sends to everybody with TKIP, the old broken one, even for a WPA2 device. ARP requests come that way, and DHCP offers can. Supporting it is extra work for something insecure. A router set to WPA2 only, with AES, doesn't have the problem.
+- **TKIP, only for reading.** A router set to "WPA/WPA2 mixed" encrypts what it sends to everybody with TKIP, the old broken one, even for a WPA2 device. ARP requests come that way, and DHCP offers can. `tkip.rs` reads that, and can't send; our own traffic is always in AES. It's tested with published values and a pretend access point, and once with Wireshark's recording of a real network of this kind: it read all 73 such frames. Still to do when joining: tell the router of forged frames, as the standard wants.
 - **The handshake is written** (`crypto.rs`, `handshake.rs`), but nothing carries its frames to a router yet. It's tested with published values and with a pretend access point (`tests/access_point.py`). Tried once with aircrack-ng's recordings of two real routers too, which aren't kept here: it believed all four handshakes, and gave the same answers as the real laptop, but for header fields that may differ.
 - **WPA3** needs elliptic curves, and comes later if at all.
 - **Our own, or `wpa_supplicant`?** That speaks to Linux through an interface (nl80211) that would be a big job by itself. WPA2 with a password is small enough to write in Rust.
@@ -205,7 +205,8 @@ It's started after the setup program, and told what it needs, in Linux's order (
       [wifi]  Intel 8265: searched for ... ms: ... frames, ... networks
       [wifi]   -48 dBm  channel   6  WPA2       home
 
-- **After it the card is stopped again.** Before anything is sent in step 4, the PC maker's limits on sending power (in its ACPI tables) have to be looked at.
+- **After it the card is stopped again.**
+- **Sending power, for step 4:** a PC's maker can set limits in its ACPI tables. The ThinkPad's have no table of them (`WRDS` is there, and empty; no `EWRD` or `WGDS`), so the card's own and the country's are what counts. Another laptop's may have some.
 
 ### Tests
 

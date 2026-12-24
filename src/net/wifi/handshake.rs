@@ -21,7 +21,7 @@
 // ============================================================
 
 use super::super::Mac;
-use super::crypto;
+use super::{crypto, tkip};
 use alloc::vec::Vec;
 
 /// WPA2's item, in beacons and when joining, and one of a maker's own.
@@ -29,6 +29,7 @@ const ITEM_SECURITY: u8 = 48;
 const ITEM_OWN: u8 = 221;
 /// The 802.11 standard's own number, before a kind of cipher or proof.
 const STANDARD: [u8; 3] = [0x00, 0x0F, 0xAC];
+const CIPHER_TKIP: u8 = 2;
 const CIPHER_AES: u8 = 4;
 const PROOF_PASSWORD: u8 = 2;
 
@@ -86,8 +87,13 @@ pub fn choose(offer: &[u8]) -> Result<Vec<u8>, &'static str> {
     if !proofs.chunks_exact(4).any(|proof| is(proof, PROOF_PASSWORD)) {
         return Err("it doesn't take a WPA2 password");
     }
-    if !ciphers.chunks_exact(4).any(|cipher| is(cipher, CIPHER_AES)) || !is(group, CIPHER_AES) {
-        return Err("it uses old, unsafe encryption (TKIP): set the router to WPA2 with AES only");
+    if !ciphers.chunks_exact(4).any(|cipher| is(cipher, CIPHER_AES)) {
+        return Err("it only has old, unsafe encryption (TKIP): set the router to WPA2 with AES");
+    }
+    // What's for everybody may be in TKIP, in a "WPA/WPA2 mixed" network:
+    // that's only read (tkip.rs), and our own traffic is in AES.
+    if !is(group, CIPHER_AES) && !is(group, CIPHER_TKIP) {
+        return Err("what it sends to everybody is in an encryption that isn't known");
     }
     if abilities & MUST_PROTECT != 0 {
         return Err("it insists on protected management frames, which aren't written yet");
@@ -95,18 +101,42 @@ pub fn choose(offer: &[u8]) -> Result<Vec<u8>, &'static str> {
     let [a, b, c] = STANDARD;
     Ok([
         &[ITEM_SECURITY, 20, 1, 0][..],
-        &[a, b, c, CIPHER_AES],
+        &[a, b, c, group[3]],
         &[1, 0, a, b, c, CIPHER_AES],
         &[1, 0, a, b, c, PROOF_PASSWORD],
         &[0, 0],
     ].concat())
 }
 
+/// A key, by what it's for.
+#[derive(Clone, PartialEq)]
+pub enum Secret {
+    Aes(Key),
+    Tkip([u8; tkip::KEY]),
+}
+
+impl Secret {
+    fn read(cipher: u8, key: &[u8]) -> Option<Secret> {
+        match cipher {
+            CIPHER_AES => key.try_into().ok().map(Secret::Aes),
+            CIPHER_TKIP => key.try_into().ok().map(Secret::Tkip),
+            _ => None,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Secret::Aes(key) => key,
+            Secret::Tkip(key) => key,
+        }
+    }
+}
+
 /// The key for what's sent to everybody.
 #[derive(Clone, PartialEq)]
 pub struct GroupKey {
     pub index: u8,
-    pub key: Key,
+    pub key: Secret,
     /// The number of the last frame sent with it: older ones are replays.
     pub counter: [u8; 6],
 }
@@ -310,7 +340,7 @@ impl Handshake {
         if item != Some(&self.their_item[..]) {
             return Err("its beacons said something else about its security");
         }
-        let group = group_key(&data, frame).ok_or("a third message without a group key")?;
+        let group = self.group_key(&data, frame).ok_or("a third message without a group key")?;
 
         self.counter = Some(frame.counter);
         let reply = write(&agreed.check, PAIR | SECURE, frame.counter, &[0; 32], &[]);
@@ -332,7 +362,7 @@ impl Handshake {
             return Err("a group key that isn't wrapped");
         }
         let data = crypto::unwrap(&current.wrap, frame.data).ok_or("keys that can't be unwrapped")?;
-        let group = group_key(&data, frame).ok_or("a group message without a key")?;
+        let group = self.group_key(&data, frame).ok_or("a group message without a key")?;
         let reply = write(&current.check, SECURE, frame.counter, &[0; 32], &[]);
         self.counter = Some(frame.counter);
         Ok(Outcome { reply, own: None, group: self.if_new(group) })
@@ -340,20 +370,22 @@ impl Handshake {
 
     /// The group key, unless it's the one in use.
     fn if_new(&mut self, group: GroupKey) -> Option<GroupKey> {
-        if self.group.as_ref().is_some_and(|known| known.index == group.index && crypto::same(&known.key, &group.key)) {
+        if self.group.as_ref().is_some_and(|known| known.index == group.index && crypto::same(known.key.bytes(), group.key.bytes())) {
             return None;
         }
         self.group = Some(group.clone());
         Some(group)
     }
-}
 
-fn group_key(data: &[u8], frame: &Frame) -> Option<GroupKey> {
-    /// In an item of the standard's own: a group key.
-    const GROUP_KEY: u8 = 1;
-    let [a, b, c] = STANDARD;
-    let item = items(data).find_map(|(kind, item)| item.strip_prefix(&[a, b, c, GROUP_KEY]).filter(|_| kind == ITEM_OWN))?;
-    let (&[index, _], key) = item.split_first_chunk()?;
-    let counter = frame.whole[SEQUENCE..SEQUENCE + 6].try_into().ok()?;
-    Some(GroupKey { index: index & 3, key: key.try_into().ok()?, counter })
+    /// The group key among unwrapped items, of the kind that was agreed on.
+    fn group_key(&self, data: &[u8], frame: &Frame) -> Option<GroupKey> {
+        /// In an item of the standard's own: a group key.
+        const GROUP_KEY: u8 = 1;
+        let [a, b, c] = STANDARD;
+        let item = items(data).find_map(|(kind, item)| item.strip_prefix(&[a, b, c, GROUP_KEY]).filter(|_| kind == ITEM_OWN))?;
+        let (&[index, _], key) = item.split_first_chunk()?;
+        let cipher = *self.our_item.get(7)?;
+        let counter = frame.whole[SEQUENCE..SEQUENCE + 6].try_into().ok()?;
+        Some(GroupKey { index: index & 3, key: Secret::read(cipher, key)?, counter })
+    }
 }
