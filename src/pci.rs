@@ -175,7 +175,6 @@ impl Device {
     pub fn no_hints(&self) {
         let Some(at) = self.capability(CAPABILITY_EXPRESS) else { return };
         let control = self.read32(at + 8) & 0xFFFF;
-        crate::serial_println!("[pci]   device control {:04x}", control);
         self.write32(at + 8, control & !(1 << 11 | 1 << 4));
     }
 

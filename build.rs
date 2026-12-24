@@ -789,9 +789,8 @@ done
 echo '--- who answered'
 cat /proc/net/arp
 ifconfig eth0 | grep -E 'inet|packets'
-echo '--- the card (30 seconds)'
-sleep 31
-dmesg | grep -E '^.(net|pci)' | grep -v 'in: ' | tail -n 26
+echo '--- the card'
+dmesg | grep '^.net' | tail -n 20
 [ -n \"$dhcp\" ] && udhcpc -i eth0 -b -x hostname:velora >/dev/null 2>&1
 echo '--- done: take the photo'
 ";

@@ -16,8 +16,7 @@
 // send, or Velora's again. There's no head or tail register: the chip goes
 // round by itself, and is told to look when there's something to send.
 //
-// Not done: the small program for the PHY that Realtek has for some of
-// these (Linux goes on without it too), and saving power.
+// Not done: the firmware file that Realtek has for some of these (Linux goes on without it too), and saving power.
 // ============================================================
 
 use super::card::Link;
@@ -35,7 +34,6 @@ const DEVICES_8168: [u16; 2] = [0x8168, 0x8161];
 // Registers both have.
 const MAC: u64 = 0x00;
 const MULTICAST: u64 = 0x08;
-const COUNTERS: u64 = 0x10;
 const TX_RING: u64 = 0x20;
 const TX_RING_URGENT: u64 = 0x28;
 const COMMAND: u64 = 0x37;
@@ -73,8 +71,6 @@ const TX_MAX_SIZE: u64 = 0xEC;
 const MISC: u64 = 0xF0;
 const MISC_1: u64 = 0xF2;
 
-/// COUNTERS: write them to memory. Clear when that's done.
-const COUNTERS_DUMP: u32 = 1 << 3;
 const COMMAND_RESET: u8 = 1 << 4;
 const COMMAND_RUN: u8 = 1 << 3 | 1 << 2;
 const UNLOCKED: u8 = 0xC0;
@@ -113,32 +109,17 @@ const FRAME_MAX: usize = 1514;
 const CHECKSUM: usize = 4;
 /// What the start of a receive buffer is filled with, and how much of it.
 const MARK: u8 = 0xA5;
-const MARKED: usize = 64;
+const MARKED: usize = 14;
 
-/// Ways to receive, tried in turn while what comes in is junk (see
-/// `Realtek::judge`): on the first real chip most of it was, and it isn't
-/// known why.
-#[derive(Clone, Copy)]
-struct Way {
-    name: &'static str,
-    /// The size of each buffer.
-    size: u64,
-    /// Whether the chip may say, with what it writes, that the processor's
-    /// caches needn't be looked at, or that the order doesn't matter.
-    hints: bool,
-    /// Bits of RX_CONFIG.
-    config: u32,
-}
-
-const WAYS: [Way; 4] = [
-    Way { name: "as first written", size: BUFFER_SIZE, hints: true, config: 1 << 15 | 1 << 14 | 1 << 11 },
-    Way { name: "no PCI Express hints", size: BUFFER_SIZE, hints: false, config: 1 << 15 | 1 << 14 | 1 << 11 },
-    Way { name: "16 KiB buffers", size: BUFFER_LARGEST, hints: false, config: 1 << 15 | 1 << 14 | 1 << 11 },
-    Way { name: "one descriptor at a time", size: BUFFER_LARGEST, hints: false, config: 1 << 11 },
-];
-const BUFFER_LARGEST: u64 = 16384;
-/// Junk frames before the next way is tried.
-const JUNK_MAX: u32 = 3;
+/// The size of a receive buffer: the 8139's, and the 8168's.
+const RX_SIZE_8139: u64 = 2048;
+const RX_SIZE: u64 = 16384;
+/// The 8168's bits of RX_CONFIG: no early receiving. Linux also sets 14 and
+/// 15 (fetch several descriptors at once, and interrupt by 128 bytes). With
+/// both, on a real RTL8168H, only the first frame after a start was written
+/// to its buffer. The rest were said to be there and weren't, so they went
+/// nobody knows where: don't set them without finding out why.
+const RX_CONFIG_8168: u32 = 1 << 11;
 
 static REGISTERS: AtomicU64 = AtomicU64::new(0);
 static IRQ_LINE: AtomicU8 = AtomicU8::new(0xFF);
@@ -359,45 +340,6 @@ impl Ring {
     }
 }
 
-/// For finding out what's wrong on a PC from a photo of `dmesg`: some time
-/// after the link comes up, what the chip has counted itself; and each new
-/// kind of frame that comes in, up to `SEEN_MAX`.
-struct Notes {
-    /// Where the chip writes its counters.
-    page: u64,
-    /// When to log them next (uptime, in seconds), and how many times more.
-    due: Option<(u64, u32)>,
-    seen: Vec<([u8; 6], u16, u8, u16)>,
-}
-
-const SEEN_MAX: usize = 12;
-
-impl Notes {
-    fn frame(&mut self, frame: &[u8]) {
-        if self.seen.len() >= SEEN_MAX {
-            return;
-        }
-        let word = |at: usize| u16::from_be_bytes([frame[at], frame[at + 1]]);
-        let mut from = [0u8; 6];
-        from.copy_from_slice(&frame[6..12]);
-        let kind = word(12);
-        // IPv4: the protocol, and the port it's for.
-        let (protocol, port) = match kind {
-            0x0800 if frame.len() >= 38 && frame[14] == 0x45 => (frame[23], if matches!(frame[23], 6 | 17) { word(36) } else { 0 }),
-            _ => (0, 0),
-        };
-        if self.seen.contains(&(from, kind, protocol, port)) {
-            return;
-        }
-        self.seen.push((from, kind, protocol, port));
-        let [a, b, c, ..] = from;
-        crate::serial_println!(
-            "[net]   in: {} bytes from {:02x}:{:02x}:{:02x}.. to {}, type {:04x} protocol {} port {}",
-            frame.len(), a, b, c, if frame[0] & 1 != 0 { "all" } else { "me" }, kind, protocol, port
-        );
-    }
-}
-
 pub struct Realtek {
     registers: Registers,
     version: Version,
@@ -406,13 +348,8 @@ pub struct Realtek {
     /// Descriptors given to the chip to send, and not seen sent yet.
     tx_pending: usize,
     link: Link,
-    notes: Notes,
-    device: pci::Device,
-    /// The receive buffers, and how they're used.
-    area: u64,
-    way: usize,
-    good: u32,
-    junk: u32,
+    /// Frames that were said to be received, and weren't written.
+    unwritten: u32,
     pub mac: [u8; 6],
     pub model: &'static str,
 }
@@ -460,6 +397,7 @@ impl Realtek {
         registers.write16(INTERRUPT_STATUS, !0);
         if version != Version::Plus {
             device.no_link_naps();
+            device.no_hints();
             take_over(registers);
         }
         if !registers.reset() {
@@ -479,18 +417,14 @@ impl Realtek {
             tx: Ring::new(TX_COUNT)?,
             tx_pending: 0,
             link: Link::DOWN,
-            notes: Notes { page: memory::allocate_contiguous(1)?.start_address().as_u64(), due: None, seen: Vec::new() },
-            device: *device,
-            area: memory::allocate_contiguous(RX_COUNT as u64 * BUFFER_LARGEST / 4096)?.start_address().as_u64(),
-            way: 0,
-            good: 0,
-            junk: 0,
+            unwritten: 0,
             mac,
             model,
         };
-        card.rx.lay_out(card.area, RX_COUNT, WAYS[0].size);
+        let size = card.rx_size();
+        let area = memory::allocate_contiguous((RX_COUNT as u64 * size).div_ceil(4096))?.start_address().as_u64();
+        card.rx.lay_out(area, RX_COUNT, size);
         if version != Version::Plus {
-            crate::serial_println!("[net]   its rings are at {:x} and {:x}, its buffers at {:x}", card.rx.phys, card.tx.phys, card.area);
             start_phy(registers, version);
         }
         card.start();
@@ -500,6 +434,10 @@ impl Realtek {
         IRQ_LINE.store(if by_message { MESSAGE_LINE } else { device.irq_line }, Ordering::SeqCst);
         registers.write16(INTERRUPT_MASK, INTERRUPTS);
         Some(card)
+    }
+
+    fn rx_size(&self) -> u64 {
+        if self.version == Version::Plus { RX_SIZE_8139 } else { RX_SIZE }
     }
 
     /// Set the chip up, after its reset, and turn it on.
@@ -518,7 +456,7 @@ impl Realtek {
             r.write16(CPLUS_COMMAND, r.read16(CPLUS_COMMAND) & 0x2003);
             settings(r, self.version);
             r.write16(INTERRUPT_DELAY, 0);
-            r.write16(RX_MAX_SIZE, WAYS[self.way].size as u16);
+            r.write16(RX_MAX_SIZE, self.rx_size() as u16);
         }
         for (register, phys) in [(TX_RING_URGENT, 0), (TX_RING, self.tx.phys), (RX_RING, self.rx.phys)] {
             r.write32(register + 4, (phys >> 32) as u32);
@@ -530,7 +468,7 @@ impl Realtek {
         r.write8(COMMAND, COMMAND_RUN);
         let (rx, tx) = match self.version {
             Version::Plus => (7 << 13, 0),
-            _ => (WAYS[self.way].config, 1 << 7),
+            _ => (RX_CONFIG_8168, 1 << 7),
         };
         r.write32(TX_CONFIG, TX_CONFIG_VALUE | tx);
         r.write32(MULTICAST + 4, !0);
@@ -586,78 +524,6 @@ impl Realtek {
         true
     }
 
-    /// Count a frame as good or junk, and show the junk. In all the junk seen
-    /// so far, the type was also in the sender's
-    /// address, four bytes before, as if four bytes were there again and
-    /// again.
-    fn judge(&mut self, index: usize, state: u32, data: &[u8]) {
-        let unwritten = data[..14].iter().all(|byte| *byte == MARK);
-        if !unwritten && data[8..10] != data[12..14] {
-            self.good += 1;
-            // (Often enough to see that it goes on.)
-            if matches!(self.good, 1 | 10 | 50) {
-                crate::serial_println!("[net]   way {} ({}): {} good, {} junk", self.way, WAYS[self.way].name, self.good, self.junk);
-            }
-            return;
-        }
-        self.junk += 1;
-        if self.junk <= 2 {
-            let hex = |bytes: &[u8]| bytes.iter().map(|byte| alloc::format!("{:02x}", byte)).collect::<alloc::string::String>();
-            let after = unsafe { core::slice::from_raw_parts(virt(self.rx.buffers[index]), 24) };
-            crate::serial_println!(
-                "[net]   junk{}: slot {} state {:x} length {}: {} .. {}, now {}",
-                if unwritten { " (not written)" } else { "" }, index, state, data.len(),
-                hex(&data[..data.len().min(24)]), hex(&data[data.len() - 8..]), hex(after)
-            );
-        }
-    }
-
-    /// Start the chip again to receive in the next way.
-    fn next_way(&mut self) {
-        crate::serial_println!("[net]   way {} ({}): {} good, {} junk", self.way, WAYS[self.way].name, self.good, self.junk);
-        self.way += 1;
-        (self.good, self.junk) = (0, 0);
-        let way = WAYS[self.way];
-        crate::serial_println!("[net]   trying way {} ({})", self.way, way.name);
-        let r = self.registers;
-        r.write16(INTERRUPT_MASK, 0);
-        r.write32(RX_CONFIG, RX_BURST);
-        take_over(r);
-        if !r.reset() {
-            crate::serial_println!("[net]   it doesn't come out of its reset");
-        }
-        if !way.hints {
-            self.device.no_hints();
-        }
-        // What was waiting to be sent is lost, as packets may be.
-        unsafe { core::ptr::write_bytes(virt(self.tx.phys), 0, 4096) };
-        self.tx.next = 0;
-        self.tx_pending = 0;
-        self.rx.lay_out(self.area, RX_COUNT, way.size);
-        self.start();
-    }
-
-    /// What the chip has counted since it was started, if it's time.
-    fn log_counters(&mut self) {
-        let now = crate::time::uptime_nanos() / 1_000_000_000;
-        let Some((_, left)) = self.notes.due.filter(|due| now >= due.0) else { return };
-        self.notes.due = (left > 0).then(|| (now + 30, left - 1));
-        let (r, page) = (self.registers, self.notes.page);
-        r.write32(COUNTERS + 4, (page >> 32) as u32);
-        r.write32(COUNTERS, page as u32);
-        r.write32(COUNTERS, page as u32 | COUNTERS_DUMP);
-        if !r.wait(10_000, |r| r.read32(COUNTERS) & COUNTERS_DUMP == 0) {
-            crate::serial_println!("[net]   the chip doesn't give its counters");
-            return;
-        }
-        fence(Ordering::SeqCst);
-        let word = |at: u64| unsafe { core::ptr::read_volatile(virt(page + at) as *const u32) };
-        crate::serial_println!(
-            "[net]   the chip counts: sent {} (errors {}, waiting {}), received {} (to me {}, to all {}, errors {}, missed {})",
-            word(0), word(16), self.tx_pending, word(8), word(40), word(48), word(24), word(28) & 0xFFFF
-        );
-    }
-
     /// Take back the send buffers the chip has sent.
     fn reclaim(&mut self) {
         while self.tx_pending > 0 {
@@ -672,19 +538,8 @@ impl Realtek {
     /// Every frame received since last time, copied out; the buffers go
     /// back to the chip.
     pub fn receive(&mut self) -> Vec<Vec<u8>> {
-        let came_up = self.link.watch(self.read_link());
-        if came_up {
-            self.notes.due = Some((crate::time::uptime_nanos() / 1_000_000_000 + 15, 5));
-        }
-        if came_up && self.version != Version::Plus {
-            // To see what's wrong from a photo, if nothing comes.
-            let r = self.registers;
-            crate::serial_println!(
-                "[net]   {}: command {:02x} MCU {:02x} MISC {:x} TX {:x} RX {:x} C+ {:x}",
-                self.model, r.read8(COMMAND), r.read8(MCU), r.read32(MISC), r.read32(TX_CONFIG), r.read32(RX_CONFIG), r.read16(CPLUS_COMMAND)
-            );
-        }
-        self.log_counters();
+        self.link.watch(self.read_link());
+        let size = self.rx_size();
         let (errors, length_bits) = match self.version {
             Version::Plus => (1 << 20 | 1 << 22, 0x1FFF),
             _ => (1 << 21, 0x3FFF),
@@ -701,18 +556,18 @@ impl Realtek {
             // One in pieces was too long for its buffer.
             if state & errors == 0 && state & WHOLE_FRAME == WHOLE_FRAME && (CHECKSUM + 14..=BUFFER_SIZE as usize).contains(&length) {
                 let data = unsafe { core::slice::from_raw_parts(virt(self.rx.buffers[index]), length - CHECKSUM) };
-                let data = data.to_vec();
-                if self.version != Version::Plus {
-                    self.judge(index, state, &data);
+                if data[..14].iter().all(|byte| *byte == MARK) {
+                    // What's there is left from before: not for anybody.
+                    self.unwritten += 1;
+                    if self.unwritten.is_power_of_two() {
+                        crate::serial_println!("[net]   {}: {} frames said to be received weren't written", self.model, self.unwritten);
+                    }
+                } else {
+                    frames.push(data.to_vec());
                 }
-                self.notes.frame(&data);
-                frames.push(data);
             }
-            self.rx.give_empty(index, WAYS[self.way].size);
+            self.rx.give_empty(index, size);
             self.rx.advance();
-        }
-        if self.version != Version::Plus && self.junk >= JUNK_MAX && self.way + 1 < WAYS.len() {
-            self.next_way();
         }
         self.reclaim();
         if self.tx_pending > 0 {
