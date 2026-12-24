@@ -11,6 +11,8 @@
 // processor through the APIC's LINT0 pin, or past it while it's off. So
 // turning it on has to keep that way open.
 //
+// It's also how one core wakes another (src/cores.rs).
+//
 // Written from Intel's Software Developer's Manual, volume 3, chapter 11.
 // ============================================================
 
@@ -28,6 +30,8 @@ const ID: u64 = 0x20;
 const TASK_PRIORITY: u64 = 0x80;
 const END_OF_INTERRUPT: u64 = 0xB0;
 const SPURIOUS: u64 = 0xF0;
+const COMMAND: u64 = 0x300;
+const COMMAND_TO: u64 = 0x310;
 const LVT_TIMER: u64 = 0x320;
 const LVT_LINT0: u64 = 0x350;
 const LVT_LINT1: u64 = 0x360;
@@ -67,7 +71,7 @@ fn write(base: u64, register: u64, value: u32) {
 }
 
 /// Turn it on, if it isn't. Gives its number, or `None` if there's none.
-fn enable() -> Option<u32> {
+pub fn enable() -> Option<u32> {
     if core::arch::x86_64::__cpuid(1).edx & 1 << 9 == 0 {
         return None;
     }
@@ -77,7 +81,7 @@ fn enable() -> Option<u32> {
         let base = if state & BASE_ENABLED != 0 && state & BASE_X2APIC != 0 {
             X2APIC
         } else {
-            memory::device_memory(state & 0xF_FFFF_F000, 4096)?
+            memory::map_registers(state & 0xF_FFFF_F000, 4096)?
         };
         if BASE.load(Ordering::SeqCst) == 0 {
             if state & BASE_ENABLED == 0 {
@@ -99,6 +103,48 @@ fn enable() -> Option<u32> {
         let id = read(base, ID);
         Some(if base == X2APIC { id } else { id >> 24 })
     })
+}
+
+/// What one core can tell another.
+#[derive(Clone, Copy)]
+pub enum Message {
+    /// Stop, and wait for `Start`.
+    Reset,
+    /// Begin at this page (its address / 4096), in 16-bit mode.
+    Start(u8),
+}
+
+/// Send `message` to the core whose APIC has the number `to`. False if it
+/// can't be reached.
+pub fn send(to: u32, message: Message) -> bool {
+    const ASSERT: u32 = 1 << 14;
+    const PENDING: u32 = 1 << 12;
+    let base = BASE.load(Ordering::SeqCst);
+    let command = ASSERT | match message {
+        Message::Reset => 5 << 8,
+        Message::Start(page) => 6 << 8 | page as u32,
+    };
+    // What was written to memory for it has to be there first.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    match base {
+        0 => false,
+        X2APIC => {
+            // One register for both, and no waiting. Writing it doesn't
+            // wait for memory either, so that has to be asked for.
+            unsafe {
+                core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags));
+                Msr::new(0x800 + (COMMAND >> 4) as u32).write((to as u64) << 32 | command as u64);
+            }
+            true
+        }
+        // 8 bits for the number, of which 255 is everyone.
+        _ if to >= 0xFF => false,
+        _ => x86_64::instructions::interrupts::without_interrupts(|| {
+            write(base, COMMAND_TO, to << 24);
+            write(base, COMMAND, command);
+            (0..1_000_000).any(|_| read(base, COMMAND) & PENDING == 0)
+        }),
+    }
 }
 
 /// An interrupt that came through the APIC has been dealt with.

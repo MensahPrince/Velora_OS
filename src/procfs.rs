@@ -11,6 +11,7 @@
 //   filesystems
 //   /proc/<pid>/fd/   a link per descriptor, to what it was opened as
 //   /proc/net/     dev, route (src/net/iface.rs)
+//   /proc/cores    the processor's cores, for `cores` (Linux has none)
 //   /proc/usb      what's plugged in by USB, for `usb` (Linux has none)
 //
 // And /dev/pts, which has a terminal for each pty (src/pty.rs): it's looked
@@ -134,7 +135,7 @@ fn may_look_into(pid: Pid) -> bool {
         })
 }
 
-const SYSTEM_FILES: [&str; 9] = ["meminfo", "stat", "uptime", "loadavg", "mounts", "cpuinfo", "version", "filesystems", "usb"];
+const SYSTEM_FILES: [&str; 10] = ["meminfo", "stat", "uptime", "loadavg", "mounts", "cpuinfo", "version", "filesystems", "usb", "cores"];
 const NET_FILES: [&str; 10] = ["arp", "dev", "raw", "raw6", "route", "tcp", "tcp6", "udp", "udp6", "unix"];
 /// What the ones for IPv6 have, of which there are no sockets.
 const NO_SOCKETS: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
@@ -209,6 +210,7 @@ fn made_up(path: &str) -> Option<Node> {
         "version" => format!("Velora OS version {} (rustc, no_std)\n", env!("CARGO_PKG_VERSION")),
         "filesystems" => String::from("\text2\nnodev\tproc\nnodev\tdevpts\n"),
         "usb" => crate::usb::list(),
+        "cores" => crate::cores::list(),
         _ => return None,
     };
     Some(Node::File(text.into_bytes()))

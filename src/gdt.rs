@@ -28,16 +28,22 @@ lazy_static! {
     // loads CS = kernel code and SS = kernel code + 8, so kernel data must
     // come right after kernel code; `sysret` loads SS = base + 8 and
     // CS = base + 16, so user data must come right before user code.
-    static ref GDT: (GlobalDescriptorTable, Selectors) = {
+    static ref GDT: Tables = Tables::new(unsafe { &*core::ptr::addr_of!(TSS) });
+}
+
+/// A core's segment table and the selectors for what's in it. Each core has
+/// its own, since each needs its own TSS; the selectors are the same.
+pub struct Tables(GlobalDescriptorTable, Selectors);
+
+impl Tables {
+    fn new(tss: &'static TaskStateSegment) -> Tables {
         let mut gdt = GlobalDescriptorTable::new();
         let code_selector = gdt.add_entry(Descriptor::kernel_code_segment());
         let kernel_data_selector = gdt.add_entry(Descriptor::kernel_data_segment());
         let user_data_selector = gdt.add_entry(Descriptor::user_data_segment());
         let user_code_selector = gdt.add_entry(Descriptor::user_code_segment());
-        let tss_selector = gdt.add_entry(Descriptor::tss_segment(unsafe {
-            &*core::ptr::addr_of!(TSS)
-        }));
-        (
+        let tss_selector = gdt.add_entry(Descriptor::tss_segment(tss));
+        Tables(
             gdt,
             Selectors {
                 code_selector,
@@ -47,7 +53,33 @@ lazy_static! {
                 user_data_selector,
             },
         )
-    };
+    }
+
+    /// New ones for another core, with a stack for double faults. They're
+    /// never freed.
+    pub fn for_core() -> Tables {
+        use alloc::boxed::Box;
+        let stack = Box::leak(alloc::vec![0u128; 4096 * 5 / 16].into_boxed_slice());
+        let mut tss = TaskStateSegment::new();
+        tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::from_ptr(stack.as_ptr_range().end);
+        Tables::new(Box::leak(Box::new(tss)))
+    }
+
+    /// Have this core use them. Only once: a TSS can't be loaded twice.
+    pub fn load(&'static self) {
+        use x86_64::instructions::segmentation::{CS, DS, ES, SS, Segment};
+        self.0.load();
+        unsafe {
+            CS::set_reg(self.1.code_selector);
+            // Every other segment register gets the kernel data selector too,
+            // so none is left holding a selector from the bootloader's GDT,
+            // whose layout differs from this one.
+            SS::set_reg(self.1.kernel_data_selector);
+            DS::set_reg(self.1.kernel_data_selector);
+            ES::set_reg(self.1.kernel_data_selector);
+            x86_64::instructions::tables::load_tss(self.1.tss_selector);
+        }
+    }
 }
 
 struct Selectors {
@@ -59,9 +91,6 @@ struct Selectors {
 }
 
 pub fn init() {
-    use x86_64::instructions::tables::load_tss;
-    use x86_64::instructions::segmentation::{CS, DS, ES, SS, Segment};
-
     unsafe {
         let tss = &mut *core::ptr::addr_of_mut!(TSS);
         tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = {
@@ -87,17 +116,7 @@ pub fn init() {
         };
     }
 
-    GDT.0.load();
-    unsafe {
-        CS::set_reg(GDT.1.code_selector);
-        // Every other segment register gets the kernel data selector too,
-        // so none is left holding a selector from the bootloader's GDT,
-        // whose layout differs from this one.
-        SS::set_reg(GDT.1.kernel_data_selector);
-        DS::set_reg(GDT.1.kernel_data_selector);
-        ES::set_reg(GDT.1.kernel_data_selector);
-        load_tss(GDT.1.tss_selector);
-    }
+    GDT.load();
 }
 
 /// The (code, data) segment selectors for ring 3, for whoever's about to

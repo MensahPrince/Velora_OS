@@ -513,7 +513,49 @@ pub fn memory_stats() -> (u64, u64) {
 /// Same requirement as `BootInfoFrameAllocator::init`: every frame marked
 /// `Usable` in `memory_map` must really be unused.
 pub unsafe fn init_frame_allocator(memory_map: &'static MemoryMap) {
+    // The BIOS loader leaves nothing usable below 640 KiB, but its own code
+    // is there, and that's done with.
+    if let Some(loader) = memory_map.iter().find(|region| {
+        region.region_type == MemoryRegionType::Bootloader
+            && region.range.start_addr() != 0
+            && region.range.start_addr() + 2 * 4096 <= region.range.end_addr().min(0xA0000)
+    }) {
+        set_low_pages(loader.range.start_addr());
+    }
     *FRAME_ALLOCATOR.lock() = Some(unsafe { BootInfoFrameAllocator::init(memory_map) });
+}
+
+/// The physical address of two pages below 640 KiB, or 0.
+static LOW_PAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Two pages next to each other below 640 KiB that nothing else uses, if
+/// there are any: other cores start in them (src/cores.rs).
+pub fn low_pages() -> Option<u64> {
+    Some(LOW_PAGES.load(Ordering::Relaxed)).filter(|address| *address != 0)
+}
+
+pub fn set_low_pages(address: u64) {
+    LOW_PAGES.store(address, Ordering::Relaxed);
+}
+
+/// Whether the kernel's table has the page at physical address `page` at
+/// that same address too, as code.
+pub fn runs_in_place(page: u64) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    use x86_64::structures::paging::mapper::{MappedFrame, Translate, TranslateResult};
+    let offset = physical_memory_offset();
+    let table = unsafe { &mut *(offset + kernel_l4_frame().start_address().as_u64()).as_mut_ptr() };
+    match unsafe { OffsetPageTable::new(table, offset) }.translate(VirtAddr::new(page)) {
+        TranslateResult::Mapped { frame, offset, flags } => {
+            let start = match frame {
+                MappedFrame::Size4KiB(frame) => frame.start_address(),
+                MappedFrame::Size2MiB(frame) => frame.start_address(),
+                MappedFrame::Size1GiB(frame) => frame.start_address(),
+            };
+            start.as_u64() + offset == page && !flags.contains(PageTableFlags::NO_EXECUTE)
+        }
+        _ => false,
+    }
 }
 
 /// A zero-sized handle onto the global frame allocator — implements

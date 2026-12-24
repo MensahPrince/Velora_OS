@@ -30,6 +30,7 @@ futures-util = { version = "0.3.4", default-features = false, features = ["alloc
 # boot drive only, which is on IDE). To have it on IDE as well (src/ata.rs,
 # much slower), use "-drive", "format=raw,file=fs.img,if=ide,index=1".
 run-args = [
+    "-smp", "4",
     "-device", "ahci,id=sata",
     "-drive", "format=raw,file=fs.img,if=none,id=files",
     "-device", "ide-hd,drive=files,bus=sata.0",
