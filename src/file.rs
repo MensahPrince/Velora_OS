@@ -41,6 +41,7 @@ use crate::procfs;
 use crate::pty;
 use crate::scheduler;
 use crate::tty;
+use crate::usb::files;
 use crate::usb::storage::Place;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -163,6 +164,8 @@ enum Contents {
     Wifi(Vec<u8>),
     /// A stick, or a partition of one: /dev/usb/sda and so on.
     Disk(Place),
+    /// A file on a stick, in /usb.
+    Stick(files::File),
 }
 
 /// Device numbers (`st_rdev`) of the memory devices, as Linux numbers
@@ -209,7 +212,7 @@ impl Contents {
             Contents::Random { blocking: false } => Some(DEV_URANDOM),
             Contents::Wifi(_) => Some(DEV_WIFI),
             // (It has a position, unlike the others.)
-            Contents::Disk(_) => None,
+            Contents::Disk(_) | Contents::Stick(_) => None,
             Contents::Cached(_) | Contents::Memory(_) => None,
         }
     }
@@ -221,6 +224,7 @@ impl RegularFile {
             Contents::Cached(inode) => inode.size() as usize,
             Contents::Memory(data) => data.len(),
             Contents::Disk(place) => place.bytes() as usize,
+            Contents::Stick(file) => file.found().item.size as usize,
             Contents::Null | Contents::Zero | Contents::Random { .. } | Contents::Wifi(_) => 0,
         }
     }
@@ -387,6 +391,24 @@ impl Stat {
         Stat { device: PTS_DEVICE, ..Stat::of(procfs::pty_inode(pty.index), &pty.node(), 1024) }
     }
 
+    /// What's on a stick has no owner. Everybody may read it.
+    fn stick(path: &str, found: &files::Found) -> Stat {
+        let item = &found.item;
+        // (The volume itself has no date, and neither may something in it.)
+        let time = if item.modified == 0 { now() } else { Time { seconds: item.modified, nanos: 0 } };
+        let mode = if item.is_dir { ext2::S_IFDIR | 0o555 } else { ext2::S_IFREG | 0o444 };
+        Stat {
+            device: found.device(),
+            links: if item.is_dir { 2 } else { 1 },
+            size: item.size,
+            sectors: item.size.div_ceil(512),
+            accessed: time,
+            modified: time,
+            changed: time,
+            ..Stat::other(mode, inode_of(path))
+        }
+    }
+
     /// What `node` in /proc or /dev/pts, at `path`, is.
     fn node(path: &str, node: &procfs::Node) -> Stat {
         match node {
@@ -394,12 +416,13 @@ impl Stat {
             procfs::Node::Link(target) => {
                 Stat { mode: ext2::S_IFLNK | 0o777, size: target.len() as u64, ..Stat::proc(path, false) }
             }
+            procfs::Node::Stick(found) => Stat::stick(path, found),
             // Only for root: whatever permissions the files on it have,
             // they don't count here.
             procfs::Node::Disk(place) => {
                 Stat { mode: ext2::S_IFBLK | 0o400, represents: makedev(8, place.minor), ..Stat::proc(path, false) }
             }
-            node => Stat::proc(path, matches!(node, procfs::Node::Dir(_))),
+            node => Stat::proc(path, node.is_dir()),
         }
     }
 
@@ -477,8 +500,8 @@ pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, Error> {
     let (inode, is_dir) = match &found {
         Some((number, inode)) => (*number as u64, inode.is_dir()),
         None => {
-            let node = procfs::lookup(&walk.path).ok_or(Error::NotFound)?;
-            (inode_of(&walk.path) | 1 << 63, matches!(node, procfs::Node::Dir(_)))
+            let node = procfs::lookup(&walk.path)?;
+            (inode_of(&walk.path) | 1 << 63, node.is_dir())
         }
     };
     if mask & inotify::IN_ONLYDIR != 0 && !is_dir {
@@ -941,9 +964,22 @@ pub fn open_peer(fd: u64, flags: u64) -> Result<u64, Error> {
     install(open_slave(terminal, flags)?, flags)
 }
 
+/// Why something at `path`, which isn't on the disk, can't be changed: on a
+/// stick because nothing can, elsewhere it's `why`.
+fn unchangeable(path: &str, why: Error) -> Error {
+    if path.starts_with(files::PATH) { Error::ReadOnly } else { why }
+}
+
 /// `open_handle` for what's at `path` in /proc or /dev/pts.
 fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, Error> {
-    let node = procfs::lookup(&path).ok_or(Error::NotFound)?;
+    let node = match procfs::lookup(&path) {
+        Err(Error::NotFound) if flags & O_CREAT != 0 => return Err(unchangeable(&path, Error::NotFound)),
+        node => node?,
+    };
+    let node = match node {
+        procfs::Node::Stick(found) if found.item.is_dir => procfs::Node::Dir(found.list()?),
+        node => node,
+    };
     if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
         return Err(Error::AlreadyExists);
     }
@@ -957,7 +993,7 @@ fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, Error>
         return open_slave(terminal, flags);
     }
     if flags & O_ACCMODE != O_RDONLY {
-        return Err(Error::AccessDenied);
+        return Err(unchangeable(&path, Error::AccessDenied));
     }
     let name = path.clone();
     Ok(match node {
@@ -980,6 +1016,11 @@ fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, Error>
                 fs::DirEntry { inode, ..entry }
             }));
             new_handle(Object::Dir(Directory { path, entries: all, next: 0 }), kept_flags, name)
+        }
+        procfs::Node::Stick(_) if flags & O_DIRECTORY != 0 => return Err(Error::NotADirectory),
+        procfs::Node::Stick(found) => {
+            let contents = Contents::Stick(found.open());
+            new_handle(Object::File(RegularFile { path, contents, offset: 0, readable: true, writable: false }), kept_flags, name)
         }
         procfs::Node::File(_) if flags & O_DIRECTORY != 0 => return Err(Error::NotADirectory),
         procfs::Node::File(data) => {
@@ -1071,7 +1112,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, Error> {
         }
         Object::Master(master) => master.read(buf),
         Object::File(f) if f.readable => {
-            let count = match &f.contents {
+            let count = match &mut f.contents {
                 Contents::Cached(inode) => inode.read(f.offset as u64, buf)?,
                 Contents::Memory(data) | Contents::Wifi(data) => {
                     let start = f.offset.min(data.len());
@@ -1080,6 +1121,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, Error> {
                     count
                 }
                 Contents::Disk(place) => place.read(f.offset as u64, buf)?,
+                Contents::Stick(file) => file.read(f.offset as u64, buf)?,
                 // A device has no position: reading doesn't move it.
                 Contents::Null => return Ok(0),
                 Contents::Zero => {
@@ -1392,8 +1434,10 @@ pub fn fstat(fd: u64) -> Result<Stat, Error> {
     }
     let object = handle.object.lock();
     Ok(match &*object {
+        Object::File(RegularFile { path, contents: Contents::Stick(file), .. }) => Stat::stick(path, file.found()),
         Object::File(f) => Stat::proc(&f.path, false),
-        Object::Dir(d) => Stat::proc(&d.path, true),
+        // (The same as `stat` says, which programs compare.)
+        Object::Dir(d) => procfs::lookup(&d.path).map_or_else(|_| Stat::proc(&d.path, true), |node| Stat::node(&d.path, &node)),
         Object::Slave(slave) => slave.0.pty().map(Stat::pty).ok_or(Error::DeviceFailed)?,
         Object::Console | Object::Master(_) => return Err(Error::DeviceFailed), // dealt with above
         Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => {
@@ -1541,6 +1585,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, Error> {
         Object::File(f) => Ok(match &f.contents {
             Contents::Cached(inode) => (inode.size() as usize).saturating_sub(f.offset),
             Contents::Memory(data) => data.len().saturating_sub(f.offset),
+            Contents::Stick(file) => (file.found().item.size as usize).saturating_sub(f.offset),
             // Linux's FIONREAD only answers for regular files, leaving the
             // rest to the device: /dev/null and /dev/zero have no ioctl
             // (NotForThisFile), and the random devices' say InvalidArgument.
@@ -1634,8 +1679,8 @@ fn find_inode(volume: &mut Locked, who: &Credentials, path: &str, last: Last) ->
     match find(volume, who, path, last)? {
         (walk, Some((number, inode))) => Ok((walk, number, inode)),
         (walk, None) => {
-            procfs::lookup(&walk.path).ok_or(Error::NotFound)?;
-            Err(Error::NotPermitted)
+            procfs::lookup(&walk.path)?;
+            Err(unchangeable(&walk.path, Error::NotPermitted))
         }
     }
 }
@@ -1653,8 +1698,8 @@ pub fn stat(path: &str, follow: bool) -> Result<Stat, Error> {
         (_, Some((number, inode))) => Ok(Stat::of(number, &inode, volume.block_size())),
         (walk, None) => {
             drop(volume);
-            let node = procfs::lookup(&walk.path).ok_or(Error::NotFound)?;
-            if walk.slash && !matches!(node, procfs::Node::Dir(_)) {
+            let node = procfs::lookup(&walk.path)?;
+            if walk.slash && !node.is_dir() {
                 return Err(Error::NotADirectory);
             }
             Ok(Stat::node(&walk.path, &node))
@@ -1683,8 +1728,9 @@ pub fn look_alike(directory: &str, name: &str) -> Result<Option<String>, Error> 
         },
         (walk, None) => {
             drop(volume);
-            match procfs::lookup(&walk.path).ok_or(Error::NotFound)? {
+            match procfs::lookup(&walk.path)? {
                 procfs::Node::Dir(entries) => entries,
+                procfs::Node::Stick(found) => found.list()?,
                 _ => return Err(Error::NotADirectory),
             }
         }
@@ -1706,12 +1752,12 @@ pub fn access(path: &str, mode: u64, follow: bool, effective: bool) -> Result<()
         (_, Some((_, inode))) => who.may(&inode, mode as u16),
         (walk, None) => {
             drop(volume);
-            let node = procfs::lookup(&walk.path).ok_or(Error::NotFound)?;
+            let node = procfs::lookup(&walk.path)?;
             let mode = mode as u16;
             if let procfs::Node::Terminal(terminal) = &node {
                 return who.may(&terminal.pty().ok_or(Error::NotFound)?.node(), mode);
             }
-            let is_dir = matches!(node, procfs::Node::Dir(_));
+            let is_dir = node.is_dir();
             let refused = (mode & cred::WRITE != 0 && !who.capable(cred::CAP_DAC_OVERRIDE)) || (mode & cred::EXECUTE != 0 && !is_dir);
             if refused { Err(Error::AccessDenied) } else { Ok(()) }
         }
@@ -1743,7 +1789,7 @@ pub fn read_link(path: &str) -> Result<Vec<u8>, Error> {
     match find(&mut volume, &cred::current(), path, Last::Keep)? {
         (_, Some((number, _))) => volume.read_link(number),
         (walk, None) => {
-            match procfs::lookup(&walk.path).ok_or(Error::NotFound)? {
+            match procfs::lookup(&walk.path)? {
                 procfs::Node::Link(target) => Ok(target.into_bytes()),
                 _ => Err(Error::InvalidArgument),
             }
@@ -1866,9 +1912,9 @@ fn change(
             let mut volume = fs::lock()?;
             match find(&mut volume, &who, path, last(follow))? {
                 (walk, Some((number, _))) => (volume, number, inotify::place(walk.parent, &walk.name)),
-                (walk, None) => match procfs::lookup(&walk.path).ok_or(Error::NotFound)? {
+                (walk, None) => match procfs::lookup(&walk.path)? {
                     procfs::Node::Terminal(terminal) => return change_pty(&terminal, &who, allowed, f),
-                    _ => return Err(Error::NotPermitted),
+                    _ => return Err(unchangeable(&walk.path, Error::NotPermitted)),
                 },
             }
         }
@@ -2050,10 +2096,13 @@ pub fn mmap_source(fd: u64) -> Result<MmapSource, Error> {
 /// if `who` may not write to the directory.
 fn new_name(volume: &mut Locked, who: &Credentials, path: &str, dir: bool) -> Result<(u32, String), Error> {
     let walk = fs::walk(volume, who, path, Last::Name)?;
-    if walk.inode.is_some() || (walk.proc && procfs::lookup(&walk.path).is_some()) {
+    if walk.inode.is_some() || (walk.proc && procfs::lookup(&walk.path).is_ok()) {
         return Err(Error::AlreadyExists);
     }
-    if walk.proc || (walk.slash && !dir) {
+    if walk.proc {
+        return Err(unchangeable(&walk.path, Error::NotFound));
+    }
+    if walk.slash && !dir {
         return Err(Error::NotFound);
     }
     who.may(&volume.inode(walk.parent)?, cred::WRITE | cred::EXECUTE)?;
@@ -2158,8 +2207,8 @@ pub fn remove(path: &str, dir: bool) -> Result<(), Error> {
     let mut volume = fs::lock()?;
     let walk = fs::walk(&mut volume, &who, path, Last::Name)?;
     if walk.proc {
-        procfs::lookup(&walk.path).ok_or(Error::NotFound)?;
-        return Err(if walk.path == "/proc" { Error::Busy } else { Error::NotPermitted });
+        procfs::lookup(&walk.path)?;
+        return Err(if walk.path == "/proc" { Error::Busy } else { unchangeable(&walk.path, Error::NotPermitted) });
     }
     let number = walk.inode.ok_or(Error::NotFound)?;
     let inode = volume.inode(number)?;
@@ -2205,7 +2254,7 @@ pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), Error> {
     let source = fs::walk(&mut volume, &who, from, Last::Name)?;
     let target = fs::walk(&mut volume, &who, to, Last::Name)?;
     if source.proc || target.proc {
-        return Err(if source.proc && target.proc { Error::NotPermitted } else { Error::OtherFilesystem });
+        return Err(if source.proc && target.proc { unchangeable(&target.path, Error::NotPermitted) } else { Error::OtherFilesystem });
     }
     let number = source.inode.ok_or(Error::NotFound)?;
     let exchange = flags & RENAME_EXCHANGE != 0;
@@ -2286,7 +2335,7 @@ pub fn chdir(path: &str) -> Result<(), Error> {
             }
             inode.is_dir()
         }
-        None => matches!(procfs::lookup(&walk.path).ok_or(Error::NotFound)?, procfs::Node::Dir(_)),
+        None => procfs::lookup(&walk.path)?.is_dir(),
     };
     if !is_dir {
         return Err(Error::NotADirectory);

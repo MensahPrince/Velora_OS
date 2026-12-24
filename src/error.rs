@@ -44,6 +44,8 @@ pub enum Error {
     NotForThisFile,
     FileTooLarge,
     DiskFull,
+    /// Nothing there can be changed, by anybody.
+    ReadOnly,
     /// A pipe or the like, which can only be read in order.
     NoPosition,
     TooManyLinks,

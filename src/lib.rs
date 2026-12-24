@@ -46,6 +46,7 @@ pub mod framebuffer;
 pub mod handoff;
 pub mod fs;
 pub mod cache;
+pub mod fat;
 pub mod file;
 pub mod locks;
 pub mod personality;

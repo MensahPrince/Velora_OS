@@ -14,7 +14,8 @@
 //   /proc/usb      what's plugged in by USB, for `usb` (Linux has none)
 //
 // And /dev/pts, which has a terminal for each pty (src/pty.rs): it's looked
-// up the same way. So is /dev/usb, with the sticks (src/usb/storage.rs).
+// up the same way. So is /dev/usb, with the sticks (src/usb/storage.rs), and
+// /usb, with the files on them (src/usb/files.rs).
 //
 // The formats are the ones documented in proc(5), so programs written for
 // Linux parse them unchanged. Times are in clock ticks of 1/100 s (what
@@ -29,6 +30,8 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::fs::DirEntry;
+use crate::error::Error;
+use crate::usb::files;
 use crate::usb::storage::Place;
 use crate::scheduler::{self, Pid, ProcessInfo};
 use crate::tty::{self, Terminal};
@@ -47,6 +50,18 @@ pub enum Node {
     Terminal(Arc<Terminal>),
     /// /dev/usb/sda and so on.
     Disk(Place),
+    /// A file or directory in /usb.
+    Stick(files::Found),
+}
+
+impl Node {
+    pub fn is_dir(&self) -> bool {
+        match self {
+            Node::Dir(_) => true,
+            Node::Stick(found) => found.item.is_dir,
+            _ => false,
+        }
+    }
 }
 
 /// Where the ptys are.
@@ -126,9 +141,19 @@ const NO_SOCKETS: &str = "  sl  local_address                         remote_add
 const PROCESS_FILES: [&str; 5] = ["stat", "status", "statm", "cmdline", "comm"];
 
 /// Look up `path` (/proc, or a path inside it: see `fs::Walk::proc`), producing its listing
-/// or contents. `None` if it doesn't exist. Allocates: call under the
+/// or contents. NotFound if it doesn't exist. Allocates: call under the
 /// kernel's page table.
-pub fn lookup(path: &str) -> Option<Node> {
+pub fn lookup(path: &str) -> Result<Node, Error> {
+    match path.strip_prefix(files::PATH) {
+        Some(rest) => Ok(match files::look(rest)? {
+            files::Look::Volumes(volumes) => Node::Dir(volumes),
+            files::Look::Found(found) => Node::Stick(found),
+        }),
+        None => made_up(path).ok_or(Error::NotFound),
+    }
+}
+
+fn made_up(path: &str) -> Option<Node> {
     if let Some(rest) = path.strip_prefix(PTS) {
         return lookup_pty(rest);
     }

@@ -6,6 +6,7 @@
 //   ports.rs      the controller's ports
 //   describe.rs   what a device says about itself
 //   storage.rs    sticks: their commands, and reading them
+//   files.rs      the files on them, in /usb
 //   xhci.rs       the controller itself, and the devices' addresses
 //
 // Each controller has a thread of its own, which does everything in order;
@@ -18,6 +19,7 @@
 // ============================================================
 
 pub mod describe;
+pub mod files;
 pub mod ports;
 pub mod ring;
 pub mod storage;

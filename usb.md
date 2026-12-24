@@ -1,6 +1,6 @@
 # USB: what it takes
 
-**So far (branch `feat/usb`):** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Of step 3, sticks can be read, but not yet the files on them. It's not tried on a real PC yet.
+**So far (branch `feat/usb`):** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Of step 3, sticks and the files on them can be read, but not changed. It's not tried on a real PC yet.
 
 What follows was a study, before any code (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
 
@@ -110,7 +110,7 @@ A stick shows up in `/dev/usb` with its partitions, for root only and only to re
 
     Bus 001 Device 001: ID 46f4:0001 QEMU USB HARDDRIVE (storage, 5 Gb/s): 40 MiB at /dev/usb/sda, with sda1, sda2
 
-`md5sum /dev/usb/sda1` or `dd if=/dev/usb/sda bs=1M ...` read it. The files on it can't be opened yet: that takes a reader for FAT.
+`md5sum /dev/usb/sda1` or `dd if=/dev/usb/sda bs=1M ...` read it.
 
 - **`storage.rs`:** the commands and their wrapper, the list of disks, and reading. A reader hands the controller's thread a request and waits. Reading on from where the last read ended gets 64 KiB at a time.
 - **`xhci/sticks.rs`:** switches a stick on, asks what it is, whether it's ready and how large, and does the reads.
@@ -120,6 +120,19 @@ A stick shows up in `/dev/usb` with its partitions, for root only and only to re
 - **Tried in QEMU:** sticks with an MBR, a GPT and neither, one of 3 TB read near its end, at 480 Mb/s and 5 Gb/s, with checksums compared; two reading at once; a bad sector; pulled out and swapped in the middle of a read. With a kernel changed for it: a stick that falls silent, loses its place, and refuses, during reads that still came out right.
 - **Tried in VirtualBox** too, whose stick is stricter: it sends an empty packet before the status if a command without data is said to have some. Both the mistake and the empty packet are dealt with.
 - **Not read:** sectors of 4 KiB, CD drives, disks that know only the faster way (UAS; most know both), and all but the first of several disks in one device (card readers with many slots). A card put in later is seen only once its reader is plugged in again.
+
+## Step 3, second part: the files on sticks
+
+They're in `/usb`, by the name of the partition, for as long as the stick is plugged in. Nothing has to be mounted:
+
+    ls /usb/sda1
+    cp -r /usb/sda1/Photos ~
+
+- **`src/fat.rs`:** FAT12, FAT16, FAT32 and exFAT, which sticks and cards of 64 GB and up come with. Long names, names in any capitals, dates.
+- **`src/usb/files.rs`:** `/usb` itself. Volumes are looked at when somebody looks.
+- **Only to read:** everybody may, and changes are refused with "Read-only file system". Programs can't be started from a stick; copy them first.
+- **Compared with Linux:** volumes of all four kinds with 157 to 160 files each, broken up on purpose. FAT32 and exFAT read with the same checksums and names as Linux reads; FAT12 and FAT16 with the checksums of what was written. `tests/fat.rs` changes every byte of a volume's structures in 17 ways: nothing hangs or stops Velora.
+- **Not there:** NTFS and Linux's own ext4 on sticks, `df` for them, and mapping a file into memory (`mmap`), which few programs insist on.
 
 ## Trying it
 
