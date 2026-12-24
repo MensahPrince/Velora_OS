@@ -63,6 +63,10 @@ lazy_static! {
         idt[(PIC_2_OFFSET + 6) as usize].set_handler_fn(irq14_handler);
         idt[(PIC_2_OFFSET + 7) as usize].set_handler_fn(irq15_handler);
 
+        // Past the PICs' lines: a device's message (src/apic.rs).
+        idt[MESSAGE_VECTOR as usize].set_handler_fn(message_handler);
+        idt[crate::apic::SPURIOUS_VECTOR as usize].set_handler_fn(spurious_handler);
+
         // The syscall gate (src/entry.rs). DPL 3 so ring-3 code is
         // actually allowed to reach it with `int 0x80` — every other gate
         // above defaults to DPL 0, meaning only the kernel itself could
@@ -436,6 +440,21 @@ unhandled_pic_interrupt!(irq12_handler, PIC_2_OFFSET + 4);
 unhandled_pic_interrupt!(irq13_handler, PIC_2_OFFSET + 5);
 unhandled_pic_interrupt!(irq14_handler, PIC_2_OFFSET + 6);
 unhandled_pic_interrupt!(irq15_handler, PIC_2_OFFSET + 7);
+
+/// The network card's interrupt when it comes as a message, not on a line
+/// of the PICs. As a "line", for the drivers, it's the first after theirs.
+pub const MESSAGE_LINE: u8 = 16;
+pub const MESSAGE_VECTOR: u8 = PIC_1_OFFSET + MESSAGE_LINE;
+
+extern "x86-interrupt" fn message_handler(_stack_frame: InterruptStackFrame) {
+    if crate::net::card::interrupt(MESSAGE_LINE) {
+        crate::net::wake();
+    }
+    crate::apic::end_of_interrupt();
+}
+
+/// The APIC's word for "never mind": it isn't to be acknowledged.
+extern "x86-interrupt" fn spurious_handler(_stack_frame: InterruptStackFrame) {}
 
 /// Every register of the code a timer interrupt interrupted: the
 /// general-purpose ones `timer_entry` pushes (in the same order as

@@ -1,6 +1,6 @@
 # Starting on a real PC, from a USB stick
 
-This is branch `feat/usb-start`: Velora starts from a USB stick and runs from memory, without touching the PC's own disk. **It runs on a real PC:** the ThinkPad it's developed on (2026-12-24).
+Velora starts from a USB stick and runs from memory, without touching the PC's own disk. **It runs on a real PC:** the ThinkPad it's developed on (2026-12-24).
 
 ## Making the stick
 
@@ -45,4 +45,4 @@ If the last line on the screen is "Velora: starting the kernel", it stopped befo
 ## Not there yet
 
 - Keeping files, which needs USB drivers.
-- The network: this laptop's card (Intel I219-V) is next.
+- The network: there's a driver for this laptop's wired port (Intel I219-V), not tried on it yet (`i219.md`).

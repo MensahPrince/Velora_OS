@@ -2,7 +2,8 @@
 // net/e1000.rs
 // Intel's gigabit wired cards: the 8254x family (the "e1000", which QEMU,
 // VirtualBox and VMware all imitate) and its PCI Express successors the
-// 82574 and 82583 (the "e1000e"). Register names and bits are the ones in
+// 82574 and 82583 (the "e1000e"), and the I219 built into PCs' chipsets,
+// with the help of net/pch.rs. Register names and bits are the ones in
 // Intel's Software Developer's Manuals; Linux's drivers for them were
 // read as reference only.
 //
@@ -13,10 +14,13 @@
 // including, the tail, and sets "done" in each one it finishes with. This
 // uses the oldest ("legacy") descriptor layout, which all of them know.
 //
-// The card interrupts on its INTx line, as net/virtio_net.rs's does; reading
-// the cause register (ICR) acknowledges it.
+// The card interrupts by message (src/apic.rs) if it can, and otherwise on
+// its INTx line, as net/virtio_net.rs's does; reading the cause register
+// (ICR) acknowledges it.
 // ============================================================
 
+use super::pch::{Link, Pch};
+use crate::interrupts::{MESSAGE_LINE, MESSAGE_VECTOR};
 use crate::memory;
 use crate::pci;
 use alloc::vec::Vec;
@@ -24,8 +28,7 @@ use core::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
 
 const VENDOR_INTEL: u16 = 0x8086;
 
-/// The cards this drives. Newer ones (the I217 to I219 built into PCs)
-/// share the registers, but need their PHY looked after too.
+/// The cards this drives.
 const DEVICES: &[(u16, &str)] = &[
     (0x1008, "82544EI"), (0x100C, "82544GC"), (0x100D, "82544GC"),
     (0x100E, "82540EM"), (0x1015, "82540EM"), (0x1016, "82540EP"), (0x1017, "82540EP"), (0x101E, "82540EP"),
@@ -33,6 +36,14 @@ const DEVICES: &[(u16, &str)] = &[
     (0x1013, "82541EI"), (0x1018, "82541EI"), (0x1076, "82541GI"), (0x1077, "82541GI"), (0x1078, "82541ER"),
     (0x107C, "82541PI"), (0x1019, "82547EI"), (0x101A, "82547EI"), (0x1075, "82547GI"),
     (0x10D3, "82574L"), (0x10F6, "82574LA"), (0x150C, "82583V"),
+];
+
+/// The I219 of the 100 and 200 series chipsets and their laptops' (6th and
+/// 7th generation Core, some 8th), which net/pch.rs knows. The I217 and
+/// I218 before it, and the later I219s, each have oddities of their own.
+const PCH_DEVICES: &[(u16, &str)] = &[
+    (0x156F, "I219-LM"), (0x15B7, "I219-LM"), (0x15B9, "I219-LM"), (0x15D7, "I219-LM"), (0x15E3, "I219-LM"),
+    (0x1570, "I219-V"), (0x15B8, "I219-V"), (0x15D8, "I219-V"), (0x15D6, "I219-V"),
 ];
 
 // Registers, offsets into BAR 0.
@@ -105,13 +116,13 @@ fn virt(phys: u64) -> *mut u8 {
 
 /// The registers, by where they start.
 #[derive(Clone, Copy)]
-struct Registers(u64);
+pub(super) struct Registers(u64);
 
 impl Registers {
-    fn read(self, at: u64) -> u32 {
+    pub(super) fn read(self, at: u64) -> u32 {
         unsafe { core::ptr::read_volatile((self.0 + at) as *const u32) }
     }
-    fn write(self, at: u64, value: u32) {
+    pub(super) fn write(self, at: u64, value: u32) {
         unsafe { core::ptr::write_volatile((self.0 + at) as *mut u32, value) }
     }
 }
@@ -176,12 +187,19 @@ pub struct E1000 {
     tx_buffers: Vec<u64>,
     /// Descriptors given to the card and not seen done yet.
     tx_pending: usize,
+    /// The link, when last looked at.
+    link: Link,
+    pch: Option<Pch>,
     pub mac: [u8; 6],
     pub model: &'static str,
 }
 
-fn pause(milliseconds: u64) {
-    let until = crate::time::uptime_nanos() + milliseconds * 1_000_000;
+pub(super) fn pause(milliseconds: u64) {
+    pause_micros(milliseconds * 1000);
+}
+
+pub(super) fn pause_micros(microseconds: u64) {
+    let until = crate::time::uptime_nanos() + microseconds * 1000;
     while crate::time::uptime_nanos() < until {
         core::hint::spin_loop();
     }
@@ -192,15 +210,17 @@ impl E1000 {
     /// rings and turn it on.
     pub fn probe(devices: &[pci::Device]) -> Option<E1000> {
         let (device, model) = devices.iter().find_map(|d| {
-            let known = DEVICES.iter().find(|(id, _)| d.vendor == VENDOR_INTEL && d.device == *id)?;
+            let known = DEVICES.iter().chain(PCH_DEVICES).find(|(id, _)| d.vendor == VENDOR_INTEL && d.device == *id)?;
             Some((d, known.1))
         })?;
+        device.power_on();
         let phys = device.memory_bar(0)?;
         let Some(base) = memory::device_memory(phys, 0x20000) else {
             crate::serial_println!("[net]   Intel {}: its registers at {:#x} can't be reached", model, phys);
             return None;
         };
         let registers = Registers(base);
+        let pch = PCH_DEVICES.iter().any(|(id, _)| *id == device.device).then(|| Pch::new(registers));
         device.enable(pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER);
 
         // Quiet first: no interrupts, nothing coming or going.
@@ -209,9 +229,21 @@ impl E1000 {
         registers.write(TCTL, 0);
         registers.read(STATUS); // (makes the writes arrive)
         pause(10);
-        registers.write(CTRL, registers.read(CTRL) | CTRL_RST);
-        // Not touched for a moment, then until its settings are loaded.
-        pause(20);
+        if let Some(pch) = pch {
+            if device.read16(0xE4) & 1 << 8 != 0 {
+                // An erratum: a reset may not get it going again.
+                crate::serial_println!("[net]   {}: it was left with work in its rings", model);
+            }
+            match pch.wake() {
+                Some(id) => { crate::serial_println!("[net]   {}: its PHY is {:08x}", model, id); }
+                None => { crate::serial_println!("[net]   {}: its PHY doesn't answer", model); }
+            }
+            pch.reset(CTRL_RST, CTRL_PHY_RST);
+        } else {
+            registers.write(CTRL, registers.read(CTRL) | CTRL_RST);
+            // Not touched for a moment, then until its settings are loaded.
+            pause(20);
+        }
         registers.write(IMC, !0);
         registers.read(ICR);
 
@@ -226,9 +258,11 @@ impl E1000 {
         }
 
         // Set the link up, at whatever speed the two ends agree on.
-        let control = registers.read(CTRL) | CTRL_SLU | CTRL_ASDE;
+        // (The PCH's PHY tells it the speed: nothing to detect.)
+        let control = registers.read(CTRL) & !CTRL_ASDE | CTRL_SLU | if pch.is_none() { CTRL_ASDE } else { 0 };
         registers.write(CTRL, control & !(CTRL_LRST | CTRL_ILOS | CTRL_FRCSPD | CTRL_FRCDPX | CTRL_VME | CTRL_PHY_RST));
-        for word in 0..128 {
+        // The PCH has 32 words, and other registers after them.
+        for word in 0..if pch.is_some() { 32 } else { 128 } {
             registers.write(MTA + 4 * word, 0);
         }
 
@@ -239,6 +273,8 @@ impl E1000 {
             rx_buffers: Vec::new(),
             tx_buffers: Vec::new(),
             tx_pending: 0,
+            link: Link { up: false, speed: 0, full: false },
+            pch,
             mac,
             model,
         };
@@ -258,6 +294,9 @@ impl E1000 {
             // The PCI Express ones need telling to count by descriptor.
             registers.write(TXDCTL, registers.read(TXDCTL) | 1 << 22);
         }
+        if let Some(pch) = pch {
+            pch.start();
+        }
         registers.write(TIPG, TIPG_VALUE);
         registers.write(TCTL, TCTL_VALUE);
         registers.write(RCTL, RCTL_VALUE);
@@ -266,7 +305,8 @@ impl E1000 {
         registers.write(RX_RING + RING_TAIL, RX_COUNT as u32 - 1);
 
         REGISTERS.store(base, Ordering::SeqCst);
-        IRQ_LINE.store(device.irq_line, Ordering::SeqCst);
+        let by_message = crate::apic::message_interrupts(device, MESSAGE_VECTOR);
+        IRQ_LINE.store(if by_message { MESSAGE_LINE } else { device.irq_line }, Ordering::SeqCst);
         registers.write(IMS, INTERRUPTS);
         Some(card)
     }
@@ -283,6 +323,23 @@ impl E1000 {
 
     pub fn link_up(&self) -> bool {
         self.registers.read(STATUS) & STATUS_LU != 0
+    }
+
+    /// Notice a link that came up, went down or changed its speed.
+    fn watch_link(&mut self) {
+        let link = Link::read(self.registers);
+        if link == self.link || !link.up && !self.link.up {
+            return;
+        }
+        self.link = link;
+        if !link.up {
+            crate::serial_println!("[net]   the link is down");
+            return;
+        }
+        if let Some(pch) = self.pch {
+            pch.link_changed(link);
+        }
+        crate::serial_println!("[net]   the link is up: {} Mb/s, {} duplex", link.speed, if link.full { "full" } else { "half" });
     }
 
     /// Send one Ethernet frame. False if every send buffer is still the
@@ -319,6 +376,7 @@ impl E1000 {
     /// Every frame received since last time, copied out; the buffers go
     /// back to the card.
     pub fn receive(&mut self) -> Vec<Vec<u8>> {
+        self.watch_link();
         let mut frames = Vec::new();
         // At most a ringful, so a flood can't keep this going.
         for _ in 0..self.rx.count {
