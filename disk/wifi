@@ -1,0 +1,120 @@
+#!/busybox sh
+# wifi: see which wireless networks there are, and connect to one.
+# It talks to the card's driver by /dev/wifi (src/net/wifi/control.rs).
+
+usage() {
+    echo "usage: wifi              how the connection is"
+    echo "       wifi list         look for networks"
+    echo "       wifi join NAME    connect to one (it asks for the password)"
+    echo "       wifi leave        disconnect"
+    exit 2
+}
+
+state() {
+    head -n 1 /dev/wifi
+}
+
+# Wait, so many seconds at most, while the state begins with one of these.
+wait_while() {
+    left=$1
+    while [ "$left" -gt 0 ]; do
+        case "$(state)" in
+        "$2"*|"$3"*) sleep 1 ;;
+        *) return 0 ;;
+        esac
+        left=$((left - 1))
+    done
+    return 1
+}
+
+# It didn't work, and why.
+failed() {
+    printf 'Failed to connect to %s: %s\n' "$name" "$1" >&2
+    exit 1
+}
+
+address() {
+    ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p'
+}
+
+stop_dhcp() {
+    [ -f /var/run/udhcpc.wlan0.pid ] && kill "$(cat /var/run/udhcpc.wlan0.pid)" 2>/dev/null
+    rm -f /var/run/udhcpc.wlan0.pid
+}
+
+[ -e /dev/wifi ] || { echo "wifi: there's no /dev/wifi" >&2; exit 1; }
+
+case "$1" in
+"")
+    state
+    ifconfig wlan0 2>/dev/null | grep 'inet addr'
+    ;;
+list)
+    [ $# -eq 1 ] || usage
+    wait_while 60 starting starting
+    printf 'search\n' > /dev/wifi || exit 1
+    wait_while 40 searching starting
+    cat /dev/wifi
+    ;;
+join)
+    [ $# -ge 2 ] || usage
+    shift
+    name="$*"
+    [ "$(id -u)" = 0 ] || failed "only root may do that"
+    wait_while 60 starting searching
+    printf 'Password for %s (just Enter if it has none): ' "$name"
+    IFS= read -r -s password
+    echo
+    # The driver takes a request only in one piece. (With %s for each line,
+    # printf would write them one by one, as it does to a terminal once
+    # it has asked for the password on one.)
+    # (printf is the shell's own, so the password isn't in a process's
+    # arguments, where others could read it.)
+    request="join
+$name
+$password
+"
+    if ! printf '%s' "$request" > /dev/wifi; then
+        failed "/dev/wifi doesn't take the request (the card: $(state))"
+    fi
+    request=
+    password=
+    echo "Joining $name..."
+    if ! wait_while 90 joining starting; then
+        # (Or it might still connect after we've said that it failed.)
+        printf 'leave\n' > /dev/wifi
+        failed "it takes too long"
+    fi
+    now=$(state)
+    case "$now" in
+    connected*) ;;
+    *) failed "${now#not connected: }" ;;
+    esac
+    printf 'Successfully %s\n' "$now"
+    stop_dhcp
+    ifconfig wlan0 up
+    echo "Asking for an address..."
+    mkdir -p /var/run
+    udhcpc -i wlan0 -b -t 5 -T 3 -p /var/run/udhcpc.wlan0.pid -x hostname:velora 2>&1 | grep -v 'started\|broadcasting\|lease of\|forking'
+    now=$(state)
+    case "$now" in
+    connected*) ;;
+    *) failed "the connection was lost again ($now)" ;;
+    esac
+    if [ -n "$(address)" ]; then
+        echo "Ready to use. Your address is $(address)"
+    else
+        echo "Connected, but the network hasn't given an address yet, so nothing can be reached. Velora goes on asking." >&2
+        exit 1
+    fi
+    ;;
+leave)
+    [ $# -eq 1 ] || usage
+    stop_dhcp
+    printf 'leave\n' > /dev/wifi || exit 1
+    wait_while 10 connected joining
+    ifconfig wlan0 0.0.0.0 down 2>/dev/null
+    state
+    ;;
+*) usage ;;
+esac

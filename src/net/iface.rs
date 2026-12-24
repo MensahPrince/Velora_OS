@@ -80,6 +80,9 @@ const RTENTRY: usize = 120;
 
 pub const LO: u32 = 1;
 pub const ETH0: u32 = 2;
+/// The Wi-Fi card, which there is once it has started.
+pub const WLAN0: u32 = 3;
+const MOST: usize = 3;
 
 /// Scopes and types of routes and addresses, and who made a route
 /// (RT_SCOPE_*, RTN_*, RTPROT_*).
@@ -197,7 +200,7 @@ static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
 /// prefix and then the lower metric first.
 static ROUTES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 /// Per interface: packets and bytes received, packets and bytes sent.
-static COUNTS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+static COUNTS: [[AtomicU64; 4]; MOST] = [const { [const { AtomicU64::new(0) }; 4] }; MOST];
 
 pub fn mask(prefix: u8) -> u32 {
     if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) }
@@ -247,16 +250,24 @@ pub fn init(mac: Option<Mac>) {
         mtu: 65536,
     });
     if let Some(mac) = mac {
-        devices.push(Device {
-            index: ETH0,
-            name: "eth0",
-            mac,
-            up: false,
-            flags: IFF_MULTICAST,
-            addresses: [None; ADDRESSES],
-            mtu: super::MTU,
-        });
+        devices.push(card_device(ETH0, "eth0", mac));
     }
+}
+
+fn card_device(index: u32, name: &'static str, mac: Mac) -> Device {
+    Device { index, name, mac, up: false, flags: IFF_MULTICAST, addresses: [None; ADDRESSES], mtu: super::MTU }
+}
+
+/// The Wi-Fi card has started.
+pub fn add_wireless(mac: Mac) {
+    {
+        let mut devices = DEVICES.lock();
+        if devices.iter().any(|device| device.index == WLAN0) {
+            return;
+        }
+        devices.push(card_device(WLAN0, "wlan0", mac));
+    }
+    super::netlink::link_changed(WLAN0);
 }
 
 pub fn device(index: u32) -> Option<Device> {
@@ -269,9 +280,16 @@ pub fn by_name(name: &[u8]) -> Option<Device> {
     DEVICES.lock().iter().find(|device| device.name.as_bytes() == name).copied()
 }
 
-/// The card's interface, while it's up.
-pub fn card() -> Option<Device> {
-    device(ETH0).filter(|device| device.up)
+/// A card's interface, while it's up.
+pub fn card(index: u32) -> Option<Device> {
+    device(index).filter(|device| device.up && index != LO)
+}
+
+/// The card to use where nothing says which: the first that's up and has a
+/// link.
+pub fn usual_card() -> u32 {
+    let cards = [ETH0, WLAN0].into_iter().filter_map(card);
+    cards.into_iter().find(running).map_or(ETH0, |device| device.index)
 }
 
 /// Every interface.
@@ -467,9 +485,7 @@ pub fn delete_address(index: u32, old: &Address) {
     if count == 0 {
         ROUTES.lock().retain(|route| route.device != index);
     }
-    if index == ETH0 {
-        super::arp_flush(false);
-    }
+    super::arp_flush(index, false);
 }
 
 /// Replace the first address (and with it those secondary to it), or give
@@ -523,9 +539,7 @@ pub fn set_flags(device: &Device, flags: u16) {
     if up != device.up {
         update(index, |device| device.up = up);
         ROUTES.lock().retain(|route| route.device != index);
-        if index == ETH0 {
-            super::arp_flush(true);
-        }
+        super::arp_flush(index, true);
         if up {
             for route in device.addresses().filter_map(|own| own.route(index)) {
                 if insert(route, true).is_ok() {
@@ -566,7 +580,7 @@ pub fn flags_of(device: &Device) -> u16 {
 
 /// Whether it's up and has a link.
 pub fn running(device: &Device) -> bool {
-    device.up && (device.index == LO || super::link_up())
+    device.up && (device.index == LO || super::link_up(device.index))
 }
 
 /// A route to add or delete, as asked for: what isn't given isn't
@@ -842,7 +856,7 @@ fn list(arg: u64) -> Result<(), Error> {
     let room = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]).max(0) as usize;
     let buffer = u64::from_le_bytes([raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]]);
     let mut used = 0;
-    for index in [LO, ETH0] {
+    for index in [LO, ETH0, WLAN0] {
         let Some(device) = with_kernel_page_table(|| device(index)) else { continue };
         for own in device.addresses() {
             if buffer != 0 {
@@ -956,14 +970,15 @@ pub fn proc_route() -> String {
 /// /proc/net/arp.
 pub fn proc_arp() -> String {
     let mut out = String::from("IP address       HW type     Flags       HW address            Mask     Device\n");
-    for (ip, mac, permanent) in super::neighbours() {
+    for super::Neighbour { device, ip, mac, permanent } in super::neighbours() {
         let text = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
         // ATF_COM (0x2) with an address, ATF_PERM (0x4).
         let flags = if permanent { 0x6 } else if mac.is_some() { 0x2 } else { 0 };
         let mac = mac.unwrap_or_default();
+        let name = self::device(device).map_or("", |device| device.name);
         let _ = writeln!(
             out,
-            "{text:<16} 0x{:<10x}0x{flags:<10x}{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}     *        eth0",
+            "{text:<16} 0x{:<10x}0x{flags:<10x}{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}     *        {name}",
             ARPHRD_ETHER, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
         );
     }

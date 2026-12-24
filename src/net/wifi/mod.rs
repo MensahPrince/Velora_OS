@@ -9,28 +9,34 @@
 //
 // A Wi-Fi card is a computer of its own: it does nothing until it's given
 // a program, its firmware. That takes a while, so it's done beside the
-// rest of the start, in a thread. So far a card is started, calibrated,
-// asked which networks there are and stopped again; joining one is still to
-// come (wifi.md).
+// rest of the start, in a thread, which then stays with the card: it looks
+// for networks, joins one when it's told to (control.rs), and carries the
+// frames, for which the card is the interface wlan0. What's left to do is
+// in wifi.md.
 // ============================================================
 
+pub mod control;
 pub mod crypto;
 pub mod daily;
 pub mod firmware;
 pub mod handshake;
 pub mod intel;
+pub mod join;
+pub mod membership;
 pub mod networks;
 pub mod settings;
 mod switch;
 pub mod tkip;
 
-use super::Mac;
+pub use control::{link_up, receive, send};
+
 use crate::pci;
 use crate::scheduler;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use firmware::Firmware;
+use control::State;
 use networks::Network;
 use spin::Mutex;
 
@@ -66,12 +72,6 @@ const CARDS: &[Model] = &[
     intel(0x24F6, "Intel 4165", "intel/iwlwifi/iwlwifi-8000C-36.ucode"),
 ];
 
-/// What a card's driver found out.
-pub struct Started {
-    mac: Mac,
-    networks: Result<Vec<Network>, String>,
-}
-
 /// More networks than this aren't listed, for the screen's sake.
 const LISTED: usize = 30;
 
@@ -90,6 +90,7 @@ pub(super) fn init(devices: Vec<pci::Device>) {
         match model {
             Some(model) if FOUND.lock().is_none() => {
                 *FOUND.lock() = Some((device, model));
+                control::set(State::Starting);
                 scheduler::spawn(run);
             }
             Some(model) => { crate::serial_println!("[wifi]  {}: not used, there's another card", model.name); }
@@ -107,16 +108,9 @@ pub(super) fn init(devices: Vec<pci::Device>) {
 fn run() -> ! {
     scheduler::set_current_name(b"wifi");
     if let Some((device, model)) = FOUND.lock().take() {
-        match start(&device, model) {
-            Ok(Started { mac, networks }) => {
-                let mac = mac.map(|byte| format!("{byte:02x}")).join(":");
-                crate::serial_println!("[wifi]  {}: address {}", model.name, mac);
-                match networks {
-                    Ok(networks) => list(&networks),
-                    Err(why) => { crate::serial_println!("[wifi]  {}: no networks: {}", model.name, why); }
-                }
-            }
-            Err(why) => { crate::serial_println!("[wifi]  {}: {}", model.name, why); }
+        if let Err(why) = start(&device, model) {
+            crate::serial_println!("[wifi]  {}: {}", model.name, why);
+            control::set(State::Unusable(why));
         }
     }
     loop {
@@ -124,6 +118,7 @@ fn run() -> ! {
     }
 }
 
+/// Log the networks found.
 fn list(networks: &[Network]) {
     for network in networks.iter().take(LISTED) {
         crate::serial_println!(
@@ -136,7 +131,8 @@ fn list(networks: &[Network]) {
     }
 }
 
-fn start(device: &pci::Device, model: &Model) -> Result<Started, String> {
+/// Run a card, until it can't be any more.
+fn start(device: &pci::Device, model: &Model) -> Result<(), String> {
     crate::serial_println!("[wifi]  {} ({:04x}:{:04x}, subsystem {:04x})", model.name, device.vendor, device.device, device.subsystem);
     let path = format!("{DIRECTORY}/{}", model.firmware);
     let file = crate::fs::read_file(&path).ok_or_else(|| format!("needs its firmware, {path}, which isn't there"))?;

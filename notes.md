@@ -48,6 +48,23 @@ There's one thread in a Windows program, so these do nothing or don't lock. All 
 - **Loading DLLs while running** (`LoadLibrary`, `GetProcAddress`).
 - **Windows on the screen** (`user32.dll`, `gdi32.dll`). Whether to write those or adapt Wine's isn't decided.
 
+## The machine's readings
+
+The idea: it's the system's job to keep the values that monitoring programs show, and a program only picks them up, instead of each one working them out and burdening the PC. After joining Wi-Fi networks.
+
+1. **Count as things happen.** The kernel already switches programs, hands out memory, and moves frames and disk blocks. Adding to a counter then costs next to nothing. (Today `/proc` walks through all of a process's page tables each time its size is read.)
+2. **One page of memory, read-only, that every program can have:** totals for the processor, memory, disk and network. Reading them needs no system call. A number that's odd during a change tells a reader to look again.
+3. **One call for the list of processes,** as numbers rather than text.
+4. **Slow things only when somebody asks:** temperature and fans. One recent reading serves everyone who asks.
+5. **`/proc` stays,** from the same counters, for `top` and `ps`.
+6. **A small `stats` program** to show it all, and to measure what it costs against `/proc`.
+
+To look out for:
+
+- Nothing is refreshed while nobody looks, or this becomes the burden itself.
+- Very exact readings, of power above all, can give away secrets of other programs. Those are for root, or made coarser.
+- It's for watching the machine. A benchmark still has to make the load itself, but its readings cost it less.
+
 ## Not certain
 
 - Nothing here has been tried on real Windows. What Wine and Microsoft's documentation disagree on is listed under "Tests" in `windows.md`.

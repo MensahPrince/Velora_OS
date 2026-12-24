@@ -22,6 +22,8 @@ use velora_os::net::wifi::firmware::{
     Firmware, FETCHED, HEADER, KIND_ABILITIES, KIND_CALIBRATE, KIND_CHANNELS, KIND_DAILY, KIND_FORMATS, KIND_RADIO, KIND_SETUP, MAGIC, NEXT_PROCESSOR,
 };
 use velora_os::net::wifi::handshake::{self, GroupKey, Handshake, MasterKey, Secret};
+use velora_os::net::wifi::join::{self, Act, Frame, Kind, Member};
+use velora_os::net::wifi::membership;
 use velora_os::net::wifi::intel::{read_messages, NO_MESSAGE};
 use velora_os::net::wifi::networks::{self, Heard, Network, Networks, Security};
 use velora_os::net::wifi::tkip::{self, Refused, Tkip};
@@ -230,7 +232,7 @@ const RADIO: Radio = Radio { send: 3, receive: 3, low_band: true, high_band: tru
 
 /// The channels a search asks for.
 fn searched(rules: &Rules, radio: &Radio, most: usize) -> Vec<u8> {
-    let Some([_, _, search]) = daily::search([2; 6], radio, rules, most) else { return Vec::new() };
+    let Some(search) = daily::search([2; 6], radio, rules, most) else { return Vec::new() };
     let count = search.data[45] as usize;
     search.data[48..48 + 8 * count].chunks_exact(8).map(|channel| channel[4]).collect()
 }
@@ -262,7 +264,7 @@ fn rules_are_read() {
     assert!(daily::search([2; 6], &RADIO, &Rules::from_settings(&[], 0x101B).unwrap(), 52).is_none());
 }
 
-const HEARD: Heard = Heard { channel: 10, strength: -50 };
+const HEARD: Heard = Heard { channel: 10, strength: -50, time: 7 };
 
 fn beacon(ability: u8, items: &[(u8, &[u8])]) -> Vec<u8> {
     let mut frame = alloc::vec![0; 36];
@@ -281,19 +283,22 @@ fn networks_are_read() {
     let mut how = [0u8; 68];
     how[22] = 36;
     how[28..30].copy_from_slice(&[60, 55]);
-    assert_eq!(Heard::read(&how), Some(Heard { channel: 36, strength: -55 }));
+    assert_eq!(Heard::read(&how), Some(Heard { channel: 36, strength: -55, time: 0 }));
     how[28..30].copy_from_slice(&[0, 200]);
     assert_eq!(Heard::read(&how).unwrap().strength, -200);
     assert!(Heard::read(&how[..67]).is_none());
 
-    assert_eq!(networks::frame(&[2, 0, 0, 0, 8, 9, 3, 0, 0, 0]), Some(&[8u8, 9][..]));
+    assert_eq!(networks::frame(&[2, 0, 0, 0, 8, 9, 3, 0, 0, 0]), Some((&[8u8, 9][..], false)));
+    // Decrypted with AES by the card, and genuine; or not.
+    assert_eq!(networks::frame(&[2, 0, 0, 0, 8, 9, 0x43, 2, 0, 0]), Some((&[8u8, 9][..], true)));
+    assert_eq!(networks::frame(&[2, 0, 0, 0, 8, 9, 0x03, 2, 0, 0]), Some((&[8u8, 9][..], false)));
     assert_eq!(networks::frame(&[2, 0, 0, 0, 8, 9, 1, 0, 0, 0]), None);
     assert_eq!(networks::frame(&[3, 0, 0, 0, 8, 9, 3, 0, 0, 0]), None);
 
     let wpa2 = [1, 0, 0, 15, 0xAC, 4, 1, 0, 0, 15, 0xAC, 4, 1, 0, 0, 15, 0xAC, 2];
     let frame = beacon(0x11, &[(0, b"home"), (3, &[11]), (48, &wpa2)]);
     let network = Network::read(&frame, HEARD).unwrap();
-    assert_eq!(network, Network { access_point: [2, 4, 6, 8, 10, 12], name: b"home".to_vec(), channel: 11, strength: -50, security: Security::Wpa2 });
+    assert_eq!(network, Network { access_point: [2, 4, 6, 8, 10, 12], name: b"home".to_vec(), channel: 11, strength: -50, security: Security::Wpa2, terms: network.terms.clone() });
     // Cut anywhere, it's nothing or what's there.
     for length in 0..frame.len() {
         if let Some(network) = Network::read(&frame[..length], HEARD) {
@@ -559,6 +564,162 @@ fn false_frames_are_refused() {
     let mut wrong = start(b"incorrect horse");
     assert!(wrong.hear(&hex(FIRST), || [0x22; 32]).unwrap().reply != hex(SECOND));
     assert_eq!(wrong.hear(&third, NOBODY).err(), Some("a wrong checksum"));
+}
+
+const US: [u8; 6] = [2, 0, 0, 0, 0, 2];
+const THEM: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const VENDOR: [u8; 6] = [0xAA, 0xAA, 3, 0, 0, 0];
+
+/// The network "home" of THEM, with WPA2 or nothing.
+fn home(secure: bool) -> Network {
+    let item = hex(THEIR_ITEM);
+    let speeds = [0x82, 0x84, 0x8B, 0x96, 12, 18, 24, 36];
+    let mut items: Vec<(u8, &[u8])> = [(0, &b"home"[..]), (1, &speeds), (3, &[6])].to_vec();
+    if secure {
+        items.push((48, &item));
+    }
+    let mut frame = beacon(if secure { 0x11 } else { 1 }, &items);
+    frame[16..22].copy_from_slice(&THEM);
+    frame[32] = 100;
+    Network::read(&frame, HEARD).unwrap()
+}
+
+fn from_them(kind: u8, flags: u8, to: [u8; 6], body: &[&[u8]]) -> Vec<u8> {
+    [&[kind, flags, 0, 0][..], &to, &THEM, &THEM, &[0, 0], &body.concat()].concat()
+}
+
+/// A frame that the card has decrypted.
+fn numbered(number: u8, index: u8, to: [u8; 6], text: &[u8]) -> Vec<u8> {
+    from_them(8, 0x42, to, &[&[number, 0, 0, 0x20 | index << 6, 0, 0, 0, 0], &VENDOR, text, &[0; 8]])
+}
+
+fn frame(act: &Act) -> &Frame {
+    match act {
+        Act::Send(frame) => frame,
+        _ => panic!("nothing to send"),
+    }
+}
+
+/// Up to being taken as a member.
+fn taken(secure: bool) -> Member {
+    let network = home(secure);
+    let item = join::check(&network).unwrap();
+    assert_eq!(item.is_empty(), !secure);
+    let mut member = Member::new(US, network, item, secure.then(|| MasterKey::new(b"correct horse", b"home").unwrap()));
+    assert_eq!(frame(&member.start(0)).bytes, [&[0xB0, 0, 0, 0][..], &THEM, &US, &THEM, &[0, 0], &[0, 0, 1, 0, 0, 0]].concat());
+    let acts = member.hear(&from_them(0xB0, 0, US, &[&[0, 0, 2, 0, 0, 0]]), false, 1, NOBODY).ok().unwrap();
+    assert!(acts.len() == 1 && frame(&acts[0]).kind == Kind::Request && !member.is_in());
+    let acts = member.hear(&from_them(0x10, 0, US, &[&[1, 0, 0, 0, 5, 0xC0]]), false, 2, NOBODY).ok().unwrap();
+    assert!(matches!(acts[0], Act::Taken(5)));
+    assert_eq!((acts.len(), member.is_in()), if secure { (1, false) } else { (2, true) });
+    member
+}
+
+fn proof(text: &str) -> Vec<u8> {
+    from_them(8, 2, US, &[&VENDOR, &[0x88, 0x8E], &hex(text)])
+}
+
+const ETHERNET: [u8; 16] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0, 0, 2, 8, 0, 1, 2];
+
+#[test_case]
+fn a_network_is_joined() {
+    let mut member = taken(true);
+    assert!(member.wrap(&ETHERNET).is_none());
+    let clear = from_them(8, 2, US, &[&VENDOR, &[8, 0, 1, 2]]);
+    assert!(member.hear(&clear, false, 3, NOBODY).ok().unwrap().is_empty());
+    let acts = member.hear(&proof(FIRST), false, 3, || [0x22; 32]).ok().unwrap();
+    assert!(acts.len() == 1 && frame(&acts[0]).kind == Kind::Proof && frame(&acts[0]).bytes.ends_with(&hex(SECOND)));
+    let acts = member.hear(&proof(THIRD), false, 4, NOBODY).ok().unwrap();
+    // The answer goes before the key is in use, and in the clear.
+    assert!(frame(&acts[0]).key.is_none() && frame(&acts[0]).bytes.ends_with(&hex(FOURTH)));
+    assert!(matches!(&acts[1], Act::Install(key, None) if key[..] == hex(TRAFFIC)));
+    assert!(matches!(&acts[2], Act::Install(_, Some(_))) && matches!(acts[3], Act::In) && member.is_in());
+
+    // To everybody: it goes to the access point, encrypted, numbered.
+    for number in 1..3 {
+        let sent = member.wrap(&ETHERNET).unwrap();
+        assert_eq!(sent.key.unwrap()[..], hex(TRAFFIC));
+        assert_eq!(sent.bytes, [&[8, 0x41, 0, 0][..], &THEM, &US, &[0xFF; 6], &[0, 0], &[number, 0, 0, 0x20, 0, 0, 0, 0], &VENDOR, &[8, 0, 1, 2]].concat());
+    }
+    assert!(member.wrap(&ETHERNET[..13]).is_none());
+
+    let mut hear = |frame: &[u8], decrypted| member.hear(frame, decrypted, 5, NOBODY).ok().unwrap();
+    let heard = hear(&numbered(1, 0, US, &[8, 0, 7]), true);
+    assert!(matches!(&heard[..], [Act::Deliver(frame)] if frame[..] == [&US[..], &THEM, &[8, 0, 7]].concat()));
+    // Again, an older one, one the card couldn't decrypt, one in the clear.
+    assert!(hear(&numbered(1, 0, US, &[8, 0, 7]), true).is_empty());
+    assert!(hear(&numbered(0, 0, US, &[8, 0, 7]), true).is_empty());
+    assert!(hear(&numbered(2, 0, US, &[8, 0, 7]), false).is_empty());
+    assert!(hear(&clear, false).is_empty());
+    assert_eq!(hear(&numbered(2, 0, US, &[8, 0, 7]), true).len(), 1);
+    // The third message again: it's answered, but no key starts anew.
+    let acts = hear(&proof(THIRD_AGAIN), false);
+    assert!(acts.len() == 1 && frame(&acts[0]).bytes.ends_with(&hex(FOURTH_AGAIN)));
+    assert!(hear(&numbered(2, 0, US, &[8, 0, 7]), true).is_empty());
+    assert_eq!(member.wrap(&ETHERNET).unwrap().bytes[24], 3);
+    // Cut anywhere, nothing breaks.
+    for whole in [numbered(9, 0, US, &[8, 0, 7]), numbered(9, 1, [0xFF; 6], &[8, 0, 7]), proof(THIRD), from_them(0x88, 0x42, US, &[&[0; 40]])] {
+        for length in 0..whole.len() {
+            let _ = member.hear(&whole[..length], length % 2 == 0, 6, NOBODY);
+        }
+    }
+    assert!(member.hear(&from_them(0xC0, 0, US, &[&[7, 0]]), false, 7, NOBODY).err().unwrap().again);
+}
+
+#[test_case]
+fn an_open_network_is_joined() {
+    let mut member = taken(false);
+    let sent = member.wrap(&ETHERNET).unwrap();
+    assert!(sent.key.is_none() && sent.bytes[1] == 1 && sent.bytes[24..30] == VENDOR);
+    assert_eq!(member.hear(&from_them(8, 2, US, &[&VENDOR, &[8, 0, 1]]), false, 3, NOBODY).ok().unwrap().len(), 1);
+    // Somebody else's frames.
+    assert!(member.hear(&from_them(8, 2, [2; 6], &[&VENDOR, &[8, 0, 1]]), false, 3, NOBODY).ok().unwrap().is_empty());
+}
+
+#[test_case]
+fn joining_ends() {
+    let network = home(true);
+    let mut member = Member::new(US, network.clone(), join::check(&network).unwrap(), MasterKey::new(b"correct horse", b"home").ok());
+    member.start(0);
+    let (mut asked, mut now) = (1, 0);
+    let end = loop {
+        now += 10;
+        match member.tick(now) {
+            Ok(act) => asked += act.is_some() as u32,
+            Err(end) => break end,
+        }
+    };
+    assert!(asked == 3 && now < 1000 && end.again);
+
+    // A wrong password: it never sends the third message, or throws us out.
+    let mut member = taken(true);
+    assert!(member.tick(5000).ok().unwrap().is_none());
+    assert!(!member.tick(20_000).err().unwrap().again);
+    assert!(!taken(true).hear(&from_them(0xC0, 0, US, &[&[15, 0]]), false, 1000, NOBODY).err().unwrap().again);
+
+    let mut hidden = home(true);
+    hidden.name.clear();
+    assert!(join::check(&hidden).is_err());
+    let mut newer = home(true);
+    newer.terms.speeds.push(0xFF);
+    assert!(join::check(&newer).is_err());
+}
+
+#[test_case]
+fn frames_are_handed_over() {
+    let network = home(true);
+    for (key, bytes) in [(None, 24), (Some([7; 16]), 24), (Some([7; 16]), 1540)] {
+        let frame = Frame { kind: Kind::Data, bytes: alloc::vec![9; bytes], key };
+        let command = membership::send(&network, &RADIO, &frame, 0x0A03, 0x1_0000_0000);
+        assert_eq!(command[..4], [0x1C, 0, 3, 10]);
+        assert_eq!(command[command.len() - bytes..], frame.bytes);
+        let pieces = membership::send_pieces(0x1_0000_0000, command.len());
+        assert_eq!(pieces.iter().map(|piece| piece.1).sum::<usize>(), command.len());
+        assert!(pieces.windows(2).all(|two| two[0].0 + two[0].1 as u64 == two[1].0));
+        let whole = bytes + 8 + if key.is_some() { 8 } else { 0 };
+        assert_eq!(membership::length_entry(&frame) as usize, whole.div_ceil(4));
+    }
+    assert!(!membership::arrived(&[0; 10]));
 }
 
 const THEIR_ITEM: &str = "0100000fac040100000fac040200000fac02000fac060000";

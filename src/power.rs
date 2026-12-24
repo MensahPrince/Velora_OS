@@ -127,6 +127,7 @@ pub fn shut_down(action: Action) -> ! {
     // back) their files.
     pause_millis(200);
     crate::cache::sync_all();
+    crate::net::wifi::control::shut_down();
     println!(
         "Requesting system {}",
         match action {

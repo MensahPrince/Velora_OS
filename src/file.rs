@@ -158,6 +158,8 @@ enum Contents {
     /// only in `poll`: Velora's generator is ready from the start, so
     /// /dev/random never waits.
     Random { blocking: bool },
+    /// /dev/wifi (src/net/wifi/control.rs): what it said when it was opened.
+    Wifi(Vec<u8>),
 }
 
 /// Device numbers (`st_rdev`) of the memory devices, as Linux numbers
@@ -166,6 +168,8 @@ const DEV_NULL: u64 = makedev(1, 3);
 const DEV_ZERO: u64 = makedev(1, 5);
 const DEV_RANDOM: u64 = makedev(1, 8);
 const DEV_URANDOM: u64 = makedev(1, 9);
+/// Velora's own, with a number that Linux leaves for local use.
+const DEV_WIFI: u64 = makedev(10, 240);
 
 /// A device number from its major and minor, as glibc's and musl's
 /// `makedev` make one.
@@ -187,6 +191,7 @@ fn memory_device(device: u64) -> Option<Contents> {
         DEV_ZERO => Contents::Zero,
         DEV_RANDOM => Contents::Random { blocking: true },
         DEV_URANDOM => Contents::Random { blocking: false },
+        DEV_WIFI => Contents::Wifi(crate::net::wifi::control::text()),
         _ => return None,
     })
 }
@@ -199,6 +204,7 @@ impl Contents {
             Contents::Zero => Some(DEV_ZERO),
             Contents::Random { blocking: true } => Some(DEV_RANDOM),
             Contents::Random { blocking: false } => Some(DEV_URANDOM),
+            Contents::Wifi(_) => Some(DEV_WIFI),
             Contents::Cached(_) | Contents::Memory(_) => None,
         }
     }
@@ -209,7 +215,7 @@ impl RegularFile {
         match &self.contents {
             Contents::Cached(inode) => inode.size() as usize,
             Contents::Memory(data) => data.len(),
-            Contents::Null | Contents::Zero | Contents::Random { .. } => 0,
+            Contents::Null | Contents::Zero | Contents::Random { .. } | Contents::Wifi(_) => 0,
         }
     }
 }
@@ -1050,7 +1056,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, Error> {
         Object::File(f) if f.readable => {
             let count = match &f.contents {
                 Contents::Cached(inode) => inode.read(f.offset as u64, buf)?,
-                Contents::Memory(data) => {
+                Contents::Memory(data) | Contents::Wifi(data) => {
                     let start = f.offset.min(data.len());
                     let count = (data.len() - start).min(buf.len());
                     buf[..count].copy_from_slice(&data[start..start + count]);
@@ -1189,8 +1195,10 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, Error> {
         Object::Master(master) => master.write(data).map(Written::Count),
         Object::File(f) if f.writable => {
             let Contents::Cached(inode) = &f.contents else {
-                if let Contents::Random { .. } = f.contents {
-                    crate::random::mix(data);
+                match f.contents {
+                    Contents::Random { .. } => crate::random::mix(data),
+                    Contents::Wifi(_) => crate::net::wifi::control::write(data)?,
+                    _ => {}
                 }
                 return Ok(Written::Count(data.len())); // a device
             };
@@ -1518,7 +1526,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, Error> {
             // Linux's FIONREAD only answers for regular files, leaving the
             // rest to the device: /dev/null and /dev/zero have no ioctl
             // (NotForThisFile), and the random devices' say InvalidArgument.
-            Contents::Null | Contents::Zero => return Err(Error::NotForThisFile),
+            Contents::Null | Contents::Zero | Contents::Wifi(_) => return Err(Error::NotForThisFile),
             Contents::Random { .. } => return Err(Error::InvalidArgument),
         }),
         Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),

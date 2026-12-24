@@ -67,12 +67,13 @@ None at the moment.
 - **More Windows programs:** the rest of the C library, then threads and exceptions (see `notes.md`).
 - **Giving the disk cache's memory to programs** when there's none left, before failing them.
 - **The rest of what language tools ask for:** `waitid`, `pidfd_open`, `copy_file_range`, `statx`, `mremap`, `getrusage`; then a C compiler and Rust's.
+- **The machine's readings, kept by the kernel** for any program to pick up cheaply: processor, memory, disk and network. After joining Wi-Fi networks. The design is in `notes.md`.
 - **Several CPUs:** the APIC, starting the other cores, and per-CPU scheduling and locks.
 - **Logging in at start** instead of a root shell, if wanted, and keeping accounts when the disk image is made again.
 - **More of the filesystem:** a journal (ext3) or `fsck` on Velora itself, mounting a second disk, indexed directories.
 - **Loading programs by mapping their page-cache pages** instead of copying them.
 - **Address space randomisation** for PIE programs, the stack and `mmap`.
-- **A real PC:** Velora starts from a USB stick and runs from memory on two laptops (`stick.md`). The wired port works on one of them (`rtl8168.md`), Wi-Fi is being worked on (`wifi.md`), and it can't keep files yet.
+- **A real PC:** Velora starts from a USB stick and runs from memory on two laptops (`stick.md`). The wired port works on one of them (`rtl8168.md`), Wi-Fi finds and joins networks on the other (`wifi.md`). It can't keep files yet.
 - **Power:** the power button, sleep, and an RTC alarm.
 - **More of the disks,** when something needs it: several commands at once (NCQ), disks plugged in while running, 4096-byte sectors, NVMe, and `/dev/sda` itself. See the end of `sata.md`.
 - **USB** (xHCI): keyboards and storage on real hardware.

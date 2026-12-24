@@ -25,6 +25,7 @@ const DATA: u8 = 5;
 pub const CALIBRATION: (u8, u8) = (COMMON, 0x6C);
 pub const COUNTRY: (u8, u8) = (COMMON, 0xC8);
 pub const ADD_STATION: (u8, u8) = (COMMON, 0x18);
+pub const IDENTITY: (u8, u8) = (COMMON, 0x28);
 
 /// A command, by its group and number.
 pub struct Step {
@@ -35,20 +36,20 @@ pub struct Step {
     pub needed: bool,
 }
 
-fn needed(what: &'static str, id: (u8, u8), data: Vec<u8>) -> Step {
+pub fn needed(what: &'static str, id: (u8, u8), data: Vec<u8>) -> Step {
     Step { what, id, data, needed: true }
 }
 
-fn spare(what: &'static str, id: (u8, u8), data: Vec<u8>) -> Step {
+pub fn spare(what: &'static str, id: (u8, u8), data: Vec<u8>) -> Step {
     Step { what, id, data, needed: false }
 }
 
-fn words(words: &[u32]) -> Vec<u8> {
+pub fn words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
 /// Put `bytes` in at `at`.
-fn put<const N: usize>(data: &mut [u8], at: usize, bytes: [u8; N]) {
+pub fn put<const N: usize>(data: &mut [u8], at: usize, bytes: [u8; N]) {
     data[at..at + N].copy_from_slice(&bytes);
 }
 
@@ -105,21 +106,27 @@ pub fn calibration<'a>(results: impl Iterator<Item = &'a [u8]>) -> Result<Vec<Ve
     Ok(sorted.into_values().collect())
 }
 
+/// How it saves up what it receives before telling the PC: until there's so
+/// much of it, or by kind until it has waited so long.
+pub fn saving(state: u32, full: u32, waits: [[u32; 2]; 5]) -> Step {
+    const FULL_IN_SEARCH: u32 = 4096;
+    const LONG_WAIT: u32 = 1_000_000;
+    let mut saving = vec![state, FULL_IN_SEARCH, full];
+    saving.extend([LONG_WAIT; 10]);
+    saving.extend(waits.concat());
+    spare("how to save up what it receives", (COMMON, 0xD1), words(&saving))
+}
+
 /// Before the calibration: how it saves up what it receives, and which
 /// antennas there are.
 pub fn before_calibration(radio: &Radio) -> [Step; 2] {
     /// Not joined to a network.
     const ALONE: u32 = 3;
-    const FULL: [u32; 2] = [4096, 8192];
-    const LONG_WAIT: u32 = 1_000_000;
+    const FULL: u32 = 8192;
     /// At most, and with nothing coming, in microseconds.
     const SHORT_WAIT: [u32; 2] = [400, 160];
-    let mut saving = vec![ALONE];
-    saving.extend(FULL);
-    saving.extend([LONG_WAIT; 10]);
-    saving.extend([SHORT_WAIT; 5].concat());
     [
-        spare("how to save up what it receives", (COMMON, 0xD1), words(&saving)),
+        saving(ALONE, FULL, [SHORT_WAIT; 5]),
         needed("its antennas", (COMMON, 0x98), words(&[radio.send as u32])),
     ]
 }
@@ -246,18 +253,19 @@ impl Rules {
 /// not having asked, in parts, and where it's busy.
 const LISTEN: [u8; 4] = [10, 110, 44, 90];
 
-/// Ask for a search, `most` channels being the room there is in it. None if
-/// there's no channel to search.
-pub fn search(mac: [u8; 6], radio: &Radio, rules: &Rules, most: usize) -> Option<[Step; 3]> {
-    let channels = rules.to_search(radio, most);
-    if channels.is_empty() {
-        return None;
-    }
-    Some([
+/// What it needs once, before the first search: `most` channels are the
+/// room there is in one.
+pub fn before_searching(mac: [u8; 6], radio: &Radio, most: usize) -> [Step; 2] {
+    [
         needed("how to search", (COMMON, 0x0C), search_settings(mac, radio, most)),
-        needed("who it is", (COMMON, 0x28), identity(mac)),
-        needed("a search", (COMMON, 0x0D), search_request(mac, &channels, most)),
-    ])
+        needed("who it is", IDENTITY, identity(mac)),
+    ]
+}
+
+/// Ask for a search. None if there's no channel to search.
+pub fn search(mac: [u8; 6], radio: &Radio, rules: &Rules, most: usize) -> Option<Step> {
+    let channels = rules.to_search(radio, most);
+    (!channels.is_empty()).then(|| needed("a search", (COMMON, 0x0D), search_request(mac, &channels, most)))
 }
 
 fn search_settings(mac: [u8; 6], radio: &Radio, most: usize) -> Vec<u8> {
@@ -281,7 +289,7 @@ fn search_settings(mac: [u8; 6], radio: &Radio, most: usize) -> Vec<u8> {
 }
 
 /// The card as a member of a network, though it isn't in one yet.
-fn identity(mac: [u8; 6]) -> Vec<u8> {
+pub fn identity(mac: [u8; 6]) -> Vec<u8> {
     const ADD: u32 = 1;
     const MEMBER: u32 = 5;
     /// The slow rates that answers are given at: 1 to 11 Mb/s, and 6, 12, 24.

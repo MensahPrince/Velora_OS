@@ -47,4 +47,4 @@ If the last line on the screen is "Velora: starting the kernel", it stopped befo
 ## Not there yet
 
 - Keeping files, which needs USB drivers.
-- The network: there's a driver for this laptop's wired port (Intel I219-V), not tried on it yet (`i219.md`).
+- This laptop's wired port (Intel I219-V): there's a driver, not tried on it yet (`i219.md`). Its Wi-Fi works (`wifi.md`).
