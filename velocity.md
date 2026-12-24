@@ -70,6 +70,7 @@ All of it is for root only, since who reads the keyboard reads passwords.
 - **`/inputtest`** checks the three devices: what they say about themselves, who may have them alone, mapping the screen and sharing it with a child, that no memory is lost, and that the text comes back after an exit, a crash and a kill. `inputtest watch 20` prints events as they come. The numbers in it were compared with Linux's headers.
 - **In QEMU,** with a pretend mouse: drawing, buttons and wheel, checked in pictures; 400 movements in a row with one core and two other programs keeping it busy; a display in text mode, where `pointer` says there's no screen for it; and a crash of the kernel itself, whose message shows over the program's picture.
 - **`cargo test`** checks the packets, also cut short and out of step, and the keys' codes.
+- **From the stick,** under UEFI in QEMU, and in VirtualBox (where the mouse was found, but nothing could move it).
 - **Not tried yet:** a real touchpad.
 
 `timetest` failed once in the suite ("writing through a shared mapping"), with another project compiling on the PC, and never in 6,500 more runs. It now prints the times it saw. `sigtest` could fail on a busy machine because two signals became one, which is allowed: the test was wrong, and is fixed.
