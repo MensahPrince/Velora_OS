@@ -18,6 +18,7 @@ use core::panic::PanicInfo;
 use velora_os::memory::{self, GlobalFrameAllocator};
 use velora_os::partitions::{self, Partition};
 use velora_os::usb::describe;
+use velora_os::usb::hub;
 use velora_os::usb::ports::{self, Group};
 use velora_os::usb::ring::{Entry, Events, Ring, CHAIN, CYCLE, TOGGLE};
 use velora_os::usb::storage::{self, Trouble};
@@ -391,4 +392,90 @@ fn a_disk_is_divided_as_its_table_says() {
     assert_eq!(divided(10000, &[first, header, table]), []);
     header[84] = 0;
     assert_eq!(divided(10000, &[first, header, table]), []);
+}
+
+/// A hub's configuration, with one endpoint for its reports.
+const HUB: [u8; 25] = [9, 2, 25, 0, 1, 1, 0, 0xE0, 0, 9, 4, 0, 0, 1, 9, 0, 0, 0, 7, 5, 0x81, 3, 1, 0, 12];
+
+#[test_case]
+fn a_hub_is_found_by_where_it_reports() {
+    let found = describe::hub(&HUB).unwrap();
+    assert_eq!((found.configuration, found.address, found.packet, found.interval), (1, 0x81, 1, 12));
+    assert_eq!(describe::hub(&PARTS), None);
+    assert_eq!(describe::storage(&HUB, 3), None);
+    for length in 0..HUB.len() {
+        assert_eq!(describe::hub(&HUB[..length]), None);
+    }
+    for at in 0..HUB.len() {
+        for value in 0..=255 {
+            let mut wrong = HUB;
+            wrong[at] = value;
+            if let Some(found) = describe::hub(&wrong) {
+                assert!(found.address & 0x80 != 0 && found.address & 0xF != 0 && (1..=1024).contains(&found.packet));
+            }
+        }
+    }
+}
+
+#[test_case]
+fn a_hub_says_how_many_ports_it_has() {
+    let two = [9, 0x29, 4, 0x60, 0, 50, 100, 0, 0xFF];
+    assert_eq!(hub::hub(&two, 2), Some(hub::Hub { ports: 4, thinks: 3, power_time: 100 }));
+    let three = [12, 0x2A, 4, 0x60, 0, 50, 100, 0, 0, 0, 0, 0];
+    assert_eq!(hub::hub(&three, 3), Some(hub::Hub { ports: 4, thinks: 0, power_time: 100 }));
+    // The wrong kind, cut off, without ports, or with too many.
+    assert_eq!((hub::hub(&two, 3), hub::hub(&three, 2)), (None, None));
+    assert_eq!((hub::hub(&two[..6], 2), hub::hub(&three[..11], 3), hub::hub(&[], 2)), (None, None, None));
+    let with = |ports| {
+        let mut wrong = three;
+        wrong[2] = ports;
+        hub::hub(&wrong, 3)
+    };
+    assert_eq!((with(0), with(16)), (None, None));
+}
+
+#[test_case]
+fn a_hubs_ports_look_like_the_controllers() {
+    use ports::{CONNECTED, ENABLED, PLUGGED, POWER, RESET};
+    let state = |now: u16, changed: u16, usb| {
+        let ([a, b], [c, d]) = (now.to_le_bytes(), changed.to_le_bytes());
+        let state = hub::as_register([a, b, c, d], usb);
+        (state & !(0xF << 10), ports::speed(state))
+    };
+    assert_eq!(state(0x103, 1, 2), (CONNECTED | ENABLED | POWER | PLUGGED, 1));
+    assert_eq!(state(0x303, 0, 2), (CONNECTED | ENABLED | POWER, 2));
+    assert_eq!(state(0x503, 0, 2), (CONNECTED | ENABLED | POWER, 3));
+    assert_eq!(state(0x111, 0x10, 2), (CONNECTED | RESET | POWER, 1));
+    // (There, bit 9 is the power, and 5 to 8 are how the connection is.)
+    assert_eq!(state(0x203, 0, 3), (CONNECTED | ENABLED | POWER, 4));
+    assert_eq!(state(0x2A0, 0x40, 3), (POWER, 4));
+
+    let changes = |changed: u8, usb| hub::changes([0, 0, changed, 0], usb).collect::<Vec<u32>>();
+    assert_eq!(changes(0, 2), []);
+    assert_eq!(changes(0xFF, 2), [16, 17, 18, 19, 20]);
+    assert_eq!(changes(0xFF, 3), [16, 19, 20, 29, 25, 26]);
+    assert_eq!(changes(0x11, 3), [16, 20]);
+}
+
+#[test_case]
+fn a_hub_is_asked_as_the_specification_says() {
+    // The kind of request, which, and its value.
+    assert_eq!(hub::set_port(hub::POWER), 0x0008_0323);
+    assert_eq!(hub::set_port(hub::RESET_ALL), 0x001C_0323);
+    assert_eq!(hub::clear_port(16), 0x0010_0123);
+    assert_eq!(hub::clear_hub(1), 0x0001_0120);
+    assert_eq!(hub::set_depth(2), 0x0002_0C20);
+    assert_eq!((hub::description(2).0, hub::description(3).0), (0x2900_06A0, 0x2A00_06A0));
+    // How often: 2^n times 125 us.
+    assert_eq!([(3, 12), (4, 8), (3, 0), (3, 255)].map(|(speed, given)| hub::interval(speed, given)), [11, 7, 0, 15]);
+    assert_eq!([(1, 255), (1, 1), (2, 10), (1, 0)].map(|(speed, given)| hub::interval(speed, given)), [10, 3, 6, 3]);
+}
+
+#[test_case]
+fn the_way_to_a_device_goes_from_hub_to_hub() {
+    assert_eq!(hub::route(&[]), 0);
+    assert_eq!(hub::route(&[3]), 3);
+    assert_eq!(hub::route(&[3, 1, 4]), 0x413);
+    assert_eq!(hub::route(&[20, 2]), 0x2F);
+    assert_eq!(hub::route(&[1; 9]), 0x11111);
 }
