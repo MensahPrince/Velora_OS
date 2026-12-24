@@ -33,11 +33,17 @@ const SPURIOUS: u64 = 0xF0;
 const COMMAND: u64 = 0x300;
 const COMMAND_TO: u64 = 0x310;
 const LVT_TIMER: u64 = 0x320;
+const TIMER_START: u64 = 0x380;
+const TIMER_NOW: u64 = 0x390;
+const TIMER_DIVIDE: u64 = 0x3E0;
 const LVT_LINT0: u64 = 0x350;
 const LVT_LINT1: u64 = 0x360;
 
 const SOFTWARE_ENABLE: u32 = 1 << 8;
 const MASKED: u32 = 1 << 16;
+/// The timer starts over by itself, and counts every 16th beat.
+const PERIODIC: u32 = 1 << 17;
+const BY_16: u32 = 3;
 /// What LINT0 delivers: whatever the PICs say. And LINT1: an NMI.
 const EXTINT: u32 = 7 << 8;
 const NMI: u32 = 4 << 8;
@@ -103,6 +109,68 @@ pub fn enable() -> Option<u32> {
         let id = read(base, ID);
         Some(if base == X2APIC { id } else { id >> 24 })
     })
+}
+
+/// Turn on this core's, one that was just woken: only its timer can
+/// interrupt. The old controllers' lines go to the first core.
+pub fn enable_here() {
+    let base = BASE.load(Ordering::SeqCst);
+    if base == 0 {
+        return;
+    }
+    let mut msr = Msr::new(IA32_APIC_BASE);
+    // Reached in the same way as the first one's.
+    let mode = BASE_ENABLED | if base == X2APIC { BASE_X2APIC } else { 0 };
+    unsafe {
+        let state = msr.read();
+        // (x2APIC can only be turned on once the APIC itself is.)
+        msr.write(state | BASE_ENABLED);
+        msr.write(state | mode);
+    }
+    write(base, LVT_TIMER, MASKED);
+    write(base, LVT_LINT0, MASKED);
+    write(base, LVT_LINT1, MASKED);
+    write(base, TASK_PRIORITY, 0);
+    write(base, SPURIOUS, SOFTWARE_ENABLE | SPURIOUS_VECTOR as u32);
+}
+
+/// How far the timer counts in one `hz`th of a second, measured with the
+/// clock: every core's runs at the same rate. 0 if it can't be used.
+pub fn measure_timer(hz: u64) -> u32 {
+    const NANOS: u64 = 10_000_000;
+    let base = BASE.load(Ordering::SeqCst);
+    if base == 0 {
+        return 0;
+    }
+    let now = || {
+        x86_64::instructions::interrupts::without_interrupts(|| (read(base, TIMER_NOW), crate::time::uptime_nanos()))
+    };
+    write(base, LVT_TIMER, MASKED);
+    write(base, TIMER_DIVIDE, BY_16);
+    write(base, TIMER_START, u32::MAX);
+    let (from, start) = now();
+    let (to, end) = loop {
+        let (count, time) = now();
+        if time - start >= NANOS {
+            break (count, time);
+        }
+        core::hint::spin_loop();
+    };
+    write(base, TIMER_START, 0); // stop
+    let second = (from - to) as u128 * 1_000_000_000 / (end - start) as u128;
+    u32::try_from(second / hz as u128).unwrap_or(0)
+}
+
+/// Have this core's timer interrupt with `vector` each time it has counted
+/// `count`.
+pub fn start_timer(vector: u8, count: u32) {
+    let base = BASE.load(Ordering::SeqCst);
+    if base == 0 || count == 0 {
+        return;
+    }
+    write(base, TIMER_DIVIDE, BY_16);
+    write(base, LVT_TIMER, PERIODIC | vector as u32);
+    write(base, TIMER_START, count);
 }
 
 /// What one core can tell another.

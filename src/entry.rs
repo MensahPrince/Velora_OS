@@ -6,14 +6,16 @@
 // is for: see src/personality/mod.rs.
 // ============================================================
 
+use crate::this_core::{self, Block};
+use crate::personality::Personality;
 use crate::scheduler::{self, FORK_FRAME_WORDS};
 use core::arch::naked_asm;
 use x86_64::VirtAddr;
-use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
+use x86_64::registers::model_specific::{Efer, EferFlags, KernelGsBase, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 
 /// Turn on the `syscall` instruction and point it at `syscall_entry`.
-/// Called once from `crate::init`, after the GDT is loaded.
+/// Called once on each core, after its GDT is loaded.
 pub fn init() {
     let (user_code, user_data, kernel_code, kernel_data) = crate::gdt::syscall_selectors();
     Star::write(user_code, user_data, kernel_code, kernel_data)
@@ -29,13 +31,10 @@ pub fn init() {
             | RFlags::ALIGNMENT_CHECK
             | RFlags::NESTED_TASK,
     );
+    // What `syscall_entry` finds with `swapgs`.
+    KernelGsBase::write(VirtAddr::from_ptr(this_core::block()));
     unsafe { Efer::update(|flags| flags.insert(EferFlags::SYSTEM_CALL_EXTENSIONS)) };
 }
-
-/// The user's RSP, parked for the two instructions between `syscall` (which
-/// leaves RSP pointing at the user's stack) and the stub pushing it onto
-/// the kernel stack. One slot is enough: single CPU, interrupts off.
-static mut USER_RSP_SCRATCH: u64 = 0;
 
 /// Every register the entry stub saves, in memory order (the stub pushes
 /// them in reverse). `dispatch` gets a pointer to this.
@@ -162,9 +161,12 @@ pub fn return_to_user_context(context: &[u64; 18]) -> ! {
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() {
     naked_asm!(
-        "mov qword ptr [rip + {scratch}], rsp",
-        "mov rsp, qword ptr [rip + {kernel_rsp}]",
-        "push qword ptr [rip + {scratch}]",
+        // This core's block, by GS, until the registers are saved: interrupts
+        // are off that long, and everywhere else GS is the program's.
+        "swapgs",
+        "mov qword ptr gs:[{user_rsp}], rsp",
+        "mov rsp, qword ptr gs:[{kernel_rsp}]",
+        "push qword ptr gs:[{user_rsp}]",
         "push rcx",
         "push r11",
         "push rax",
@@ -180,6 +182,8 @@ unsafe extern "C" fn syscall_entry() {
         "push r13",
         "push r14",
         "push r15",
+        "mov rsi, qword ptr gs:[{personality}]", // dispatch's 2nd argument
+        "swapgs",
         // 16 pushes onto a 16-aligned stack top: still 16-aligned here, as
         // the call below requires.
         "mov rdi, rsp",
@@ -208,16 +212,17 @@ unsafe extern "C" fn syscall_entry() {
         "pop rcx",
         "pop rsp", // back on the user's stack, interrupts still off...
         "sysretq", // ...until here, which restores RFLAGS from R11
-        scratch = sym USER_RSP_SCRATCH,
-        kernel_rsp = sym crate::gdt::SYSCALL_KERNEL_RSP,
+        user_rsp = const core::mem::offset_of!(Block, user_rsp),
+        personality = const core::mem::offset_of!(Block, personality),
+        kernel_rsp = const core::mem::offset_of!(Block, kernel_rsp),
         dispatch = sym dispatch,
     );
 }
 
-extern "C" fn dispatch(frame: &mut SyscallFrame) -> u64 {
+extern "C" fn dispatch(frame: &mut SyscallFrame, personality: &'static Personality) -> u64 {
     // Interrupts must come back on in ring 3, whatever was in R11.
     frame.r11 |= RFlags::INTERRUPT_FLAG.bits();
-    let result = (scheduler::current_personality().syscall)(frame);
+    let result = (personality.syscall)(frame);
 
     // `sysret` to a non-canonical RIP faults in ring 0 on Intel CPUs, with
     // the user's RSP already loaded. RCX holds the address after the

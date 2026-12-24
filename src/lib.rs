@@ -69,6 +69,7 @@ pub mod partitions;
 pub mod pci;
 pub mod apic;
 pub mod cores;
+pub mod this_core;
 pub mod net;
 pub mod usb;
 use core::panic::PanicInfo;

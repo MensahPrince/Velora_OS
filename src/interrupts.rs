@@ -66,6 +66,7 @@ lazy_static! {
         // Past the PICs' lines: a device's message (src/apic.rs).
         idt[MESSAGE_VECTOR as usize].set_handler_fn(message_handler);
         idt[USB_VECTOR as usize].set_handler_fn(usb_handler);
+        idt[CORE_TIMER_VECTOR as usize].set_handler_fn(core_timer_handler);
         idt[crate::apic::SPURIOUS_VECTOR as usize].set_handler_fn(spurious_handler);
 
         // The syscall gate (src/entry.rs). DPL 3 so ring-3 code is
@@ -461,6 +462,15 @@ pub const USB_VECTOR: u8 = PIC_1_OFFSET + USB_LINE;
 
 extern "x86-interrupt" fn usb_handler(_stack_frame: InterruptStackFrame) {
     crate::usb::interrupt(USB_LINE);
+    crate::apic::end_of_interrupt();
+}
+
+/// The timer of a core other than the first, from its own APIC. It only
+/// counts, so far: the scheduler doesn't use those cores yet.
+pub const CORE_TIMER_VECTOR: u8 = USB_VECTOR + 1;
+
+extern "x86-interrupt" fn core_timer_handler(_stack_frame: InterruptStackFrame) {
+    crate::this_core::block().ticks.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     crate::apic::end_of_interrupt();
 }
 

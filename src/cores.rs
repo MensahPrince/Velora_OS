@@ -2,7 +2,8 @@
 // cores.rs
 // The processor's other cores. A PC starts on one of them, and the rest
 // sleep until they're told where to begin. This wakes each, gives it a
-// stack and tables of its own, and has it wait.
+// stack, tables and a timer of its own (src/this_core.rs has the rest of
+// what each has), and has it wait.
 //
 // They don't run programs yet. Everything else in the kernel takes "no
 // interrupts" to mean that nothing else is running, which is only true on
@@ -16,13 +17,13 @@
 // (starting several processors) and 11 (the APIC).
 // ============================================================
 
-use crate::{acpi, apic, gdt, interrupts, memory, serial_println, time};
+use crate::{acpi, apic, entry, gdt, interrupts, memory, serial_println, this_core, time};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use conquer_once::spin::OnceCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use x86_64::registers::control::{Cr3, Cr4};
 use x86_64::registers::model_specific::{Efer, EferFlags, Msr};
 
@@ -117,19 +118,21 @@ struct Start {
 
 /// What a core needs, made ready for it: it takes no memory itself.
 struct Core {
-    /// Its APIC's number.
-    id: u32,
+    /// Which one it is, by our count.
+    number: usize,
+    /// How far its timer counts between interrupts.
+    timer: u32,
     tables: gdt::Tables,
     cr4: u64,
     pat: u64,
 }
 
-/// The number of the core that last said it's up, plus one.
-static ARRIVED: AtomicU32 = AtomicU32::new(0);
+/// The number of the core that last said it's up.
+static ARRIVED: AtomicUsize = AtomicUsize::new(0);
 
-/// The cores: their APICs' numbers, and whether they woke. The first is the
-/// one everything runs on.
-static CORES: OnceCell<Vec<(u32, bool)>> = OnceCell::uninit();
+/// The cores: their APICs' numbers, and ours for them if they woke. The first
+/// is the one everything runs on.
+static CORES: OnceCell<Vec<(u32, Option<usize>)>> = OnceCell::uninit();
 
 /// Wake the other cores. Call once: when the clock runs and the ACPI tables
 /// have been read, and before there are any programs.
@@ -139,17 +142,27 @@ pub fn init() {
         return;
     };
     let others: Vec<u32> = acpi::processors().iter().copied().filter(|id| *id != this).collect();
-    let mut cores = vec![(this, true)];
+    let mut cores = vec![(this, Some(0))];
     if !others.is_empty() {
         match prepare() {
-            Ok(page) => cores.extend(others.into_iter().map(|id| (id, wake(page, id)))),
+            Ok(page) => {
+                let timer = apic::measure_timer(time::TIMER_HZ);
+                // Numbered as they come, without gaps.
+                let mut next = 1;
+                for id in others {
+                    let awake = next < this_core::MAX && wake(page, id, next, timer);
+                    cores.push((id, awake.then_some(next)));
+                    next += awake as usize;
+                }
+                check_timers(next);
+            }
             Err(why) => {
                 serial_println!("[cores] can't wake the others: {}", why);
-                cores.extend(others.into_iter().map(|id| (id, false)));
+                cores.extend(others.into_iter().map(|id| (id, None)));
             }
         }
     }
-    let awake = cores.iter().filter(|(_, awake)| *awake).count();
+    let awake = cores.iter().filter(|(_, number)| number.is_some()).count();
     serial_println!("[cores] {} of {} awake", awake, cores.len());
     CORES.init_once(|| cores);
 }
@@ -174,15 +187,25 @@ fn prepare() -> Result<u64, &'static str> {
     Ok(page)
 }
 
-/// Wake core `id`, and wait until it's up. If it doesn't answer it's put
+/// Say whether every core's timer comes: each is seen working on its own.
+fn check_timers(count: usize) {
+    let silent = |core: &usize| this_core::block_of(*core).ticks.load(Ordering::Relaxed) == 0;
+    wait(100 * MILLISECOND, || !(1..count).any(|core| silent(&core)));
+    for core in (1..count).filter(silent) {
+        serial_println!("[cores] core {}'s timer doesn't come", core);
+    }
+}
+
+/// Wake the core whose APIC is `id`, as core `number`, and wait until it's up. If it doesn't answer it's put
 /// back to sleep, so it can't turn up later with the next one's stack.
-fn wake(page: u64, id: u32) -> bool {
+fn wake(page: u64, id: u32, number: usize, timer: u32) -> bool {
     // Said first: if the machine hangs here, this is the last that's seen.
     serial_println!("[cores] waking {}", id);
     let stack = alloc::boxed::Box::leak(vec![0u128; STACK_SIZE / 16].into_boxed_slice());
     let core: &'static Core = alloc::boxed::Box::leak(alloc::boxed::Box::new(Core {
-        id,
-        tables: gdt::Tables::for_core(),
+        number,
+        timer,
+        tables: gdt::Tables::for_core(number),
         cr4: Cr4::read_raw(),
         pat: unsafe { Msr::new(IA32_PAT).read() },
     }));
@@ -204,7 +227,7 @@ fn wake(page: u64, id: u32) -> bool {
             ..original
         });
     }
-    let up = || ARRIVED.load(Ordering::Acquire) == id.wrapping_add(1);
+    let up = || ARRIVED.load(Ordering::Acquire) == number;
     // The manual's order: reset it, 10 ms, start it, and once more if it
     // hasn't by then. One that's running ignores the second.
     if !apic::send(id, apic::Message::Reset) {
@@ -239,8 +262,8 @@ fn wait(nanos: u64, done: impl Fn() -> bool) -> bool {
 
 /// Where a core gets to from `core_start`, on its own stack: the settings
 /// that each has for itself, as the first one's are, and then it waits, with
-/// interrupts off. It mustn't call what counts on being alone, which is
-/// nearly everything.
+/// only its own timer interrupting. It mustn't call what counts on being
+/// alone, which is nearly everything.
 extern "C" fn arrive(core: &'static Core) -> ! {
     core.tables.load();
     interrupts::init_idt();
@@ -251,11 +274,17 @@ extern "C" fn arrive(core: &'static Core) -> ! {
         // And nothing remembered from before that.
         x86_64::instructions::tlb::flush_all();
     }
-    ARRIVED.store(core.id.wrapping_add(1), Ordering::Release);
-    loop {
-        x86_64::instructions::interrupts::disable();
-        x86_64::instructions::hlt();
+    // Programs' way in, for when it runs some.
+    entry::init();
+    apic::enable_here();
+    // Were it to take itself for another, it would use that one's stack: then
+    // it had better not have come.
+    if this_core::number() == core.number {
+        ARRIVED.store(core.number, Ordering::Release);
+        apic::start_timer(interrupts::CORE_TIMER_VECTOR, core.timer);
+        x86_64::instructions::interrupts::enable();
     }
+    crate::hlt_loop()
 }
 
 /// /proc/cores: a line for each.
@@ -265,14 +294,13 @@ pub fn list() -> String {
     };
     cores
         .iter()
-        .enumerate()
-        .map(|(i, (id, awake))| {
-            let doing = match (i, awake) {
-                (0, _) => "runs everything",
-                (_, true) => "awake, with nothing to do yet",
-                (_, false) => "didn't wake",
-            };
-            format!("core {i}: {doing} (APIC {id})\n")
+        .map(|(id, number)| match number {
+            Some(0) => format!("core 0: runs everything (APIC {id})\n"),
+            Some(number) => {
+                let ticks = this_core::block_of(*number).ticks.load(Ordering::Relaxed);
+                format!("core {number}: awake, with nothing to do yet (APIC {id}, {ticks} timer interrupts)\n")
+            }
+            None => format!("a core that didn't wake (APIC {id})\n"),
         })
         .collect()
 }
