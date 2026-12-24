@@ -30,6 +30,7 @@ pub extern "system" fn RtlNtStatusToDosError(status: Status) -> u32 {
         Status::INVALID_HANDLE => 6,        // ERROR_INVALID_HANDLE
         Status::NO_MEMORY => 8,             // ERROR_NOT_ENOUGH_MEMORY
         Status::INFO_LENGTH_MISMATCH => 24, // ERROR_BAD_LENGTH
+        Status::END_OF_FILE => 38,          // ERROR_HANDLE_EOF
         Status::NOT_SUPPORTED => 50,        // ERROR_NOT_SUPPORTED
         Status::INVALID_INFO_CLASS
         | Status::INVALID_PAGE_PROTECTION

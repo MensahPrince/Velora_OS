@@ -30,6 +30,7 @@ impl Status {
     pub const ACCESS_VIOLATION: Status = Status(0xC000_0005);
     pub const INVALID_HANDLE: Status = Status(0xC000_0008);
     pub const INVALID_PARAMETER: Status = Status(0xC000_000D);
+    pub const END_OF_FILE: Status = Status(0xC000_0011);
     pub const NO_MEMORY: Status = Status(0xC000_0017);
     pub const CONFLICTING_ADDRESSES: Status = Status(0xC000_0018);
     pub const UNABLE_TO_FREE_VM: Status = Status(0xC000_001A);
@@ -60,6 +61,7 @@ impl Status {
 /// What GetLastError gives.
 pub mod error {
     pub const INVALID_HANDLE: u32 = 6;
+    pub const NOT_ENOUGH_MEMORY: u32 = 8;
     pub const NOT_SUPPORTED: u32 = 50;
     pub const INVALID_PARAMETER: u32 = 87;
 }

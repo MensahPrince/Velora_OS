@@ -20,6 +20,7 @@
 // code comes from either. windows.md says what's missing.
 // ============================================================
 
+mod console;
 pub mod pe;
 mod status;
 mod virtual_memory;
@@ -53,6 +54,11 @@ const NT_VELORA_MAP_DLL: u32 = 3;
 const NT_ALLOCATE_VIRTUAL_MEMORY: u32 = 4;
 const NT_FREE_VIRTUAL_MEMORY: u32 = 5;
 const NT_QUERY_VIRTUAL_MEMORY: u32 = 6;
+const NT_READ_FILE: u32 = 7;
+const NT_QUERY_VOLUME_INFORMATION_FILE: u32 = 8;
+/// Velora's own: the console's settings. (On Windows that's a request to the
+/// console's driver.)
+const NT_VELORA_CONSOLE: u32 = 9;
 
 /// "MZ", as every Windows program begins. DOS ones do too: `pe::read` tells.
 fn recognizes(header: &[u8]) -> bool {
@@ -303,6 +309,9 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         NT_ALLOCATE_VIRTUAL_MEMORY => virtual_memory::allocate(frame),
         NT_FREE_VIRTUAL_MEMORY => virtual_memory::free(frame),
         NT_QUERY_VIRTUAL_MEMORY => virtual_memory::query(frame),
+        NT_READ_FILE => read_file(frame),
+        NT_QUERY_VOLUME_INFORMATION_FILE => query_volume(frame),
+        NT_VELORA_CONSOLE => console::control(frame.r10, frame.rdx as u32, frame.r8),
         number => {
             crate::serial_println!("[windows] unknown call {}", number);
             Err(Failure::Core(Error::NoSuchCall))
@@ -403,6 +412,76 @@ fn write_file(frame: &SyscallFrame) -> Result<(), Failure> {
     // IO_STATUS_BLOCK: the status, and how much was written.
     let mut done = [0; 16];
     done[8..].copy_from_slice(&written.to_le_bytes());
+    Ok(write(status_block, &done)?)
+}
+
+/// NtReadFile: `write_file`'s arguments, the other way round. What the end of
+/// the data is called depends on what it's the end of: a pipe nobody can
+/// write to any more is broken.
+fn read_file(frame: &SyscallFrame) -> Result<(), Failure> {
+    let fd = descriptor_of(frame.r10).ok_or(Error::NotOpen)?;
+    let status_block = stack_argument(frame, 0)?;
+    let buffer = stack_argument(frame, 1)?;
+    let length = stack_argument(frame, 2)? as u32 as u64;
+    let offset = stack_argument(frame, 3)?;
+    if frame.rdx != 0 || frame.r8 != 0 || offset != 0 {
+        return Err(Error::NotSupported.into()); // as in write_file
+    }
+    // Checked first, so nothing is read and then lost.
+    if !user_range_ok(status_block, 16, true) {
+        return Err(Error::BadAddress.into());
+    }
+    if !with_kernel_page_table(|| scheduler::fd_get(fd).is_some()) {
+        return Err(Error::NotOpen.into());
+    }
+    let read = match crate::socket::read(fd, buffer, length) {
+        Some(result) if result == -Error::InterruptedEarly => return Err(Error::InterruptedEarly.into()),
+        Some(result) => u64::try_from(result).map_err(|_| Error::NoReader)?,
+        // The handle is open: it's just not for reading.
+        None => descriptor::read(fd, buffer, length, true)
+            .map_err(|error| if error == Error::NotOpen { Error::AccessDenied } else { error })?,
+    };
+    if read == 0 && length != 0 {
+        let pipe = with_kernel_page_table(|| file::is_pipe(fd))?;
+        return Err(Failure::Status(if pipe { status::PIPE_BROKEN } else { status::END_OF_FILE }));
+    }
+    let mut done = [0; 16];
+    done[8..].copy_from_slice(&read.to_le_bytes());
+    Ok(write(status_block, &done)?)
+}
+
+/// NtQueryVolumeInformationFile(file, status_block, buffer, length, class):
+/// what kind of device a file is on. Only class 4, FILE_FS_DEVICE_INFORMATION.
+fn query_volume(frame: &SyscallFrame) -> Result<(), Failure> {
+    const NULL: u32 = 0x15;
+    const CONSOLE: u32 = 0x50;
+    const DISK: u32 = 0x07;
+    const NAMED_PIPE: u32 = 0x11;
+    const UNKNOWN: u32 = 0x22;
+    let (status_block, buffer, length) = (frame.rdx, frame.r8, frame.r9 as u32);
+    if stack_argument(frame, 0)? as u32 != 4 {
+        return Err(Failure::Status(status::INVALID_INFO_CLASS));
+    }
+    if length < 8 {
+        return Err(Failure::Status(status::INFO_LENGTH_MISMATCH));
+    }
+    let fd = descriptor_of(frame.r10).ok_or(Error::NotOpen)?;
+    let device = with_kernel_page_table(|| {
+        if file::terminal_of(fd).is_ok() {
+            return Ok(CONSOLE);
+        }
+        let stat = file::fstat(fd)?;
+        Ok::<_, Error>(match stat.kind() {
+            crate::ext2::S_IFREG | crate::ext2::S_IFDIR | crate::ext2::S_IFBLK => DISK,
+            crate::ext2::S_IFIFO | crate::ext2::S_IFSOCK => NAMED_PIPE,
+            crate::ext2::S_IFCHR if stat.represents == file::makedev(1, 3) => NULL,
+            _ => UNKNOWN,
+        })
+    })?;
+    // DeviceType and Characteristics, which has nothing to say.
+    write(buffer, &(device as u64).to_le_bytes())?;
+    let mut done = [0; 16];
+    done[8..].copy_from_slice(&8u64.to_le_bytes());
     Ok(write(status_block, &done)?)
 }
 

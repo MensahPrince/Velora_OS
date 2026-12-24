@@ -23,7 +23,7 @@ pub mod errno;
 
 use crate::error::Error;
 use errno::{EACCES, EAGAIN, EBADF, EEXIST, EFAULT, EINTR, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTTY, ENXIO, EOPNOTSUPP, EPERM, ERESTARTSYS, ESPIPE, ESRCH, ERANGE};
-use crate::descriptor::{self, sleep_on_fd};
+use crate::descriptor;
 use crate::locks;
 use crate::cred;
 use crate::ext2::Time;
@@ -766,123 +766,10 @@ fn linux_read(fd: u64, buf: u64, count: u64) -> i64 {
     if let Some(result) = crate::socket::read(fd, buf, count) {
         return result;
     }
-    if count == 0 {
-        return 0;
+    match descriptor::read(fd, buf, count, false) {
+        Ok(read) => read as i64,
+        Err(errno) => -errno, // InterruptedEarly: EINTR, or read again under SA_RESTART
     }
-    if !user_range_ok(buf, count.min(4096) as usize, true) {
-        return -EFAULT;
-    }
-    // Read into a kernel buffer under the kernel's page table, then copy
-    // out under the program's, a page at a time. From a pipe or the
-    // terminal, one page at most, of whatever is there; from a regular
-    // file, as much as was asked for, up to the end of the file, as Linux
-    // does (programs rely on it, though a short read is allowed).
-    let total = count;
-    let mut staged = [0u8; 4096];
-    let count = (count as usize).min(staged.len());
-    if with_kernel_page_table(|| file::terminal_of(fd).is_ok()) {
-        // A background job reading the terminal stops (SIGTTIN) until `fg`.
-        if let Err(errno) = process::terminal_access(fd, process::TerminalUse::Read) {
-            return -errno;
-        }
-        return read_terminal(fd, buf, &mut staged[..count]);
-    }
-    let mut wait = None;
-    loop {
-        match with_kernel_page_table(|| file::read(fd, &mut staged[..count])) {
-            Ok(read) => {
-                copy_to_user(buf, &staged[..read]);
-                if read < count || total as usize == read || !with_kernel_page_table(|| file::is_regular_file(fd)) {
-                    return read as i64;
-                }
-                return read as i64 + read_rest_of_file(fd, buf + read as u64, total - read as u64);
-            }
-            Err(Error::MustWait) => {
-                if with_kernel_page_table(|| file::nonblocking(fd)) {
-                    return -EAGAIN;
-                }
-                if process::interrupted() {
-                    return -ERESTARTSYS; // EINTR, or read again under SA_RESTART
-                }
-                // Sleep outside the kernel's page table: whoever runs next
-                // switches to their own, and this thread comes back under
-                // its own.
-                sleep_on_fd(fd, &mut wait);
-            }
-            Err(errno) => return -errno,
-        }
-    }
-}
-
-/// `read` from the terminal: waits as its VMIN and VTIME say (see
-/// `tty::read`), with VTIME's timer running from now.
-fn read_terminal(fd: u64, buf: u64, staged: &mut [u8]) -> i64 {
-    let flags = match with_kernel_page_table(|| file::get_flags(fd)) {
-        Ok(flags) => flags,
-        Err(errno) => return -errno,
-    };
-    if flags & file::O_ACCMODE == file::O_WRONLY {
-        return -EBADF;
-    }
-    let nonblocking = flags & file::O_NONBLOCK != 0;
-    let started = crate::time::uptime_nanos();
-    // The wait, and the deadline it was armed with: a raw read's deadline
-    // moves as bytes arrive.
-    let mut wait: Option<(scheduler::Wait, Option<u64>)> = None;
-    loop {
-        match with_kernel_page_table(|| file::read_terminal(fd, staged, started, nonblocking)) {
-            Err(errno) => return -errno,
-            // Hung up while this waited (a read that starts after that gets
-            // end of file), as on Linux.
-            Ok(crate::tty::Read::Done(0))
-                if wait.is_some() && with_kernel_page_table(|| file::terminal_of(fd).is_ok_and(|t| t.hung_up())) =>
-            {
-                return -EIO;
-            }
-            Ok(crate::tty::Read::Done(read)) => {
-                copy_to_user(buf, &staged[..read]);
-                return read as i64;
-            }
-            Ok(crate::tty::Read::Wait(deadline)) => {
-                if nonblocking {
-                    return -EAGAIN;
-                }
-                if process::interrupted() {
-                    return -ERESTARTSYS; // EINTR, or read again under SA_RESTART
-                }
-                match &wait {
-                    Some((armed, armed_deadline)) if *armed_deadline == deadline => armed.sleep(),
-                    // Arm it, then look again: input that came before it
-                    // was armed would otherwise be missed.
-                    _ => {
-                        let channel = with_kernel_page_table(|| file::wait_channel(fd));
-                        wait = Some((scheduler::Wait::new(channel.as_slice(), deadline), deadline));
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The rest of a regular-file `read` after its first page: keep reading
-/// until `count` bytes are in or the file ends. Returns how many more were
-/// read (never an error: the first page already succeeded).
-fn read_rest_of_file(fd: u64, buf: u64, count: u64) -> i64 {
-    let mut staged = [0u8; 4096];
-    let mut done = 0u64;
-    while done < count {
-        let chunk = (count - done).min(staged.len() as u64) as usize;
-        if !user_range_ok(buf + done, chunk, true) {
-            break;
-        }
-        let Ok(read) = with_kernel_page_table(|| file::read(fd, &mut staged[..chunk])) else { break };
-        copy_to_user(buf + done, &staged[..read]);
-        done += read as u64;
-        if read < chunk {
-            break;
-        }
-    }
-    done as i64
 }
 
 /// readv(fd, iov, iovcnt): `read` into each `struct iovec` in turn (musl's

@@ -13,7 +13,7 @@ A Windows program makes no system calls itself. It calls functions in DLLs, and 
 - **`disk/windows/dlls/ntdll`** gets the program ready, in the program's own address space: loads the DLLs it names, corrects addresses in any that had to move, fills in what's imported, runs each DLL's start, and then the program's. A damaged file can only hurt its own process there.
 - **`disk/windows/dlls/kernel32`** has the functions programs call: `GetStdHandle`, `WriteFile`, `ExitProcess`, `GetLastError`, `SetLastError` and `GetCommandLineW`.
 
-The calls are `NtTerminateProcess`, `NtWriteFile`, four for memory (below), and one of Velora's own that finds a DLL and maps it. Velora's DLLs are in `/windows/system32`. Others are looked for beside the program.
+The calls are `NtTerminateProcess`, `NtWriteFile`, four for memory and three for reading (both below), and one of Velora's own that finds a DLL and maps it. Velora's DLLs are in `/windows/system32`. Others are looked for beside the program.
 
 A program that needs something that isn't there says so: `winmissing.exe: needs NoSuchFunction from kernel32.dll, which isn't in it`.
 
@@ -34,6 +34,20 @@ A Windows program gets memory in two steps. It reserves a range of addresses, in
 
 Not there yet: guard pages and uncached memory (refused), other processes' memory, `MEM_TOP_DOWN` (accepted, but it changes nothing), and exceptions when a heap is full (`HEAP_GENERATE_EXCEPTIONS`; it returns NULL).
 
+## Reading
+
+This is branch `feat/windows-input`.
+
+- **The waiting and copying** in `read` is now in `src/descriptor.rs`, for both systems. What's left with Linux is its error numbers and restarting.
+- **Three calls:** `NtReadFile`, `NtQueryVolumeInformationFile` (only what kind of device a handle is) and one of Velora's own for the console's settings (`src/personality/windows/console.rs`).
+- **In `kernel32.dll`:** `ReadFile`, `GetFileType`, `ReadConsoleW`, `ReadConsoleA`, `WriteConsoleW`, `WriteConsoleA`, `GetConsoleMode`, `SetConsoleMode`, `FlushConsoleInputBuffer`, `GetConsoleCP`, `GetConsoleOutputCP` and their setters.
+
+At the end of a file `ReadFile` works and reads nothing. At the end of a pipe it fails with `ERROR_BROKEN_PIPE`. C libraries expect both.
+
+The console is the same terminal Linux programs use, so `console.rs` in kernel32 changes what differs: a typed line ends with CR LF, `ReadConsoleW` gives UTF-16, and Backspace is 8 when a program reads single keys. What doesn't fit in the program's buffer, down to half a character, comes with the next read. Files and pipes are passed on as they are.
+
+Not there yet: reading at a given place in a file or without waiting (`OVERLAPPED`, refused), key and mouse events (`ReadConsoleInputW`), and the cursor, colours and size of the screen other than by escape sequences. The console's code page is always UTF-8.
+
 ## What had to move out of the core
 
 - **Loading a program** is now each personality's (`Personality::load`). Linux's and Velora's own share the ELF one.
@@ -46,6 +60,9 @@ A program's first page in a region decided what the page tables above it allowed
 
 ## Differences from Windows
 
+- Ctrl+D ends the input, and Ctrl+Z stops the program until `fg`. On Windows, Ctrl+Z and Enter end the input.
+- The console is one handle's worth of terminal: the screen's settings are kept, but change nothing, and escape sequences always work.
+
 - C: is the whole disk, in the program's path only. There are no other paths yet.
 - Every program gets 8 MiB of stack, whatever its file asks for.
 - A crash is a Unix signal ("Segmentation fault"), and the exit code a Unix one: the lowest 8 bits, or 1 if those are 0 and the rest isn't. Wine does the same with exit codes.
@@ -55,6 +72,8 @@ A program's first page in a region decided what the page tables above it allowed
 
 - **`wintest.exe`** has 30 checks: the blocks, stack, registers, DLLs (moved, by number, forwarded, in order), protections, and writing. All pass on Velora, and the same file passes under Wine 11.0.
 - **`winmemory.exe`** has 67 checks: reserving, committing, freeing, protecting and asking about memory, what's refused, 64 GB reserved at once, and the heap, with 40,000 random changes to it. All pass on Velora. Under Wine 11.0, 63 do. The other four come down to two faults of Wine's: it reports one reserved range as several after a decommit, where its own tests say Windows doesn't, and it can count a block that was made smaller as 16 bytes too large. A copy that allows for just those passes there. `winmemory.exe wrong` gives the calls addresses that are no good.
+- **`wininput.exe`** checks reading. All of it passes on Velora: a file (13 checks), a pipe (12), `/dev/null` (5), a closed handle (5), one that's only for writing (2), and 26 on typed lines and single keys. Under Wine 11.0 the typed ones and `/dev/null` pass, and the rest but for two things. Given a bad status block, Wine reads first and loses what it read. And at the end of a pipe that came from a Unix shell it says it worked. Its own tests expect `ERROR_BROKEN_PIPE` from Windows' pipes, which is what Velora gives. The closed and write-only handles weren't tried there.
+- **Typed in `tmux`:** accents and emoji, read 1, 5 and 7 units at a time, and written in halves; a background read stopping, `fg`, Ctrl+Z and Ctrl+C in the middle of a read.
 - **150 damaged copies of `winone.dll`**, with a number changed in its tables: 114 are refused with a message, 26 still work, 10 crash or fail a check because what they point to is wrong. Only that process ends.
 - **`tests/windows.rs`** gives the kernel damaged files: cut short at every length, and with every header byte changed four ways. It refuses or loads them, goes on, and loses no memory.
 - **By hand:** output to a file, a pipe that's slow to be read, and a TCP connection; `kill`, Ctrl+C and Ctrl+Z; two at once, watching GS, beside `threadtest`.
@@ -68,7 +87,6 @@ A program's first page in a region decided what the page tables above it allowed
 
 Roughly in the order programs will ask for it:
 
-- **Reading:** `ReadFile`, and the console functions most C libraries use instead of it.
 - **A C library:** `ucrtbase.dll` or `msvcrt.dll`, and thread-local variables, which nearly every program built with one has. Until then those are refused with a message.
 - **Files:** `CreateFileW`, `C:\` paths, names that are the same in capitals or not.
 - **Loading DLLs while running:** `LoadLibrary`, `GetProcAddress`, and the list of DLLs in the process's block.

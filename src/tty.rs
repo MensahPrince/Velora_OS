@@ -108,6 +108,23 @@ pub struct Termios {
 pub const TERMIOS_SIZE: usize = 36;
 
 impl Termios {
+    /// Hand over each key as it's pressed, or whole lines that can still be
+    /// corrected. As single keys nothing is held back or changed: Enter is a
+    /// carriage return, and Ctrl+S and the like are keys as well. (Whether
+    /// Ctrl+C is one is ISIG's to say.)
+    pub fn set_lines(&mut self, lines: bool) {
+        let (input, local) = (ICRNL | IXON, ICANON | IEXTEN);
+        if lines {
+            self.iflag |= input;
+            self.lflag |= local;
+        } else {
+            self.iflag &= !input;
+            self.lflag &= !local;
+            self.cc[VMIN] = 1;
+            self.cc[VTIME] = 0;
+        }
+    }
+
     /// What a fresh Linux console starts with (what `stty sane` gives).
     const DEFAULT: Termios = {
         let mut cc = [0u8; NCCS];

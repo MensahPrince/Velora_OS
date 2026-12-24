@@ -24,6 +24,25 @@ unsafe extern "system" {
         offset: *const u64,
         key: *const u32,
     ) -> Status;
+    pub fn NtReadFile(
+        file: Handle,
+        event: Handle,
+        apc: *mut c_void,
+        apc_context: *mut c_void,
+        status: *mut IoStatus,
+        buffer: *mut u8,
+        length: u32,
+        offset: *const u64,
+        key: *const u32,
+    ) -> Status;
+    pub fn NtQueryVolumeInformationFile(
+        file: Handle,
+        status: *mut IoStatus,
+        buffer: *mut c_void,
+        length: u32,
+        what: u32,
+    ) -> Status;
+    pub fn NtVeloraConsole(file: Handle, what: u32, value: *mut u32) -> Status;
     pub fn NtAllocateVirtualMemory(
         process: Handle,
         address: *mut *mut u8,
