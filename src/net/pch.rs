@@ -18,6 +18,7 @@
 // flash. `Pch::start` says if there are any.
 // ============================================================
 
+use super::card::Link;
 use super::e1000::{pause, pause_micros, Registers};
 
 const CTRL: u64 = 0x0000;
@@ -86,22 +87,6 @@ const ULP_CONFIG1: PhyRegister = (779, 16);
 const EMI_RX_CONFIG: u16 = 0xB20C;
 const EMI_EEE_ADVERTISE: u16 = 0x8001;
 
-/// The link, as STATUS has it: up, the speed in Mb/s, full duplex.
-#[derive(Clone, Copy, PartialEq)]
-pub struct Link {
-    pub up: bool,
-    pub speed: u32,
-    pub full: bool,
-}
-
-impl Link {
-    pub fn read(registers: Registers) -> Link {
-        let status = registers.read(STATUS);
-        let speed = [10, 100, 1000, 1000][(status >> 6 & 3) as usize];
-        Link { up: status & 1 << 1 != 0, speed, full: status & 1 != 0 }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct Pch(Registers);
 
@@ -116,7 +101,8 @@ impl Pch {
 
     /// Wait until `done`, at most `milliseconds`: whether it was.
     fn wait(self, milliseconds: u64, done: impl Fn(Registers) -> bool) -> bool {
-        for _ in 0..milliseconds * 10 {
+        let until = crate::time::uptime_nanos() + milliseconds * 1_000_000;
+        while crate::time::uptime_nanos() < until {
             if done(self.0) {
                 return true;
             }

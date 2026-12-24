@@ -19,7 +19,8 @@
 // (ICR) acknowledges it.
 // ============================================================
 
-use super::pch::{Link, Pch};
+use super::card::Link;
+use super::pch::Pch;
 use crate::interrupts::{MESSAGE_LINE, MESSAGE_VECTOR};
 use crate::memory;
 use crate::pci;
@@ -273,7 +274,7 @@ impl E1000 {
             rx_buffers: Vec::new(),
             tx_buffers: Vec::new(),
             tx_pending: 0,
-            link: Link { up: false, speed: 0, full: false },
+            link: Link::DOWN,
             pch,
             mac,
             model,
@@ -325,21 +326,18 @@ impl E1000 {
         self.registers.read(STATUS) & STATUS_LU != 0
     }
 
+    fn read_link(&self) -> Link {
+        let status = self.registers.read(STATUS);
+        let speed = [10, 100, 1000, 1000][(status >> 6 & 3) as usize];
+        Link { up: status & STATUS_LU != 0, speed, full: status & 1 != 0 }
+    }
+
     /// Notice a link that came up, went down or changed its speed.
     fn watch_link(&mut self) {
-        let link = Link::read(self.registers);
-        if link == self.link || !link.up && !self.link.up {
-            return;
+        let now = self.read_link();
+        if self.link.watch(now) && let Some(pch) = self.pch {
+            pch.link_changed(now);
         }
-        self.link = link;
-        if !link.up {
-            crate::serial_println!("[net]   the link is down");
-            return;
-        }
-        if let Some(pch) = self.pch {
-            pch.link_changed(link);
-        }
-        crate::serial_println!("[net]   the link is up: {} Mb/s, {} duplex", link.speed, if link.full { "full" } else { "half" });
     }
 
     /// Send one Ethernet frame. False if every send buffer is still the

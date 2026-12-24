@@ -31,7 +31,7 @@ If the last line on the screen is "Velora: starting the kernel", it stopped befo
 
 **On the ThinkPad:** the shell, with the laptop's own keyboard and its 1366x768 screen, all 8 GB of memory, the right date, and `sleep 5` taking 5.00 seconds. The old timer works there, so the HPET wasn't needed. Neovim and the Windows programs run, and `poweroff` switches it off. The network cards have no driver yet.
 
-**On an HP laptop** (2026-12-24): the shell, its own keyboard and 1366x768 screen, 16 GB of memory, `sleep 5` in 5.00 seconds, Neovim and a Windows program. Its network chips are Realtek's (`10ec:8168` wired, `10ec:c822` Wi-Fi), which have no driver.
+**On an HP laptop** (2026-12-24): the shell, its own keyboard and 1366x768 screen, 16 GB of memory, `sleep 5` in 5.00 seconds, Neovim and a Windows program. Its network chips are Realtek's (`10ec:8168` wired, `10ec:c822` Wi-Fi). There's a driver for the wired one now: it works: an address by DHCP, and `ping` to the internet (`rtl8168.md`).
 
 **In QEMU:**
 
