@@ -1,0 +1,82 @@
+# Wi-Fi: what it takes
+
+This is a study, before any code, on branch `feat/wifi`. Linux's drivers and Wi-Fi core, ReactOS, and OpenBSD's driver were read as reference only.
+
+## The two cards
+
+| | ThinkPad 13: Intel 8265 (`8086:24fd`) | HP: Realtek RTL8822CE (`10ec:c822`) |
+|---|---|---|
+| Linux's driver | `iwlwifi`, about 188,000 lines for every Intel card | `rtw88`, about 167,000 lines, of which 46,000 are this chip's table of numbers |
+| Smallest known driver | OpenBSD's `if_iwm.c`: 12,000 lines, for this chip and its relatives | None found |
+| Firmware | 2.4 MB file, with two programs: one to calibrate, one to run | 0.2 MB file, one program |
+| Tuning the radio | The firmware does it, and hands over the results to give back later | Mostly the driver's work: about 38,000 lines of settings, and many calibration steps |
+| Finding networks | One command; the firmware does the rest | One command too, if the firmware has it (Linux checks); otherwise the driver changes channels |
+| Choosing the speed | The driver (this firmware can't) | The firmware |
+| Encryption | In the chip | In the chip |
+| Trying it | Perhaps lent to QEMU, on the PC Velora is written on (below) | Only on the HP, with the stick and a photo |
+
+**ReactOS has no Wi-Fi.** `wlansvc` can open and close a handle, and answers "not implemented" to scanning, connecting and listing networks. It has no driver for a Wi-Fi card, and no WPA.
+
+## Why it's more than the wired port
+
+With a cable, the card is told where the buffers are and frames flow. With Wi-Fi:
+
+1. **Start the card:** power, then load its firmware in pieces, and wait for it to say it's alive.
+2. **Calibrate the radio,** and read the card's address and what it may do from its own memory.
+3. **Talk to the firmware:** every step from here is a command to it and an answer.
+4. **Scan:** listen on each channel for networks.
+5. **Join:** authentication, then association, with the exchange kept on one channel meanwhile.
+6. **WPA2:** four messages that prove both sides know the password, without sending it, and give the keys. Then the keys go into the card.
+7. **Data:** each Ethernet frame gets a Wi-Fi header instead, and back. From here on it's an ordinary card to the rest of Velora: DHCP, DNS, TCP and TLS stay as they are.
+8. **Stay joined:** new group keys now and then, a lost network, a speed that suits the signal.
+
+Steps 1 to 4 and part of 8 are each card's own. Steps 5 to 7 are mostly the same for both, so they're written once.
+
+## The Intel card, step by step
+
+From Linux's `mvm/fw.c` and OpenBSD's `iwm_init_hw`, `iwm_auth` and `iwm_run`, which agree:
+
+- **First start:** load the INIT program, read the card's memory, send the antenna and PHY settings, and collect the calibration results.
+- **Second start:** stop the card, load the REGULAR program, give the calibration back, then Bluetooth, station, channel, power, country and scan settings.
+- **To join:** channel, MAC context, binding, station, then a "time event" that keeps the radio on that channel.
+- **When joined:** station and MAC context again, multicast, power, and the share of air time.
+- About 25 kinds of command in all. The firmware also needs about 160 KB of Velora's memory for part of itself ("paging").
+
+## Encryption
+
+- **WPA2 with AES (CCMP)** is the goal. The card does the encryption. Velora needs the handshake: PBKDF2, HMAC-SHA1 and AES key unwrapping, which have published test values.
+- **TKIP is a trap.** A router set to "WPA/WPA2 mixed" encrypts what it sends to everybody with TKIP, the old broken one, even for a WPA2 device. ARP requests come that way, and DHCP offers can. Supporting it is extra work for something insecure. A router set to WPA2 only, with AES, doesn't have the problem.
+- **WPA3** needs elliptic curves, and comes later if at all.
+- **Our own, or `wpa_supplicant`?** That speaks to Linux through an interface (nl80211) that would be a big job by itself. WPA2 with a password is small enough to write in Rust.
+
+## Trying it without the stick
+
+QEMU doesn't imitate any Wi-Fi card, but Linux can lend it a real one (VFIO). The ThinkPad's processor can do that; its firmware has it switched off now ("VT-d"; no DMAR table). While the card is lent, the ThinkPad has no Wi-Fi itself, so it needs another way online, such as a phone by USB. Whether this card works well when lent isn't tried.
+
+The handshake and the frames don't need a card at all: they can be tested with published values and recorded frames.
+
+## Firmware files and licences
+
+- Intel and Realtek both allow passing on their firmware unchanged, with their notice. It would be read from the PC Velora is built on, not kept in the repository.
+- Their patent licence only covers use with an operating system under an open source licence, and **Velora has no licence file yet**.
+- Linux's files for both cards may also be used under the BSD licence. It matters for the Realtek: its 38,000 lines of settings can't be worked out, only taken over, with the notice. Everything else is written from scratch.
+
+## The plan
+
+The Intel card first: its firmware does the hard radio work, a small driver exists to compare with, and it may be possible to try it without the stick. The Realtek after, with steps 5 to 7 already done.
+
+1. **Firmware starts:** loaded, "alive", and the card's own address in `dmesg`.
+2. **Scan:** a list of networks with their channel and strength.
+3. **The handshake,** as code with tests, no card needed.
+4. **Join** an open network or WPA2, and DHCP.
+5. **Daily use:** `wifi` commands to list and join, new group keys, joining again after a loss, speed.
+6. **The Realtek card.**
+
+At first: 20 MHz channels, 2.4 GHz and simple speeds, so slower than under Linux.
+
+## What could go wrong
+
+- **The firmware stays silent.** It gives few reasons, so this is where most tries will go.
+- **Lending the card to QEMU** may not work; then it's the stick each time.
+- **The time event and speeds** are where OpenBSD's driver had to be careful too.
+- **Radio rules:** channels and power depend on the country. The firmware enforces them on the Intel card; Velora must not work around that.
