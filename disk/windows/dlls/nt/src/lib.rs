@@ -16,6 +16,8 @@ pub type Handle = *mut c_void;
 
 /// This process, wherever a call asks for one.
 pub const THIS_PROCESS: Handle = -1isize as Handle;
+/// The thread that asks.
+pub const THIS_THREAD: Handle = -2isize as Handle;
 
 /// How a system call went.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,20 @@ pub struct Status(pub u32);
 
 impl Status {
     pub const SUCCESS: Status = Status(0);
+    /// A wait's first object, whose last owner ended without giving it back.
+    pub const ABANDONED: Status = Status(0x80);
+    pub const TIMEOUT: Status = Status(0x102);
+    pub const PENDING: Status = Status(0x103);
+    /// There was one of that name already, and it's been opened.
+    pub const OBJECT_NAME_EXISTS: Status = Status(0x4000_0000);
+    pub const UNSUCCESSFUL: Status = Status(0xC000_0001);
+    pub const INVALID_CID: Status = Status(0xC000_000B);
+    pub const OBJECT_TYPE_MISMATCH: Status = Status(0xC000_0024);
+    pub const INVALID_PARAMETER_MIX: Status = Status(0xC000_0030);
+    pub const MUTANT_NOT_OWNED: Status = Status(0xC000_0046);
+    pub const SEMAPHORE_LIMIT_EXCEEDED: Status = Status(0xC000_0047);
+    pub const SUSPEND_COUNT_EXCEEDED: Status = Status(0xC000_004A);
+    pub const THREAD_IS_TERMINATING: Status = Status(0xC000_004B);
     pub const FATAL_APP_EXIT: Status = Status(0x4000_0015);
     pub const INVALID_INFO_CLASS: Status = Status(0xC000_0003);
     pub const INFO_LENGTH_MISMATCH: Status = Status(0xC000_0004);
@@ -118,6 +134,40 @@ pub struct UnicodeString {
     pub buffer: *mut u16,
 }
 
+/// ANSI_STRING: the same with bytes.
+#[repr(C)]
+pub struct AnsiString {
+    pub length: u16,
+    pub maximum_length: u16,
+    pub buffer: *const u8,
+}
+
+/// RTL_CRITICAL_SECTION. Programs have these in their own memory.
+#[repr(C)]
+pub struct CriticalSection {
+    pub debug: *mut c_void,
+    /// -1 if nobody has it.
+    pub lock_count: i32,
+    pub recursion_count: i32,
+    /// The number of the thread that has it, or 0.
+    pub owner: u64,
+    pub semaphore: *mut c_void,
+    pub spin_count: u64,
+}
+
+const _: () = assert!(size_of::<CriticalSection>() == 40);
+
+impl CriticalSection {
+    pub const FREE: CriticalSection = CriticalSection {
+        debug: core::ptr::null_mut(),
+        lock_count: -1,
+        recursion_count: 0,
+        owner: 0,
+        semaphore: core::ptr::null_mut(),
+        spin_count: 0,
+    };
+}
+
 /// IO_STATUS_BLOCK: how a read or write went, and for how many bytes.
 #[repr(C)]
 pub struct IoStatus {
@@ -159,7 +209,10 @@ pub const TLS_MORE_SLOTS: usize = 1024;
 /// The parts of the thread's block (TEB) that are used here.
 #[repr(C)]
 pub struct Teb {
-    unused1: [u8; 0x58],
+    unused1: [u8; 0x40],
+    pub process_id: u64, // 0x40
+    pub thread_id: u64,
+    unused5: [u8; 8],
     /// For each program or DLL with thread-local variables, where this
     /// thread's are.
     pub thread_locals: *mut *mut u8, // 0x58
@@ -185,7 +238,9 @@ pub struct Peb {
     unused4: [u8; 0x80 - 0x38],
     /// Which of the slots are taken, a bit for each.
     pub tls_taken: [u32; TLS_SLOTS / 32], // 0x80
-    unused5: [u8; 0x240 - 0x88],
+    unused5: [u8; 0xB8 - 0x88],
+    pub number_of_processors: u32, // 0xB8
+    unused6: [u8; 0x240 - 0xBC],
     pub tls_more_taken: [u32; TLS_MORE_SLOTS / 32], // 0x240
 }
 
@@ -201,6 +256,8 @@ const _: () = {
     assert!(offset_of!(Peb, process_heap) == 0x30);
     assert!(offset_of!(Peb, tls_taken) == 0x80);
     assert!(offset_of!(Peb, tls_more_taken) == 0x240);
+    assert!(offset_of!(Peb, number_of_processors) == 0xB8);
+    assert!(offset_of!(Teb, thread_id) == 0x48);
     assert!(offset_of!(Teb, thread_locals) == 0x58);
     assert!(offset_of!(Teb, tls_slots) == 0x1480);
     assert!(offset_of!(Teb, tls_more_slots) == 0x1780);

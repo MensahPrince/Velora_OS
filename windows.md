@@ -58,7 +58,7 @@ A variable that's one for each thread can be made in three ways:
 - **`TlsAlloc`** and its three companions: 1,087 slots, each with a value.
 - **`FlsAlloc`** and its three: the same, but each slot has a function that's called with the value when the slot is freed or the program ends. Microsoft's newer C library uses these.
 
-A program has one thread so far. When there are more, each needs a copy of its own, the slots need locks, and the copies have to be freed as threads end.
+Each thread has its own copy, freed as it ends (see "Threads").
 
 ## The C library
 
@@ -88,6 +88,22 @@ This is branch `feat/windows-files`.
 
 Not there yet: reading and writing at a place given with the call (`OVERLAPPED`), locking parts of a file, mapping files into memory, volumes and free space, and `GetModuleFileName`. `notes.md` has the list.
 
+## Threads
+
+This is branch `feat/windows-threads`. A Windows program can have many threads, which run on all of the processor's cores.
+
+- **What threads wait for** is in `src/waitable.rs`: events, mutexes, semaphores, and threads themselves. Whoever sets an event gives it straight to a thread that waits, so nobody else can take it in between. A thread can wait for one of up to 64 things, or for all of them at once, and then takes all or nothing. If a thread ends with a mutex, the next one to get it is told.
+- **The calls** are in `src/personality/windows/threads.rs`, 29 of them: making, ending, stopping and asking about threads, the things above, and sleeping until a number in memory changes.
+- **Starting and ending** (`threads.rs` and `loader.rs` in ntdll): a thread gets its stack, its block (TEB) and its copies of thread-local variables, each DLL is told, and all of it is freed at the end, also when another thread ends it. When the program's first function returns, the program ends, whatever other threads do. When its first thread ends some other way, the others go on.
+- **Locks inside the program** (`locks.rs` in ntdll): critical sections, `SRWLOCK`, condition variables and `InitOnceExecuteOnce`. They call the kernel only when a thread has to wait.
+- **The DLLs' own data** has locks now: the heap, the loader, the slots, and in `msvcrt` each stream, each descriptor and the `atexit` list. `_beginthread`, `_beginthreadex` and `errno` for each thread are there, and `longjmp`.
+- **MinGW's pthreads** (`libwinpthread`), linked into a program, work on top of this.
+- **`GetProcAddress`** finds functions in DLLs that are loaded already.
+
+Speed, in QEMU with four cores: counting primes with four threads is 2.3 to 3 times as fast as with one. Entering and leaving a free critical section takes about 30 ns, and one thread waking another and being woken again about 45 µs.
+
+Not there yet: timers, thread pools, calls queued to a thread (APCs), reading another thread's registers, and `LoadLibrary`. Priorities are kept but change nothing. `RaiseException` ends the program with a message. There can be about 250 threads in all of Velora. `notes.md` has the list.
+
 ## What had to move out of the core
 
 - **Loading a program** is now each personality's (`Personality::load`). Linux's and Velora's own share the ELF one.
@@ -97,6 +113,8 @@ Not there yet: reading and writing at a place given with the call (`OVERLAPPED`)
 ## A bug this found
 
 A program's first page in a region decided what the page tables above it allowed. If that page was read-only, no page there could be made writable later: the call said it worked, and the write still failed. Any program whose region had no writable data could have met it. Fixed in `elf.rs`.
+
+Another, in Velora's `msvcrt`, came up in the round about threads: writing more than 4 KiB with `fputc` to a stream opened for both reading and writing (`"w+"`) never ended. `winfile.exe` checks that now.
 
 ## Differences from Windows
 
@@ -110,6 +128,8 @@ A program's first page in a region decided what the page tables above it allowed
 - When a file was made isn't kept on the disk: that's shown as its last change. Hidden and the other attributes aren't kept either, only read-only.
 - Every program gets 8 MiB of stack, whatever its file asks for.
 - A crash is a Unix signal ("Segmentation fault"), and the exit code a Unix one: the lowest 8 bits, or 1 if those are 0 and the rest isn't. Wine does the same with exit codes.
+- A crash in any thread ends the whole program, as on Windows, but `SetUnhandledExceptionFilter`'s function isn't called.
+- The time a program used doesn't include threads that have ended, and all of it counts as the program's own, none as the kernel's.
 - A missing function ends the program before it starts, as on Windows. (Wine lets it run until the function is called.)
 
 ## Tests
@@ -120,7 +140,10 @@ A program's first page in a region decided what the page tables above it allowed
 - **Typed in `tmux`:** accents and emoji, read 1, 5 and 7 units at a time, and written in halves; a background read stopping, `fg`, Ctrl+Z and Ctrl+C in the middle of a read.
 - **`winlocals.exe`** has 37 checks on thread-local variables and slots, with `winlocal.dll`, which has variables of its own and has to move. All pass on Velora, and under Wine 11.0. `winlocals.exe end` shows the order things are called in at the end. Wine's is the same, except that it never calls the program's own function then. ReactOS does, after the DLLs', so Velora does too.
 - **`wincrt.exe`** has 125 checks on the C library: `printf`, strings, memory, streams and the rest. All pass on Velora, with output to the console, a file and a pipe. It also has parts to run alone: arguments, lines, binary and text input, and seven ways to end. Under Wine 11.0 the arguments, lines and line endings are the same. Eight checks differ there: Wine prints more than 17 digits (three of them), pads `%05.3d` with zeros, has other words for some errors, sets no `errno` for a signal that doesn't exist, and lets a program read from `stdout`. The eighth was a mistake of Velora's, now fixed: `_snprintf` with no buffer says how long the text would be. Wine also doesn't call `atexit` functions when a program ends with `ExitProcess`, and writes out what was printed after `_exit`. None of this could be tried on Windows itself.
-- **`winfile.exe`** has 274 checks on files, half of them on Windows' functions and half on C's. All pass on Velora, as root and as an ordinary user. Under Wine 11.0, 270 do. The other four: a drive that isn't there is "file not found" (Windows and Velora say "path not found"); cutting off a file that's open only to be read is a bad parameter and not a lack of rights; after changing only a name's capitals, it isn't found; and `fputc` on a stream that's being read works. 50 runs lose no memory and no room on the disk.
+- **`winthread.exe`** has 1,253 checks on threads, everything they wait for, the locks and the C library used by several threads at once. All pass on Velora with 1, 2 and 4 cores, beside other tests, and in VirtualBox. Under Wine (Alpine's package) 1,250 do. The other three: the process's times, `ReleaseSemaphore` with 0, which Microsoft documents as an error and Wine allows, and waiting for all of a list that has the same handle twice, likewise. `winthread.exe end HOW` ends in five ways, with the same exit codes on both. 300 such endings lose no memory. `winthread.exe speed` measures.
+- **`winpthread.exe`** has 21 checks on MinGW's pthreads. All pass on Velora and under Wine. `winpthread.exe primes` measures.
+- **By hand, with several threads:** a crash, a stack overflow, Ctrl+C, stopping and going on, `kill`, and as many threads as there's room for.
+- **`winfile.exe`** has 277 checks on files, half of them on Windows' functions and half on C's. All pass on Velora, as root and as an ordinary user. Under Wine, 273 do. The other four: a drive that isn't there is "file not found" (Windows and Velora say "path not found"); cutting off a file that's open only to be read is a bad parameter and not a lack of rights; after changing only a name's capitals, it isn't found; and `fputc` on a stream that's being read works. 50 runs lose no memory and no room on the disk.
 - **600,000 file calls with random arguments:** the kernel refuses them or does them. Nothing crashes and no memory is lost.
 - **A text file of a million lines** read and written a character at a time: right, in half a second on SATA. (The old IDE disk takes over 30 seconds to write 8 MB under KVM, before this too.)
 - **`winwords.exe`**, an ordinary C program that counts words, works the same on Velora and Wine.
@@ -140,7 +163,6 @@ A program's first page in a region decided what the page tables above it allowed
 Roughly in the order programs will ask for it:
 
 - **More of the C library** (`notes.md` has the list), then `ucrtbase.dll`.
-- **Loading DLLs while running:** `LoadLibrary`, `GetProcAddress`, and the list of DLLs in the process's block.
-- **Threads,** and waiting for things.
+- **Loading DLLs while running:** `LoadLibrary`, and the list of DLLs in the process's block.
 - **Exceptions,** in place of signals.
 - **Windows on the screen,** which Velora has for no program yet.

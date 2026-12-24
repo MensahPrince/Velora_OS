@@ -11,6 +11,7 @@
 // ============================================================
 
 use crate::ntdll::*;
+use crate::sync::Lock;
 use crate::{Bool, SetLastError, worked};
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -65,12 +66,15 @@ fn bytes(text: &[u16]) -> Vec<u8> {
     String::from_utf16_lossy(text).into_bytes()
 }
 
+/// The current directory is every thread's.
+static CURRENT: Lock = Lock::new();
+
 fn current() -> Vec<u16> {
-    // SAFETY: the kernel made it, or SetCurrentDirectoryW.
-    unsafe {
+    // SAFETY: the kernel made it, or SetCurrentDirectoryW, which has to wait.
+    CURRENT.with(|| unsafe {
         let directory = &(*nt::parameters()).current_directory;
         core::slice::from_raw_parts(directory.buffer, directory.length as usize / 2).to_vec()
-    }
+    })
 }
 
 /// NUL and the console are files that are in every directory, so to say.
@@ -244,9 +248,7 @@ both!(SetCurrentDirectoryW, SetCurrentDirectoryA(path) -> Bool {
         SetLastError(error::PATH_NOT_FOUND);
         return 0;
     };
-    if change(ENTER, path) == 0 {
-        return 0;
-    }
+    let Some(object) = Object::new(path) else { return 0 };
     if starts_with(&whole, "\\\\?\\") {
         whole.drain(..4);
     }
@@ -254,11 +256,17 @@ both!(SetCurrentDirectoryW, SetCurrentDirectoryA(path) -> Bool {
         whole.push(BACKSLASH);
     }
     let length = whole.len() as u16 * 2;
-    // The one before stays where it is: the kernel's isn't from the heap.
-    let buffer = Box::leak(whole.into_boxed_slice()).as_mut_ptr();
-    // SAFETY: the kernel made the parameters.
-    unsafe { (*nt::parameters()).current_directory = UnicodeString { length, maximum_length: length, buffer } };
-    1
+    // SAFETY: `object` is where its attributes say, and the kernel made the
+    // parameters.
+    CURRENT.with(|| unsafe {
+        if !worked(NtVeloraName(ENTER, &object.attributes, null())) {
+            return 0;
+        }
+        // The one before stays where it is: the kernel's isn't from the heap.
+        let buffer = Box::leak(whole.into_boxed_slice()).as_mut_ptr();
+        (*nt::parameters()).current_directory = UnicodeString { length, maximum_length: length, buffer };
+        1
+    })
 });
 
 /// Without the backslash at the end, unless it's the top.

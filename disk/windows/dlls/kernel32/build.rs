@@ -19,6 +19,19 @@ fn main() {
         ("TryEnterCriticalSection", "RtlTryEnterCriticalSection"),
         ("LeaveCriticalSection", "RtlLeaveCriticalSection"),
         ("DeleteCriticalSection", "RtlDeleteCriticalSection"),
+        ("SetCriticalSectionSpinCount", "RtlSetCriticalSectionSpinCount"),
+        // These three all start as zeros.
+        ("InitializeSRWLock", "RtlInitializeSRWLock"),
+        ("InitializeConditionVariable", "RtlInitializeSRWLock"),
+        ("InitOnceInitialize", "RtlInitializeSRWLock"),
+        ("AcquireSRWLockExclusive", "RtlAcquireSRWLockExclusive"),
+        ("TryAcquireSRWLockExclusive", "RtlTryAcquireSRWLockExclusive"),
+        ("ReleaseSRWLockExclusive", "RtlReleaseSRWLockExclusive"),
+        ("AcquireSRWLockShared", "RtlAcquireSRWLockShared"),
+        ("TryAcquireSRWLockShared", "RtlTryAcquireSRWLockShared"),
+        ("ReleaseSRWLockShared", "RtlReleaseSRWLockShared"),
+        ("WakeConditionVariable", "RtlWakeConditionVariable"),
+        ("WakeAllConditionVariable", "RtlWakeAllConditionVariable"),
     ] {
         println!("cargo:rustc-link-arg-cdylib=/export:{name}=ntdll.{real}");
     }

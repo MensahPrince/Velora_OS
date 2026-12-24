@@ -209,7 +209,7 @@ pub fn map(file: &ElfFile, image: &Image, table: PhysFrame, regions: &mut Region
         memory::unmap_user_pages(table, base, pages, offset);
         return Err(error);
     }
-    regions.add(Region { start: base, end: base + image.size, image: true, protection: IMAGE_PROTECTION });
+    regions.add(Region { start: base, end: base + image.size, image: true, protection: IMAGE_PROTECTION, thread: 0 });
     Ok(Mapped { base, entry: if image.entry == 0 { 0 } else { base + image.entry } })
 }
 

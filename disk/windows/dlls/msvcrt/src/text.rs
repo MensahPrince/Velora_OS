@@ -190,3 +190,28 @@ pub unsafe extern "C" fn wcscpy(to: *mut u16, from: *const u16) -> *mut u16 {
     unsafe { copy(to, from) };
     to
 }
+
+/// The number that a text starts with, or 0. One that's too big becomes the
+/// biggest there is.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atoi(text: *const u8) -> i32 {
+    // SAFETY: the caller's string.
+    let text = unsafe { core::slice::from_raw_parts(text, length(text)) };
+    let start = text.iter().position(|c| !matches!(c, b' ' | 9..=13)).unwrap_or(text.len());
+    let (negative, digits) = match &text[start..] {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        rest => (false, rest),
+    };
+    let mut number = 0i32;
+    for digit in digits.iter().take_while(|c| c.is_ascii_digit()).map(|c| (c - b'0') as i32) {
+        number = number.saturating_mul(10);
+        number = if negative { number.saturating_sub(digit) } else { number.saturating_add(digit) };
+    }
+    number
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atol(text: *const u8) -> i32 {
+    unsafe { atoi(text) }
+}

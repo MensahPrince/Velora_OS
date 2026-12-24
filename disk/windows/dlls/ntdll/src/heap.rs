@@ -24,10 +24,10 @@
 
 use crate::calls::{NtAllocateVirtualMemory, NtFreeVirtualMemory};
 use crate::errors::{RtlNtStatusToDosError, RtlSetLastWin32Error};
+use crate::locks::RawLock;
 use crate::message::give_up;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, Ordering};
 use nt::heap::{CREATE_ENABLE_EXECUTE, NO_SERIALIZE, REALLOC_IN_PLACE_ONLY, ZERO_MEMORY};
 use nt::{Handle, Status, THIS_PROCESS, mem, page};
 
@@ -93,8 +93,9 @@ const LISTS: usize = EXACT + 4 * 11;
 struct Heap {
     magic: u32,
     flags: u32,
-    locked: AtomicBool,
-    /// Only for whoever has it locked.
+    /// Zeros are one that's free.
+    lock: RawLock,
+    /// Only for whoever has that.
     inside: Inside,
 }
 
@@ -555,13 +556,12 @@ unsafe fn chunk_of(heap: *mut Heap, block: *const u8) -> Option<*mut Chunk> {
 unsafe fn with_heap<R>(heap: *mut Heap, flags: u32, f: impl FnOnce(&mut Inside) -> R) -> R {
     unsafe {
         let serialize = (flags | (*heap).flags) & NO_SERIALIZE == 0;
-        let locked = &raw const (*heap).locked;
-        while serialize && (*locked).swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
+        if serialize {
+            (*heap).lock.lock();
         }
         let result = f(&mut (*heap).inside);
         if serialize {
-            (*locked).store(false, Ordering::Release);
+            (*heap).lock.unlock();
         }
         result
     }
@@ -749,6 +749,13 @@ pub fn make_process_heap() {
         }
         (*nt::peb()).process_heap = heap;
     }
+}
+
+/// The process's other threads are being ended, by `f`: nobody may be left in
+/// the middle of changing its heap.
+pub fn with_heap_free<R>(f: impl FnOnce() -> R) -> R {
+    // SAFETY: the process always has it.
+    unsafe { with_heap((*nt::peb()).process_heap.cast(), 0, |_| f()) }
 }
 
 struct ProcessHeap;

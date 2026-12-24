@@ -46,6 +46,21 @@ pub const FILE_TOO_LARGE: u32 = 0xC000_0904;
 pub const NO_MORE_FILES: u32 = 0x8000_0006;
 pub const PIPE_BROKEN: u32 = 0xC000_014B;
 pub const UNSUCCESSFUL: u32 = 0xC000_0001;
+pub const OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
+pub const INVALID_CID: u32 = 0xC000_000B;
+pub const INVALID_PARAMETER_MIX: u32 = 0xC000_0030;
+pub const MUTANT_NOT_OWNED: u32 = 0xC000_0046;
+pub const SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xC000_0047;
+pub const SUSPEND_COUNT_EXCEEDED: u32 = 0xC000_004A;
+pub const THREAD_IS_TERMINATING: u32 = 0xC000_004B;
+
+// These aren't errors, but say more than that it worked.
+/// The first of 64: which object it was.
+pub const WAIT_0: u32 = 0;
+pub const ABANDONED_WAIT_0: u32 = 0x80;
+pub const TIMEOUT: u32 = 0x102;
+/// It was there already, and has been opened.
+pub const OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
 
 pub fn of(error: Error) -> u32 {
     match error {

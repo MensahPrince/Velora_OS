@@ -362,6 +362,12 @@ struct Thread {
     /// syscall preempted inside `with_kernel_page_table` must resume under
     /// the kernel's. `None` until it first is switched away from.
     resume_cr3: Option<PhysFrame>,
+    /// How often it's been suspended by itself or another of its process
+    /// (`suspend`): it runs none of its program until that's 0 again.
+    suspended: u32,
+    /// What others wait for by a handle until it ends (src/waitable.rs), if
+    /// its system has that and somebody asked.
+    waitable: Option<Arc<Waitable>>,
     /// Stopped by this signal (SIGTSTP, SIGSTOP, ...) until SIGCONT; 0 when
     /// not stopped (see `stop_current`).
     stopped: u8,
@@ -443,6 +449,7 @@ use crate::personality::{self, Personality};
 use crate::regions::Regions;
 use crate::file::Handle;
 use crate::signal::{SigInfo, SignalState};
+use crate::waitable::Waitable;
 
 /// One slot of a process's descriptor table.
 #[derive(Clone)]
@@ -636,6 +643,8 @@ impl Thread {
             armed: false,
             blocked: false,
             resume_cr3: None,
+            suspended: 0,
+            waitable: None,
             stopped: 0,
             stop_unreported: false,
             continue_unreported: false,
@@ -1213,6 +1222,89 @@ pub fn zap_siblings(status: Option<u32>, exec: bool) -> bool {
         }
         true
     })
+}
+
+/// Tell one thread to end, `pid`, which isn't the running one. If it's the last
+/// of its process by then, the process ends with `status`.
+pub fn zap_thread(pid: Pid, status: u32) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let Some(slot) = slot_of(state, pid) else { return };
+        if let Some(thread) = state.threads[slot].as_mut()
+            && !thread.zapped
+        {
+            thread.zapped = true;
+            thread.exit_status = status;
+            wake_slot(state, slot);
+        }
+    })
+}
+
+/// Suspend thread `pid`, or undo that once. How often it was suspended before,
+/// or None if there's no such thread any more, or it's been too often. (0 can't
+/// be undone, and stays.)
+pub fn suspend(pid: Pid, more: bool) -> Option<u32> {
+    const MOST: u32 = 127; // Windows' limit
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut().expect("scheduler not initialized");
+        let slot = slot_of(state, pid).filter(|&slot| !state.is_zombie(slot))?;
+        let thread = state.threads[slot].as_mut()?;
+        let before = thread.suspended;
+        if more && before >= MOST {
+            return None;
+        }
+        thread.suspended = if more { before + 1 } else { before.saturating_sub(1) };
+        // To stop, or to go on.
+        wake_slot(state, slot);
+        Some(before)
+    })
+}
+
+/// Whether the running thread has to wait until it's resumed.
+pub fn current_suspended() -> bool {
+    with_running(|thread| thread.suspended > 0 && !thread.zapped)
+}
+
+/// What others wait for until the running thread ends, made by `make` from its
+/// pid if there isn't one yet. Under the kernel's page table.
+pub fn current_waitable(make: fn(Pid) -> Arc<Waitable>) -> Arc<Waitable> {
+    if let Some(waitable) = with_running(|thread| thread.waitable.clone()) {
+        return waitable;
+    }
+    let new = make(current_pid());
+    with_running(|thread| thread.waitable = Some(new.clone()));
+    new
+}
+
+/// The same for thread `pid`, if it's of the running process.
+pub fn waitable_of(pid: Pid, make: fn(Pid) -> Arc<Waitable>) -> Option<Arc<Waitable>> {
+    let new = make(pid);
+    let tgid = current_tgid();
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        let state = guard.as_mut()?;
+        let slot = slot_of(state, pid).filter(|&slot| !state.is_zombie(slot))?;
+        let thread = state.threads[slot].as_mut().filter(|thread| thread.tgid == tgid)?;
+        Some(thread.waitable.get_or_insert(new).clone())
+    })
+}
+
+/// The threads of the running process. Under the kernel's page table.
+pub fn current_threads() -> Vec<Pid> {
+    let tgid = current_tgid();
+    let mut found = Vec::with_capacity(MAX_THREADS);
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let Some(state) = guard.as_ref() else { return };
+        for slot in 0..state.top {
+            if is_sibling(state, slot, tgid, NO_THREAD) {
+                found.push(pack_pid(slot, state.slot_generations[slot]));
+            }
+        }
+    });
+    found
 }
 
 /// Whether another thread has told the running one to end.
@@ -2336,6 +2428,18 @@ pub fn requeue(from: Channel, to: Channel, max: usize) -> usize {
     })
 }
 
+/// Wake thread `pid`, whatever it waits for: it looks again.
+pub fn wake_thread(pid: Pid) {
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHEDULER.lock();
+        if let Some(state) = guard.as_mut()
+            && let Some(slot) = slot_of(state, pid)
+        {
+            wake_slot(state, slot);
+        }
+    })
+}
+
 /// Disarm thread `slot`'s wait, and put it back in the ready queue if it
 /// was asleep.
 fn wake_slot(state: &mut SchedulerState, slot: ThreadId) {
@@ -2515,6 +2619,10 @@ pub fn kill_current_thread(reason: impl core::fmt::Display) -> ! {
 /// this should be unreachable). There's always something else to run: the
 /// core's idle thread, if nothing more.
 pub fn exit_current_thread() -> ! {
+    // First for those who wait for it by a handle: that takes the heap.
+    if let Some(waitable) = with_running(|thread| thread.waitable.take()) {
+        with_kernel_page_table(move || waitable.ended());
+    }
     // There's room for one dead thread (`zombie`), so the one before has to
     // be gone. It's freed with interrupts on, if they were, so another
     // thread may exit just after: look again once nothing can come between.
@@ -3817,20 +3925,33 @@ fn fork_trampoline() -> ! {
     if set_child_tid != 0 && crate::user_copy::user_range_ok(set_child_tid, 4, true) {
         crate::user_copy::copy_to_user(set_child_tid, &(pid as u32).to_le_bytes());
     }
+    crate::process::wait_while_stopped(); // or suspended, as it can be from the start
     crate::entry::return_to_user(&frame)
+}
+
+/// What a new thread of a process starts with.
+pub struct NewThread {
+    pub frame: [u64; FORK_FRAME_WORDS],
+    /// Where FS and GS point; the same as the caller's if not given.
+    pub fs_base: Option<u64>,
+    pub gs_base: Option<u64>,
+    /// Where to write 0 and futex-wake when it exits, or 0.
+    pub clear_child_tid: u64,
+    /// Its floating-point registers and settings are as in a new process, not
+    /// the caller's.
+    pub clean_fpu: bool,
+    /// It waits until it's resumed (`suspend`).
+    pub suspended: bool,
+    pub waitable: Option<Arc<Waitable>>,
 }
 
 /// Start a new thread of the running process (`clone` with CLONE_THREAD):
 /// it runs in the same address space, sharing everything a process's
-/// threads share, returns to ring 3 with `frame`'s registers (its own
-/// stack pointer among them), with FS base `tls` if given (CLONE_SETTLS)
-/// or else the caller's, and the caller's signal mask. `clear_child_tid`
-/// is where to write 0 and futex-wake when it exits. Returns its thread
-/// id, or `None` if the thread table is full.
+/// threads share, returns to ring 3 with `new.frame`'s registers (its own
+/// stack pointer among them), and has the caller's signal mask. Returns its
+/// thread id, or `None` if the thread table is full.
 pub fn spawn_thread(
-    frame: [u64; FORK_FRAME_WORDS],
-    tls: Option<u64>,
-    clear_child_tid: u64,
+    new: NewThread,
     kernel_mapper: &mut OffsetPageTable,
     mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
@@ -3841,7 +3962,7 @@ pub fn spawn_thread(
         }
         let page_table = current_page_table();
         let child = spawn_isolated_inner(fork_trampoline, None, page_table, current_personality(), kernel_mapper, mapper, frame_allocator)?;
-        let fs_base = tls.unwrap_or_else(|| FsBase::read().as_u64());
+        let fs_base = new.fs_base.unwrap_or_else(|| FsBase::read().as_u64());
         let (caller_page_table, flags) = Cr3::read();
         let mut guard = SCHEDULER.lock();
         let state = guard.as_mut().expect("scheduler not initialized");
@@ -3873,11 +3994,15 @@ pub fn spawn_thread(
         thread.execed = execed;
         thread.exit_signal = exit_signal; // the process's, whichever thread ends it last
         thread.signals = signals;
-        thread.clear_child_tid = clear_child_tid;
+        thread.clear_child_tid = new.clear_child_tid;
         thread.fs_base = fs_base;
-        thread.gs_base = GsBase::read().as_u64();
-        thread.fpu_state.save();
-        thread.fork_frame = Some(frame);
+        thread.gs_base = new.gs_base.unwrap_or_else(|| GsBase::read().as_u64());
+        if !new.clean_fpu {
+            thread.fpu_state.save();
+        }
+        thread.suspended = new.suspended as u32;
+        thread.waitable = new.waitable;
+        thread.fork_frame = Some(new.frame);
         thread.affinity = affinity;
         state.find_core(child_slot);
         unsafe { Cr3::write(caller_page_table, flags) };
@@ -4073,6 +4198,30 @@ pub fn processes() -> Vec<ProcessInfo> {
             });
         }
         out
+    })
+}
+
+/// When thread `pid` of the running process started, and how long it has run,
+/// in nanoseconds, or None if it has ended. With a pid of 0 it's for the
+/// process: since its first thread started, and all its threads together,
+/// without those that have ended.
+pub fn times_of(pid: Pid) -> Option<(u64, u64)> {
+    let tgid = current_tgid();
+    interrupts::without_interrupts(|| {
+        let guard = SCHEDULER.lock();
+        let state = guard.as_ref()?;
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let mut found: Option<(u64, u64)> = None;
+        for slot in (0..state.top).filter(|&slot| is_sibling(state, slot, tgid, NO_THREAD)) {
+            if pid != 0 && pack_pid(slot, state.slot_generations[slot]) != pid {
+                continue;
+            }
+            let Some(thread) = state.threads[slot].as_ref() else { continue };
+            let since = state.core_of(slot).map_or(0, |core| now.saturating_sub(state.cores[core].switched_in));
+            let (started, ran) = found.unwrap_or((u64::MAX, 0));
+            found = Some((started.min(thread.started_nanos), ran + thread.cpu_cycles + since));
+        }
+        found.map(|(started, cycles)| (started, crate::time::cycles_to_nanos(cycles)))
     })
 }
 

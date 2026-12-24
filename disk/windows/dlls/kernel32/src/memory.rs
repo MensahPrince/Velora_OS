@@ -5,6 +5,7 @@
 // ============================================================
 
 use crate::ntdll::*;
+use crate::threads::{every_processor, processors};
 use crate::{Bool, SetLastError, worked};
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -76,20 +77,20 @@ pub struct SystemInfo {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetSystemInfo(information: *mut SystemInfo) {
-    let one_x86_64_processor = SystemInfo {
+    let x86_64 = SystemInfo {
         processor_architecture: 9,
         reserved: 0,
         page_size: 0x1000,
         lowest_address: 0x1_0000,
         highest_address: 0x7FFF_FFFE_FFFF,
-        processor_mask: 1,
-        processors: 1, // which is all Velora uses
+        processor_mask: every_processor(),
+        processors: processors(),
         processor_type: 8664,
         allocation_granularity: 0x1_0000,
         processor_level: 6,
         processor_revision: 0,
     };
-    unsafe { information.write(one_x86_64_processor) };
+    unsafe { information.write(x86_64) };
 }
 
 // ------------------------------------------------------------

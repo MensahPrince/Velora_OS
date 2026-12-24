@@ -4,7 +4,7 @@
 // ============================================================
 
 use core::ffi::{c_char, c_void};
-use nt::Handle;
+use nt::{CriticalSection, Handle};
 
 /// SECURITY_ATTRIBUTES.
 #[repr(C)]
@@ -66,6 +66,19 @@ unsafe extern "system" {
         flags: u32,
         template: Handle,
     ) -> Handle;
+    pub fn CreateThread(
+        security: *const Security,
+        stack: usize,
+        function: *mut c_void,
+        argument: *mut c_void,
+        flags: u32,
+        id: *mut u32,
+    ) -> Handle;
+    pub safe fn ExitThread(code: u32) -> !;
+    pub safe fn ResumeThread(thread: Handle) -> u32;
+    pub fn EnterCriticalSection(section: *mut CriticalSection);
+    pub fn TryEnterCriticalSection(section: *mut CriticalSection) -> i32;
+    pub fn LeaveCriticalSection(section: *mut CriticalSection);
     pub fn DeleteFileA(path: *const c_char) -> i32;
     pub fn DuplicateHandle(
         from: Handle,

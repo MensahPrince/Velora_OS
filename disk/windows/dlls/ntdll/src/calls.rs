@@ -126,3 +126,76 @@ system_call!(20 NtDuplicateObject(
     attributes: u32,
     options: u32,
 ));
+system_call!(21 NtCreateEvent(event: *mut Handle, access: u32, object: *const ObjectAttributes, kind: u32, set: u8));
+system_call!(22 NtSetEvent(event: Handle, before: *mut i32));
+system_call!(23 NtResetEvent(event: Handle, before: *mut i32));
+system_call!(24 NtPulseEvent(event: Handle, before: *mut i32));
+system_call!(25 NtCreateMutant(mutex: *mut Handle, access: u32, object: *const ObjectAttributes, taken: u8));
+system_call!(26 NtReleaseMutant(mutex: Handle, before: *mut i32));
+system_call!(27 NtCreateSemaphore(
+    semaphore: *mut Handle,
+    access: u32,
+    object: *const ObjectAttributes,
+    count: i32,
+    most: i32,
+));
+system_call!(28 NtReleaseSemaphore(semaphore: Handle, count: i32, before: *mut i32));
+system_call!(29 NtOpenEvent(event: *mut Handle, access: u32, object: *const ObjectAttributes));
+system_call!(30 NtOpenMutant(mutex: *mut Handle, access: u32, object: *const ObjectAttributes));
+system_call!(31 NtOpenSemaphore(semaphore: *mut Handle, access: u32, object: *const ObjectAttributes));
+system_call!(32 NtWaitForSingleObject(object: Handle, alertable: u8, time: *const i64));
+system_call!(33 NtWaitForMultipleObjects(count: u32, objects: *const Handle, any: u32, alertable: u8, time: *const i64));
+system_call!(
+    /// Velora's own: a thread that starts at `entry`, with `function` in RBX
+    /// and `argument` in RSI. Flag 1 has it wait to be resumed, and 2 makes its
+    /// handle one that's inherited.
+    34 NtVeloraCreateThread(
+        thread: *mut Handle,
+        entry: *const c_void,
+        function: *mut c_void,
+        argument: *mut c_void,
+        flags: u32,
+        stack: u64,
+        id: *mut u32,
+    )
+);
+system_call!(
+    /// NtTerminateThread, but for the list of threads: see threads.rs.
+    35 NtVeloraEndThread(thread: Handle, status: Status)
+);
+system_call!(36 NtSuspendThread(thread: Handle, before: *mut u32));
+system_call!(37 NtResumeThread(thread: Handle, before: *mut u32));
+system_call!(38 NtQueryInformationThread(
+    thread: Handle,
+    what: u32,
+    buffer: *mut c_void,
+    length: u32,
+    returned: *mut u32,
+));
+system_call!(39 NtSetInformationThread(thread: Handle, what: u32, buffer: *const c_void, length: u32));
+system_call!(40 NtOpenThread(thread: *mut Handle, access: u32, object: *const ObjectAttributes, id: *const [u64; 2]));
+system_call!(41 NtYieldExecution());
+system_call!(
+    /// The number, not a status.
+    42 NtGetCurrentProcessorNumber()
+);
+system_call!(
+    /// Velora's own: if the `size` bytes at `address` are those at `value`,
+    /// wait until somebody wakes it. It may also come back for no reason.
+    43 NtVeloraWaitOnAddress(address: *const c_void, value: *const c_void, size: u64, time: *const i64)
+);
+system_call!(
+    /// Velora's own: wake as many of those.
+    44 NtVeloraWake(address: *const c_void, count: u32)
+);
+system_call!(45 NtQueryPerformanceCounter(counter: *mut i64, frequency: *mut i64));
+system_call!(46 NtQueryObject(object: Handle, what: u32, buffer: *mut c_void, length: u32, returned: *mut u32));
+system_call!(47 NtSetInformationObject(object: Handle, what: u32, buffer: *const c_void, length: u32));
+system_call!(48 NtQueryInformationProcess(
+    process: Handle,
+    what: u32,
+    buffer: *mut c_void,
+    length: u32,
+    returned: *mut u32,
+));
+system_call!(49 NtSetInformationProcess(process: Handle, what: u32, buffer: *const c_void, length: u32));

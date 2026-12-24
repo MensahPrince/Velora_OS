@@ -105,7 +105,7 @@ const WINDOWS_PROGRAMS: &[(&str, &[&str])] =
     &[("winhello", &["kernel32"]), ("wintest", &["kernel32", "ntdll", "winone", "wintwo"]), ("winmemory", &["kernel32", "ntdll"]), ("wininput", &["kernel32", "ntdll"]), ("winlocals", &["kernel32", "ntdll", "winlocal", "wintwo"]), ("winmissing", &["winmissing"])];
 /// Windows programs that MinGW builds, as people build theirs: with its
 /// startup code, and the C library in `msvcrt.dll`.
-const MINGW_PROGRAMS: &[&str] = &["wincrt", "winwords", "winfile"];
+const MINGW_PROGRAMS: &[&str] = &["wincrt", "winwords", "winfile", "winthread", "winpthread"];
 const MINGW: &str = "x86_64-w64-mingw32-gcc";
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
@@ -484,7 +484,9 @@ fn build_fs_image(
                             .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-s", "-Wl,--no-insert-timestamp"])
                             .arg(disk.join("windows").join(format!("{stem}.c")))
                             .arg("-o")
-                            .arg(&program))?;
+                            .arg(&program)
+                            // For threads as on Unix it has a library of its own, in the program.
+                            .args(["-static", "-lpthread"]))?;
                         tree.program(&program, &format!("{stem}.exe"))?;
                     }
                 }
