@@ -911,13 +911,29 @@ pub fn map_user_frame(
         return false;
     }
     let flags = flags | PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-    match unsafe { mapper.map_to_with_table_flags(page, frame, flags, user_table_flags(), &mut GlobalFrameAllocator) } {
+    match map_whole(&mut mapper, page, frame, flags) {
         Ok(flush) => {
             flush.ignore();
             true
         }
         Err(_) => false,
     }
+}
+
+/// Map a page into a program's address space that may be in use. A table
+/// made on the way is linked in before it's cleared, so nothing may come in
+/// between: `count_user_pages`, for another process, would follow what was
+/// in that memory before.
+fn map_whole(
+    mapper: &mut OffsetPageTable,
+    page: x86_64::structures::paging::Page<Size4KiB>,
+    frame: PhysFrame,
+    flags: x86_64::structures::paging::PageTableFlags,
+) -> Result<x86_64::structures::paging::mapper::MapperFlush<Size4KiB>, x86_64::structures::paging::mapper::MapToError<Size4KiB>> {
+    use x86_64::structures::paging::Mapper;
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        mapper.map_to_with_table_flags(page, frame, flags, user_table_flags(), &mut GlobalFrameAllocator)
+    })
 }
 
 /// Unmap the pages covering `range` from the address space rooted at
@@ -1252,7 +1268,7 @@ pub fn map_zero_fill(l4_frame: PhysFrame, addr: u64, offset: VirtAddr, writable:
 /// page-aligned `addr` in the address space rooted at `l4_frame`, which
 /// must have nothing there.
 fn map_marker(l4_frame: PhysFrame, addr: u64, offset: VirtAddr, marker: x86_64::structures::paging::PageTableFlags) -> bool {
-    use x86_64::structures::paging::{Mapper, Page, PageTableFlags};
+    use x86_64::structures::paging::{Page, PageTableFlags};
     let Ok(page) = VirtAddr::try_new(addr).map(Page::<Size4KiB>::containing_address) else { return false };
     if kernel_uses_region(addr, offset) {
         return false;
@@ -1263,7 +1279,7 @@ fn map_marker(l4_frame: PhysFrame, addr: u64, offset: VirtAddr, marker: x86_64::
     let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, offset), offset) };
     let placeholder = PhysFrame::containing_address(PhysAddr::new(0));
     let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-    match unsafe { mapper.map_to_with_table_flags(page, placeholder, flags, user_table_flags(), &mut GlobalFrameAllocator) } {
+    match map_whole(&mut mapper, page, placeholder, flags) {
         Ok(flush) => flush.ignore(),
         Err(_) => return false,
     }
@@ -1676,7 +1692,8 @@ fn walk_user_pages(
 /// How many user pages address space `l4_frame` has mapped (its
 /// resident size: everything is resident, nothing is swapped). A page
 /// shared copy-on-write with another process counts in both, as Linux's
-/// RSS does.
+/// RSS does. Interrupts have to be off since `l4_frame` was known to be in
+/// use, or its process may end and its tables be freed meanwhile.
 pub fn count_user_pages(l4_frame: PhysFrame) -> u64 {
     let offset = physical_memory_offset();
     let mut count = 0;
