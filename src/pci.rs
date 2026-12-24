@@ -298,6 +298,12 @@ impl Device {
         (word as u16, (word >> 16) as u16)
     }
 
+    /// Which errors a PCI Express device has seen: correctable, not fatal,
+    /// fatal, a request it doesn't know (bits 0-3).
+    pub fn express_status(&self) -> u16 {
+        self.capability(CAPABILITY_EXPRESS).map_or(0, |at| (self.read32(at + 8) >> 16) as u16)
+    }
+
     /// Turn on the command register's `bits` (I/O decoding, memory
     /// decoding, bus mastering for DMA, which the bridges on the way have
     /// to allow too).

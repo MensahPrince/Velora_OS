@@ -14,6 +14,10 @@
 // firmware in, section by section, saying which have arrived. The firmware
 // checks its own signature and answers "alive".
 //
+// If its firmware for setting it up says nothing, the one for daily use is
+// tried, which tells whether the program or the PC is at fault; and if the
+// radio was switched off, both again once it's on.
+//
 // It isn't given an interrupt yet: this looks at what it would interrupt
 // for.
 // ============================================================
@@ -43,6 +47,8 @@ const CONTROL: u32 = 0x024;
 const REVISION: u32 = 0x028;
 const LINK: u32 = 0x03C;
 const TO_FIRMWARE_CLEAR: u32 = 0x05C;
+const FROM_FIRMWARE: u32 = 0x048;
+const TO_FIRMWARE: u32 = 0x054;
 const MAILBOX: u32 = 0x088;
 const SHADOWS: u32 = 0x0A8;
 const LINK_QUIRKS: u32 = 0x100;
@@ -58,6 +64,8 @@ const CONFIG_OURS: u32 = 1 << 22;
 const CONFIG_ASK: u32 = 1 << 27;
 
 const CAUSE_ALIVE: u32 = 1 << 0;
+/// It woke up; it has something in software to say; the radio's switch.
+const CAUSES_OTHER: u32 = 1 << 1 | 1 << 3 | 1 << 7 | 1 << 28;
 const CAUSE_FIRMWARE_ERROR: u32 = 1 << 25;
 const CAUSE_SENT: u32 = 1 << 27;
 const CAUSE_HARDWARE_ERROR: u32 = 1 << 29;
@@ -98,6 +106,9 @@ const ADDRESS_LOW: u32 = 0xA0_3080;
 const ADDRESS_HIGH: u32 = 0xA0_3084;
 const RESUME_NOTE: u32 = 0xA0_30B4;
 const SEND_QUEUES_ON: u32 = 0xA0_2C10;
+const SEND_CONTROL: u32 = 0xA0_2DA8;
+/// Queues start and stop by themselves, and there are 31 of them, not 20.
+const SEND_CONTROL_AS_NEEDED: u32 = 1 << 18 | 1 << 0;
 
 // The flow handler's registers.
 const COPY_TO: u32 = 0x19C8;
@@ -122,6 +133,18 @@ const RECEIVE_IDLE: u32 = 1 << 24;
 /// On, whatever its queue says, telling the PC, in buffers of 4 KiB (0),
 /// after 17 units of 32 microseconds, in a ring of 256 (2 to the 8th).
 const RECEIVE_ON: u32 = 1 << 31 | 1 << 2 | 1 << 12 | 0x11 << 4 | 8 << 20;
+/// Where each send queue's ring is.
+const SEND_QUEUES: usize = 31;
+const fn send_ring_at(queue: usize) -> u32 {
+    let (first, start) = match queue {
+        0..16 => (0, 0x19D0),
+        16..20 => (16, 0x1BF0),
+        _ => (20, 0x1B20),
+    };
+    start + 4 * (queue - first) as u32
+}
+/// 256 entries of 128 bytes.
+const SEND_RING_PAGES: u64 = 8;
 /// Which sections have arrived: a bit each, and the second processor's in
 /// the upper half.
 const ARRIVED: u32 = 0x1AF0;
@@ -244,6 +267,15 @@ impl Receiver {
         Ok(receiver)
     }
 
+    /// Forget what a stopped card said.
+    fn clear(&mut self) {
+        unsafe {
+            core::ptr::write_bytes(virt(self.status), 0, 16);
+            core::ptr::write_bytes(virt(self.buffers), 0, BUFFERS * PAGE as usize);
+        }
+        self.next = 0;
+    }
+
     /// Tell the card where it all is, and turn receiving on.
     fn start(&self, registers: Registers) {
         for at in [RECEIVE_CONFIG, RECEIVE_TAIL_INSIDE, RECEIVE_FLUSH, RECEIVE_HEAD, RECEIVE_TAIL] {
@@ -290,6 +322,27 @@ pub fn read_messages(buffer: &[u8], messages: &mut Vec<Message>) {
     }
 }
 
+/// The memory the card uses, allocated once however often it's started.
+struct Buffers {
+    receiver: Receiver,
+    keep_warm: u64,
+    /// An empty ring for all the send queues: none is used yet.
+    send_ring: u64,
+    /// What sections are copied through.
+    through: u64,
+}
+
+impl Buffers {
+    fn new() -> Result<Buffers, String> {
+        Ok(Buffers {
+            receiver: Receiver::new()?,
+            keep_warm: pages(1)?,
+            send_ring: pages(SEND_RING_PAGES)?,
+            through: pages((COPY_MOST as u64).div_ceil(PAGE))?,
+        })
+    }
+}
+
 struct Card<'a> {
     device: &'a pci::Device,
     registers: Registers,
@@ -312,13 +365,30 @@ pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<Ma
         return Err(String::from("it doesn't answer"));
     }
     crate::serial_println!("[wifi]  {}: chip {:x}", name, revision);
-    let result = card.run(firmware, revision);
-    card.stop();
-    result
+    crate::serial_println!("[wifi]  {}: as found: {}", name, card.state());
+    let mut buffers = Buffers::new()?;
+    loop {
+        for (program, sections) in [("setup", firmware.setup()), ("daily", firmware.daily())] {
+            let result = card.run(firmware, sections, program, revision, &mut buffers);
+            card.stop();
+            if let Some(mac) = result? {
+                return Ok(mac);
+            }
+        }
+        if card.radio_allowed() {
+            return Err(String::from("none of its firmware starts"));
+        }
+        crate::serial_println!("[wifi]  {}: none of its firmware starts. It's tried again if its radio is switched on", name);
+        while !card.radio_allowed() {
+            scheduler::Wait::new(&[], Some(uptime_nanos() + 500_000_000)).sleep();
+        }
+        crate::serial_println!("[wifi]  {}: its radio is on now", name);
+    }
 }
 
 impl Card<'_> {
-    fn run(&self, firmware: &Firmware, revision: u32) -> Result<Mac, String> {
+    /// Start it with one of its programs. None if that says nothing.
+    fn run(&self, firmware: &Firmware, sections: [&[Section]; 2], program: &str, revision: u32, buffers: &mut Buffers) -> Result<Option<Mac>, String> {
         let r = self.registers;
         self.take_over()?;
         r.change(RESET, 0, RESET_ALL);
@@ -326,7 +396,7 @@ impl Card<'_> {
         self.take_over()?;
         self.quiet();
         self.power_up()?;
-        if r.read(CONTROL) & CONTROL_RADIO_ALLOWED == 0 {
+        if !self.radio_allowed() {
             crate::serial_println!("[wifi]  {}: its radio is switched off, by a key or a switch", self.name);
         }
         r.write(TO_FIRMWARE_CLEAR, TO_FIRMWARE_RADIO_OFF | TO_FIRMWARE_BLOCKED);
@@ -336,12 +406,15 @@ impl Card<'_> {
         let (kind, step, dash) = (radio & 3, radio >> 2 & 3, radio >> 4 & 3);
         r.change(CONFIG, CONFIG_STEP | CONFIG_RADIO | CONFIG_OFF, revision & CONFIG_STEP | kind << 10 | dash << 12 | step << 14);
 
-        let mut receiver = Receiver::new()?;
-        r.awake(|_| receiver.start(r))?;
-        let keep_warm = pages(1)?;
+        buffers.receiver.clear();
+        r.awake(|_| buffers.receiver.start(r))?;
         r.awake(|inside| {
             inside.write(SEND_QUEUES_ON, 0);
-            r.write(KEEP_WARM, (keep_warm >> 4) as u32);
+            r.write(KEEP_WARM, (buffers.keep_warm >> 4) as u32);
+            for queue in 0..SEND_QUEUES {
+                r.write(send_ring_at(queue), (buffers.send_ring >> 8) as u32);
+            }
+            inside.change(SEND_CONTROL, 0, SEND_CONTROL_AS_NEEDED);
         })?;
         r.change(SHADOWS, 0, 0x800F_FFFF);
 
@@ -352,17 +425,32 @@ impl Card<'_> {
             return Err(format!("it had an error before its firmware was sent (causes {causes:08x}, {})", self.on_the_bus()));
         }
         let begun = uptime_nanos();
-        self.load(firmware)?;
-        crate::serial_println!("[wifi]  {}: its firmware is in, after {} ms", self.name, (uptime_nanos() - begun) / 1_000_000);
-        self.wait_alive(&mut receiver)?;
-        crate::serial_println!("[wifi]  {}: its firmware is alive", self.name);
-        self.address()
+        self.load(firmware, sections, buffers.through)?;
+        crate::serial_println!("[wifi]  {}: its {} firmware is in, after {} ms", self.name, program, (uptime_nanos() - begun) / 1_000_000);
+        if !self.wait_alive(&mut buffers.receiver)? {
+            return Ok(None);
+        }
+        crate::serial_println!("[wifi]  {}: its {} firmware is alive", self.name, program);
+        self.address().map(Some)
+    }
+
+    fn radio_allowed(&self) -> bool {
+        self.registers.read(CONTROL) & CONTROL_RADIO_ALLOWED != 0
+    }
+
+    /// The registers that tell most about how it is.
+    fn state(&self) -> String {
+        let r = self.registers;
+        format!(
+            "config {:08x}, control {:08x}, reset {:08x}, firmware {:08x} and {:08x}, {}",
+            r.read(CONFIG), r.read(CONTROL), r.read(RESET), r.read(FROM_FIRMWARE), r.read(TO_FIRMWARE), self.on_the_bus()
+        )
     }
 
     /// How it fares on the PCI bus.
     fn on_the_bus(&self) -> String {
         let (command, status) = self.device.command_and_status();
-        format!("PCI command {command:04x}, status {status:04x}")
+        format!("PCI command {command:04x}, status {status:04x}, errors {:04x}", self.device.express_status())
     }
 
     /// Have it be ours, not the PC's management firmware's.
@@ -416,14 +504,13 @@ impl Card<'_> {
         Ok(())
     }
 
-    fn load(&self, firmware: &Firmware) -> Result<(), String> {
+    fn load(&self, firmware: &Firmware, sections: [&[Section]; 2], through: u64) -> Result<(), String> {
         let r = self.registers;
         r.awake(|inside| {
             inside.write(RESUME_NOTE, 0x0101_0101);
             inside.write(RELEASE_PROCESSOR, RELEASE_PROCESSOR_NOW);
         })?;
-        let through = pages((COPY_MOST as u64).div_ceil(PAGE))?;
-        for (processor, sections) in firmware.setup().into_iter().enumerate() {
+        for (processor, sections) in sections.into_iter().enumerate() {
             let shift = processor * 16;
             for (index, section) in sections.iter().enumerate() {
                 self.copy(section, firmware.data(section), through)
@@ -432,7 +519,7 @@ impl Card<'_> {
                 let arrived = (1u32 << (index + 1)) - 1;
                 r.awake(|_| r.change(ARRIVED, 0, arrived << shift))?;
             }
-            r.write(CAUSES_WANTED, CAUSE_SENT | CAUSE_RECEIVED | CAUSE_ALIVE | CAUSE_FIRMWARE_ERROR | CAUSE_HARDWARE_ERROR);
+            r.write(CAUSES_WANTED, CAUSE_SENT | CAUSE_RECEIVED | CAUSE_ALIVE | CAUSE_FIRMWARE_ERROR | CAUSE_HARDWARE_ERROR | CAUSES_OTHER);
             r.awake(|_| r.write(ARRIVED, if processor == 0 { 0xFFFF } else { !0 }))?;
         }
         Ok(())
@@ -471,7 +558,9 @@ impl Card<'_> {
         Ok(())
     }
 
-    fn wait_alive(&self, receiver: &mut Receiver) -> Result<(), String> {
+    /// Whether the firmware says it's alive. If not, what there is to know
+    /// is logged.
+    fn wait_alive(&self, receiver: &mut Receiver) -> Result<bool, String> {
         let r = self.registers;
         let mut answer = None;
         wait(2000, || {
@@ -490,14 +579,20 @@ impl Card<'_> {
                 if data.len() != ALIVE_SIZE {
                     crate::serial_println!("[wifi]  {}: it says so in {} bytes, not {}", self.name, data.len(), ALIVE_SIZE);
                 }
-                Ok(())
+                Ok(true)
             }
             (Some(_), status) => Err(format!("its firmware started but isn't well (status {:04x})", status.unwrap_or(0))),
             (None, _) => {
                 let causes = r.read(CAUSES);
-                let processors = r.awake(|inside| (inside.read(PROCESSOR_1_STATUS), inside.read(PROCESSOR_2_STATUS)));
-                let (first, second) = processors.unwrap_or((!0, !0));
-                Err(format!("its firmware doesn't start (causes {causes:08x}, processors {first:08x} and {second:08x})"))
+                let state = self.state();
+                let inside = r.awake(|inside| {
+                    [inside.read(PROCESSOR_1_STATUS), inside.read(PROCESSOR_2_STATUS), r.read(ARRIVED), r.read(RECEIVE_CONFIG), r.read(RECEIVE_STATE), r.read(RECEIVE_HEAD)]
+                });
+                let [first, second, arrived, config, receiving, head] = inside.unwrap_or([!0; 6]);
+                crate::serial_println!("[wifi]  {}: it doesn't start (causes {:08x}, processors {:08x} and {:08x})", self.name, causes, first, second);
+                crate::serial_println!("[wifi]  {}: {}", self.name, state);
+                crate::serial_println!("[wifi]  {}: sections {:08x}, receiving {:08x} {:08x} {:08x}", self.name, arrived, config, receiving, head);
+                Ok(false)
             }
         }
     }

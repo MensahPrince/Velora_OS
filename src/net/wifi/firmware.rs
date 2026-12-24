@@ -39,7 +39,6 @@ pub struct Firmware {
     /// Which radio it's for: a kind, a step and a dash, of 2 bits each.
     pub radio: u32,
     setup: Vec<Section>,
-    #[allow(dead_code)] // for joining a network
     daily: Vec<Section>,
 }
 
@@ -91,6 +90,11 @@ impl Firmware {
     /// second, of the image for setting it up.
     pub fn setup(&self) -> [&[Section]; 2] {
         self.parts(&self.setup)
+    }
+
+    /// The same of the image for daily use.
+    pub fn daily(&self) -> [&[Section]; 2] {
+        self.parts(&self.daily)
     }
 
     fn parts<'a>(&self, sections: &'a [Section]) -> [&'a [Section]; 2] {

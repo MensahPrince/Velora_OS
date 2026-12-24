@@ -76,6 +76,7 @@ fn firmware_is_read() {
     let firmware = Firmware::parse(whole()).unwrap();
     assert_eq!(firmware.version, "test/1");
     assert_eq!(firmware.radio, 0x0033_0018);
+    assert_eq!(firmware.daily().map(|part| part.len()), [2, 1]);
     let [first, second] = firmware.setup();
     assert_eq!(first.iter().map(|s| (s.address, firmware.data(s))).collect::<Vec<_>>(), [(0x40_4000, &b"one"[..]), (0, b"two two")]);
     assert_eq!(second.iter().map(|s| (s.address, firmware.data(s))).collect::<Vec<_>>(), [(0x40_5000, &b"three"[..])]);
