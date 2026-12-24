@@ -24,12 +24,14 @@ The kernel took some things as given that a BIOS sets up and UEFI firmware needn
 - **The same disk** starts both ways in QEMU and in VirtualBox 7.2, with the keyboard, network and powering off working. Restarting was tried with UEFI in QEMU.
 - **Other machines in QEMU,** with UEFI: 4.5 GB of memory with 4 processors, a virtio screen, a plain memory screen (800x600), and no screen at all.
 
-**Not tried:** a real PC, and VMware.
+**A real PC:** started from a USB stick on a ThinkPad (`stick.md`).
+
+**Not tried:** VMware.
 
 ## Where it falls short
 
 - **Secure Boot** has to be off: the loader isn't signed.
-- **No files on a real PC started from a USB stick,** since there's no USB driver. A small filesystem in memory, loaded with the kernel, is next. A laptop's own keyboard usually works as the old kind; a USB one works only if the firmware imitates that.
+- **No USB driver.** From a USB stick, the files are read into memory by the loader instead (`stick.md`). A laptop's own keyboard usually works as the old kind; a USB one works only if the firmware imitates that.
 - **The screen's size** is the firmware's choice.
 - **5-level page tables** (some servers) aren't supported: the loader says so and stops.
 - **The pixels of a red-first screen** have only been checked by the test, as none of these machines has one.

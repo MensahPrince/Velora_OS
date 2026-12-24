@@ -14,6 +14,11 @@ fn main() {
         ("HeapReAlloc", "RtlReAllocateHeap"),
         ("HeapSize", "RtlSizeHeap"),
         ("HeapValidate", "RtlValidateHeap"),
+        ("InitializeCriticalSection", "RtlInitializeCriticalSection"),
+        ("EnterCriticalSection", "RtlEnterCriticalSection"),
+        ("TryEnterCriticalSection", "RtlTryEnterCriticalSection"),
+        ("LeaveCriticalSection", "RtlLeaveCriticalSection"),
+        ("DeleteCriticalSection", "RtlDeleteCriticalSection"),
     ] {
         println!("cargo:rustc-link-arg-cdylib=/export:{name}=ntdll.{real}");
     }

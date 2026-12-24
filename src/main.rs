@@ -88,6 +88,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // `translate_addr_inner` and is kept for reference).
     
 
+    // Started by the UEFI loader, there's more than the `BootInfo` says.
+    let handoff = unsafe { velora_os::handoff::Handoff::after(boot_info as *const BootInfo as *const u8) };
+    let files = handoff.filter(|handoff| handoff.files != 0).map(|handoff| (handoff.files, handoff.files_size));
+
     let mut mapper = unsafe { memory::init(phys_mem_offset) };
     // Global rather than a local variable (unlike `mapper` above): an
     // isolated thread's address space, once it exits, is freed from
@@ -104,25 +108,20 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // fork's copy-on-write share counts.
     memory::init_shares();
 
-    // The heap exists now, so the (heap-allocated) scancode queue and the
-    // scheduler's (also heap-backed) ready queue can both be created, and
-    // it's then safe to let hardware interrupts — including the timer,
-    // which now drives preemptive scheduling — start firing.
-    velora_os::task::keyboard::init_queue();
-    velora_os::task::keyboard::init_controller();
-    velora_os::scheduler::init();
-    velora_os::scheduler::set_current_name(b"kernel");
-    velora_os::enable_interrupts();
+    // (It looks at VGA's text, which UEFI's PCs needn't have.)
+    if handoff.is_none() {
+        run_bringup_demo(&mut mapper, &mut frame_allocator);
+    }
 
-    run_bringup_demo(&mut mapper, &mut frame_allocator);
-
-    // The screen: pixels, if the firmware has set them up, or there's a
-    // display it knows how to ask for them,
-    // or else VGA's text mode, as so far. Then keep what scrolls off the
-    // top of it, for Shift+PageUp.
-    let handoff = unsafe { velora_os::handoff::Handoff::after(boot_info as *const BootInfo as *const u8) };
+    // The screen, before anything that a real PC may do differently, so
+    // what goes wrong can be seen: pixels, if the firmware has set them up,
+    // or there's a display it knows how to ask for them, or else VGA's text
+    // mode, as so far. Then keep what scrolls off the top of it, for
+    // Shift+PageUp. Started from a USB stick, there may be nothing else to
+    // show how the start goes, so it says so there.
+    #[cfg(not(test))]
+    velora_os::serial::show_on_screen(files.is_some());
     serial_println!("[boot]  started by {}", if handoff.is_some() { "UEFI" } else { "a BIOS" });
-    velora_os::acpi::init(handoff.map(|handoff| handoff.acpi).filter(|address| *address != 0));
     let screen = handoff
         .and_then(|handoff| velora_os::framebuffer::Framebuffer::from_firmware(&handoff.screen))
         .or_else(|| velora_os::framebuffer::Framebuffer::probe(&velora_os::pci::scan()));
@@ -132,19 +131,35 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         _ => serial_println!("[fb]    no display it knows: staying in text mode"),
     }
     velora_os::vga_buffer::enable_scrollback();
+    velora_os::acpi::init(handoff.map(|handoff| handoff.acpi).filter(|address| *address != 0));
+
+    // The heap exists now, so the (heap-allocated) scancode queue and the
+    // scheduler's (also heap-backed) ready queue can both be created, and
+    // it's then safe to let hardware interrupts — including the timer,
+    // which now drives preemptive scheduling — start firing.
+    velora_os::task::keyboard::init_queue();
+    velora_os::task::keyboard::init_controller();
+    velora_os::scheduler::init();
+    velora_os::scheduler::set_current_name(b"kernel");
+    velora_os::enable_interrupts();
+    // The clock and the timer's interrupts, which everything that waits needs.
+    velora_os::time::settle();
 
     // The disks (src/disk.rs): find them, and read the first sector of each
     // back. One of them is the disk this kernel itself just booted from,
     // and has the boot signature the BIOS required there: proof against an
     // independently-known-correct disk, not just "the driver agrees with
-    // itself".
-    velora_os::disk::init();
+    // itself". Or the loader has put the files in memory, and then no disk
+    // is touched.
+    velora_os::disk::init(files);
     let disks = velora_os::disk::all();
     let bootable = disks.iter().find(|disk| {
         let mut sector = [0u8; velora_os::disk::SECTOR_SIZE];
         disk.drive.read(0, &mut [&mut sector]).is_ok() && sector[510..] == [0x55, 0xAA]
     });
-    if disks.is_empty() {
+    if files.is_some() {
+        // Memory has no boot sector.
+    } else if disks.is_empty() {
         println!("No disk on an IDE or SATA (AHCI) controller, so there are no files.");
         serial_println!("[disk]  no disk on an IDE or SATA controller");
     } else if let Some(disk) = bootable {
@@ -657,13 +672,64 @@ fn panic(info: &PanicInfo) -> ! {
     // Disable interrupts so the timer/keyboard handlers can't keep printing
     // and scroll the panic message off screen while we're halted.
     x86_64::instructions::interrupts::disable();
-    velora_os::serial_println!("PANIC: {}", info);
     // Showing it may be what panicked: then the serial port has to do.
-    if !PANICKED.swap(true, Ordering::Relaxed) {
+    let first = !PANICKED.swap(true, Ordering::Relaxed);
+    velora_os::serial::show_on_screen(false);
+    velora_os::serial::unlock_for_panic();
+    let mut messages = [0; 1200];
+    let from = velora_os::serial::messages_end().saturating_sub(messages.len());
+    let count = velora_os::serial::read_messages(from, &mut messages);
+    velora_os::serial_println!("PANIC: {}", info);
+    if first {
         velora_os::vga_buffer::unlock_for_panic();
-        println!("{}", info);
+        // Everything there is to know, for a photo of the screen: the last
+        // messages, from the start of a line, what happened, and where.
+        let messages = &messages[..count];
+        let start = messages.iter().position(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+        println!("\x1bcVelora has stopped: something went wrong in its kernel. Please take a photo of this.\n");
+        for part in messages[start..].utf8_chunks() {
+            velora_os::print!("{}", part.valid());
+        }
+        println!("\n{}", info);
+        println!("\nReturn addresses on the stack, newest first:");
+        print_return_addresses();
+        println!("\nHold the power button to switch off.");
     }
     velora_os::hlt_loop();
+}
+
+/// Every number on the stack from here on that's an address in the kernel's
+/// code: the way here, with a few old ones between. `addr2line` on the
+/// build machine turns them into names.
+#[cfg(not(test))]
+fn print_return_addresses() {
+    unsafe extern "C" {
+        // From the linker: the first address, and the one after the code.
+        static __executable_start: u8;
+        static etext: u8;
+    }
+    let code = (&raw const __executable_start as u64)..(&raw const etext as u64);
+    let here = 0u64;
+    let mut at = &raw const here;
+    let mut left = 24;
+    // To the end of this page and the next, if that's still the stack.
+    for _ in 0..1024 {
+        if at as u64 % 4096 == 0 && !velora_os::memory::is_mapped(at as u64) {
+            break;
+        }
+        let value = unsafe { at.read_volatile() };
+        if code.contains(&value) {
+            velora_os::print!("{:x} ", value);
+            velora_os::serial_print!("{:x} ", value);
+            left -= 1;
+            if left == 0 {
+                break;
+            }
+        }
+        at = unsafe { at.add(1) };
+    }
+    println!();
+    velora_os::serial_println!();
 }
 
 // This panic handler runs during tests.
@@ -684,8 +750,12 @@ fn panic(info: &PanicInfo) -> ! {
 #[cfg(not(test))]
 fn init_loop() -> ! {
     use velora_os::{power, println, scheduler};
+    velora_os::serial::show_on_screen(false); // it's the shell's from here
     println!("BusyBox shell. Type `help` for the built-in commands, `busybox` for the rest.");
     println!("`poweroff`, `reboot` or `halt` (or `shutdown`) stops or restarts Velora.");
+    if velora_os::disk::all().iter().any(|disk| disk.drive == velora_os::disk::Drive::Memory) {
+        println!("Everything is in memory: this PC's disks aren't touched, and what you save is gone when Velora stops.");
+    }
     scheduler::set_current_name(b"init");
     power::become_init();
     // The network is set up beside the shell: with no DHCP server about,

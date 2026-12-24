@@ -21,9 +21,12 @@
 // ============================================================
 
 mod console;
+mod files;
 pub mod pe;
 mod status;
 mod virtual_memory;
+
+pub use files::velora_path;
 
 use super::Personality;
 use crate::elf::{self, ElfFile, LoadedProgram, STACK_END, STACK_LIMIT, Source, StartInfo};
@@ -59,6 +62,22 @@ const NT_QUERY_VOLUME_INFORMATION_FILE: u32 = 8;
 /// Velora's own: the console's settings. (On Windows that's a request to the
 /// console's driver.)
 const NT_VELORA_CONSOLE: u32 = 9;
+const NT_DELAY_EXECUTION: u32 = 10;
+const NT_CREATE_FILE: u32 = 11;
+const NT_CLOSE: u32 = 12;
+const NT_QUERY_INFORMATION_FILE: u32 = 13;
+const NT_SET_INFORMATION_FILE: u32 = 14;
+const NT_QUERY_DIRECTORY_FILE: u32 = 15;
+const NT_FLUSH_BUFFERS_FILE: u32 = 16;
+const NT_QUERY_FULL_ATTRIBUTES_FILE: u32 = 17;
+/// Velora's own: delete or rename a file, or make a directory the current one.
+const NT_VELORA_NAME: u32 = 18;
+const NT_QUERY_SYSTEM_TIME: u32 = 19;
+const NT_DUPLICATE_OBJECT: u32 = 20;
+
+/// From the start of 1601, where Windows counts time from, to that of 1970,
+/// in seconds.
+const TO_1970: u64 = 11_644_473_600;
 
 /// "MZ", as every Windows program begins. DOS ones do too: `pe::read` tells.
 fn recognizes(header: &[u8]) -> bool {
@@ -200,6 +219,7 @@ fn parameters(start: &StartInfo) -> Result<Block, Error> {
     for (at, fd) in [(0x20, 0), (0x28, 1), (0x30, 2)] {
         block.put_u64(at, handle_of(fd)); // StandardInput, Output, Error
     }
+    block.put_string(0x38, &files::current_directory())?; // CurrentDirectory
     block.put_string(0x60, &windows_path(start.execfn))?; // ImagePathName
     block.put_string(0x70, &wide(&command_line(start.argv)))?; // CommandLine
     // The environment: each string with its NUL, and one more at the end.
@@ -312,6 +332,17 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         NT_READ_FILE => read_file(frame),
         NT_QUERY_VOLUME_INFORMATION_FILE => query_volume(frame),
         NT_VELORA_CONSOLE => console::control(frame.r10, frame.rdx as u32, frame.r8),
+        NT_DELAY_EXECUTION => delay(frame.rdx),
+        NT_CREATE_FILE => files::create(frame),
+        NT_CLOSE => files::close(frame.r10),
+        NT_QUERY_INFORMATION_FILE => files::query(frame),
+        NT_SET_INFORMATION_FILE => files::set(frame),
+        NT_QUERY_DIRECTORY_FILE => files::query_directory(frame),
+        NT_FLUSH_BUFFERS_FILE => files::flush(frame.r10, frame.rdx),
+        NT_QUERY_FULL_ATTRIBUTES_FILE => files::query_name(frame.r10, frame.rdx),
+        NT_VELORA_NAME => files::change_name(frame.r10 as u32, frame.rdx, frame.r8),
+        NT_QUERY_SYSTEM_TIME => query_time(frame.r10),
+        NT_DUPLICATE_OBJECT => files::duplicate(frame),
         number => {
             crate::serial_println!("[windows] unknown call {}", number);
             Err(Failure::Core(Error::NoSuchCall))
@@ -404,7 +435,8 @@ fn write_file(frame: &SyscallFrame) -> Result<(), Failure> {
     let written = match crate::socket::write(fd, buffer, length) {
         Some(result) if result == -Error::InterruptedEarly => return Err(Error::InterruptedEarly.into()),
         Some(result) => u64::try_from(result).map_err(|_| Error::NoReader)?,
-        None => write_bytes(fd, buffer, length)?,
+        // The handle is open: it's just not for writing.
+        None => write_bytes(fd, buffer, length).map_err(|error| if error == Error::NotOpen { Error::AccessDenied } else { error })?,
     };
     if written > 0 && crate::inotify::watched() {
         with_kernel_page_table(|| file::tell(fd, crate::inotify::IN_MODIFY));
@@ -448,6 +480,41 @@ fn read_file(frame: &SyscallFrame) -> Result<(), Failure> {
     let mut done = [0; 16];
     done[8..].copy_from_slice(&read.to_le_bytes());
     Ok(write(status_block, &done)?)
+}
+
+/// In units of 100 ns since 1601.
+fn system_time(seconds: u64, nanos: u64) -> u64 {
+    (seconds + TO_1970) * 10_000_000 + nanos / 100
+}
+
+/// NtQuerySystemTime(&time).
+fn query_time(out: u64) -> Result<(), Failure> {
+    let (seconds, nanos) = crate::time::now();
+    Ok(write(out, &system_time(seconds, nanos).to_le_bytes())?)
+}
+
+/// NtDelayExecution(alertable, &time): sleep. The time is in units of 100 ns:
+/// how long if it's negative, or until when, since the start of 1601.
+fn delay(time: u64) -> Result<(), Failure> {
+    let time = i64::from_le_bytes(read(time)?);
+    let now = crate::time::uptime_nanos();
+    let length = if time <= 0 {
+        time.unsigned_abs().saturating_mul(100)
+    } else {
+        let (seconds, nanos) = crate::time::now();
+        (time as u64).saturating_sub(system_time(seconds, nanos)).saturating_mul(100)
+    };
+    let deadline = now.saturating_add(length);
+    let wait = scheduler::Wait::new(&[], Some(deadline));
+    while crate::time::uptime_nanos() < deadline {
+        // Only something that ends the program does this: a stop is over when
+        // it returns.
+        if process::interrupted() {
+            return Err(Error::InterruptedEarly.into());
+        }
+        wait.sleep();
+    }
+    Ok(())
 }
 
 /// NtQueryVolumeInformationFile(file, status_block, buffer, length, class):
@@ -531,8 +598,7 @@ fn protection_value(protection: memory::Protection) -> u32 {
 
 /// NtVeloraMapDll(&name, &base): map the DLL called `name` (a UNICODE_STRING,
 /// with no directory) and say where. Velora's own come first; then whatever
-/// is beside the program. File names are case-sensitive here and DLL names
-/// aren't, so it's looked for as written and in lower case.
+/// is beside the program, whatever the capitals.
 fn map_dll(name: u64, base: u64) -> Result<(), Failure> {
     const LONGEST: usize = 255;
     let string: [u8; 16] = read(name)?;
@@ -557,13 +623,11 @@ fn map_dll(name: u64, base: u64) -> Result<(), Failure> {
         let lower = name.to_ascii_lowercase();
         let program = scheduler::current_exe();
         let beside = program.rsplit_once('/').map_or("", |(directory, _)| directory);
-        let places = [(SYSTEM, &lower), (beside, &name), (beside, &lower)];
-        let mut found = Err(Error::NotFound);
-        for (directory, name) in places {
-            found = file::open_inode(&alloc::format!("{directory}/{name}"));
-            if !matches!(found, Err(Error::NotFound)) {
-                break;
-            }
+        let mut found = file::open_inode(&alloc::format!("{SYSTEM}/{lower}"));
+        if matches!(found, Err(Error::NotFound))
+            && let Some(path) = files::look_for(&alloc::format!("{beside}/{name}"))
+        {
+            found = file::open_inode(&path);
         }
         let dll = ElfFile::new(Source::File(found?));
         let image = pe::read(&dll)?;

@@ -1,0 +1,48 @@
+# Starting on a real PC, from a USB stick
+
+This is branch `feat/usb-start`: Velora starts from a USB stick and runs from memory, without touching the PC's own disk. **It runs on a real PC:** the ThinkPad it's developed on (2026-12-24).
+
+## Making the stick
+
+`scripts/make-stick.sh` makes two things. It only makes files, and never writes to a stick.
+
+- **`target/stick/`**: copy what's in it to a stick with a FAT32 partition. Nothing else on the stick changes.
+- **`target/stick.img`**: an image to write over a whole stick, which erases it.
+
+Then, on the PC: Secure Boot off, and choose the stick in the firmware's boot menu (F12 on a ThinkPad).
+
+## How it works
+
+- **The loader** (`uefi/`, built with `--stick`) reads the files from the stick into memory, using the firmware, so Velora needs no USB driver. It reads only the stick it was started from. It checks a checksum and stops with a message if anything's wrong.
+- **`FILES.PAK`** is the same volume as `fs.img`, without its empty parts: 68 MB rather than 256.
+- **The disks stay out of it.** `disk::init` (`src/disk.rs`) is told that the files are in memory, and returns before the IDE and SATA drivers are started. The volume is `/dev/ram0`.
+- **What you save is gone** when Velora stops. The shell says so as it starts.
+
+## What a real PC does differently
+
+- **The old timer (8254) may be switched off,** as it is on many PCs since about 2016. Velora measured its clock with it, waiting without end. Now the wait ends, and the HPET takes over, on the same interrupt line (`settle` in `src/time.rs`). It also takes over if the timer runs but its interrupts don't come.
+- **There's no serial port,** which is where Velora's messages went. They're on the screen as it starts now, and `dmesg` shows them later.
+- **A crash can only be read off the screen.** It now has the last messages, what happened, and the addresses that lead there, to be photographed. `addr2line -Cfpe target/stick-kernel ADDRESS...` gives their places in the source. `make-stick.sh` keeps that file, so don't make a new stick before reading an old one's crash.
+- **The screen is set up before** the keyboard, interrupts and clock, so trouble with those can be seen.
+
+If the last line on the screen is "Velora: starting the kernel", it stopped before it could draw.
+
+## Tests
+
+**On the ThinkPad:** the shell, with the laptop's own keyboard and its 1366x768 screen, all 8 GB of memory, the right date, and `sleep 5` taking 5.00 seconds. The old timer works there, so the HPET wasn't needed. Neovim and the Windows programs run, and `poweroff` switches it off. The network cards have no driver yet.
+
+**In QEMU:**
+
+- **The PC's disk isn't touched.** A virtual PC had a second disk with a Velora volume on it, which the drivers would have mounted. From the kernel's first message to the end, the disk's counters and its controller's registers didn't change, and neither did its contents. With the ordinary loader the same check does see the disk being used.
+- **Without the old timer:** starts, `sleep 2` takes 2.00 seconds, and the timer tests pass. Without the HPET as well, it says that there's no timer.
+- **Without a serial port,** at 1920x1080: starts.
+- **With 7.6 GB of memory:** starts, and Neovim, git and a Windows program run.
+- **A damaged `FILES.PAK`** and a missing one: refused, saying why.
+- **All test programs** pass on SATA as before, and `cargo test` does.
+
+`crashtest` fails if there's more than about 700 MB of memory: it fills the disk cache, a quarter of memory, and the volume has no room for that. It does the same on a disk.
+
+## Not there yet
+
+- Keeping files, which needs USB drivers.
+- The network: this laptop's card (Intel I219-V) is next.

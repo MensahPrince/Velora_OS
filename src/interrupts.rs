@@ -523,6 +523,7 @@ unsafe extern "C" fn timer_entry() {
 // long time from now. Acknowledging the interrupt has to happen right
 // away regardless, or the PIC would never deliver another timer interrupt.
 extern "C" fn timer_interrupt(frame: &mut TrapFrame) {
+    crate::time::count_tick();
     unsafe {
         PICS.lock()
             .notify_end_of_interrupt(InterruptIndex::Timer.as_u8());

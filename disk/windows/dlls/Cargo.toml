@@ -2,7 +2,7 @@
 # them, for Windows, and puts them in /windows/system32 on the disk.
 
 [workspace]
-members = ["nt", "ntdll", "kernel32"]
+members = ["nt", "ntdll", "kernel32", "msvcrt"]
 resolver = "3"
 
 [workspace.package]

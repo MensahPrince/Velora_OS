@@ -4,10 +4,15 @@
 // Serial output goes to YOUR terminal outside QEMU —
 // this is how tests report results back to you.
 //
+// The last messages are kept in memory too, for `dmesg` and for the crash
+// screen: a real PC seldom has a serial port.
+//
 // VGA  → text appears inside the QEMU window (user facing)
 // Serial → text appears in your terminal (developer/testing)
 // ============================================================
 
+use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 use lazy_static::lazy_static;
 use spin::Mutex;
 
@@ -38,6 +43,91 @@ lazy_static! {
     };
 }
 
+/// Whether there's a serial port at all: its scratch register keeps what's
+/// written there. Without one, waiting for it to be ready might never end.
+fn present() -> bool {
+    use x86_64::instructions::port::Port;
+    lazy_static! {
+        static ref PRESENT: bool = {
+            let mut scratch = Port::<u8>::new(0x3F8 + 7);
+            [0x5A, 0xA5].into_iter().all(|value| unsafe {
+                scratch.write(value);
+                scratch.read() == value
+            })
+        };
+    }
+    *PRESENT
+}
+
+/// How many bytes of messages are kept.
+pub const LOG_SIZE: usize = 16 * 1024;
+
+/// The last `LOG_SIZE` bytes of messages, in a circle.
+pub struct Log {
+    bytes: [u8; LOG_SIZE],
+    /// How many have ever been written.
+    written: usize,
+}
+
+static LOG: Mutex<Log> = Mutex::new(Log { bytes: [0; LOG_SIZE], written: 0 });
+/// Whether messages go to the screen as well.
+static ON_SCREEN: AtomicBool = AtomicBool::new(false);
+
+impl fmt::Write for Log {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            self.bytes[self.written % LOG_SIZE] = byte;
+            self.written += 1;
+        }
+        Ok(())
+    }
+}
+
+/// How many bytes of messages there have been, kept or not.
+pub fn messages_end() -> usize {
+    x86_64::instructions::interrupts::without_interrupts(|| LOG.lock().written)
+}
+
+/// Copy messages, from byte `from` of all there have been. It has to be one
+/// of the last `LOG_SIZE`. Returns how much there was.
+pub fn read_messages(from: usize, out: &mut [u8]) -> usize {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let log = LOG.lock();
+        let count = out.len().min(log.written.saturating_sub(from));
+        for (i, byte) in out[..count].iter_mut().enumerate() {
+            *byte = log.bytes[(from + i) % LOG_SIZE];
+        }
+        count
+    })
+}
+
+#[test_case]
+fn keeps_the_last_messages() {
+    use fmt::Write;
+    let mut log = Log { bytes: [0; LOG_SIZE], written: LOG_SIZE - 2 };
+    log.write_str("abcd").unwrap();
+    assert_eq!((&log.bytes[LOG_SIZE - 2..], &log.bytes[..2], log.written), (&b"ab"[..], &b"cd"[..], LOG_SIZE + 2));
+    crate::serial_println!("a message");
+    let mut end = [0; 10];
+    assert_eq!(read_messages(messages_end() - 10, &mut end), 10);
+    assert_eq!(&end, b"a message\n");
+}
+
+/// Show messages on the screen too, or stop that.
+pub fn show_on_screen(on: bool) {
+    ON_SCREEN.store(on, Ordering::Relaxed);
+}
+
+/// For the panic handler: take the locks from whoever has them. Only with
+/// interrupts off, and nothing else to run.
+pub fn unlock_for_panic() {
+    // Safety: their holder never runs again.
+    unsafe {
+        LOG.force_unlock();
+        SERIAL1.force_unlock();
+    }
+}
+
 #[doc(hidden)]
 pub fn _print(args: ::core::fmt::Arguments) {
     use core::fmt::Write;
@@ -47,11 +137,17 @@ pub fn _print(args: ::core::fmt::Arguments) {
     // If an interrupt occurred while we have the serial port locked,
     // and the handler also tried to write to serial, it would hang forever.
     interrupts::without_interrupts(|| {
-        SERIAL1
-            .lock()
-            .write_fmt(args)
-            .expect("Printing to serial failed");
+        let _ = LOG.lock().write_fmt(args);
+        if present() {
+            SERIAL1
+                .lock()
+                .write_fmt(args)
+                .expect("Printing to serial failed");
+        }
     });
+    if ON_SCREEN.load(Ordering::Relaxed) {
+        crate::vga_buffer::_print(args);
+    }
 }
 
 // ------------------------------------------------------------------

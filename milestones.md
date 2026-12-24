@@ -36,6 +36,8 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Velora's Windows DLLs in Rust, like the kernel.
 - Reading for Windows programs: files, pipes and the console.
 - Thread-local variables for Windows programs.
+- A C library for Windows programs, `msvcrt.dll`: ordinary C programs built with MinGW start, print and read.
+- Files for Windows programs: `C:\` paths, names in any capitals, `CreateFile`, `FindFirstFile` and `fopen`.
 
 ## Where we are
 
@@ -62,7 +64,7 @@ None at the moment.
 
 ## The system
 
-- **Windows programs built with a C library:** the C library's DLL (see the end of `windows.md`).
+- **More Windows programs:** the rest of the C library, then threads and exceptions (see `notes.md`).
 - **Giving the disk cache's memory to programs** when there's none left, before failing them.
 - **The rest of what language tools ask for:** `waitid`, `pidfd_open`, `copy_file_range`, `statx`, `mremap`, `getrusage`; then a C compiler and Rust's.
 - **Several CPUs:** the APIC, starting the other cores, and per-CPU scheduling and locks.
@@ -70,7 +72,7 @@ None at the moment.
 - **More of the filesystem:** a journal (ext3) or `fsck` on Velora itself, mounting a second disk, indexed directories.
 - **Loading programs by mapping their page-cache pages** instead of copying them.
 - **Address space randomisation** for PIE programs, the stack and `mmap`.
-- **A filesystem in memory,** loaded with the kernel, for a real PC started from a USB stick: the next step to one (see `cards.md`).
+- **A real PC:** Velora starts from a USB stick and runs from memory on one laptop (`stick.md`). It has no network there yet, and can't keep files.
 - **Power:** the power button, sleep, and an RTC alarm.
 - **More of the disks,** when something needs it: several commands at once (NCQ), disks plugged in while running, 4096-byte sectors, NVMe, and `/dev/sda` itself. See the end of `sata.md`.
 - **USB** (xHCI): keyboards and storage on real hardware.

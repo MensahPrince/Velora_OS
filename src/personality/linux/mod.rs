@@ -105,6 +105,7 @@ const SYS_GETPID: u64 = 39;
 const SYS_SENDFILE: u64 = 40;
 const SYS_EXIT: u64 = 60;
 const SYS_UNAME: u64 = 63;
+const SYS_SYSLOG: u64 = 103;
 const SYS_FCNTL: u64 = 72;
 const SYS_FLOCK: u64 = 73;
 const SYS_FSYNC: u64 = 74;
@@ -457,6 +458,7 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         SYS_UMASK => scheduler::set_current_umask(a1 as u16 & 0o777) as i64,
         SYS_ARCH_PRCTL => linux_arch_prctl(a1, a2),
         SYS_UNAME => linux_uname(a1),
+        SYS_SYSLOG => linux_syslog(a1, a2, a3),
         SYS_EXIT => process::exit_thread(a1),
         SYS_EXIT_GROUP => process::exit(a1),
 
@@ -1026,32 +1028,11 @@ fn c_string_is_empty(ptr: u64) -> bool {
 /// open(path, flags, mode): the new descriptor. A FIFO opened only for
 /// reading, or only for writing, waits until somebody opens its other end.
 fn open(path: &str, flags: u64, mode: u64) -> i64 {
-    // Held in an option so that it's dropped under the kernel's page table.
-    let mut handle = None;
-    let mut wait = kernel(|| {
-        let opened = file::open_handle(path, flags, mode)?;
-        let channel = file::must_wait(&opened);
-        handle = Some(opened);
-        Ok(channel.map_or(0, |channel| channel as i64))
-    });
-    // The channel is a kernel address, so negative too: errors are small.
-    if (-4095..0).contains(&wait) {
-        return wait;
+    let opened = with_kernel_page_table(|| file::open_handle(path, flags, mode));
+    match opened.and_then(|handle| descriptor::finish_open(handle, flags)) {
+        Ok(fd) => fd as i64,
+        Err(error) => -error,
     }
-    if wait != 0 {
-        let armed = scheduler::Wait::new(&[wait as u64], None);
-        while wait != 0 {
-            wait = with_kernel_page_table(|| file::must_wait(handle.as_ref().unwrap()).map_or(0, |c| c as i64));
-            if wait != 0 {
-                if process::interrupted() {
-                    with_kernel_page_table(|| drop(handle.take()));
-                    return -ERESTARTSYS;
-                }
-                armed.sleep();
-            }
-        }
-    }
-    kernel(|| file::install(handle.take().unwrap(), flags).map(|fd| fd as i64))
 }
 
 /// struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type;
@@ -2221,6 +2202,34 @@ fn linux_uname(buf: u64) -> i64 {
     }
     copy_to_user(buf, &out);
     0
+}
+
+/// syslog(type, buf, len), for `dmesg`: the kernel's own messages. Reading
+/// all that's kept (3), and how much that can be (10), are for anyone, as
+/// on Linux by default; what the console shows (6 to 8) is accepted and
+/// changes nothing. There's no reading as they come, and no clearing.
+fn linux_syslog(kind: u64, buf: u64, len: u64) -> i64 {
+    match kind as u32 {
+        3 => {
+            if buf == 0 || (len as i32) < 0 {
+                return -EINVAL;
+            }
+            let end = crate::serial::messages_end();
+            let start = end - end.min(len as usize).min(crate::serial::LOG_SIZE);
+            // In parts, as the kernel's stack is small.
+            let mut part = [0u8; 1024];
+            let mut at = start;
+            while at < end {
+                let count = crate::serial::read_messages(at, &mut part[..(end - at).min(1024)]);
+                copy_to_user(buf + (at - start) as u64, &part[..count]);
+                at += count;
+            }
+            (end - start) as i64
+        }
+        6..=8 => 0,
+        10 => crate::serial::LOG_SIZE as i64,
+        _ => -EINVAL,
+    }
 }
 
 /// The clocks there are, by id (a `clockid_t`, an int), as Linux's

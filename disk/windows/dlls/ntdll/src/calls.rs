@@ -7,7 +7,7 @@
 
 use core::arch::naked_asm;
 use core::ffi::c_void;
-use nt::{Handle, IoStatus, Status, UnicodeString};
+use nt::{Handle, IoStatus, ObjectAttributes, Status, UnicodeString};
 
 /// `syscall` overwrites RCX, so the first argument goes in R10. The others
 /// are where the caller put them.
@@ -79,3 +79,50 @@ system_call!(
     /// 2 to forget what's been typed.
     9 NtVeloraConsole(file: Handle, what: u32, value: *mut u32)
 );
+system_call!(10 NtDelayExecution(alertable: u8, time: *const i64));
+system_call!(11 NtCreateFile(
+    file: *mut Handle,
+    access: u32,
+    object: *const ObjectAttributes,
+    status: *mut IoStatus,
+    size: *const u64,
+    attributes: u32,
+    sharing: u32,
+    disposition: u32,
+    options: u32,
+    extended: *const c_void,
+    extended_length: u32,
+));
+system_call!(12 NtClose(handle: Handle));
+system_call!(13 NtQueryInformationFile(file: Handle, status: *mut IoStatus, buffer: *mut c_void, length: u32, what: u32));
+system_call!(14 NtSetInformationFile(file: Handle, status: *mut IoStatus, buffer: *const c_void, length: u32, what: u32));
+system_call!(15 NtQueryDirectoryFile(
+    directory: Handle,
+    event: Handle,
+    apc: *mut c_void,
+    apc_context: *mut c_void,
+    status: *mut IoStatus,
+    buffer: *mut c_void,
+    length: u32,
+    what: u32,
+    single: u8,
+    mask: *const UnicodeString,
+    restart: u8,
+));
+system_call!(16 NtFlushBuffersFile(file: Handle, status: *mut IoStatus));
+system_call!(17 NtQueryFullAttributesFile(object: *const ObjectAttributes, information: *mut c_void));
+system_call!(
+    /// Velora's own: delete (0) or rename (2, or 3 to replace) a file, delete a
+    /// directory (1), or make one the current one (4).
+    18 NtVeloraName(what: u32, object: *const ObjectAttributes, new_name: *const UnicodeString)
+);
+system_call!(19 NtQuerySystemTime(time: *mut u64));
+system_call!(20 NtDuplicateObject(
+    from: Handle,
+    handle: Handle,
+    to: Handle,
+    new: *mut Handle,
+    access: u32,
+    attributes: u32,
+    options: u32,
+));

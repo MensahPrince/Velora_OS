@@ -24,6 +24,24 @@ pub fn sleep_on_fd(fd: u64, wait: &mut Option<scheduler::Wait>) {
     }
 }
 
+/// Give what `file::open_handle` opened a descriptor. A FIFO opened only for
+/// reading, or only for writing, waits first until somebody opens its other
+/// end. InterruptedEarly if a signal comes instead.
+pub fn finish_open(handle: file::Handle, flags: u64) -> Result<u64, Error> {
+    let must_wait = || with_kernel_page_table(|| file::must_wait(&handle));
+    if let Some(channel) = must_wait() {
+        let armed = scheduler::Wait::new(&[channel], None);
+        while must_wait().is_some() {
+            if process::interrupted() {
+                with_kernel_page_table(|| drop(handle));
+                return Err(Error::InterruptedEarly);
+            }
+            armed.sleep();
+        }
+    }
+    with_kernel_page_table(|| file::install(handle, flags))
+}
+
 /// Write bytes already in kernel memory to `fd`, all of them unless an
 /// error stops it partway (then the count so far, or the error if none).
 /// Waits while a pipe is full. `no_reader` is called if there's nobody left

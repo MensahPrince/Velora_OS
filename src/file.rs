@@ -1636,6 +1636,37 @@ pub fn stat(path: &str, follow: bool) -> Result<Stat, Error> {
     }
 }
 
+/// The name in directory `directory` that's `name` but for its capitals, if
+/// there is one. If it can't be listed, there's none to be seen.
+pub fn look_alike(directory: &str, name: &str) -> Result<Option<String>, Error> {
+    // One for one, as Windows does it: `ß` isn't `SS`.
+    fn capital(c: char) -> char {
+        let mut capitals = c.to_uppercase();
+        match (capitals.next(), capitals.next()) {
+            (Some(capital), None) => capital,
+            _ => c,
+        }
+    }
+    let who = cred::current();
+    let mut volume = fs::lock()?;
+    let entries = match find(&mut volume, &who, directory, Last::Follow)? {
+        (_, Some((_, inode))) if !inode.is_dir() => return Err(Error::NotADirectory),
+        (_, Some((number, inode))) => match who.may(&inode, cred::READ) {
+            Ok(()) => fs::list(&mut volume, number)?,
+            Err(_) => return Ok(None),
+        },
+        (walk, None) => {
+            drop(volume);
+            match procfs::lookup(&walk.path).ok_or(Error::NotFound)? {
+                procfs::Node::Dir(entries) => entries,
+                _ => return Err(Error::NotADirectory),
+            }
+        }
+    };
+    let same = |entry: &fs::DirEntry| entry.name.chars().map(capital).eq(name.chars().map(capital));
+    Ok(entries.into_iter().find(same).map(|entry| entry.name))
+}
+
 /// access(path, mode): whether the file can be read (4), written (2) and
 /// run (1), as `mode` asks: by the real user, unless `effective`
 /// (AT_EACCESS).
