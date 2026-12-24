@@ -60,15 +60,24 @@ join)
     [ $# -ge 2 ] || usage
     shift
     name="$*"
+    [ "$(id -u)" = 0 ] || failed "only root may do that"
     wait_while 60 starting searching
     printf 'Password for %s (just Enter if it has none): ' "$name"
     IFS= read -r -s password
     echo
+    # The driver takes a request only in one piece. (With %s for each line,
+    # printf would write them one by one, as it does to a terminal once
+    # it has asked for the password on one.)
     # (printf is the shell's own, so the password isn't in a process's
     # arguments, where others could read it.)
-    if ! printf 'join\n%s\n%s\n' "$name" "$password" 2>/dev/null > /dev/wifi; then
-        failed "the card doesn't take the request ($(state))"
+    request="join
+$name
+$password
+"
+    if ! printf '%s' "$request" > /dev/wifi; then
+        failed "/dev/wifi doesn't take the request (the card: $(state))"
     fi
+    request=
     password=
     echo "Joining $name..."
     if ! wait_while 90 joining starting; then
