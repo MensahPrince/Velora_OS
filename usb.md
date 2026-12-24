@@ -1,0 +1,73 @@
+# USB: what it takes
+
+This is a study, before any code, on branch `feat/usb` (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
+
+## How it's divided
+
+| Layer | What it does | Linux | ReactOS |
+|---|---|---|---|
+| The controller (xHCI) | Rings in memory, commands, interrupts | about 18,400 lines (`xhci*.c`, without those for special chips) | `usbxhci`, 28,100, and `ucx01000`, 14,100 |
+| Devices and hubs | Finds what's plugged in, resets it, gives it an address, reads what it is | about 20,300 (`drivers/usb/core`) | `usbhub3`, 53,800 |
+| Sticks | Reads and writes sectors | about 7,600 (`drivers/usb/storage`) | `usbstor`, 4,300 |
+
+Much of that is for what Velora doesn't need yet: sleeping and waking, sound and video (which need steady streams), many streams at once, and chips with faults.
+
+## How the controller works
+
+Everything goes through **rings**: lists in memory of 16-byte entries. One bit in each entry says whose it is, and it changes meaning each time round, so neither side has to ask the other. There's a ring for commands to the controller, one for each direction of each device's connection, and one that the controller fills with what has happened. A write to a "doorbell" register says that there's something new.
+
+## What both do, and Velora will too
+
+- **Take it from the firmware first:** ask, wait up to a second, take it anyway, and switch off the firmware's own interrupts for it. Otherwise both drive it.
+- **Wait until it's ready, stop it, reset it,** and only then set it up. Some need a few pages of memory for themselves (scratchpads).
+- **Fill in a whole transfer, and hand over its first entry last,** so the controller never sees half of one.
+- **An entry's data may not cross a 64 KiB boundary.**
+- **Read an event only after its bit says that it's complete,** and tell the controller afterwards how far we got, even if there was nothing.
+- **Look the port up in the controller's list** of which ports are USB 2 and which USB 3: one socket is two ports.
+- **Give a device time:** Linux waits until a plug has been steady for 100 ms, then 50 ms after the reset, 10 ms after the address.
+- **After a failure** the connection is halted: reset it, move past the failed transfer, and clear it in the device too. If a stick loses its place, reset it.
+- **Limits for every wait** (5 seconds for a command in Linux).
+
+## Where they differ
+
+| | Linux | ReactOS | Velora |
+|---|---|---|---|
+| Rings | A circle, which grows if it's full | An endless chain of pieces | A circle of a fixed size: a stick has one command at a time |
+| Events | Handled in the interrupt, all under one lock | The interrupt only wakes a later step, which stops after a while and goes on afterwards | The interrupt wakes the thread that waits, as in `ahci.rs` |
+| A controller that hangs | Noticed when a command takes too long | Also looked at every 5 seconds, and started anew | Noticed by the limits, and started anew |
+| Finding devices | One worker for all hubs | State machines, about 20 files of them | One thread that goes through the steps in order |
+| Most in one transfer to a stick | 120 KiB, or 1 MiB with USB 3 | 64 KiB | To be measured: 120 KiB to 1 MiB |
+| UAS, the faster way of newer disks | Yes, and off for known faulty ones | None found | Later |
+| Known faulty devices | Over 300 entries for sticks and disks | Switches for about 60 faults of controllers | None at first; added when one turns up |
+
+## What to do better
+
+What can be gained is in what's left out, and in the way through the kernel, not in the controller: a stick is far slower than either.
+
+1. **Simple steps in one thread.** Reset, address, descriptions, start: a function for each, in order, with a limit on each. That's most of what the state machines are for.
+2. **Fewer copies.** The disk cache's pages could be given to the controller as they are. First through a buffer, as `ahci.rs` does, then measured, and changed only if the copy shows.
+3. **Large transfers.** Each command to a stick costs three transfers, whatever its size, so few large ones are faster. Sizes are tried on real sticks.
+4. **Fewer interrupts:** one for each transfer, at its end, and none for its parts.
+5. **Ready sooner.** Linux waits a second before it uses a new stick. Velora can ask it whether it's ready ("test unit ready"), and wait only if it isn't.
+6. **Nothing a device says is trusted.** Lengths and counts are checked before they're used, and tested with wrong ones, without a device, in `tests/`.
+
+## This laptop
+
+The ThinkPad's controller is an Intel Sunrise Point-LP (`8086:9d2f`), with 12 USB 2 ports and 6 USB 3 ones. Linux has a few special cases for it; those seen are for sleeping and for changing roles, which Velora doesn't do.
+
+When looked at, the stick and a slow (1.5 Mb/s) device for input were plugged into a hub, not into the laptop. So **hubs come before keyboards**, and a slow device behind a faster hub needs the controller to be told which hub and port it's behind.
+
+If Velora takes the controller, the firmware can no longer imitate an old keyboard for a USB one. Until there's a keyboard driver, a PC that has only a USB keyboard must be able to leave USB off.
+
+## Order
+
+1. **The controller:** find it, take it over, reset it, rings, one command answered, ports listed.
+2. **Devices:** reset, address, descriptions; what's plugged in is listed (`lsusb` in BusyBox reads `/sys`, so there may have to be another way).
+3. **Sticks,** first only reading, then writing.
+4. **Keeping files:** a volume of Velora's own on the stick, beside the one it starts from. As with SATA, only a volume named `velora` is mounted, and nothing else is written to.
+5. **Hubs, then keyboards and mice,** plugging in and pulling out at any time.
+6. **Internet from a phone.**
+
+## Trying it
+
+QEMU imitates the controller (two kinds), sticks, hubs, keyboards, mice and a network adapter, so nearly everything can be written and tried there. It's kinder than real hardware: it needs no waiting, and its devices are never faulty. So the ThinkPad is for the end of a step: after 2, after 3 and after 5.
