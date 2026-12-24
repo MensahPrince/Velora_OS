@@ -8,10 +8,11 @@
 //                                  tests/usb.rs can play one
 //   sending them                   xhci/sticks.rs, in the controller's
 //                                  thread
-//   `read`                         for everybody else: hands the thread a
+//   `read`, `write`, `flush`       for everybody else: hands the thread a
 //                                  request, and waits
 //
-// They can only be read, for now. They're /dev/usb/sda, sda1 and so on.
+// They're /dev/usb/sda, sda1 and so on, which programs can only read. What's
+// written to them comes from src/fat.rs, for files in /usb.
 // ============================================================
 
 use super::xhci;
@@ -32,15 +33,15 @@ pub const WRAPPER: usize = 31;
 pub const STATUS: usize = 13;
 
 /// `command`, wrapped to be sent: number `tag`, which answers with at most
-/// `length` bytes.
-pub fn wrap(tag: u32, length: u32, command: &[u8]) -> [u8; WRAPPER] {
+/// `length` bytes, or with `gives` false takes so many.
+pub fn wrap(tag: u32, length: u32, gives: bool, command: &[u8]) -> [u8; WRAPPER] {
     let mut wrapper = [0; WRAPPER];
     wrapper[..4].copy_from_slice(b"USBC");
     wrapper[4..8].copy_from_slice(&tag.to_le_bytes());
     wrapper[8..12].copy_from_slice(&length.to_le_bytes());
     // Its data comes to us. Without any that's not to be said: VirtualBox's
     // stick would send an empty packet for it.
-    wrapper[12] = if length > 0 { 0x80 } else { 0 };
+    wrapper[12] = if length > 0 && gives { 0x80 } else { 0 };
     wrapper[14] = command.len() as u8;
     wrapper[15..15 + command.len()].copy_from_slice(command);
     wrapper
@@ -70,17 +71,20 @@ pub const CAPACITY: usize = 8;
 pub const HOW_VERY_LARGE: [u8; 16] = [0x9E, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, LONG_CAPACITY as u8, 0, 0];
 pub const LONG_CAPACITY: usize = 32;
 
-/// Read `count` sectors from `first` on. In the short way, which all of
-/// them know, where that will do.
-pub fn read_command(first: u64, count: u16) -> ([u8; 16], usize) {
+/// Store for good what it still has in its own memory.
+pub const KEEP_IT: [u8; 10] = [0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Read `count` sectors from `first` on, or write them. In the short way,
+/// which all of them know, where that will do.
+pub fn sectors_command(first: u64, count: u16, write: bool) -> ([u8; 16], usize) {
     let mut command = [0; 16];
     if first + count as u64 <= 1 << 32 {
-        command[0] = 0x28;
+        command[0] = if write { 0x2A } else { 0x28 };
         command[2..6].copy_from_slice(&(first as u32).to_be_bytes());
         command[7..9].copy_from_slice(&count.to_be_bytes());
         (command, 10)
     } else {
-        command[0] = 0x88;
+        command[0] = if write { 0x8A } else { 0x88 };
         command[2..10].copy_from_slice(&first.to_be_bytes());
         command[10..14].copy_from_slice(&(count as u32).to_be_bytes());
         (command, 16)
@@ -109,6 +113,8 @@ pub enum Trouble {
     Empty,
     /// What was in it has been changed.
     Changed,
+    /// It can't be written to: a switch on it says so, or it's worn out.
+    Protected,
     /// Its own words for it: key, code and more.
     Other(u8, u8, u8),
 }
@@ -120,6 +126,7 @@ pub fn trouble(sense: &[u8; SENSE]) -> Trouble {
         (2 | 6, 0x3A) => Trouble::Empty,
         (6, 0x28) => Trouble::Changed,
         (0 | 6, _) | (2, 0x04) => Trouble::NotYet,
+        (7, _) => Trouble::Protected,
         (key, _) => Trouble::Other(key, code, more),
     }
 }
@@ -138,6 +145,8 @@ pub struct Disk {
     pub text: String,
     pub sectors: u64,
     pub partitions: Vec<Partition>,
+    /// It knows the command to store everything for good.
+    pub keeps: bool,
 }
 
 /// Only with interrupts off, as `super::LIST`.
@@ -160,7 +169,7 @@ pub fn add(controller: usize, port: usize, text: String, sectors: u64) -> Option
     without_interrupts(|| {
         let mut disks = DISKS.lock();
         let letter = (own..LETTERS).find(|letter| disks.iter().all(|disk| disk.letter != *letter))?;
-        let disk = Disk { id, letter, controller, port, text, sectors, partitions: Vec::new() };
+        let disk = Disk { id, letter, controller, port, text, sectors, partitions: Vec::new(), keeps: true };
         disks.push(disk.clone());
         Some(disk)
     })
@@ -211,17 +220,41 @@ impl Place {
         read(self.id, self.start * SECTOR_SIZE as u64 + offset, &mut buffer[..count])?;
         Ok(count)
     }
+
+    /// Write all of `data` from `offset` bytes into it on. It has to fit.
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        if offset.checked_add(data.len() as u64).is_none_or(|end| end > self.bytes()) {
+            return Err(Error::DeviceFailed);
+        }
+        write(self.id, self.start * SECTOR_SIZE as u64 + offset, data)
+    }
+
+    /// Have the stick store for good what's been written.
+    pub fn flush(&self) -> Result<(), Error> {
+        let (controller, _) = sectors_of(self.id).ok_or(Error::DeviceFailed)?;
+        // (That leaves the buffer as it is.)
+        let _turn = my_turn(controller);
+        ask(controller, Request { id: self.id, what: What::Flush, first: 0, count: 0 })
+    }
 }
 
-// ---- Reading them ----
+// ---- Reading and writing them ----
 
 /// The most sectors in one command. It's what one entry of a ring can
 /// carry: 64 KiB.
 pub const MOST: usize = 128;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum What {
+    Read,
+    Write,
+    Flush,
+}
+
 #[derive(Clone, Copy)]
 pub struct Request {
     pub id: u32,
+    pub what: What,
     pub first: u64,
     pub count: u16,
 }
@@ -285,7 +318,7 @@ fn my_turn(controller: usize) -> MutexGuard<'static, Option<Request>> {
     }
 }
 
-/// Have the thread fill its buffer.
+/// Have the thread fill its buffer, or write what's there.
 fn ask(controller: usize, request: Request) -> Result<(), Error> {
     with_state(controller, |state| *state = State::Asked(request));
     xhci::wake(controller);
@@ -324,7 +357,7 @@ fn read(id: u32, mut at: u64, mut buffer: &mut [u8]) -> Result<(), Error> {
                 // Going on where the last one ended, there will be more.
                 let goes_on = before.is_some_and(|before| before.id == id && before.first + before.count as u64 == first);
                 let wanted = if goes_on { MOST } else { (within + buffer.len()).div_ceil(SECTOR_SIZE).next_multiple_of(8) };
-                let request = Request { id, first, count: (wanted.min(MOST) as u64).min(sectors - first) as u16 };
+                let request = Request { id, what: What::Read, first, count: (wanted.min(MOST) as u64).min(sectors - first) as u16 };
                 *held = None;
                 ask(controller, request)?;
                 *held = Some(request);
@@ -337,6 +370,37 @@ fn read(id: u32, mut at: u64, mut buffer: &mut [u8]) -> Result<(), Error> {
         unsafe { core::ptr::copy_nonoverlapping(xhci::sectors_at(controller).add(from), now.as_mut_ptr(), count) };
         at += count as u64;
         buffer = later;
+    }
+    Ok(())
+}
+
+/// Write to disk `id` from byte `at` on. DeviceFailed as for `read`,
+/// ReadOnly if it's protected. If it fails, some of it may be written.
+fn write(id: u32, mut at: u64, mut data: &[u8]) -> Result<(), Error> {
+    const SECTOR: u64 = SECTOR_SIZE as u64;
+    let (controller, sectors) = sectors_of(id).ok_or(Error::DeviceFailed)?;
+    if at.checked_add(data.len() as u64).is_none_or(|end| end > sectors * SECTOR) {
+        return Err(Error::DeviceFailed);
+    }
+    while !data.is_empty() {
+        let mut held = my_turn(controller);
+        *held = None;
+        let (first, within) = (at / SECTOR, (at % SECTOR) as usize);
+        // A part of a sector: the rest of it stays as it is.
+        let part = within != 0 || data.len() < SECTOR_SIZE;
+        let count = if part { 1 } else { (data.len() / SECTOR_SIZE).min(MOST) };
+        let mut request = Request { id, what: What::Read, first, count: count as u16 };
+        if part {
+            ask(controller, request)?;
+        }
+        let (now, later) = data.split_at(data.len().min(count * SECTOR_SIZE - within));
+        unsafe { core::ptr::copy_nonoverlapping(now.as_ptr(), xhci::sectors_at(controller).add(within), now.len()) };
+        request.what = What::Write;
+        ask(controller, request)?;
+        // What's in the buffer is what's there now.
+        *held = Some(request);
+        at += now.len() as u64;
+        data = later;
     }
     Ok(())
 }

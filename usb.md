@@ -1,6 +1,6 @@
 # USB: what it takes
 
-**So far (branch `feat/usb`):** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Of step 3, sticks and the files on them can be read, but not changed. On the ThinkPad (2026-12-24) the commands ran, but no drive showed up, neither the stick nor an old hard disk. What's behind a hub can't be seen yet (step 5), and the stick was in one when Linux was asked, so that may be all it is. A stick straight in the laptop is still to be tried.
+**So far:** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Step 3, sticks: the files on them can be read, and written (branch `feat/usb-write`). Of step 5, hubs work in QEMU (branch `feat/usb-hubs`). On the ThinkPad (2026-12-24) the commands ran, but no drive showed up, neither the stick nor an old hard disk. That was without hubs. With them (second try, the same day) its hub is found, both halves of it, and a slow mouse behind it, but the stick beside the mouse "doesn't answer". Linux uses the same stick in the same port. What Velora did differently is changed now ("The first look", under step 2), and tried on the ThinkPad (third try, 2026-12-24): `/usb` was still empty. It waits for a second stick to compare with.
 
 What follows was a study, before any code (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
 
@@ -99,10 +99,11 @@ If Velora takes the controller, the firmware can no longer imitate an old keyboa
 
 - **`xhci/devices.rs`:** for each device: reset, a place in the controller, an address, then questions: how long its packets may be, what it is, its parts, and its texts. Nothing is switched on in it yet; that's for the drivers.
 - **`describe.rs`:** reads the answers. It believes no length and passes on nothing that would do something to a terminal; `tests/usb.rs` gives it every wrong byte.
-- **A device that fails** is tried three times and then left alone. A command or question that isn't answered is taken back, so the controller and the other devices go on.
+- **The first look:** at 480 Mb/s a device is asked for 64 bytes before it has an address, reset again, and only then given one. The specification has the address first, but Windows and Linux do it this way, and some sticks are only ever tried with that. It's the likely reason why the ThinkPad's stick (`048d:1234`) didn't answer. Every other try is without it.
+- **A device that fails** is tried five times, with 100 ms before the second try and twice as long before each other one, and then left alone. `dmesg | grep usb` says for each try at which step it failed. A command or question that isn't answered is taken back, so the controller and the other devices go on.
 - **Why not `lsusb`:** the shell uses BusyBox's own, which reads `/sys`, and Velora has none.
 - **Tried in QEMU:** ten kinds of device, at 12 Mb/s, 480 Mb/s and 5 Gb/s, on both controllers; plugged in and pulled out 66 times, more than there are places; one swapped for another within 30 ms. With a kernel changed for it: a command and a question that aren't answered, and 200 refused ones.
-- **Not there yet:** what's behind a hub (step 5). PCs of about 2012 whose sockets are on the older controller until they're switched over (Intel's 7 series) aren't handled.
+- **Not there yet:** PCs of about 2012 whose sockets are on the older controller until they're switched over (Intel's 7 series) aren't handled.
 
 ## Step 3, first part: reading sticks
 
@@ -116,7 +117,7 @@ A stick shows up in `/dev/usb` with its partitions, for root only and only to re
 - **`xhci/sticks.rs`:** switches a stick on, asks what it is, whether it's ready and how large, and does the reads.
 - **`src/partitions.rs`:** MBR and GPT.
 - **A stick that stops answering or loses its place** is reset and set up from the beginning. If it still says that it's the same one, the read is tried again, and the program that reads doesn't notice. One that was swapped for another is never taken for the old one: reading goes on with an error.
-- **Nothing is written** to a stick; Velora has no command for it yet.
+- **Nothing was written** to a stick at this point; that came with the third part.
 - **Tried in QEMU:** sticks with an MBR, a GPT and neither, one of 3 TB read near its end, at 480 Mb/s and 5 Gb/s, with checksums compared; two reading at once; a bad sector; pulled out and swapped in the middle of a read. With a kernel changed for it: a stick that falls silent, loses its place, and refuses, during reads that still came out right.
 - **Tried in VirtualBox** too, whose stick is stricter: it sends an empty packet before the status if a command without data is said to have some. Both the mistake and the empty packet are dealt with.
 - **Not read:** sectors of 4 KiB, CD drives, disks that know only the faster way (UAS; most know both), and all but the first of several disks in one device (card readers with many slots). A card put in later is seen only once its reader is plugged in again.
@@ -130,9 +131,39 @@ They're in `/usb`, by the name of the partition, for as long as the stick is plu
 
 - **`src/fat.rs`:** FAT12, FAT16, FAT32 and exFAT, which sticks and cards of 64 GB and up come with. Long names, names in any capitals, dates.
 - **`src/usb/files.rs`:** `/usb` itself. Volumes are looked at when somebody looks.
-- **Only to read:** everybody may, and changes are refused with "Read-only file system". Programs can't be started from a stick; copy them first.
+- **Everybody may read.** Changing them came with the third part, below. Programs can't be started from a stick; copy them first.
 - **Compared with Linux:** volumes of all four kinds with 157 to 160 files each, broken up on purpose. FAT32 and exFAT read with the same checksums and names as Linux reads; FAT12 and FAT16 with the checksums of what was written. `tests/fat.rs` changes every byte of a volume's structures in 17 ways: nothing hangs or stops Velora.
-- **Not there:** NTFS and Linux's own ext4 on sticks, `df` for them, and mapping a file into memory (`mmap`), which few programs insist on.
+- **Not there:** NTFS and Linux's own ext4 on sticks, and mapping a file into memory (`mmap`), which few programs insist on.
+
+## Step 3, third part: writing
+
+Files in `/usb` can be made, written, renamed, moved and removed like any others:
+
+    cp -r ~/Photos /usb/sda1
+    sync
+
+- **Before pulling a stick out:** wait two seconds after the last change, or type `sync`. What's changed is written once a second.
+- **Pulled out too soon,** the stick says so: it's marked as in use before the first change, and unmarked when all is written, so Windows and Linux offer to check it. Files' contents are written first, then the tables, then the directories.
+- **Only root may change them,** as nothing on such a stick belongs to anybody. `/dev/usb/sda` itself can still only be read.
+- **Owners and permissions aren't kept,** and `chmod` and `chown` there do nothing, without saying so: otherwise `mv` and `cp -p` would complain. There are no links.
+- **Names:** `" * : < > ? \ |` aren't allowed, nor a dot or space at the end, which Windows couldn't open. A name that's the hidden short name of another file is refused with "File exists".
+- **`src/fat/`:** `change.rs` has the changes, `entries.rs` what directories say, `cache.rs` what's still to be written. Small writes are gathered into commands of 64 KiB.
+- **A write that fails** is tried again. If the stick has to be reset for that and might be another one by then, it isn't. A write that keeps failing is an I/O error for the program, or for the next one that writes if it had ended already.
+- **Checked with Linux:** the same code, run on the PC, made about 2000 random changes to each of some 250 volumes, of all four kinds and also until they were full. Everything read back right, and `fsck.fat` and `fsck.exfat` found nothing wrong. Linux itself read four of them, over 2000 files, with the same names and contents.
+- **Tried in QEMU and VirtualBox,** with the shell's commands: directly and in a hub, two programs at once, a protected stick, a bad sector, and one pulled out in the middle of writing.
+- **Not tried on a real stick yet.** The first one should have nothing on it that would be missed.
+
+## Step 5, first part: hubs
+
+They came before writing, because the ThinkPad's stick is behind one. What's in a hub is listed and read like everything else, and messages name its port by the way to it: `5.2.1` is port 1 of the hub in port 2 of the hub in port 5.
+
+- **`hub.rs`:** what hubs say, and how they're asked. It touches no hub, so `tests/usb.rs` plays one.
+- **`xhci/hubs.rs`:** switches a hub on and adds its ports to the controller's own. From there on they're treated alike: a request to the hub takes the place of a register. Up to five hubs, one behind the other.
+- **A hub reports what has changed** by a transfer that always waits there; it isn't asked again and again.
+- **A stick pulled out of a hub in the middle of a read** is noticed by that report. Without it, the read went on for 20 seconds in QEMU, as only the controller's own ports were looked at.
+- **What can't be used** in a hub is cut off there, as it might listen at the address that the next new device has at first.
+- **Tried in QEMU:** both controllers; five hubs in a row; sticks, mice and hubs plugged in and pulled out, full hubs too, and more often than there are places; a stick, and a hub with one, pulled out during a read. All 157 files on FAT12, FAT16 and FAT32 volumes, behind two hubs, with the right checksums.
+- **QEMU can't show:** its hub is an old one, of 12 Mb/s. Faster ones are tried on the ThinkPad only, whose hub (Realtek, `0bda:5411` and `0bda:0411`) has both kinds: it's found, and a mouse of 1.5 Mb/s behind it, which it has to translate for. A stick in it is still to be seen working.
 
 ## Trying it
 

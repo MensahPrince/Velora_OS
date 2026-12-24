@@ -14,14 +14,14 @@ use crate::disk::SECTOR_SIZE;
 use crate::error::Error;
 use crate::partitions;
 use crate::usb::describe::{Endpoint, Storage};
-use crate::usb::storage::{self, Request, Trouble};
+use crate::usb::storage::{self, Request, Trouble, What};
 use core::sync::atomic::fence;
 
-const CONFIGURE_ENDPOINT: u32 = 12;
-const NORMAL: u32 = 1;
+pub const CONFIGURE_ENDPOINT: u32 = 12;
+pub const NORMAL: u32 = 1;
 // Requests to a device: the kind, and which.
-const SET_CONFIGURATION: u32 = 9 << 8;
-const CLEAR_FEATURE: u32 = 0x02 | 1 << 8;
+pub const SET_CONFIGURATION: u32 = 9 << 8;
+pub const CLEAR_FEATURE: u32 = 0x02 | 1 << 8;
 
 /// A stick may think for long, when it moves things around inside.
 const DATA_TIME: u64 = 20_000 * MILLISECOND;
@@ -91,7 +91,7 @@ impl Controller<'_> {
         }
         let give_up = uptime_nanos() + READY_TIME;
         loop {
-            let why = match self.scsi(device, &storage::ARE_YOU_READY, 0, 0)? {
+            let why = match self.scsi(device, &storage::ARE_YOU_READY, true, 0, 0)? {
                 Outcome::Done(_) => break,
                 Outcome::Failed => self.what_went_wrong(device)?,
             };
@@ -120,7 +120,7 @@ impl Controller<'_> {
         };
         let found = partitions::find(sectors, |at, sector| {
             let to = self.buffers.data + SECTOR_AT;
-            self.read_sectors(device, at, 1, to)?;
+            self.sectors(device, What::Read, at, 1, to)?;
             unsafe { core::ptr::copy_nonoverlapping(virt(to), sector.as_mut_ptr(), sector.len()) };
             Ok::<(), Fault>(())
         })?;
@@ -135,8 +135,9 @@ impl Controller<'_> {
         self.clear_input();
         let last = pipes.iter().map(|(pipe, _)| pipe.number).max().unwrap_or(1);
         self.write_input(0, 1, pipes.iter().fold(1, |which, (pipe, _)| which | 1 << pipe.number));
-        self.write_input(1, 0, last << 27 | device.speed << 20);
-        self.write_input(1, 1, (device.port as u32) << 16);
+        self.write_input(1, 0, last << 27 | device.place[0]);
+        self.write_input(1, 1, device.place[1]);
+        self.write_input(1, 2, device.place[2]);
         for (pipe, endpoint) in pipes {
             const THREE_TRIES: u32 = 3 << 1;
             let kind = if pipe.address & 0x80 != 0 { 6 } else { 2 };
@@ -163,12 +164,12 @@ impl Controller<'_> {
     }
 
     /// Have a stick do `command`, whose answer of at most `length` bytes goes
-    /// to `address`.
-    fn scsi(&mut self, device: &mut Device, command: &[u8], address: u64, length: usize) -> Result<Outcome, Fault> {
+    /// to `address`, or with `gives` false, which takes them from there.
+    fn scsi(&mut self, device: &mut Device, command: &[u8], gives: bool, address: u64, length: usize) -> Result<Outcome, Fault> {
         let stick = device.stick.as_mut().ok_or_else(|| device_fault("it isn't switched on"))?;
         stick.tag = stick.tag.wrapping_add(1);
         let tag = stick.tag;
-        let wrapper = storage::wrap(tag, length as u32, command);
+        let wrapper = storage::wrap(tag, length as u32, gives, command);
         let at = self.buffers.data;
         unsafe { core::ptr::copy_nonoverlapping(wrapper.as_ptr(), virt(at), wrapper.len()) };
         match self.bulk(device, false, at, wrapper.len(), DATA_TIME)? {
@@ -177,10 +178,11 @@ impl Controller<'_> {
         }
         let mut got = 0;
         if length > 0 {
-            match self.bulk(device, true, address, length, DATA_TIME)? {
+            match self.bulk(device, gives, address, length, DATA_TIME)? {
                 Ok(count) => got = count,
-                // That's how it says that there's no more, or none.
-                Err(REFUSED) => self.unblock(device)?,
+                // That's how it says that there's no more, or that it takes
+                // no more.
+                Err(REFUSED) => self.unblock(device, gives)?,
                 Err(code) => return Err(Fault::Device(ended(code))),
             }
         }
@@ -188,7 +190,7 @@ impl Controller<'_> {
         // An empty packet before it is one too many after the data.
         if matches!(end, Err(REFUSED) | Ok(0)) {
             if end.is_err() {
-                self.unblock(device)?;
+                self.unblock(device, true)?;
             }
             end = self.bulk(device, true, at + STATUS_AT, storage::STATUS, DATA_TIME)?;
         }
@@ -202,11 +204,13 @@ impl Controller<'_> {
         }
     }
 
-    /// It has stopped giving data, to say something: have it go on.
-    fn unblock(&mut self, device: &mut Device) -> Result<(), Fault> {
+    /// It has stopped giving or taking data, to say something: have it go
+    /// on.
+    fn unblock(&mut self, device: &mut Device, gives: bool) -> Result<(), Fault> {
         let slot = device.slot;
         let stick = device.stick.as_ref().ok_or_else(|| device_fault("it isn't switched on"))?;
-        let (number, address, start) = (stick.gives.number, stick.gives.address, stick.gives.ring.start());
+        let pipe = if gives { &stick.gives } else { &stick.takes };
+        let (number, address, start) = (pipe.number, pipe.address, pipe.ring.start());
         self.recover(slot, number, start, RESET_ENDPOINT)?;
         self.control(device, CLEAR_FEATURE, address as u32, 0)?;
         Ok(())
@@ -216,7 +220,7 @@ impl Controller<'_> {
     /// didn't work.
     fn get(&mut self, device: &mut Device, command: &[u8], answer: &mut [u8]) -> Result<bool, Fault> {
         let at = self.buffers.data + ANSWER_AT;
-        match self.scsi(device, command, at, answer.len())? {
+        match self.scsi(device, command, true, at, answer.len())? {
             Outcome::Done(count) if count == answer.len() => {
                 unsafe { core::ptr::copy_nonoverlapping(virt(at), answer.as_mut_ptr(), count) };
                 Ok(true)
@@ -232,7 +236,7 @@ impl Controller<'_> {
         let at = self.buffers.data + ANSWER_AT;
         // (Some have less to say. The rest is 0 then.)
         unsafe { core::ptr::write_bytes(virt(at), 0, sense.len()) };
-        match self.scsi(device, &storage::WHAT_WENT_WRONG, at, sense.len())? {
+        match self.scsi(device, &storage::WHAT_WENT_WRONG, true, at, sense.len())? {
             Outcome::Done(count) if count >= 3 => {
                 unsafe { core::ptr::copy_nonoverlapping(virt(at), sense.as_mut_ptr(), sense.len()) };
                 Ok(storage::trouble(&sense))
@@ -241,26 +245,57 @@ impl Controller<'_> {
         }
     }
 
-    /// Read sectors to `address`.
-    fn read_sectors(&mut self, device: &mut Device, first: u64, count: u16, address: u64) -> Result<(), Fault> {
+    /// Read sectors to `address`, or write them from there.
+    fn sectors(&mut self, device: &mut Device, what: What, first: u64, count: u16, address: u64) -> Result<(), Fault> {
         const TRIES: u32 = 5;
-        let (command, length) = storage::read_command(first, count);
+        let (command, length) = storage::sectors_command(first, count, what == What::Write);
         let bytes = count as usize * SECTOR_SIZE;
         let mut last = None;
         for _ in 0..TRIES {
-            match self.scsi(device, &command[..length], address, bytes)? {
+            match self.scsi(device, &command[..length], what == What::Read, address, bytes)? {
                 Outcome::Done(got) if got == bytes => return Ok(()),
-                Outcome::Done(got) => return Err(Fault::Device(format!("it gave {got} bytes of {bytes}"))),
+                Outcome::Done(got) => return Err(Fault::Device(format!("it did {got} bytes of {bytes}"))),
                 Outcome::Failed => {}
             }
             match self.what_went_wrong(device)? {
                 Trouble::NotYet => pause(20),
                 // What it had isn't there any more, so neither is the disk.
                 why @ (Trouble::Empty | Trouble::Changed) => return Err(Fault::Medium(why)),
+                Trouble::Protected => return Err(Fault::Sector(Trouble::Protected)),
                 why => last = Some(why),
             }
         }
         Err(Fault::Sector(last.unwrap_or(Trouble::NotYet)))
+    }
+
+    /// Have it store for good what it has in its memory. Sticks that don't
+    /// know the command have nothing there; they aren't asked again.
+    fn store(&mut self, device: &mut Device, disk: &storage::Disk) -> Result<(), Fault> {
+        if !disk.keeps {
+            return Ok(());
+        }
+        storage::update(disk.id, |disk| disk.keeps = false);
+        if let Outcome::Failed = self.scsi(device, &storage::KEEP_IT, true, 0, 0)? {
+            match self.what_went_wrong(device)? {
+                Trouble::Other(5, ..) => return Ok(()),
+                why @ (Trouble::Empty | Trouble::Changed) => return Err(Fault::Medium(why)),
+                Trouble::NotYet => {}
+                why => return Err(Fault::Sector(why)),
+            }
+        }
+        storage::update(disk.id, |disk| disk.keeps = true);
+        Ok(())
+    }
+
+    /// Whether what's in a port may be another device than before.
+    fn swapped(&mut self, number: usize) -> Result<bool, String> {
+        if self.ports[number - 1].hub.is_some()
+            && let Err(Fault::Controller(why)) = self.hub_port_changed(number)
+        {
+            return Err(why);
+        }
+        self.listen(|_| {})?;
+        Ok(self.ports[number - 1].replaced)
     }
 
     /// Do what somebody asks for.
@@ -271,20 +306,29 @@ impl Controller<'_> {
         for again in [false, true] {
             let Some(disk) = &disk else { break };
             let Some(mut device) = self.ports[disk.port - 1].device.take() else { break };
-            let read = self.read_sectors(&mut device, request.first, request.count, self.buffers.sectors);
+            let done = match request.what {
+                What::Flush => self.store(&mut device, disk),
+                what => self.sectors(&mut device, what, request.first, request.count, self.buffers.sectors),
+            };
             self.ports[disk.port - 1].device = Some(device);
-            let place = format!("{}: port {} ({})", self.name, disk.port, disk.name());
+            let place = format!("{}: port {} ({})", self.name, self.port_name(disk.port), disk.name());
             let say = |what: String| {
                 crate::serial_println!("[usb]   {}: {}", place, what);
             };
-            match read {
+            match done {
                 Ok(()) => {
                     result = Ok(());
                     break;
                 }
                 Err(Fault::Controller(why)) => return Err(why),
+                Err(Fault::Sector(Trouble::Protected)) => {
+                    say(String::from("it's protected from being written to"));
+                    result = Err(Error::ReadOnly);
+                    break;
+                }
                 Err(Fault::Sector(why)) => {
-                    say(format!("sector {} and on can't be read ({:?})", request.first, why));
+                    let what = if request.what == What::Read { "read" } else { "written" };
+                    say(format!("sector {} and on can't be {} ({:?})", request.first, what, why));
                     break;
                 }
                 Err(Fault::Medium(_)) => {
@@ -294,7 +338,12 @@ impl Controller<'_> {
                 }
                 Err(Fault::Device(why)) => {
                     // (Pulled out: the port will tell.)
-                    if again || self.run.read(port_register(disk.port)) & ports::CONNECTED == 0 {
+                    if again || !self.connected(disk.port)? {
+                        break;
+                    }
+                    // Nothing meant for one stick is written to another.
+                    if request.what != What::Read && self.swapped(disk.port)? {
+                        say(format!("{why}, and it may be another one now"));
                         break;
                     }
                     say(format!("{why}, so it's reset"));
