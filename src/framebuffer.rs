@@ -198,6 +198,19 @@ impl Framebuffer {
         (self.width, self.height)
     }
 
+    /// It, as a program can have it: None if its memory doesn't start on a
+    /// page.
+    pub fn for_programs(&self) -> Option<crate::display::Screen> {
+        let address = self.base as u64 - memory::physical_memory_offset().as_u64();
+        (address % 4096 == 0).then_some(crate::display::Screen {
+            width: self.width as u32,
+            height: self.height as u32,
+            pitch: self.pitch as u32,
+            red_first: self.red_first,
+            address,
+        })
+    }
+
     /// Make it all black.
     pub fn clear(&self) {
         for line in 0..self.height {

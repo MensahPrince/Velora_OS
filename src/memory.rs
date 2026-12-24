@@ -311,7 +311,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 use x86_64::structures::paging::FrameDeallocator;
 use x86_64::structures::paging::page_table::PageTableEntry;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 /// A FrameAllocator that returns usable frames from the bootloader's memory
 /// map, and can also take previously allocated frames back for reuse.
@@ -1893,6 +1893,11 @@ fn programs_entry(flags: x86_64::structures::paging::PageTableFlags) -> bool {
     programs_page(flags) || past_end(flags) || zero_fill(flags)
 }
 
+/// The page is the screen's, and writes to it are gathered and sent many at
+/// a time (see `set_write_combining`, which gives this bit that meaning).
+pub const GATHERED: x86_64::structures::paging::PageTableFlags =
+    x86_64::structures::paging::PageTableFlags::WRITE_THROUGH;
+
 /// Another bit in an entry that isn't present: a page of the program's
 /// that reads as zeros and gets a frame only when first touched (a
 /// program's BSS past its file data, as Linux maps it anonymous and
@@ -1933,7 +1938,7 @@ const TRACKED_FRAMES: usize = 1 << 20;
 /// One byte per frame is enough: at most `MAX_THREADS` (256) address
 /// spaces exist, and a page they all had would just be copied for the
 /// last. Until it's set up (`init_shares`) nothing is shared.
-static SHARES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHARES: AtomicU64 = AtomicU64::new(0);
 
 /// Set up `SHARES`, all zero. Once, at boot, after the frame allocator,
 /// the physical-memory offset and the heap (taking contiguous frames can
@@ -1949,6 +1954,22 @@ pub fn init_shares() {
     }
 }
 
+/// Where the screen's pixels are, in physical memory: from, up to. They're
+/// nobody's: programs may map them, and no frame of them is ever freed or
+/// copied, whoever lets go of it.
+static PIXELS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Say where they are, before any program maps them.
+pub fn set_pixels(phys: u64, size: u64) {
+    PIXELS[0].store(phys & !0xFFF, Ordering::Relaxed);
+    PIXELS[1].store((phys + size).next_multiple_of(4096), Ordering::Relaxed);
+}
+
+fn is_pixels(frame: PhysFrame) -> bool {
+    let at = frame.start_address().as_u64();
+    at >= PIXELS[0].load(Ordering::Relaxed) && at < PIXELS[1].load(Ordering::Relaxed)
+}
+
 fn shares_of(frame: PhysFrame) -> Option<&'static AtomicU8> {
     let index = (frame.start_address().as_u64() / 4096) as usize;
     let base = SHARES.load(Ordering::Relaxed);
@@ -1961,7 +1982,7 @@ fn shares_of(frame: PhysFrame) -> Option<&'static AtomicU8> {
 /// Record one more address space mapping `frame`. False if it can't be
 /// shared (beyond the table, or the count is full): copy it instead.
 pub fn share_frame(frame: PhysFrame) -> bool {
-    shares_of(frame).is_some_and(|count| {
+    is_pixels(frame) || shares_of(frame).is_some_and(|count| {
         count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).is_ok()
     })
 }
@@ -1975,7 +1996,7 @@ pub fn frame_is_shared(frame: PhysFrame) -> bool {
 /// One address space lets go of `frame`. True if it was the last one, and
 /// the frame should really be freed.
 fn unshare_frame(frame: PhysFrame) -> bool {
-    shares_of(frame).is_none_or(|count| {
+    !is_pixels(frame) && shares_of(frame).is_none_or(|count| {
         count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
     })
 }
@@ -2022,7 +2043,8 @@ pub fn fork_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
         | SHARED_MAPPING
         | INACCESSIBLE
         | MAY_WRITE
-        | PRIVATE_FILE;
+        | PRIVATE_FILE
+        | GATHERED;
 
     let ok = walk_user_pages(l4_frame, 4, 0, offset, offset_p4_index, &mut |addr, entry| {
         if past_end(entry.flags()) {

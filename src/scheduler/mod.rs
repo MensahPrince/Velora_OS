@@ -3098,6 +3098,7 @@ pub fn exit_thread(status: Option<u32>) -> ! {
         drop(fd_take_own());
         if !has_sibling_threads() {
             crate::locks::process_ended(current_tgid());
+            crate::display::process_ended(current_tgid());
         }
         // A thread ended by another needn't: whoever ended it did, and it
         // may be ending from the timer interrupt, where disk I/O can't go.

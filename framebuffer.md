@@ -52,4 +52,4 @@ An idle Velora uses as much of the processor as it did.
 - **The size is fixed** at 1024x768 (`MODE` in `src/framebuffer.rs`), or with UEFI at what the firmware chose (`uefi.md`).
 - **Wide characters** (Chinese, Japanese, emoji) aren't in the font, and accents sent as separate characters aren't combined.
 - **No italics, blinking or separate bold letters:** bold is only brighter, as before.
-- **No mouse.**
+- **No mouse** in the text console. Programs can have it: see `velocity.md`.

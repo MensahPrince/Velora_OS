@@ -437,6 +437,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         velora_os::scheduler::spawn(velora_os::fs::flusher);
         // What they print too fast to draw at once, through this one.
         velora_os::scheduler::spawn(velora_os::vga_buffer::refresher);
+        velora_os::scheduler::spawn(velora_os::mouse::run);
         if velora_os::file::open_program("/busybox").is_ok() {
             velora_os::scheduler::spawn(init_loop);
         } else {

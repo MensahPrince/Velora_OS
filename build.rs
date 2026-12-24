@@ -56,6 +56,11 @@ const DEVICES: &[(&str, u32, u32, u32)] = &[
     ("tty", 0o666, 5, 0),
     ("ptmx", 0o666, 5, 2),
     ("console", 0o600, 5, 1),
+    // The screen's pixels, the keyboard and the mouse (src/display.rs,
+    // src/input.rs), for programs that draw their own windows.
+    ("fb0", 0o600, 29, 0),
+    ("input/event0", 0o600, 13, 64),
+    ("input/event1", 0o600, 13, 65),
 ];
 
 /// Every disk-resident assembly program this kernel ships, as (source file
@@ -75,7 +80,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/personality/linux/mod.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest"), ("ptytest", "ptytest"), ("locktest", "locktest"), ("inotifytest", "inotifytest"), ("coretest", "coretest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest"), ("ptytest", "ptytest"), ("locktest", "locktest"), ("inotifytest", "inotifytest"), ("coretest", "coretest"), ("inputtest", "inputtest")];
 
 /// C programs built the same way but without a C library (`-nostdlib`):
 /// they start at their own `_start` and make raw syscalls. `bare` is what
@@ -107,6 +112,10 @@ const WINDOWS_PROGRAMS: &[(&str, &[&str])] =
 /// startup code, and the C library in `msvcrt.dll`.
 const MINGW_PROGRAMS: &[&str] = &["wincrt", "winwords", "winfile", "winthread", "winpthread"];
 const MINGW: &str = "x86_64-w64-mingw32-gcc";
+/// Velocity, the desktop (see velocity.md): a crate of its own, and its
+/// programs, which go in /bin.
+const VELOCITY: &str = "disk/velocity";
+const VELOCITY_PROGRAMS: &[&str] = &["pointer"];
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of
@@ -218,6 +227,8 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", link_script.display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(WINDOWS).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(VELOCITY).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join("font").display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(BUSYBOX).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(NEOVIM).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(CURL).display());
@@ -358,8 +369,10 @@ impl Tree {
             commands += &format!("set_inode_field <{inode}> uid 0\nset_inode_field <{inode}> gid 0\n");
         }
         let (home, uid, gid) = HOME;
-        commands += &format!("set_inode_field /{home} uid {uid}\nset_inode_field /{home} gid {gid}\ncd /dev\n");
+        commands += &format!("set_inode_field /{home} uid {uid}\nset_inode_field /{home} gid {gid}\n");
         for (name, mode, major, minor) in DEVICES {
+            let (dir, name) = name.rsplit_once('/').unwrap_or(("", name));
+            commands += &format!("cd /dev/{dir}\n");
             commands += &format!("mknod {name} c {major} {minor}\nset_inode_field {name} mode 0{:o}\n", 0o020000 | mode);
         }
         let script = out_dir.join("debugfs.commands");
@@ -403,6 +416,7 @@ fn build_fs_image(
     set_mode(&tree.root.join("tmp"), 0o1777)?;
     set_mode(&tree.dir(HOME.0)?, 0o700)?;
     tree.dir("dev/pts")?; // the kernel fills it in (src/pty.rs)
+    tree.dir("dev/input")?;
     tree.dir("dev/usb")?; // and this (src/usb/storage.rs)
     tree.dir("usb")?; // and this (src/usb/files.rs)
 
@@ -497,6 +511,15 @@ fn build_fs_image(
             }
         }
         None => println!("cargo:warning=fs.img: skipping Windows' DLLs and programs (rustup's `rust-lld` not found)."),
+    }
+
+    if sysroot().is_some_and(|root| root.join("lib/rustlib/x86_64-unknown-linux-musl/lib").exists()) {
+        build_velocity(manifest_dir, &tree)?;
+    } else {
+        println!(
+            "cargo:warning=fs.img: skipping Velocity's programs (Rust's library for them isn't here: \
+             `rustup target add x86_64-unknown-linux-musl`)."
+        );
     }
 
     let busybox = manifest_dir.join(BUSYBOX);
@@ -668,19 +691,39 @@ fn build_bare_program(manifest_dir: &Path, out_dir: &Path, stem: &str) -> Result
     Ok(elf)
 }
 
+/// Where the Rust that builds this is.
+fn sysroot() -> Option<PathBuf> {
+    let output = Command::new(env::var_os("RUSTC")?).args(["--print", "sysroot"]).output().ok()?;
+    Some(PathBuf::from(String::from_utf8(output.stdout).ok()?.trim()))
+}
+
 /// The linker that comes with rustc. It makes Windows files as well.
 fn rust_lld() -> Option<PathBuf> {
-    let output = Command::new(env::var_os("RUSTC")?).args(["--print", "sysroot"]).output().ok()?;
-    let sysroot = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
-    let linker = sysroot.join("lib/rustlib").join(env::var("HOST").ok()?).join("bin/rust-lld");
+    let linker = sysroot()?.join("lib/rustlib").join(env::var("HOST").ok()?).join("bin/rust-lld");
     linker.is_file().then_some(linker)
 }
 
-/// Velora's own Windows DLLs. Returns the directory with them and their
-/// import libraries, which say to a linker what's in each.
-fn build_windows_dlls(manifest_dir: &Path, linker: &Path, tree: &Tree) -> Result<PathBuf, String> {
-    const TARGET: &str = "x86_64-pc-windows-msvc";
-    let target_dir = manifest_dir.join(WINDOWS_TARGET);
+/// Velocity's programs, with musl's C library, which comes with Rust's own
+/// for that target (`rustup target add x86_64-unknown-linux-musl`).
+fn build_velocity(manifest_dir: &Path, tree: &Tree) -> Result<(), String> {
+    const TARGET: &str = "x86_64-unknown-linux-musl";
+    let target_dir = manifest_dir.join("target/velocity");
+    let mut cargo = nested_cargo()?;
+    // From outside this repository, whose .cargo/config.toml is for the kernel.
+    run(cargo
+        .current_dir("/")
+        .args(["build", "--release", "--locked", "--target", TARGET, "--manifest-path"])
+        .arg(manifest_dir.join(VELOCITY).join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir))?;
+    for name in VELOCITY_PROGRAMS {
+        tree.program(&target_dir.join(TARGET).join("release").join(name), &format!("bin/{name}"))?;
+    }
+    Ok(())
+}
+
+/// Cargo, to build something that isn't the kernel.
+fn nested_cargo() -> Result<Command, String> {
     let mut cargo = Command::new(env::var_os("CARGO").ok_or("CARGO isn't set")?);
     // Cargo has set these for building the kernel.
     for (name, _) in env::vars_os() {
@@ -689,6 +732,15 @@ fn build_windows_dlls(manifest_dir: &Path, linker: &Path, tree: &Tree) -> Result
             cargo.env_remove(&name);
         }
     }
+    Ok(cargo)
+}
+
+/// Velora's own Windows DLLs. Returns the directory with them and their
+/// import libraries, which say to a linker what's in each.
+fn build_windows_dlls(manifest_dir: &Path, linker: &Path, tree: &Tree) -> Result<PathBuf, String> {
+    const TARGET: &str = "x86_64-pc-windows-msvc";
+    let target_dir = manifest_dir.join(WINDOWS_TARGET);
+    let mut cargo = nested_cargo()?;
     // The core library's sources come with the toolchain: see build-std in
     // .cargo/config.toml, which counts here too.
     run(cargo
