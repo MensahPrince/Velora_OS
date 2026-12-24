@@ -16,10 +16,12 @@ use alloc::vec::Vec;
 use bootloader::{BootInfo, entry_point};
 use core::panic::PanicInfo;
 use velora_os::memory::{self, GlobalFrameAllocator};
+use velora_os::net::wifi::crypto;
 use velora_os::net::wifi::daily::{self, Rules};
 use velora_os::net::wifi::firmware::{
     Firmware, FETCHED, HEADER, KIND_ABILITIES, KIND_CALIBRATE, KIND_CHANNELS, KIND_DAILY, KIND_FORMATS, KIND_RADIO, KIND_SETUP, MAGIC, NEXT_PROCESSOR,
 };
+use velora_os::net::wifi::handshake::{self, GroupKey, Handshake, MasterKey};
 use velora_os::net::wifi::intel::{read_messages, NO_MESSAGE};
 use velora_os::net::wifi::networks::{self, Heard, Network, Networks, Security};
 use velora_os::net::wifi::settings::{self, Radio};
@@ -346,3 +348,171 @@ fn networks_are_kept_once() {
     }
     assert_eq!(many.sorted().len(), Networks::MOST);
 }
+
+fn hex(text: &str) -> Vec<u8> {
+    let digit = |byte: u8| (byte as char).to_digit(16).unwrap() as u8;
+    text.as_bytes().chunks_exact(2).map(|pair| digit(pair[0]) << 4 | digit(pair[1])).collect()
+}
+
+/// Published values: FIPS 180-4, RFC 2202, RFC 6070, 802.11 (the PRF and the
+/// password), RFC 3394.
+#[test_case]
+fn mathematics_is_right() {
+    assert_eq!(crypto::sha1(b"abc")[..], hex("a9993e364706816aba3e25717850c26c9cd0d89d"));
+    assert_eq!(crypto::sha1(b"")[..], hex("da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+    let two_blocks = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    assert_eq!(crypto::sha1(two_blocks)[..], hex("84983e441c3bd26ebaae4aa1f95129e5e54670f1"));
+
+    let sum = |key: &[u8], parts: &[&[u8]]| crypto::Hmac::new(key).of(parts);
+    assert_eq!(sum(&[0x0B; 20], &[b"Hi ", b"There"])[..], hex("b617318655057264e28bc0b6fb378c8ef146be00"));
+    let long = b"Test Using Larger Than Block-Size Key - Hash Key First";
+    assert_eq!(sum(&[0xAA; 80], &[long])[..], hex("aa4ae5e15272d00e95705637ce8a3b55ed402112"));
+
+    let mut key = [0; 25];
+    crypto::stretch(b"passwordPASSWORDpassword", b"saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, &mut key);
+    assert_eq!(key[..], hex("3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038"));
+    let mut out = [0; 64];
+    crypto::expand(&[0x0B; 20], b"prefix", b"Hi There", &mut out);
+    assert_eq!(out[..], hex("bcd4c650b30b9684951829e0d75f9d54b862175ed9f00606e17d8da35402ffee75df78c3d31e0f889f012120c0862beb67753e7439ae242edb8373698356cf5a"));
+
+    let key = core::array::from_fn(|at| at as u8);
+    let wrapped = hex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5");
+    assert_eq!(crypto::unwrap(&key, &wrapped), Some(hex("00112233445566778899aabbccddeeff")));
+    for at in 0..wrapped.len() {
+        let mut changed = wrapped.clone();
+        changed[at] ^= 1;
+        assert_eq!(crypto::unwrap(&key, &changed), None);
+    }
+    for length in 0..wrapped.len() {
+        assert_eq!(crypto::unwrap(&key, &wrapped[..length]), None);
+    }
+    assert!(crypto::same(b"ab", b"ab") && !crypto::same(b"ab", b"aa") && !crypto::same(b"ab", b"a"));
+}
+
+#[test_case]
+fn passwords_become_keys() {
+    let key = |password: &[u8]| MasterKey::new(password, b"IEEE").map(|key| key.bytes().to_vec());
+    let right = "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e";
+    assert_eq!(key(b"password"), Ok(hex(right)));
+    assert_eq!(key(right.as_bytes()), Ok(hex(right)));
+    for bad in [&b"1234567"[..], &[b'a'; 65], &[b'x'; 64], "pässword".as_bytes(), b"pass\nword"] {
+        assert!(key(bad).is_err());
+    }
+}
+
+#[test_case]
+fn security_is_chosen() {
+    let ours = hex("30140100000fac040100000fac040100000fac020000");
+    let offer = hex(THEIR_ITEM);
+    assert_eq!(handshake::choose(&offer), Ok(ours.clone()));
+    assert_eq!(handshake::choose(&offer[..offer.len() - 2]), Ok(ours));
+    for length in 0..offer.len() - 2 {
+        assert!(handshake::choose(&offer[..length]).is_err());
+    }
+    for bad in [
+        "0100000fac020200000fac04000fac020100000fac020000", // TKIP for the group
+        "0100000fac020100000fac020100000fac020000",         // TKIP for all
+        "0100000fac040100000fac040100000fac080000",         // WPA3 only
+        "0100000fac040100000fac040100000fac010000",         // a company's
+        "0100000fac040100000fac040100000fac02c000",         // protected frames only
+        "0200000fac040100000fac040100000fac020000",
+        "0100000fac04ffff000fac040100000fac020000",
+    ] {
+        assert!(handshake::choose(&hex(bad)).is_err(), "{}", bad);
+    }
+}
+
+const NOBODY: fn() -> [u8; 32] = || panic!("no number needed");
+
+fn start(password: &[u8]) -> Handshake {
+    let master = MasterKey::new(password, b"home").unwrap();
+    let item = handshake::choose(&hex(THEIR_ITEM)).unwrap();
+    Handshake::new(master, [2, 0, 0, 0, 0, 2], [2, 0, 0, 0, 0, 1], item, hex(THEIR_ITEM))
+}
+
+/// Against frames that tests/access_point.py made.
+#[test_case]
+fn handshake_is_done() {
+    let mut ours = start(b"correct horse");
+    let answer = ours.hear(&hex(FIRST), || [0x22; 32]).unwrap();
+    assert_eq!(answer.reply, hex(SECOND));
+    assert!(answer.own.is_none() && answer.group.is_none() && !ours.is_done());
+    // Sent again: the same answer, with the same number.
+    assert_eq!(ours.hear(&hex(FIRST), NOBODY).unwrap().reply, hex(SECOND));
+
+    // What a carrier may add at the end doesn't matter.
+    let answer = ours.hear(&[hex(THIRD), [9; 5].to_vec()].concat(), NOBODY).unwrap();
+    assert_eq!(answer.reply, hex(FOURTH));
+    assert_eq!(answer.own.unwrap()[..], hex(TRAFFIC));
+    assert!(answer.group == Some(GroupKey { index: 1, key: [0xA1; 16], counter: [7, 1, 0, 0, 0, 0] }) && ours.is_done());
+
+    // The same frame isn't believed twice. Sent anew, it's answered, but no
+    // key is installed again.
+    assert!(ours.hear(&hex(THIRD), NOBODY).is_err());
+    let answer = ours.hear(&hex(THIRD_AGAIN), NOBODY).unwrap();
+    assert_eq!(answer.reply, hex(FOURTH_AGAIN));
+    assert!(answer.own.is_none() && answer.group.is_none());
+
+    let answer = ours.hear(&hex(GROUP), NOBODY).unwrap();
+    assert_eq!(answer.reply, hex(GROUP_ANSWER));
+    assert!(answer.own.is_none() && answer.group.is_some_and(|group| group.index == 2 && group.key == [0xA2; 16]));
+    assert!(ours.hear(&hex(GROUP), NOBODY).is_err());
+
+    // All over again, with new numbers: a new key, and the group's stays.
+    ours.hear(&hex(NEW_FIRST), || [0x33; 32]).unwrap();
+    let answer = ours.hear(&hex(NEW_THIRD), NOBODY).unwrap();
+    assert_eq!(answer.reply, hex(NEW_FOURTH));
+    assert_eq!(answer.own.unwrap()[..], hex(NEW_TRAFFIC));
+    assert!(answer.group.is_none());
+}
+
+#[test_case]
+fn false_frames_are_refused() {
+    let mut ours = start(b"correct horse");
+    assert!(ours.hear(&hex(THIRD), NOBODY).is_err());
+    assert!(ours.hear(&hex(GROUP), NOBODY).is_err());
+    ours.hear(&hex(FIRST), || [0x22; 32]).unwrap();
+    assert!(ours.hear(&hex(THIRD_OTHER_ITEM), NOBODY).is_err());
+    assert!(ours.hear(&hex(THIRD_NO_GROUP), NOBODY).is_err());
+    let third = hex(THIRD);
+    for length in 0..third.len() {
+        assert!(ours.hear(&third[..length], NOBODY).is_err());
+    }
+    // (The first byte, 802.1X's edition, is under the checksum as well.)
+    for at in 0..third.len() {
+        for bit in 0..8 {
+            let mut changed = third.clone();
+            changed[at] ^= 1 << bit;
+            // Without the "checked" bit it's a first message, which anybody
+            // can send: then it gets a number, and no keys.
+            if let Ok(answer) = ours.hear(&changed, || [0x22; 32]) {
+                assert!(at == 5 && bit == 0 && answer.own.is_none() && answer.group.is_none());
+            }
+        }
+    }
+    assert!(!ours.is_done());
+    // After all that, the right one still works.
+    assert_eq!(ours.hear(&third, NOBODY).unwrap().reply, hex(FOURTH));
+
+    // Another password: neither side believes the other.
+    let mut wrong = start(b"incorrect horse");
+    assert!(wrong.hear(&hex(FIRST), || [0x22; 32]).unwrap().reply != hex(SECOND));
+    assert_eq!(wrong.hear(&third, NOBODY).err(), Some("a wrong checksum"));
+}
+
+const THEIR_ITEM: &str = "0100000fac040100000fac040200000fac02000fac060000";
+const FIRST: &str = "0203005f02008a0010000000000000000111111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+const SECOND: &str = "0103007502010a0000000000000000000122222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000000b73866d9eb04daf384797e3c4e0f191b001630140100000fac040100000fac040100000fac020000";
+const THIRD: &str = "0203009f0213ca00100000000000000002111111111111111111111111111111111111111111111111111111111111111100000000000000000000000000000000070100000000000000000000000000009f528652b4c6024e67764cb905f941810040a41d674709eab8b36e337f9e69dd7313de21528cf1d6bfdedb69168914a33a54b765349aa9aa30a1356858e8a011e776a58ff8053233ab882fd13c6f087463e0";
+const FOURTH: &str = "0103005f02030a000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080f1d10a852ab4a04f933ec83c2954f30000";
+const THIRD_AGAIN: &str = "0203009f0213ca0010000000000000000311111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000007010000000000000000000000000000fb4cd65b79472a22e432fb54889ae2420040a41d674709eab8b36e337f9e69dd7313de21528cf1d6bfdedb69168914a33a54b765349aa9aa30a1356858e8a011e776a58ff8053233ab882fd13c6f087463e0";
+const FOURTH_AGAIN: &str = "0103005f02030a0000000000000000000300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000327b576934dd57a5dbfffddf8c7d969c0000";
+const THIRD_OTHER_ITEM: &str = "0203009f0213ca001000000000000000021111111111111111111111111111111111111111111111111111111111111111000000000000000000000000000000000701000000000000000000000000000075d807b7eca4bca25424ed426703c6cc00402ca3b94dc63ea06014779e78d5cf7c3fcf31ded9a65907d93dde08e2a9db89d01e371ed3294a196330da2bb51b8b2f675754775527b2c9bb9dff24f590de359a";
+const THIRD_NO_GROUP: &str = "020300870213ca00100000000000000002111111111111111111111111111111111111111111111111111111111111111100000000000000000000000000000000070100000000000000000000000000000f4ac69a3ad2e5f29875bb66b545857f002864bb2f19c84a7f52f1d4446ec2696b4808cc660da8e826f8270393aeb7353365c05e65d7e18963e7";
+const GROUP: &str = "0203007f021382001000000000000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000701000000000000000000000000000026680487be4c34e35cbaad54a48c5b8000207d0d85dd3449661661318d2d7fc29b8caee436f3a3c194e23301f4e1d995adad";
+const GROUP_ANSWER: &str = "0103005f0203020000000000000000000400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000eb9677a834b73f56e7152c99bde61df00000";
+const NEW_FIRST: &str = "0203005f02008a0010000000000000000544444444444444444444444444444444444444444444444444444444444444440000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+const NEW_THIRD: &str = "0203009f0213ca0010000000000000000644444444444444444444444444444444444444444444444444444444444444440000000000000000000000000000000007010000000000000000000000000000bad0a5c508389656e3e83f65a478f0a90040e08150af54e27dadfb576f1ad08964185834a8355860ff7fee79266ef17e904ab8fb883f4065410edaadec08201afb5dbee175aafd32d321a9e6d7b2f253bd05";
+const NEW_FOURTH: &str = "0103005f02030a0000000000000000000600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ec4a5242e4045a01c29ebd888147dde80000";
+const TRAFFIC: &str = "d4d6cdf71da75fbfab2cba7a5b73f9f3";
+const NEW_TRAFFIC: &str = "1bb6f4dc8235cbf11e31a274b5d66c91";

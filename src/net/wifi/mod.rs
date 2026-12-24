@@ -14,8 +14,10 @@
 // come (wifi.md).
 // ============================================================
 
+pub mod crypto;
 pub mod daily;
 pub mod firmware;
+pub mod handshake;
 pub mod intel;
 pub mod networks;
 pub mod settings;

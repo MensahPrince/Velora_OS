@@ -46,6 +46,7 @@ From Linux's `mvm/fw.c` and OpenBSD's `iwm_init_hw`, `iwm_auth` and `iwm_run`, w
 
 - **WPA2 with AES (CCMP)** is the goal. The card does the encryption. Velora needs the handshake: PBKDF2, HMAC-SHA1 and AES key unwrapping, which have published test values.
 - **TKIP is a trap.** A router set to "WPA/WPA2 mixed" encrypts what it sends to everybody with TKIP, the old broken one, even for a WPA2 device. ARP requests come that way, and DHCP offers can. Supporting it is extra work for something insecure. A router set to WPA2 only, with AES, doesn't have the problem.
+- **The handshake is written** (`crypto.rs`, `handshake.rs`), but nothing carries its frames to a router yet. It's tested with published values and with a pretend access point (`tests/access_point.py`). Tried once with aircrack-ng's recordings of two real routers too, which aren't kept here: it believed all four handshakes, and gave the same answers as the real laptop, but for header fields that may differ.
 - **WPA3** needs elliptic curves, and comes later if at all.
 - **Our own, or `wpa_supplicant`?** That speaks to Linux through an interface (nl80211) that would be a big job by itself. WPA2 with a password is small enough to write in Rust.
 
