@@ -320,9 +320,8 @@ impl Ring {
 struct Notes {
     /// Where the chip writes its counters.
     page: u64,
-    /// When to log them next (uptime, in seconds), and how long after that
-    /// again.
-    due: Option<(u64, u64)>,
+    /// When to log them next (uptime, in seconds), and how many times more.
+    due: Option<(u64, u32)>,
     seen: Vec<([u8; 6], u16, u8, u16)>,
 }
 
@@ -535,8 +534,8 @@ impl Realtek {
     /// What the chip has counted since it was started, if it's time.
     fn log_counters(&mut self) {
         let now = crate::time::uptime_nanos() / 1_000_000_000;
-        let Some((at, again)) = self.notes.due.filter(|due| now >= due.0) else { return };
-        self.notes.due = (again > 0).then_some((at + again, 0));
+        let Some((_, left)) = self.notes.due.filter(|due| now >= due.0) else { return };
+        self.notes.due = (left > 0).then(|| (now + 30, left - 1));
         let (r, page) = (self.registers, self.notes.page);
         r.write32(COUNTERS + 4, (page >> 32) as u32);
         r.write32(COUNTERS, page as u32);
@@ -569,7 +568,7 @@ impl Realtek {
     pub fn receive(&mut self) -> Vec<Vec<u8>> {
         let came_up = self.link.watch(self.read_link());
         if came_up {
-            self.notes.due = Some((crate::time::uptime_nanos() / 1_000_000_000 + 15, 45));
+            self.notes.due = Some((crate::time::uptime_nanos() / 1_000_000_000 + 15, 5));
         }
         if came_up && self.version != Version::Plus {
             // To see what's wrong from a photo, if nothing comes.

@@ -427,6 +427,7 @@ fn build_fs_image(
     for (name, contents, mode) in ETC_FILES {
         tree.write(&format!("etc/{name}"), contents.as_bytes(), *mode)?;
     }
+    tree.write("bin/netcheck", NETCHECK_SCRIPT.as_bytes(), 0o755)?;
     tree.write("usr/share/udhcpc/default.script", UDHCPC_SCRIPT.as_bytes(), 0o755)?;
 
     match which("musl-gcc") {
@@ -762,6 +763,37 @@ const NETWORK_SCRIPT: &str = "\
 # Run at boot: bring the network card up and get an address by DHCP.
 ifconfig eth0 up
 exec udhcpc -i eth0 -b -x hostname:velora >/dev/null 2>&1
+";
+
+/// `netcheck [ROUTER]`: whether the wired network works, on one screen, for
+/// a photo. If nobody gives out an address and it's told the router's, it
+/// takes one beside that.
+const NETCHECK_SCRIPT: &str = "\
+#!/bin/sh
+killall udhcpc 2>/dev/null
+echo '--- asking for an address (12 seconds)'
+udhcpc -i eth0 -f -n -q -t 4 -T 3 2>&1 | tail -n 3
+if ifconfig eth0 | grep -q 'inet addr'; then
+    router=$(route -n | awk '$1 == \"0.0.0.0\" { print $2; exit }')
+    dhcp=yes
+elif [ -n \"$1\" ]; then
+    router=$1
+    echo \"--- nobody gave one: taking ${1%.*}.222\"
+    ifconfig eth0 ${1%.*}.222 netmask 255.255.255.0
+    route add default gw $1
+fi
+for to in $router 1.1.1.1; do
+    echo \"--- ping $to\"
+    ping -c 3 -W 2 $to 2>&1 | grep -E 'packet|round|unreach'
+done
+echo '--- who answered'
+cat /proc/net/arp
+ifconfig eth0 | grep -E 'inet|packets'
+echo '--- the card (30 seconds)'
+sleep 31
+dmesg | grep '^.net' | tail -n 24
+[ -n \"$dhcp\" ] && udhcpc -i eth0 -b -x hostname:velora >/dev/null 2>&1
+echo '--- done: take the photo'
 ";
 
 /// What `udhcpc` runs when it gets, renews or loses its lease (its usual
