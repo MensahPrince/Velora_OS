@@ -76,14 +76,28 @@ impl Tables {
 
     /// New ones for core `number`, with a stack for double faults. They're
     /// never freed.
-    pub fn for_core(number: usize) -> Tables {
-        use alloc::boxed::Box;
-        let stack = Box::leak(alloc::vec![0u128; 4096 * 5 / 16].into_boxed_slice());
-        let mut tss = TaskStateSegment::new();
-        tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::from_ptr(stack.as_ptr_range().end);
-        let tss: *mut TaskStateSegment = Box::leak(Box::new(tss));
-        this_core::block_of(number).tss.store(tss, Ordering::Relaxed);
-        Tables::new(unsafe { &*tss }, number)
+    ///
+    /// Not on the heap: the processor reads them whatever the page tables,
+    /// and a program's don't map it. They're in frames of their own, reached
+    /// through the map of all physical memory, which every one has.
+    pub fn for_core(number: usize) -> Option<&'static Tables> {
+        #[repr(C, align(16))]
+        struct Room {
+            stack: [u8; 4096 * 5],
+            tss: TaskStateSegment,
+            tables: Tables,
+        }
+        let frame = crate::memory::allocate_contiguous(size_of::<Room>().div_ceil(4096) as u64)?;
+        let room: *mut Room = (crate::memory::physical_memory_offset() + frame.start_address().as_u64()).as_mut_ptr();
+        unsafe {
+            let mut tss = TaskStateSegment::new();
+            // The end of its stack is where the next field is.
+            tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::from_ptr(&raw const (*room).tss).align_down(16u64);
+            (&raw mut (*room).tss).write(tss);
+            this_core::block_of(number).tss.store(&raw mut (*room).tss, Ordering::Relaxed);
+            (&raw mut (*room).tables).write(Tables::new(&*(&raw const (*room).tss), number));
+            Some(&*(&raw const (*room).tables))
+        }
     }
 
     /// Have this core use them. Only once: a TSS can't be loaded twice.

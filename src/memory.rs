@@ -916,7 +916,7 @@ pub fn map_user_pages_with(
     let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE | extra;
     for i in 0..count {
         let addr = start + i * 4096;
-        let mapped = (|| {
+        let mapped = x86_64::instructions::interrupts::without_interrupts(|| {
             let page = Page::<Size4KiB>::from_start_address(VirtAddr::try_new(addr).ok()?).ok()?;
             if kernel_uses_region(addr, physical_memory_offset) || mapper.translate_page(page).is_ok() {
                 return None;
@@ -928,7 +928,7 @@ pub fn map_user_pages_with(
             // the switch back to it reloads CR3, which flushes the TLB.
             unsafe { mapper.map_to(page, frame, flags, &mut GlobalFrameAllocator).ok()?.ignore() };
             Some(())
-        })();
+        });
         if mapped.is_none() {
             unmap_user_pages(l4_frame, start, i, physical_memory_offset);
             return false;
@@ -1018,19 +1018,90 @@ pub fn unmap_borrowed(l4_frame: PhysFrame, range: core::ops::Range<u64>, physica
 /// precondition as `map_user_pages`; the caller's CR3 reload flushes the
 /// TLB.
 pub fn unmap_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_memory_offset: VirtAddr) {
+    let mut gone = Gone::new(l4_frame);
     let Some(end) = count.checked_mul(4096).and_then(|length| start.checked_add(length)) else { return };
     walk_range(l4_frame, start, end, physical_memory_offset, &mut |_, entry| {
         let flags = entry.flags();
         if programs_page(flags) {
             let frame = PhysFrame::containing_address(entry.addr());
             entry.set_unused();
-            unsafe { GlobalFrameAllocator.deallocate_frame(frame) };
+            gone.add(frame);
         } else if past_end(flags) || zero_fill(flags) {
             entry.set_unused();
         }
         true
     });
-    prune_empty_tables(l4_frame, start, end, physical_memory_offset);
+    drop(gone);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        // (A core remembers tables that lead to nothing, too.)
+        crate::kernel_lock::pause_others(l4_frame);
+        prune_empty_tables(l4_frame, start, end, physical_memory_offset);
+    });
+}
+
+/// Frames taken out of the page tables at `table`, which may be used for
+/// something else only once no core remembers them there: they're given back
+/// in batches, as asking the cores takes a while.
+struct Gone {
+    table: PhysFrame,
+    frames: [PhysFrame; 128],
+    count: usize,
+}
+
+impl Gone {
+    fn new(table: PhysFrame) -> Gone {
+        Gone { table, frames: [table; 128], count: 0 }
+    }
+
+    fn add(&mut self, frame: PhysFrame) {
+        self.frames[self.count] = frame;
+        self.count += 1;
+        if self.count == self.frames.len() {
+            self.give_back();
+        }
+    }
+
+    fn give_back(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        x86_64::instructions::interrupts::without_interrupts(|| crate::kernel_lock::pause_others(self.table));
+        for frame in &self.frames[..self.count] {
+            unsafe { GlobalFrameAllocator.deallocate_frame(*frame) }; // or just this one's share
+        }
+        self.count = 0;
+    }
+}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
+/// Whether the active page tables let a program do this at `addr`: read it,
+/// write to it, or run it.
+pub fn access_allowed(addr: u64, write: bool, execute: bool) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    let mut required = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    if write {
+        required |= PageTableFlags::WRITABLE;
+    }
+    let offset = physical_memory_offset();
+    let mut table = x86_64::registers::control::Cr3::read().0;
+    for level in (1..=4u32).rev() {
+        let entry = &unsafe { table_at(table, offset) }[((addr >> (12 + 9 * (level - 1))) & 0x1FF) as usize];
+        let flags = entry.flags();
+        if !flags.contains(required)
+            || flags.contains(PageTableFlags::HUGE_PAGE)
+            || execute && flags.contains(PageTableFlags::NO_EXECUTE)
+        {
+            return false;
+        }
+        let Ok(next) = entry.frame() else { return false };
+        table = next;
+    }
+    true
 }
 
 /// madvise(MADV_DONTNEED): take the frames of the program's private,
@@ -1052,6 +1123,7 @@ pub fn discard_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_
     let Some(end) = count.checked_mul(4096).and_then(|length| start.checked_add(length)) else { return false };
     let stack = crate::elf::STACK_END - crate::elf::STACK_LIMIT..crate::elf::STACK_END;
     let (first, last) = (start.max(stack.start), end.min(stack.end));
+    let mut gone = Gone::new(l4_frame);
     let mut expected = count - last.saturating_sub(first) / 4096;
     walk_range(l4_frame, start, end, physical_memory_offset, &mut |addr, entry| {
         let flags = entry.flags();
@@ -1067,7 +1139,7 @@ pub fn discard_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_
         }
         let frame = PhysFrame::containing_address(entry.addr());
         entry.set_addr(PhysAddr::new(0), marker);
-        unsafe { GlobalFrameAllocator.deallocate_frame(frame) }; // or just this one's share
+        gone.add(frame);
         true
     });
     expected == 0
@@ -1087,37 +1159,41 @@ fn walk_range(
     offset: VirtAddr,
     visit: &mut dyn FnMut(u64, &mut PageTableEntry) -> bool,
 ) -> bool {
-    start >= end || unsafe { walk_range_level(l4_frame, 4, 0, start, end, offset, visit) }
-}
-
-unsafe fn walk_range_level(
-    frame: PhysFrame,
-    level: u8,
-    base: u64,
-    start: u64,
-    end: u64,
-    offset: VirtAddr,
-    visit: &mut dyn FnMut(u64, &mut PageTableEntry) -> bool,
-) -> bool {
     use x86_64::structures::paging::PageTableFlags;
-    let table = unsafe { table_at(frame, offset) };
-    let shift = 12 + 9 * (level as u32 - 1);
-    let (first, last) = (((start >> shift) & 0x1FF) as usize, (((end - 1) >> shift) & 0x1FF) as usize);
-    for (i, entry) in table.iter_mut().enumerate().take(last + 1).skip(first) {
-        if entry.is_unused() {
-            continue;
-        }
-        let addr = base | ((i as u64) << shift);
-        let flags = entry.flags();
-        if level == 1 || flags.contains(PageTableFlags::HUGE_PAGE) {
-            if !visit(addr.max(start), entry) {
-                return false;
+    let mut addr = start;
+    while addr < end {
+        // One table of pages at a time, found anew from the top: in between,
+        // another of the program's threads may have changed the rest, and even
+        // given tables back.
+        let go_on = x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut table = unsafe { table_at(l4_frame, offset) };
+            for level in (2..=4u32).rev() {
+                let span = 1u64 << (12 + 9 * (level - 1));
+                let entry = &mut table[(addr / span & 0x1FF) as usize];
+                let next = (addr & !(span - 1)).saturating_add(span);
+                if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                    let here = core::mem::replace(&mut addr, next);
+                    return visit(here, entry);
+                }
+                let Ok(child) = entry.frame() else {
+                    addr = next;
+                    return true;
+                };
+                table = unsafe { table_at(child, offset) };
             }
-            continue;
-        }
-        let Ok(child) = entry.frame() else { continue };
-        let span = 1u64 << shift;
-        if !unsafe { walk_range_level(child, level - 1, addr, start.max(addr), end.min(addr + span), offset, visit) } {
+            for entry in table.iter_mut().skip((addr >> 12 & 0x1FF) as usize) {
+                if addr >= end {
+                    break;
+                }
+                let here = addr;
+                addr = addr.saturating_add(4096);
+                if !entry.is_unused() && !visit(here, entry) {
+                    return false;
+                }
+            }
+            true
+        });
+        if !go_on {
             return false;
         }
     }
@@ -1184,7 +1260,7 @@ fn kernel_has_table(addr: u64, level: u8, offset: VirtAddr) -> bool {
 
 /// Move `start` past everything in use, up to `limit`, until `length` bytes
 /// from it are free, in one pass over the page tables under `frame`
-/// (`base` and `level` as in `walk_range_level`). True once they are. Every
+/// (`frame` is the table of level `level` for the addresses from `base`). True once they are. Every
 /// `mmap` runs this over all the pages mapped below the answer, tens of
 /// thousands in a big program, so it's kept simpler than `walk_range`.
 unsafe fn skip_to_gap(
@@ -1324,19 +1400,15 @@ fn map_marker(l4_frame: PhysFrame, addr: u64, offset: VirtAddr, marker: x86_64::
     if kernel_uses_region(addr, offset) {
         return false;
     }
-    // `map_to` builds the tables down to the entry (and refuses one in
-    // use); the entry is then made the marker. Frame 0 is never reached:
-    // this table isn't the active one.
+    // `map_to` builds the tables down to the entry (and refuses one in use).
+    // Never as present, not even for a moment: another core may be running
+    // the program.
     let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, offset), offset) };
-    let placeholder = PhysFrame::containing_address(PhysAddr::new(0));
-    let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-    match map_whole(&mut mapper, page, placeholder, flags) {
-        Ok(flush) => flush.ignore(),
-        Err(_) => return false,
-    }
-    let Some(entry) = leaf_entry(l4_frame, addr, offset) else { return false };
-    entry.set_addr(PhysAddr::new(0), marker - PageTableFlags::PRESENT);
-    true
+    let nowhere = PhysFrame::containing_address(PhysAddr::new(0));
+    map_whole(&mut mapper, page, nowhere, marker - PageTableFlags::PRESENT).is_ok_and(|flush| {
+        flush.ignore();
+        true
+    })
 }
 
 /// Give the `ZERO_FILL` page at `addr` in the active address space its
@@ -2001,6 +2073,11 @@ pub fn fork_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
         }
     });
 
+    // The process's other threads can't write to those pages any more either.
+    // (What they wrote so far, the child has as well: it might have come just
+    // before.)
+    x86_64::instructions::interrupts::without_interrupts(|| crate::kernel_lock::pause_others(l4_frame));
+
     if !ok {
         unsafe { free_address_space(child_frame, offset, 0..0, &mut GlobalFrameAllocator) };
         return None;
@@ -2205,13 +2282,19 @@ pub fn protect_user_pages(
     for i in 0..count {
         new_flags(&mapper, start + i * 4096)?;
     }
-    for i in 0..count {
-        if let Some((page, flags)) = new_flags(&mapper, start + i * 4096)? {
-            // `ignore`: this table is the caller's; the CR3 reload flushes.
-            unsafe { mapper.update_flags(page, flags).map_err(|_| Error::OutOfMemory)?.ignore() };
-        }
-    }
-    Ok(())
+    let result = (0..count).try_for_each(|i| {
+        // In one step: another thread may be writing there for the first time.
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            if let Some((page, flags)) = new_flags(&mapper, start + i * 4096)? {
+                // `ignore`: this table is the caller's; the CR3 reload flushes.
+                unsafe { mapper.update_flags(page, flags).map_err(|_| Error::OutOfMemory)?.ignore() };
+            }
+            Ok(())
+        })
+    });
+    // From here on it's so for the process's other threads as well.
+    x86_64::instructions::interrupts::without_interrupts(|| crate::kernel_lock::pause_others(l4_frame));
+    result
 }
 
 /// The frames of shared mappings (`SHARED_MAPPING`) among the `count`
@@ -2304,6 +2387,8 @@ pub fn resolve_copy_on_write(addr: VirtAddr) -> bool {
             let copy = GlobalFrameAllocator.allocate_frame();
             unsafe { Cr3::write(active, cr3_flags) };
             let Some(copy) = copy else { return false };
+            // Other threads go on with the copy too, not with the old one.
+            crate::kernel_lock::pause_others(active);
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     (offset + frame.start_address().as_u64()).as_ptr::<u8>(),

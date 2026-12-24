@@ -381,15 +381,23 @@ fn meminfo() -> String {
 /// /proc/stat: CPU time since boot in ticks (user, nice, system, idle, and
 /// six more Velora doesn't distinguish), and a few counters.
 fn system_stat() -> String {
-    let (user, system, idle) = scheduler::cpu_totals();
-    let (user, system, idle) = (user / NANOS_PER_TICK, system / NANOS_PER_TICK, idle / NANOS_PER_TICK);
+    // A line for all the cores together, and one for each.
+    let line = |[user, system, idle]: [u64; 3]| {
+        format!("{} 0 {} {} 0 0 0 0 0 0\n", user / NANOS_PER_TICK, system / NANOS_PER_TICK, idle / NANOS_PER_TICK)
+    };
+    let mut total = [0; 3];
+    let mut each = String::new();
+    for (core, times) in scheduler::cpu_times() {
+        total = core::array::from_fn(|i| total[i] + times[i]);
+        let _ = write!(each, "cpu{core} {}", line(times));
+    }
     let (switches, created) = scheduler::counters();
     let processes = scheduler::processes();
     let running = processes.iter().filter(|p| p.state == b'R' && p.page_table.is_some()).count();
     let blocked = 0;
-    let cpu = format!("{user} 0 {system} {idle} 0 0 0 0 0 0");
     format!(
-        "cpu  {cpu}\ncpu0 {cpu}\nintr 0\nctxt {switches}\nbtime {}\nprocesses {created}\nprocs_running {running}\nprocs_blocked {blocked}\n",
+        "cpu  {}{each}intr 0\nctxt {switches}\nbtime {}\nprocesses {created}\nprocs_running {running}\nprocs_blocked {blocked}\n",
+        line(total),
         crate::time::boot_epoch_seconds(),
     )
 }
@@ -397,7 +405,8 @@ fn system_stat() -> String {
 /// Seconds since boot, and seconds spent idle, to the hundredth.
 fn uptime() -> String {
     let up = crate::time::uptime_nanos() / NANOS_PER_TICK;
-    let idle = scheduler::cpu_totals().2 / NANOS_PER_TICK;
+    // (Of all the cores together, as on Linux.)
+    let idle = scheduler::cpu_times().map(|(_, times)| times[2]).sum::<u64>() / NANOS_PER_TICK;
     format!("{}.{:02} {}.{:02}\n", up / 100, up % 100, idle / 100, idle % 100)
 }
 
@@ -418,7 +427,7 @@ fn loadavg() -> String {
     text
 }
 
-/// One processor's description, from CPUID.
+/// Each core's description, from CPUID: they're all alike.
 fn cpuinfo() -> String {
     use core::arch::x86_64::__cpuid;
     let leaf0 = __cpuid(0);
@@ -443,8 +452,14 @@ fn cpuinfo() -> String {
     let family = (leaf1.eax >> 8) & 0xF;
     let model_number = (leaf1.eax >> 4) & 0xF;
     let mhz = crate::time::tsc_hz() / 1_000_000;
-    format!(
-        "processor\t: 0\nvendor_id\t: {}\ncpu family\t: {family}\nmodel\t\t: {model_number}\nmodel name\t: {model}\ncpu MHz\t\t: {mhz}.000\ncpu cores\t: 1\n\n",
-        String::from_utf8_lossy(&vendor),
-    )
+    let vendor = String::from_utf8_lossy(&vendor);
+    let used = crate::this_core::used();
+    let count = used.count_ones();
+    crate::this_core::numbers(used)
+        .map(|core| {
+            format!(
+                "processor\t: {core}\nvendor_id\t: {vendor}\ncpu family\t: {family}\nmodel\t\t: {model_number}\nmodel name\t: {model}\ncpu MHz\t\t: {mhz}.000\nsiblings\t: {count}\ncore id\t\t: {core}\ncpu cores\t: {count}\n\n"
+            )
+        })
+        .collect()
 }

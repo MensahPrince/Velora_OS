@@ -832,6 +832,9 @@ pub fn run_elf_demo() -> ! {
 /// see `map_demo_page`.
 pub(crate) unsafe fn enter_ring3(entry: VirtAddr, stack_top: VirtAddr, args_ptr: VirtAddr, args_len: u64) -> ! {
     let (code_selector, data_selector) = gdt::user_selectors();
+    // Off until `iretq`, which turns them on: the lock is given back here.
+    x86_64::instructions::interrupts::disable();
+    crate::kernel_lock::release(true);
 
     unsafe {
         // CS and SS get set by `iretq` itself, from the frame pushed

@@ -111,8 +111,8 @@ pub fn enable() -> Option<u32> {
     })
 }
 
-/// Turn on this core's, one that was just woken: only its timer can
-/// interrupt. The old controllers' lines go to the first core.
+/// Turn on this core's, one that was just woken: only its timer and the
+/// other cores can interrupt. The old controllers' lines go to the first core.
 pub fn enable_here() {
     let base = BASE.load(Ordering::SeqCst);
     if base == 0 {
@@ -180,6 +180,8 @@ pub enum Message {
     Reset,
     /// Begin at this page (its address / 4096), in 16-bit mode.
     Start(u8),
+    /// An interrupt, with this vector.
+    Interrupt(u8),
 }
 
 /// Send `message` to the core whose APIC has the number `to`. False if it
@@ -191,6 +193,7 @@ pub fn send(to: u32, message: Message) -> bool {
     let command = ASSERT | match message {
         Message::Reset => 5 << 8,
         Message::Start(page) => 6 << 8 | page as u32,
+        Message::Interrupt(vector) => vector as u32,
     };
     // What was written to memory for it has to be there first.
     core::sync::atomic::fence(Ordering::SeqCst);

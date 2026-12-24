@@ -70,6 +70,7 @@ pub mod pci;
 pub mod apic;
 pub mod cores;
 pub mod this_core;
+pub mod kernel_lock;
 pub mod net;
 pub mod usb;
 use core::panic::PanicInfo;

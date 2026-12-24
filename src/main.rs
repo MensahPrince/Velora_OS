@@ -461,13 +461,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     serial_println!("Velora OS ready — shell running");
 
-    // Hand off to the cooperative-multitasking executor. It never returns:
-    // it polls ready tasks and `hlt`s the CPU whenever there's nothing to
-    // do, waking back up on the next interrupt (e.g. a keystroke).
-    use velora_os::task::{Task, executor::Executor, keyboard::print_keypresses};
-    let mut executor = Executor::new();
-    executor.spawn(Task::new(print_keypresses()));
-    executor.run();
+    velora_os::scheduler::spawn(velora_os::task::executor::keyboard_thread);
+    // From here on every core runs whatever there is to run, this one too.
+    velora_os::cores::join();
+    velora_os::scheduler::idle();
 }
 
 // ------------------------------------------------------------------
@@ -677,6 +674,7 @@ fn panic(info: &PanicInfo) -> ! {
     // Disable interrupts so the timer/keyboard handlers can't keep printing
     // and scroll the panic message off screen while we're halted.
     x86_64::instructions::interrupts::disable();
+    velora_os::kernel_lock::stop_others();
     // Showing it may be what panicked: then the serial port has to do.
     let first = !PANICKED.swap(true, Ordering::Relaxed);
     velora_os::serial::show_on_screen(false);

@@ -205,7 +205,7 @@ fn process_block(image_base: u64) -> Block {
     let mut peb = Block::new(PEB, PAGE_SIZE);
     peb.put_u64(0x10, image_base); // ImageBaseAddress
     peb.put_u64(0x20, PARAMETERS); // ProcessParameters
-    peb.put(0xB8, &1u32.to_le_bytes()); // NumberOfProcessors
+    peb.put(0xB8, &crate::this_core::used().count_ones().to_le_bytes()); // NumberOfProcessors
     // Which Windows this is like: 10.0, build 19045.
     peb.put(0x118, &10u32.to_le_bytes()); // OSMajorVersion
     peb.put(0x120, &19045u16.to_le_bytes()); // OSBuildNumber

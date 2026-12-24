@@ -21,6 +21,7 @@
 
 pub mod errno;
 
+use crate::this_core;
 use crate::error::Error;
 use errno::{EACCES, EAGAIN, EBADF, EEXIST, EFAULT, EINTR, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTTY, ENXIO, EOPNOTSUPP, EPERM, ERESTARTSYS, ESPIPE, ESRCH, ERANGE};
 use crate::descriptor;
@@ -59,6 +60,7 @@ const SYS_GETRLIMIT: u64 = 97;
 const SYS_SETRLIMIT: u64 = 160;
 const SYS_SCHED_SETAFFINITY: u64 = 203;
 const SYS_SCHED_GETAFFINITY: u64 = 204;
+const SYS_GETCPU: u64 = 309;
 const SYS_SETUID: u64 = 105;
 const SYS_SETGID: u64 = 106;
 const SYS_SETPGID: u64 = 109;
@@ -449,6 +451,7 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         SYS_GETRLIMIT => linux_prlimit(0, a1, 0, a2, true),
         SYS_SETRLIMIT => linux_prlimit(0, a1, a2, 0, false),
         SYS_PRLIMIT64 => linux_prlimit(a1, a2, a3, a4, false),
+        SYS_GETCPU => linux_getcpu(a1, a2),
         SYS_SCHED_GETAFFINITY => linux_sched_getaffinity(a1, a2, a3),
         SYS_SCHED_SETAFFINITY => linux_sched_setaffinity(a1, a2, a3),
         SYS_SCHED_YIELD => {
@@ -747,18 +750,23 @@ fn with_at_path(dirfd: u64, ptr: u64, f: impl FnOnce(&str) -> i64) -> i64 {
 }
 
 /// membarrier(cmd, flags): make every thread of the process see this
-/// thread's memory writes (musl uses it in `dlopen`). With one CPU,
-/// threads take turns, and switching between them is already a full
-/// barrier: every command is done as soon as it's asked. QUERY (0) lists
-/// the ones supported: GLOBAL, GLOBAL_EXPEDITED and its REGISTER, and
-/// PRIVATE_EXPEDITED and its REGISTER.
+/// thread's memory writes (musl uses it in `dlopen`), and this one theirs.
+/// Coming into the kernel does that, so those that are running on other
+/// cores are called there; the rest came by it when they stopped. QUERY (0)
+/// lists the ones supported: GLOBAL, GLOBAL_EXPEDITED and its REGISTER, and
+/// PRIVATE_EXPEDITED (only for this process) and its REGISTER.
 fn linux_membarrier(cmd: u64) -> i64 {
     const SUPPORTED: u64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10;
     match cmd {
-        0 => SUPPORTED as i64,
-        cmd if cmd & SUPPORTED == cmd && cmd.is_power_of_two() => 0,
-        _ => -EINVAL,
+        0 => return SUPPORTED as i64,
+        0x1 | 0x2 => crate::kernel_lock::pause_all(),
+        0x8 => x86_64::instructions::interrupts::without_interrupts(|| {
+            crate::kernel_lock::pause_others(scheduler::current_page_table());
+        }),
+        0x4 | 0x10 => {} // to be ready for it, which it always is
+        _ => return -EINVAL,
     }
+    0
 }
 
 /// read(fd, buf, count). Waits for data on a pipe or the terminal (unless
@@ -2106,11 +2114,25 @@ fn linux_prlimit(pid: u64, resource: u64, new: u64, old: u64, old_required: bool
     0
 }
 
-/// How many CPUs Velora runs on: one, CPU 0.
-const NR_CPUS: u64 = 1;
 /// The size of a CPU mask in bytes, as Linux's `cpumask_size()`: enough
-/// whole `long`s for `NR_CPUS` bits.
-const CPUMASK_SIZE: u64 = NR_CPUS.div_ceil(64) * 8;
+/// whole `long`s for every core there can be.
+const CPUMASK_SIZE: u64 = (this_core::MAX as u64).div_ceil(64) * 8;
+
+/// getcpu(cpu, node): which core this runs on, and which memory is near it
+/// (there's only one kind).
+fn linux_getcpu(cpu: u64, node: u64) -> i64 {
+    let core = x86_64::instructions::interrupts::without_interrupts(this_core::number) as u32;
+    for (at, value) in [(cpu, core), (node, 0)] {
+        if at == 0 {
+            continue;
+        }
+        if !user_range_ok(at, 4, true) {
+            return -EFAULT;
+        }
+        copy_to_user(at, &value.to_le_bytes());
+    }
+    0
+}
 
 /// sched_getaffinity(pid, len, mask): which CPUs `pid` (a thread, or 0
 /// for the caller) may run on, as Linux's: EINVAL if `len` is too small
@@ -2118,15 +2140,16 @@ const CPUMASK_SIZE: u64 = NR_CPUS.div_ceil(64) * 8;
 /// thread; writes and returns min(len, the mask's size) bytes.
 fn linux_sched_getaffinity(pid: u64, len: u64, mask: u64) -> i64 {
     let (pid, len) = (pid as i32, len as u32 as u64);
-    if len * 8 < NR_CPUS || len & 7 != 0 {
+    let cores = 64 - this_core::used().leading_zeros() as u64;
+    if len * 8 < cores || len & 7 != 0 {
         return -EINVAL;
     }
     if pid < 0 || (pid != 0 && !scheduler::pid_exists(pid as u64)) {
         return -ESRCH;
     }
     let size = len.min(CPUMASK_SIZE) as usize;
-    let mut bits = [0u8; CPUMASK_SIZE as usize];
-    bits[0] = 1; // CPU 0
+    // (One that has ended, but hasn't been waited for, may as well say all.)
+    let bits: [u8; CPUMASK_SIZE as usize] = scheduler::affinity_of(pid as u64).unwrap_or(this_core::used()).to_le_bytes();
     if !user_range_ok(mask, size, true) {
         return -EFAULT;
     }
@@ -2137,7 +2160,7 @@ fn linux_sched_getaffinity(pid: u64, len: u64, mask: u64) -> i64 {
 /// sched_setaffinity(pid, len, mask): as Linux's, the mask is read first
 /// (a short one counts as zeros past its end, a long one is cut to the
 /// mask's size; EFAULT), then the thread found (ESRCH); EINVAL unless it
-/// names a CPU there is. With one CPU, nothing changes.
+/// names a CPU there is.
 fn linux_sched_setaffinity(pid: u64, len: u64, mask: u64) -> i64 {
     let (pid, len) = (pid as i32, len as u32 as u64);
     let size = len.min(CPUMASK_SIZE) as usize;
@@ -2154,9 +2177,11 @@ fn linux_sched_setaffinity(pid: u64, len: u64, mask: u64) -> i64 {
     if scheduler::credentials_of(pid as u64).is_some_and(|target| !cred::current().may_schedule(&target)) {
         return -EPERM;
     }
-    if bits[0] & 1 == 0 {
+    let cores = u64::from_le_bytes(bits) & this_core::used();
+    if cores == 0 {
         return -EINVAL; // no CPU it may run on
     }
+    scheduler::set_affinity(pid as u64, cores);
     0
 }
 
