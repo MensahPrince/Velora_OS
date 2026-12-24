@@ -19,6 +19,8 @@ pub struct Heard {
     pub channel: u16,
     /// In dBm, by the antenna that heard it best.
     pub strength: i16,
+    /// By the card's own clock, in microseconds.
+    pub time: u32,
 }
 
 /// The messages the two come in.
@@ -34,16 +36,25 @@ impl Heard {
             return None;
         }
         let strength = message[28..30].iter().filter(|below| **below != 0).map(|below| -(*below as i16)).max();
-        Some(Heard { channel: u16::from_le_bytes([message[22], message[23]]), strength: strength.unwrap_or(SILENCE) })
+        Some(Heard {
+            channel: u16::from_le_bytes([message[22], message[23]]),
+            strength: strength.unwrap_or(SILENCE),
+            time: u32::from_le_bytes([message[4], message[5], message[6], message[7]]),
+        })
     }
 }
 
-/// The frame in a message, if it arrived whole.
-pub fn frame(message: &[u8]) -> Option<&[u8]> {
-    const WHOLE: u8 = 0b11;
+/// The frame in a message, if it arrived whole, and whether the card has
+/// decrypted it, with AES, and found it genuine.
+pub fn frame(message: &[u8]) -> Option<(&[u8], bool)> {
+    const WHOLE: u32 = 0b11;
+    const GENUINE: u32 = 1 << 6;
+    const ENCRYPTION: u32 = 7 << 8;
+    const AES: u32 = 2 << 8;
     let length = u16::from_le_bytes(message.get(..2)?.try_into().ok()?) as usize;
-    let status = message.get(4 + length..8 + length)?;
-    (status[0] & WHOLE == WHOLE).then(|| &message[4..4 + length])
+    let status = u32::from_le_bytes(message.get(4 + length..8 + length)?.try_into().ok()?);
+    let decrypted = status & ENCRYPTION == AES && status & GENUINE != 0;
+    (status & WHOLE == WHOLE).then(|| (&message[4..4 + length], decrypted))
 }
 
 /// What it takes to join.
@@ -85,7 +96,54 @@ pub struct Network {
     pub channel: u16,
     pub strength: i16,
     pub security: Security,
+    pub terms: Terms,
 }
+
+/// What it takes to join, besides the password.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Terms {
+    /// How often it sends beacons, in units of 1024 microseconds, and which
+    /// of them have what's for everybody after them: every how many.
+    pub interval: u16,
+    pub every: u8,
+    /// The speeds it knows, in halves of a megabit; those everybody has to
+    /// know with the top bit set.
+    pub speeds: Vec<u8>,
+    /// Its security item's content (WPA2's, or none).
+    pub item: Vec<u8>,
+    /// Its members take turns in short slots, and announce what older ones
+    /// wouldn't understand.
+    pub short_slots: bool,
+    pub announce: bool,
+}
+
+/// When a beacon came, by the access point's clock and by ours: to know
+/// when the next ones come.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Beat {
+    pub theirs: u64,
+    pub ours: u32,
+    /// How many more until one with what's for everybody.
+    pub left: u8,
+}
+
+impl Beat {
+    pub fn read(frame: &[u8], from: Mac, heard: Heard) -> Option<Beat> {
+        if *frame.first()? != BEACON || frame.get(16..22)? != from {
+            return None;
+        }
+        let theirs = u64::from_le_bytes(frame.get(HEADER..HEADER + 8)?.try_into().ok()?);
+        let (_, map) = Items(frame.get(HEADER + FIXED..)?).find(|(kind, _)| *kind == ITEM_MAP)?;
+        Some(Beat { theirs, ours: heard.time, left: *map.first()? })
+    }
+}
+
+const BEACON: u8 = 0x80;
+const HEADER: usize = 24;
+/// Time, how often, and what it can do.
+const FIXED: usize = 12;
+/// The item on who there's something for.
+const ITEM_MAP: u8 = 5;
 
 /// The items in a frame's body: a kind, a length and that many bytes.
 struct Items<'a>(&'a [u8]);
@@ -122,26 +180,27 @@ impl Network {
     /// From a beacon, or the answer to a question for networks; None if the
     /// frame is something else.
     pub fn read(frame: &[u8], heard: Heard) -> Option<Network> {
-        const BEACON: u8 = 0x80;
         const ANSWER: u8 = 0x50;
-        const HEADER: usize = 24;
-        /// Time, how often, and what it can do.
-        const FIXED: usize = 12;
         const NEEDS_KEY: u8 = 1 << 4;
+        const SHORT_SLOTS: u8 = 1 << 2;
+        const ANNOUNCE: u8 = 1 << 1;
         const LONGEST_NAME: usize = 32;
+        /// Any more are nonsense.
+        const MOST_SPEEDS: usize = 32;
         const WPA: [u8; 4] = [0x00, 0x50, 0xF2, 1];
         if !matches!(*frame.first()?, BEACON | ANSWER) {
             return None;
         }
         let access_point: Mac = frame.get(16..22)?.try_into().ok()?;
         let body = frame.get(HEADER..)?;
-        let ability = *body.get(10)?;
+        let &[_, _, _, _, _, _, _, _, low, high, ability, more] = body.first_chunk::<FIXED>()?;
         let mut network = Network {
             access_point,
             name: Vec::new(),
             channel: heard.channel,
             strength: heard.strength,
             security: if ability & NEEDS_KEY != 0 { Security::Wep } else { Security::Open },
+            terms: Terms { interval: u16::from_le_bytes([low, high]), short_slots: more & SHORT_SLOTS != 0, ..Terms::default() },
         };
         let mut newer = None;
         for (kind, data) in Items(body.get(FIXED..)?) {
@@ -149,7 +208,13 @@ impl Network {
                 (0, name) if name.len() <= LONGEST_NAME && name.iter().any(|byte| *byte != 0) => network.name = name.to_vec(),
                 // (One can be heard on the channel next to its own.)
                 (3, &[channel]) | (61, &[channel, ..]) if channel != 0 => network.channel = channel as u16,
-                (48, item) => newer = Some(security(item).unwrap_or(Security::Other)),
+                (1 | 50, speeds) if network.terms.speeds.len() + speeds.len() <= MOST_SPEEDS => network.terms.speeds.extend(speeds),
+                (ITEM_MAP, &[_, every, ..]) => network.terms.every = every,
+                (42, &[flags, ..]) => network.terms.announce = flags & ANNOUNCE != 0,
+                (48, item) => {
+                    newer = Some(security(item).unwrap_or(Security::Other));
+                    network.terms.item = item.to_vec();
+                }
                 (221, item) if item.starts_with(&WPA) => network.security = Security::Wpa,
                 _ => {}
             }
@@ -158,13 +223,17 @@ impl Network {
         Some(network)
     }
 
-    /// Its name for people to read. Nothing in it can control a terminal.
     pub fn shown_name(&self) -> String {
-        if self.name.is_empty() {
-            return String::from("(hidden)");
-        }
-        String::from_utf8_lossy(&self.name).chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+        shown(&self.name)
     }
+}
+
+/// A network's name for people to read. Nothing in it can control a terminal.
+pub fn shown(name: &[u8]) -> String {
+    if name.is_empty() {
+        return String::from("(hidden)");
+    }
+    String::from_utf8_lossy(name).chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 
 /// The networks found so far.
@@ -182,6 +251,9 @@ impl Networks {
                 known.strength = known.strength.max(network.strength);
                 if known.name.is_empty() {
                     known.name = network.name;
+                }
+                if known.terms.every == 0 {
+                    known.terms.every = network.terms.every;
                 }
             }
             None if full => {}

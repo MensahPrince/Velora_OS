@@ -22,9 +22,9 @@
 use crate::error::Error;
 use crate::personality::linux::errno::{EADDRINUSE, EADDRNOTAVAIL, EBUSY, ECONNREFUSED, EEXIST, EFAULT, EINVAL, EMSGSIZE, ENOBUFS, ENODATA, ENODEV, ENOENT, ENOPROTOOPT, EOPNOTSUPP, ESRCH};
 use crate::cred;
-use super::iface::{self, Address, Device, Entry, Mode, Wanted, ETH0, LO};
+use super::iface::{self, Address, Device, Entry, Mode, Wanted, LO};
 use super::inet::{self, Held, Kind, Name, Sock, State};
-use super::{Ip, ANY};
+use super::{Ip, Neighbour, ANY};
 use crate::scheduler::{self, with_kernel_page_table};
 use crate::socket::Buffers;
 use crate::user_copy::{copy_from_user, copy_to_user, user_range_ok};
@@ -658,7 +658,7 @@ const LINK_HEAD: usize = 16;
 /// rtnl_fill_ifinfo.
 fn link_message(kind: u16, to: To, device: &Device, changed: u32) -> Vec<u8> {
     let running = iface::running(device);
-    let carrier = device.index == LO || super::link_up();
+    let carrier = device.index == LO || super::link_up(device.index);
     let flags = iface::flags_of(device) as u32 | if running { LOWER_UP } else { 0 };
     let mut fixed = [0u8; LINK_HEAD];
     fixed[2..4].copy_from_slice(&iface::hardware_type(device.index).to_le_bytes());
@@ -1043,10 +1043,10 @@ fn rules(to: To) -> Vec<Vec<u8>> {
 /// struct ndmsg.
 const NEIGH_HEAD: usize = 12;
 
-fn neighbour_message(kind: u16, to: To, (ip, mac, permanent): (Ip, Option<super::Mac>, bool)) -> Vec<u8> {
+fn neighbour_message(kind: u16, to: To, Neighbour { device, ip, mac, permanent }: Neighbour) -> Vec<u8> {
     let state = if permanent { NUD_PERMANENT } else if mac.is_some() { NUD_REACHABLE } else { NUD_INCOMPLETE };
     let mut fixed = [AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, iface::UNICAST];
-    fixed[4..8].copy_from_slice(&ETH0.to_le_bytes());
+    fixed[4..8].copy_from_slice(&device.to_le_bytes());
     fixed[8..10].copy_from_slice(&state.to_le_bytes());
     let mut out = Message::new(kind, to, &fixed);
     out.put(NDA_DST, &ip);
@@ -1058,14 +1058,14 @@ fn neighbour_message(kind: u16, to: To, (ip, mac, permanent): (Ip, Option<super:
 
 fn list_neighbours(request: &Request, to: To, family: u8) -> Result<Answer, Error> {
     let only = u32_at(&request.loose::<NEIGH_HEAD>(), 4);
-    if !concerns(family) || (request.strict && only != 0 && only != ETH0) {
+    if !concerns(family) || (request.strict && only == LO) {
         return Ok(Answer::List(Vec::new()));
     }
-    Ok(Answer::List(super::neighbours().into_iter().map(|one| neighbour_message(NEW_NEIGH, to, one)).collect()))
+    Ok(Answer::List(super::neighbours().into_iter().filter(|one| !request.strict || only == 0 || one.device == only).map(|one| neighbour_message(NEW_NEIGH, to, one)).collect()))
 }
 
 /// The neighbour a request is about, if it's there.
-fn find_neighbour<'a>(request: &Request<'a>) -> Result<(Ip, Option<(Ip, Option<super::Mac>, bool)>, [u8; NEIGH_HEAD], Attributes<'a>), Error> {
+fn find_neighbour<'a>(request: &Request<'a>) -> Result<(Ip, u32, Option<Neighbour>, [u8; NEIGH_HEAD], Attributes<'a>), Error> {
     let (fixed, attributes) = request.parts::<NEIGH_HEAD>()?;
     let ip = attributes.ip(NDA_DST)?.ok_or(EINVAL)?;
     let index = u32_at(&fixed, 4);
@@ -1073,24 +1073,24 @@ fn find_neighbour<'a>(request: &Request<'a>) -> Result<(Ip, Option<(Ip, Option<s
         return Err(EINVAL);
     }
     iface::device(index).ok_or(ENODEV)?;
-    if index != ETH0 {
+    if index == LO {
         return Err(EOPNOTSUPP); // there are none on the loopback
     }
-    let known = super::neighbours().into_iter().find(|one| one.0 == ip);
-    Ok((ip, known, fixed, attributes))
+    let known = super::neighbours().into_iter().find(|one| (one.device, one.ip) == (index, ip));
+    Ok((ip, index, known, fixed, attributes))
 }
 
 fn get_neighbour(request: &Request) -> Result<Vec<u8>, Error> {
-    let (_, known, _, _) = find_neighbour(request)?;
+    let (_, _, known, _, _) = find_neighbour(request)?;
     Ok(neighbour_message(NEW_NEIGH, request.to, known.ok_or(ENOENT)?))
 }
 
 /// neigh_add and neigh_delete.
 fn change_neighbour(request: &Request) -> Result<(), Error> {
-    let (ip, known, fixed, attributes) = find_neighbour(request)?;
+    let (ip, device, known, fixed, attributes) = find_neighbour(request)?;
     if request.kind == DEL_NEIGH {
         let known = known.ok_or(ENOENT)?;
-        super::arp_forget(ip);
+        super::arp_forget(device, ip);
         publish(GROUP_NEIGH, &neighbour_message(DEL_NEIGH, To::default(), known), 0, None);
         return Ok(());
     }
@@ -1102,14 +1102,14 @@ fn change_neighbour(request: &Request) -> Result<(), Error> {
     let state = u16_at(&fixed, 8);
     let given = match attributes.get(NDA_LLADDR) {
         Some(mac) => Some(*mac.first_chunk::<6>().ok_or(EINVAL)?),
-        None => known.and_then(|one| one.1),
+        None => known.and_then(|one| one.mac),
     };
     if state & NUD_VALID == 0 {
         return Err(EOPNOTSUPP); // only one whose address is known
     }
     let mac = given.ok_or(EINVAL)?;
     let permanent = state & (NUD_PERMANENT | NUD_NOARP) != 0;
-    super::arp_learn(ip, mac, permanent);
-    publish(GROUP_NEIGH, &neighbour_message(NEW_NEIGH, To::default(), (ip, Some(mac), permanent)), 0, None);
+    super::arp_learn(device, ip, mac, permanent);
+    publish(GROUP_NEIGH, &neighbour_message(NEW_NEIGH, To::default(), Neighbour { device, ip, mac: Some(mac), permanent }), 0, None);
     Ok(())
 }

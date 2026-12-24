@@ -179,7 +179,7 @@ cargo install bootimage
 
 `qemu-system-x86_64` must be available on `PATH`. The Linux test programs (`disk/*.c`) need `musl-gcc` with musl's headers and static library (Fedora: `dnf install musl-gcc musl-devel musl-libc-static`); without it, they're skipped with a warning. To add BusyBox to the image, run `scripts/build-busybox.sh` once (it needs network access and about a minute), then build as usual. Building the filesystem test image (`fs.img`, via `build.rs`) additionally needs `mke2fs`/`debugfs` (`e2fsprogs`); if they're missing, the build still succeeds (with a warning) and `cargo run` boots with a blank secondary disk instead — `fs::read_file` reports no filesystem found rather than panicking.
 
-The Wi-Fi cards' firmware is copied from the building PC's own `/lib/firmware` (Fedora: `dnf install iwlwifi-mvm-firmware`); without it, the build warns, and those cards won't start (`wifi.md`).
+The Wi-Fi cards' firmware is copied from the building PC's own `/lib/firmware` (Fedora: `dnf install iwlwifi-mvm-firmware`); without it, the build warns, and those cards won't start (`wifi.md`). To connect: `wifi list`, then `wifi join NAME`.
 
 ### Running
 

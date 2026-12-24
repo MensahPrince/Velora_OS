@@ -24,17 +24,24 @@
 // rest of what it needs (daily.rs), and looks for networks. If it gives up
 // over a command it can do without, it's started again without that one.
 //
+// To join a network it's told of that (membership.rs), and carries what
+// `Member` (join.rs) has to say. Leaving, or losing the connection, is
+// starting the program anew: so there's nothing of it left behind.
+//
 // It isn't given an interrupt yet: this looks at what it would interrupt
-// for.
+// for, all the time while there's traffic and at every timer tick if not.
 // ============================================================
 
 use super::super::e1000::{pause, pause_micros};
 use super::super::Mac;
+use super::control::{self, State, Wish};
 use super::daily::{self, Rules, Step};
 use super::firmware::{Firmware, Section};
-use super::networks::{self, Heard, Network, Networks};
+use super::handshake::MasterKey;
+use super::join::{self, Act, End, Frame, Member};
+use super::membership;
+use super::networks::{self, Beat, Heard, Network, Networks};
 use super::settings::{self, Radio};
-use super::Started;
 use crate::memory;
 use crate::pci;
 use crate::scheduler;
@@ -403,6 +410,84 @@ struct Commands {
     next: usize,
 }
 
+/// A queue of frames to send, which the card works through by itself.
+struct Sender {
+    queue: u8,
+    ring: u64,
+    /// `ROOM` places for frames, used in turn.
+    frames: u64,
+    next: usize,
+    /// How many it hasn't told of yet.
+    waiting: usize,
+}
+
+impl Sender {
+    const ROOM: usize = 64;
+    const PLACE: usize = 2048;
+
+    fn new(queue: u8) -> Result<Sender, String> {
+        let frames = pages((Self::ROOM * Self::PLACE) as u64 / PAGE)?;
+        Ok(Sender { queue, ring: pages(SEND_RING_PAGES)?, frames, next: 0, waiting: 0 })
+    }
+
+    fn clear(&mut self) {
+        (self.next, self.waiting) = (0, 0);
+    }
+
+    fn has_room(&self) -> bool {
+        // (One place is left, so that full isn't empty.)
+        self.waiting < Self::ROOM - 1
+    }
+
+    /// The number of the next frame, and where it goes.
+    fn place(&self) -> (u16, u64) {
+        ((self.queue as u16) << 8 | self.next as u16, self.frames + (self.next % Self::ROOM * Self::PLACE) as u64)
+    }
+
+    /// Hand over a frame, as `membership::send` made it. `lengths`: the
+    /// tables of all queues.
+    fn push(&mut self, registers: Registers, lengths: u64, bytes: &[u8], length: u16) {
+        let (_, at) = self.place();
+        let entry = settings::ring_entry(&membership::send_pieces(at, bytes.len()));
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), virt(at), bytes.len());
+            core::ptr::copy_nonoverlapping(entry.as_ptr(), virt(self.ring + (self.next * entry.len()) as u64), entry.len());
+        }
+        self.set_length(lengths, self.next, length);
+        fence(Ordering::SeqCst);
+        self.next = (self.next + 1) % BUFFERS;
+        self.waiting += 1;
+        registers.write(SEND_TAIL, (self.queue as u32) << 8 | self.next as u32);
+    }
+
+    /// Each table has its first entries again at its end.
+    fn set_length(&self, lengths: u64, index: usize, length: u16) {
+        const TABLE: usize = 320;
+        let table = virt(lengths) as *mut u16;
+        let at = self.queue as usize * TABLE + index;
+        unsafe {
+            core::ptr::write_volatile(table.add(at), length);
+            if index < TABLE - BUFFERS {
+                core::ptr::write_volatile(table.add(at + BUFFERS), length);
+            }
+        }
+    }
+
+    /// It's done with the frame of this number, and those before.
+    fn done(&mut self, lengths: u64, number: u16) {
+        const NOTHING: u16 = 1;
+        let [index, queue] = number.to_le_bytes();
+        let left = (self.next + BUFFERS - 1 - index as usize) % BUFFERS;
+        if queue != self.queue || left >= self.waiting {
+            return;
+        }
+        while self.waiting > left {
+            self.set_length(lengths, (self.next + BUFFERS - self.waiting) % BUFFERS, NOTHING);
+            self.waiting -= 1;
+        }
+    }
+}
+
 /// The memory the card uses, allocated once however often it's started.
 struct Buffers {
     receiver: Receiver,
@@ -410,6 +495,8 @@ struct Buffers {
     /// An empty ring for the send queues that aren't used yet.
     send_ring: u64,
     commands: Commands,
+    /// As in `membership::QUEUES`.
+    senders: [Sender; 2],
     /// What sections are copied through.
     through: u64,
     /// What stays here of the daily program, once it's needed: its
@@ -424,6 +511,7 @@ impl Buffers {
             keep_warm: pages(1)?,
             send_ring: pages(SEND_RING_PAGES)?,
             commands: Commands { ring: pages(SEND_RING_PAGES)?, lengths: pages(LENGTHS_PAGES)?, command: pages(COMMAND_PAGES)?, next: 0 },
+            senders: [Sender::new(membership::QUEUES[0])?, Sender::new(membership::QUEUES[1])?],
             through: pages((COPY_MOST as u64).div_ceil(PAGE))?,
             fetched: None,
         })
@@ -450,10 +538,33 @@ struct Found {
     calibration: Option<Vec<Vec<u8>>>,
 }
 
+/// The network to be in.
+struct Goal {
+    name: Vec<u8>,
+    /// None if it's to be one without a password.
+    key: Option<MasterKey>,
+    /// How many times more it's tried.
+    left: u32,
+}
+
+const TRIES: u32 = 5;
+
+/// The daily program while it runs, and what goes with it.
+struct Running<'a, 'b> {
+    card: &'a Card<'b>,
+    found: &'a Found,
+    buffers: &'a mut Buffers,
+    /// What was heard and not looked at yet.
+    heard: Vec<Message>,
+    /// The commands it does without, and one that failed though it could.
+    without: &'a [(u8, u8)],
+    failed: &'a mut Option<(u8, u8)>,
+}
+
 /// Start the card with its firmware for setting it up, find out its address
-/// and calibrate it; then with the one for daily use, and look for
-/// networks. It's stopped again either way.
-pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<Started, String> {
+/// and calibrate it; then with the one for daily use, and stay with it. It
+/// only comes back if the card can't be used, and is stopped.
+pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<(), String> {
     device.power_on();
     device.no_link_naps();
     device.no_messages();
@@ -475,14 +586,14 @@ pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<St
         radio_was_off |= !card.radio_allowed();
         card.stop();
         if let Some(found) = result? {
-            let networks = card.search(firmware, &found, &mut buffers);
-            return Ok(Started { mac: found.mac, networks });
+            crate::serial_println!("[wifi]  {}: address {}", name, shown_mac(found.mac));
+            return card.serve(firmware, &found, &mut buffers);
         }
         let result = card.run(firmware, DAILY, &mut buffers, |own, _| Ok(own));
         radio_was_off |= !card.radio_allowed();
         card.stop();
         if let Some(mac) = result? {
-            return Ok(Started { mac, networks: Err(String::from("only its daily firmware starts")) });
+            return Err(format!("only its daily firmware starts (its address is {})", shown_mac(mac)));
         }
         // Stopped, it still tells how its switch is, if it's ours.
         card.take_over()?;
@@ -492,12 +603,396 @@ pub fn start(device: &pci::Device, name: &str, firmware: &Firmware) -> Result<St
             return Err(format!("none of its firmware starts (control {control:08x})"));
         }
         crate::serial_println!("[wifi]  {}: none of its firmware starts. It's tried again if its radio is switched on (control {:08x})", name, control);
-        while !card.radio_allowed() {
-            scheduler::Wait::new(&[], Some(uptime_nanos() + 500_000_000)).sleep();
-        }
-        crate::serial_println!("[wifi]  {}: its radio is on now", name);
+        card.wait_for_radio();
     }
     unreachable!()
+}
+
+fn shown_mac(mac: Mac) -> String {
+    mac.map(|byte| format!("{byte:02x}")).join(":")
+}
+
+fn milliseconds() -> u64 {
+    uptime_nanos() / 1_000_000
+}
+
+/// One try at the goal less; at the last, it's given up.
+fn give_up_if_tried(goal: &mut Option<Goal>, why: &str) {
+    if let Some(wanted) = goal {
+        wanted.left = wanted.left.saturating_sub(1);
+        if wanted.left == 0 {
+            *goal = None;
+            control::set(State::Failed(String::from(why)));
+        } else {
+            control::set(State::Joining(networks::shown(&wanted.name)));
+        }
+    }
+}
+
+impl Running<'_, '_> {
+    /// Give a command, unless it does without that one.
+    fn tell(&mut self, step: Step) -> Result<Vec<u8>, String> {
+        if self.without.contains(&step.id) {
+            return Ok(Vec::new());
+        }
+        let answer = self.card.command(step.id, &step.data, self.buffers, &mut self.heard);
+        if answer.is_err() && !step.needed {
+            *self.failed = Some(step.id);
+        }
+        let answer = answer.map_err(|why| format!("{}: {why}", step.what))?;
+        if step.id == daily::ADD_STATION && !daily::station_added(&answer) {
+            return Err(format!("it doesn't take {}: {:02x?}", step.what, answer));
+        }
+        Ok(answer)
+    }
+
+    /// What it has said since the last time.
+    fn listen(&mut self) -> Result<Vec<Message>, String> {
+        if self.card.has_failed() {
+            return Err(format!("it gave up{}", self.card.report()));
+        }
+        let mut heard = core::mem::take(&mut self.heard);
+        heard.extend(self.buffers.receiver.take(self.card.registers));
+        Ok(heard)
+    }
+
+    /// Tell it all it needs before anything else.
+    fn start(&mut self, firmware: &Firmware) -> Result<(), String> {
+        let found = self.found;
+        if let Some(sections) = firmware.fetched() {
+            let step = self.card.keep_fetched(sections.map(|section| firmware.data(section)), self.buffers)?;
+            self.tell(step)?;
+        }
+        for step in daily::before_calibration(&found.radio) {
+            self.tell(step)?;
+        }
+        for result in found.calibration.iter().flatten() {
+            self.tell(Step { what: "its calibration", id: daily::CALIBRATION, data: result.clone(), needed: true })?;
+        }
+        self.card.registers.write(SEND_TAIL, daily::SEARCH_QUEUE_EMPTY);
+        for step in daily::after_calibration(&found.radio, firmware.radio, firmware.calibrate_daily) {
+            self.tell(step)?;
+        }
+        Ok(())
+    }
+
+    /// Search, then do as is wished, until the program has to be started
+    /// anew.
+    fn work(&mut self, firmware: &Firmware, goal: &mut Option<Goal>, went_well: &mut bool) -> Result<(), String> {
+        /// What was found is good for so long, in milliseconds.
+        const FRESH: u64 = 30_000;
+        const LOOK_EVERY: u64 = 500_000_000;
+        let found = self.found;
+        let rules = match Rules::from_settings(&found.rules, found.version) {
+            Some(rules) => rules,
+            None => {
+                let answer = self.tell(Rules::ask())?;
+                Rules::from_answer(&answer).ok_or_else(|| format!("it says nothing of channels: {:02x?}", &answer[..answer.len().min(20)]))?
+            }
+        };
+        let country = rules.country.as_ref().and_then(|letters| core::str::from_utf8(letters).ok()).unwrap_or("not known");
+        crate::serial_println!("[wifi]  {}: ready to search. Country: {}", self.card.name, country);
+        for step in daily::before_searching(found.mac, &found.radio, firmware.channels) {
+            self.tell(step)?;
+        }
+        let mut networks = self.search(firmware, &rules)?;
+        super::list(&networks);
+        let mut searched = milliseconds();
+        loop {
+            control::found(networks.clone());
+            if let Some(wanted) = goal {
+                if milliseconds() > searched + FRESH {
+                    networks = self.search(firmware, &rules)?;
+                    searched = milliseconds();
+                    continue;
+                }
+                let end = match choose(&networks, wanted) {
+                    Ok((network, item)) => self.member(network, item, wanted, went_well)?,
+                    Err(why) => Some(End { again: false, why }),
+                };
+                match end {
+                    Some(End { why, again }) => {
+                        crate::serial_println!("[wifi]  {}: not connected: {}", self.card.name, why);
+                        if !again {
+                            wanted.left = 0;
+                        }
+                        give_up_if_tried(goal, &why);
+                    }
+                    // (Something else is wished.)
+                    None => {
+                        *goal = None;
+                        control::set(State::Idle);
+                        self.wish(goal);
+                    }
+                }
+                return Ok(());
+            }
+            *went_well = true;
+            control::set_idle();
+            while !control::has_wish() {
+                self.listen()?;
+                let wait = scheduler::Wait::new(&[control::channel()], Some(uptime_nanos() + LOOK_EVERY));
+                if !control::has_wish() {
+                    wait.sleep();
+                }
+            }
+            self.card.stop_if_stopping();
+            if self.wish(goal) {
+                networks = self.search(firmware, &rules)?;
+                searched = milliseconds();
+            }
+        }
+    }
+
+    /// See what's wished. Whether that's a search.
+    fn wish(&mut self, goal: &mut Option<Goal>) -> bool {
+        match control::take_wish() {
+            Some(Wish::Join { name, password }) => {
+                control::set(State::Joining(networks::shown(&name)));
+                let key = password.map(|mut password| {
+                    let key = MasterKey::new(&password, &name);
+                    password.fill(0);
+                    core::hint::black_box(&password);
+                    key
+                });
+                match key.transpose() {
+                    Ok(key) => *goal = Some(Goal { name, key, left: TRIES }),
+                    Err(why) => control::set(State::Failed(String::from(why))),
+                }
+                false
+            }
+            Some(Wish::Search) => {
+                control::set(State::Searching);
+                true
+            }
+            Some(Wish::Leave) => {
+                control::set(State::Idle);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn search(&mut self, firmware: &Firmware, rules: &Rules) -> Result<Vec<Network>, String> {
+        let found = self.found;
+        let step = daily::search(found.mac, &found.radio, rules, firmware.channels).ok_or("it may not use any channel here")?;
+        let begun = milliseconds();
+        self.tell(step)?;
+        let (mut networks, mut how, mut frames, mut over) = (Networks::default(), None, 0, None);
+        let mut given_up = None;
+        let ended = wait(SEARCH, || {
+            self.card.stop_if_stopping();
+            let messages = match self.listen() {
+                Ok(messages) => messages,
+                Err(why) => {
+                    given_up = Some(why);
+                    return true;
+                }
+            };
+            for message in messages {
+                match (message.group, message.command) {
+                    (0, networks::HOW_HEARD) => how = Heard::read(&message.data),
+                    (0, networks::FRAME) => {
+                        frames += 1;
+                        let network = how.and_then(|how| Network::read(networks::frame(&message.data)?.0, how));
+                        network.into_iter().for_each(|network| networks.add(network));
+                    }
+                    (group, command) if daily::is_search_over(group, command) => over = Some(daily::search_went_well(&message.data)),
+                    _ => {}
+                }
+            }
+            over.is_some()
+        });
+        let networks = networks.sorted();
+        crate::serial_println!("[wifi]  {}: searched for {} ms: {} frames, {} networks", self.card.name, milliseconds() - begun, frames, networks.len());
+        match (given_up, over) {
+            (Some(why), _) => Err(format!("while searching {why}")),
+            (None, Some(true)) => Ok(networks),
+            // What was found is still worth having.
+            _ if !networks.is_empty() => {
+                crate::serial_println!("[wifi]  {}: the search didn't end well", self.card.name);
+                Ok(networks)
+            }
+            (None, Some(false)) => Err(String::from("the search was broken off")),
+            (None, None) => Err(format!("the search doesn't end ({}, {ended})", self.card.state())),
+        }
+    }
+
+    /// Join a network and carry its frames, until something else is wished
+    /// (None) or it ends.
+    fn member(&mut self, network: Network, item: Vec<u8>, goal: &mut Goal, went_well: &mut bool) -> Result<Option<End>, String> {
+        /// Until it's on the channel and has heard the network there, in
+        /// milliseconds.
+        const TUNING: u64 = 1500;
+        /// Beacons, ten a second.
+        const MISSED: u32 = 50;
+        /// After traffic, it's looked at all the time for so long.
+        const BUSY: u64 = 20;
+        /// Of frames from the PC, before looking at what has come.
+        const AT_ONCE: usize = 16;
+        const TICK: u64 = 10_000_000;
+        let (mac, radio) = (self.found.mac, &self.found.radio);
+        let name = network.shown_name();
+        crate::serial_println!("[wifi]  {}: joining {} on channel {} ({} dBm)", self.card.name, name, network.channel, network.strength);
+        control::set(State::Joining(name.clone()));
+        for sender in &self.buffers.senders {
+            self.card.registers.write(SEND_TAIL, (sender.queue as u32) << 8);
+        }
+        for step in membership::before_joining(mac, radio, &network) {
+            self.tell(step)?;
+        }
+
+        let (mut how, mut beat, mut started) = (None, None, false);
+        let tuned = milliseconds() + TUNING;
+        while !started || beat.is_none() {
+            for message in self.listen()? {
+                match message.command {
+                    networks::HOW_HEARD => how = Heard::read(&message.data),
+                    networks::FRAME => {
+                        let heard = how.and_then(|how| Beat::read(networks::frame(&message.data)?.0, network.access_point, how));
+                        beat = heard.or(beat);
+                    }
+                    membership::TIME => started |= membership::time_started(&message.data) == Some(true),
+                    _ => {}
+                }
+            }
+            if milliseconds() > tuned {
+                let why = if started { "it isn't heard any more" } else { "the card doesn't get to its channel" };
+                return Ok(Some(End { why: String::from(why), again: true }));
+            }
+            scheduler::yield_now();
+        }
+        let mut beat = beat.unwrap_or_default();
+
+        let mut member = Member::new(mac, network.clone(), item, goal.key.clone());
+        let mut acts = Vec::from([member.start(milliseconds())]);
+        let mut last_traffic = milliseconds();
+        let end = 'connected: loop {
+            let wait = scheduler::Wait::new(&[control::channel()], Some(uptime_nanos() + TICK));
+            for message in self.listen()? {
+                match message.command {
+                    networks::HOW_HEARD => how = Heard::read(&message.data),
+                    networks::FRAME => {
+                        let Some((frame, decrypted)) = networks::frame(&message.data) else { continue };
+                        if let Some(heard) = how.and_then(|how| Beat::read(frame, network.access_point, how)) {
+                            beat = heard;
+                            continue;
+                        }
+                        let random = || {
+                            let mut number = [0; 32];
+                            crate::random::fill(&mut number);
+                            number
+                        };
+                        match member.hear(frame, decrypted, milliseconds(), random) {
+                            Ok(more) => acts.extend(more),
+                            Err(end) => break 'connected Some(end),
+                        }
+                    }
+                    membership::SENT => {
+                        let lengths = self.buffers.commands.lengths;
+                        self.buffers.senders.iter_mut().for_each(|sender| sender.done(lengths, message.number));
+                        if !member.is_in() && !membership::arrived(&message.data) {
+                            crate::serial_println!("[wifi]  {}: a frame didn't arrive ({:02x?})", self.card.name, message.data.get(36..40));
+                        }
+                    }
+                    membership::MISSED_BEACONS if membership::missed_beacons(&message.data) >= MISSED => {
+                        break 'connected Some(End { why: String::from("it isn't heard any more"), again: true });
+                    }
+                    _ => {}
+                }
+            }
+            match member.tick(milliseconds()) {
+                Ok(act) => acts.extend(act),
+                Err(end) => break Some(end),
+            }
+            for act in core::mem::take(&mut acts) {
+                match act {
+                    Act::Send(frame) => self.send(&network, &frame),
+                    Act::Taken(number) => {
+                        crate::serial_println!("[wifi]  {}: it takes us, as number {}", self.card.name, number);
+                        for step in membership::once_taken(mac, radio, &network, number, beat) {
+                            self.tell(step)?;
+                        }
+                    }
+                    Act::Install(key, group) => {
+                        let answer = self.tell(membership::install(&key, group))?;
+                        if !daily::station_added(&answer) {
+                            return Err(format!("it doesn't take a key: {answer:02x?}"));
+                        }
+                    }
+                    Act::In => {
+                        crate::serial_println!("[wifi]  {}: connected to {}", self.card.name, name);
+                        (goal.left, *went_well) = (TRIES, true);
+                        control::set(State::In(name.clone(), format!("channel {}, {} dBm", network.channel, network.strength)));
+                        super::super::netlink::link_changed(super::super::iface::WLAN0);
+                    }
+                    Act::Deliver(frame) => {
+                        last_traffic = milliseconds();
+                        control::deliver(frame);
+                    }
+                }
+            }
+            for _ in 0..AT_ONCE {
+                if !self.buffers.senders[membership::queue(join::Kind::Data)].has_room() {
+                    break;
+                }
+                let Some(frame) = control::next_to_send() else { break };
+                last_traffic = milliseconds();
+                if let Some(frame) = member.wrap(&frame) {
+                    self.send(&network, &frame);
+                }
+            }
+            // (A search would take it off its channel.)
+            if control::has_wish() {
+                break None;
+            }
+            if !member.is_in() || milliseconds() < last_traffic + BUSY || self.buffers.senders.iter().any(|sender| sender.waiting > 0) {
+                drop(wait);
+                scheduler::yield_now();
+            } else {
+                wait.sleep();
+            }
+        };
+        // Say goodbye, and wait until that's sent.
+        let goodbye = member.leave();
+        self.send(&network, &goodbye);
+        let until = milliseconds() + 100;
+        while self.buffers.senders[0].waiting > 0 && milliseconds() < until {
+            for message in self.listen()? {
+                if message.command == membership::SENT {
+                    self.buffers.senders[0].done(self.buffers.commands.lengths, message.number);
+                }
+            }
+            scheduler::yield_now();
+        }
+        super::super::netlink::link_changed(super::super::iface::WLAN0);
+        Ok(end)
+    }
+
+    /// Send a frame, if there's room.
+    fn send(&mut self, network: &Network, frame: &Frame) {
+        let sender = &mut self.buffers.senders[membership::queue(frame.kind)];
+        let (number, at) = sender.place();
+        let bytes = membership::send(network, &self.found.radio, frame, number, at);
+        if sender.has_room() && bytes.len() <= Sender::PLACE {
+            sender.push(self.card.registers, self.buffers.commands.lengths, &bytes, membership::length_entry(frame));
+        }
+    }
+}
+
+/// The strongest network of the wanted name that can be joined, with the
+/// security item for that. One without a password is never taken for one
+/// that has it.
+fn choose(networks: &[Network], wanted: &Goal) -> Result<(Network, Vec<u8>), String> {
+    let mut why = String::from("there's no network of that name");
+    for network in networks.iter().filter(|network| network.name == wanted.name) {
+        match join::check(network) {
+            Ok(item) if item.is_empty() == wanted.key.is_none() => return Ok((network.clone(), item)),
+            Ok(item) => why = String::from(if item.is_empty() { "it has no password" } else { "it needs a password" }),
+            Err(reason) => why = String::from(reason),
+        }
+    }
+    Err(why)
 }
 
 impl Card<'_> {
@@ -524,12 +1019,15 @@ impl Card<'_> {
         r.change(CONFIG, CONFIG_STEP | CONFIG_RADIO | CONFIG_OFF, revision & CONFIG_STEP | kind << 10 | dash << 12 | step << 14);
 
         buffers.receiver.clear();
+        buffers.senders.iter_mut().for_each(Sender::clear);
         r.awake(|_| buffers.receiver.start(r))?;
         r.awake(|inside| {
             inside.write(SEND_QUEUES_ON, 0);
             r.write(KEEP_WARM, (buffers.keep_warm >> 4) as u32);
             for queue in 0..SEND_QUEUES {
-                r.write(send_ring_at(queue), (if queue == 0 { buffers.commands.ring } else { buffers.send_ring } >> 8) as u32);
+                let sender = buffers.senders.iter().find(|sender| sender.queue as usize == queue);
+                let ring = if queue == 0 { buffers.commands.ring } else { sender.map_or(buffers.send_ring, |sender| sender.ring) };
+                r.write(send_ring_at(queue), (ring >> 8) as u32);
             }
             inside.change(SEND_CONTROL, 0, SEND_CONTROL_AS_NEEDED);
         })?;
@@ -593,111 +1091,78 @@ impl Card<'_> {
         Ok(Found { mac, version, radio, rules, calibration: Some(calibration) })
     }
 
-    /// Start its daily program and look for networks, without the commands
-    /// it can't take and doesn't need.
-    fn search(&self, firmware: &Firmware, found: &Found, buffers: &mut Buffers) -> Result<Vec<Network>, String> {
-        let calibration = found.calibration.as_ref().ok_or("its radio is off")?;
+    /// Run its daily program, again and again: look for networks, and join
+    /// the one that's wanted. Commands it can't take and doesn't need are
+    /// left out from then on. An error means that it can't be used.
+    fn serve(&self, firmware: &Firmware, found: &Found, buffers: &mut Buffers) -> Result<(), String> {
+        if found.calibration.is_none() {
+            return Err(String::from("its radio is off. Switch it on and restart"));
+        }
         if !firmware.is_understood() {
             return Err(String::from("its firmware wants commands in another format"));
         }
-        let mut without = Vec::new();
+        /// In a row.
+        const MOST_ERRORS: u32 = 5;
+        super::super::iface::add_wireless(found.mac);
+        let (mut without, mut goal, mut errors) = (Vec::new(), None, 0);
         loop {
+            self.stop_if_stopping();
             let mut failed = None;
-            let result = self.run(firmware, DAILY, buffers, |_, buffers| self.search_now(firmware, found, calibration, buffers, &without, &mut failed));
+            let mut went_well = false;
+            let result = self.run(firmware, DAILY, buffers, |_, buffers| {
+                let mut running = Running { card: self, found, buffers, heard: Vec::new(), without: &without, failed: &mut failed };
+                running.start(firmware)?;
+                running.work(firmware, &mut goal, &mut went_well)
+            });
+            let radio_is_off = !self.radio_allowed();
             self.stop();
-            match (result, failed) {
-                // (Each can be left out once, so this ends.)
-                (Err(why), Some(id)) => {
-                    crate::serial_println!("[wifi]  {}: {}. It's tried again without that", self.name, why);
-                    without.push(id);
-                }
-                (result, _) => return result?.ok_or_else(|| String::from("its daily firmware doesn't start")),
+            control::forget_frames();
+            if went_well {
+                errors = 0;
+            }
+            let why = match result {
+                Ok(Some(())) => continue,
+                Ok(None) => String::from("its daily firmware doesn't start"),
+                Err(why) => why,
+            };
+            // (Each can be left out once, so this ends.)
+            if let Some(id) = failed {
+                crate::serial_println!("[wifi]  {}: {}. It's tried again without that", self.name, why);
+                without.push(id);
+                continue;
+            }
+            errors += 1;
+            if radio_is_off {
+                crate::serial_println!("[wifi]  {}: its radio was switched off", self.name);
+                control::set(State::Failed(String::from("the radio is switched off")));
+                self.take_over()?;
+                self.wait_for_radio();
+            } else if errors >= MOST_ERRORS {
+                return Err(why);
+            } else {
+                crate::serial_println!("[wifi]  {}: {}. It's started again", self.name, why);
+                give_up_if_tried(&mut goal, "the card fails while joining (dmesg says more)");
             }
         }
     }
 
-    /// With the daily program running: tell it all it needs, and search. If
-    /// a command fails that isn't needed, it's put in `failed`.
-    fn search_now(
-        &self, firmware: &Firmware, found: &Found, calibration: &[Vec<u8>], buffers: &mut Buffers,
-        without: &[(u8, u8)], failed: &mut Option<(u8, u8)>,
-    ) -> Result<Vec<Network>, String> {
-        let mut heard = Vec::new();
-        let mut tell = |step: Step, buffers: &mut Buffers| {
-            if without.contains(&step.id) {
-                return Ok(Vec::new());
+    /// If Velora is stopping, stop it, for good.
+    fn stop_if_stopping(&self) {
+        if control::is_stopping() {
+            self.stop();
+            control::stopped();
+            loop {
+                scheduler::Wait::new(&[], None).sleep();
             }
-            let answer = self.command(step.id, &step.data, buffers, &mut heard);
-            if answer.is_err() && !step.needed {
-                *failed = Some(step.id);
-            }
-            answer.map_err(|why| format!("{}: {why}", step.what))
-        };
+        }
+    }
 
-        if let Some(sections) = firmware.fetched() {
-            let step = self.keep_fetched(sections.map(|section| firmware.data(section)), buffers)?;
-            tell(step, buffers)?;
+    fn wait_for_radio(&self) {
+        while !self.radio_allowed() {
+            self.stop_if_stopping();
+            scheduler::Wait::new(&[], Some(uptime_nanos() + 500_000_000)).sleep();
         }
-        for step in daily::before_calibration(&found.radio) {
-            tell(step, buffers)?;
-        }
-        for result in calibration {
-            tell(Step { what: "its calibration", id: daily::CALIBRATION, data: result.clone(), needed: true }, buffers)?;
-        }
-        self.registers.write(SEND_TAIL, daily::SEARCH_QUEUE_EMPTY);
-        for step in daily::after_calibration(&found.radio, firmware.radio, firmware.calibrate_daily) {
-            let id = step.id;
-            let answer = tell(step, buffers)?;
-            if id == daily::ADD_STATION && !daily::station_added(&answer) {
-                return Err(format!("it doesn't take the station for searching: {:02x?}", answer));
-            }
-        }
-        let rules = match Rules::from_settings(&found.rules, found.version) {
-            Some(rules) => rules,
-            None => {
-                let answer = tell(Rules::ask(), buffers)?;
-                Rules::from_answer(&answer).ok_or_else(|| format!("it says nothing of channels: {:02x?}", &answer[..answer.len().min(20)]))?
-            }
-        };
-        let steps = daily::search(found.mac, &found.radio, &rules, firmware.channels).ok_or("it may not use any channel here")?;
-        let country = rules.country.as_ref().and_then(|letters| core::str::from_utf8(letters).ok()).unwrap_or("not known");
-        crate::serial_println!("[wifi]  {}: ready to search. Country: {}", self.name, country);
-        let begun = uptime_nanos();
-        for step in steps {
-            tell(step, buffers)?;
-        }
-
-        let (mut networks, mut how, mut frames, mut over) = (Networks::default(), None, 0, None);
-        let mut listen = |messages: Vec<Message>| {
-            for message in messages {
-                match (message.group, message.command) {
-                    (0, networks::HOW_HEARD) => how = Heard::read(&message.data),
-                    (0, networks::FRAME) => {
-                        frames += 1;
-                        let network = how.and_then(|how| Network::read(networks::frame(&message.data)?, how));
-                        network.into_iter().for_each(|network| networks.add(network));
-                    }
-                    (group, command) if daily::is_search_over(group, command) => over = Some(daily::search_went_well(&message.data)),
-                    _ => {}
-                }
-            }
-            over
-        };
-        // (Some may have come with the answers.)
-        listen(heard);
-        let ended = wait(SEARCH, || listen(buffers.receiver.take(self.registers)).is_some() || self.has_failed());
-        let took = (uptime_nanos() - begun) / 1_000_000;
-        let networks = networks.sorted();
-        crate::serial_println!("[wifi]  {}: searched for {} ms: {} frames, {} networks", self.name, took, frames, networks.len());
-        match over {
-            Some(true) => {}
-            // What was found is still worth having.
-            _ if !networks.is_empty() => { crate::serial_println!("[wifi]  {}: the search didn't end well{}", self.name, self.report()); }
-            Some(false) => return Err(String::from("the search was broken off")),
-            None if ended => return Err(format!("it gave up while searching{}", self.report())),
-            None => return Err(format!("the search doesn't end ({})", self.state())),
-        }
-        Ok(networks)
+        crate::serial_println!("[wifi]  {}: its radio is on now", self.name);
     }
 
     /// Put the part of the daily program that stays in memory where the

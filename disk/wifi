@@ -1,0 +1,84 @@
+#!/busybox sh
+# wifi: see which wireless networks there are, and connect to one.
+# It talks to the card's driver by /dev/wifi (src/net/wifi/control.rs).
+
+usage() {
+    echo "usage: wifi              how the connection is"
+    echo "       wifi list         look for networks"
+    echo "       wifi join NAME    connect to one (it asks for the password)"
+    echo "       wifi leave        disconnect"
+    exit 2
+}
+
+state() {
+    head -n 1 /dev/wifi
+}
+
+# Wait, so many seconds at most, while the state begins with one of these.
+wait_while() {
+    left=$1
+    while [ "$left" -gt 0 ]; do
+        case "$(state)" in
+        "$2"*|"$3"*) sleep 1 ;;
+        *) return 0 ;;
+        esac
+        left=$((left - 1))
+    done
+    return 1
+}
+
+stop_dhcp() {
+    [ -f /var/run/udhcpc.wlan0.pid ] && kill "$(cat /var/run/udhcpc.wlan0.pid)" 2>/dev/null
+    rm -f /var/run/udhcpc.wlan0.pid
+}
+
+[ -e /dev/wifi ] || { echo "wifi: there's no /dev/wifi" >&2; exit 1; }
+
+case "$1" in
+"")
+    state
+    ifconfig wlan0 2>/dev/null | grep 'inet addr'
+    ;;
+list)
+    [ $# -eq 1 ] || usage
+    wait_while 60 starting starting
+    printf 'search\n' > /dev/wifi || exit 1
+    wait_while 40 searching starting
+    cat /dev/wifi
+    ;;
+join)
+    [ $# -ge 2 ] || usage
+    shift
+    name="$*"
+    wait_while 60 starting searching
+    printf 'Password for %s (just Enter if it has none): ' "$name"
+    IFS= read -r -s password
+    echo
+    # (printf is the shell's own, so the password isn't in a process's
+    # arguments, where others could read it.)
+    printf 'join\n%s\n%s\n' "$name" "$password" > /dev/wifi || exit 1
+    password=
+    echo "Joining $name..."
+    wait_while 90 joining starting
+    state
+    case "$(state)" in
+    connected*) ;;
+    *) exit 1 ;;
+    esac
+    stop_dhcp
+    ifconfig wlan0 up
+    echo "Asking for an address..."
+    mkdir -p /var/run
+    udhcpc -i wlan0 -b -t 5 -T 3 -p /var/run/udhcpc.wlan0.pid -x hostname:velora 2>&1 | grep -v 'started\|broadcasting'
+    ifconfig wlan0 | grep 'inet addr'
+    ;;
+leave)
+    [ $# -eq 1 ] || usage
+    stop_dhcp
+    printf 'leave\n' > /dev/wifi || exit 1
+    wait_while 10 connected joining
+    ifconfig wlan0 0.0.0.0 down 2>/dev/null
+    state
+    ;;
+*) usage ;;
+esac

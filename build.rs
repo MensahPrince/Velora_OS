@@ -50,6 +50,7 @@ const DEVICES: &[(&str, u32, u32, u32)] = &[
     ("zero", 0o666, 1, 5),
     ("random", 0o666, 1, 8),
     ("urandom", 0o666, 1, 9),
+    ("wifi", 0o644, 10, 240),
     ("tty0", 0o620, 4, 0),
     ("tty1", 0o620, 4, 1),
     ("tty", 0o666, 5, 0),
@@ -119,7 +120,7 @@ const FIRMWARE_LICENCE: &[(&str, &str)] =
     &[("/usr/share/licenses/iwlwifi-mvm-firmware/LICENCE.iwlwifi_firmware", "lib/firmware/LICENCE.iwlwifi_firmware")];
 
 /// Shell scripts in `disk/` that go in `/bin` on `fs.img`, with BusyBox.
-const SCRIPTS: &[&str] = &["shutdown"];
+const SCRIPTS: &[&str] = &["shutdown", "wifi"];
 /// A prebuilt Neovim, its runtime files and its tree-sitter parsers,
 /// copied onto `fs.img` as `/bin/nvim`, `/usr/local/share/nvim/runtime`
 /// and `/usr/local/lib/nvim/parser` (where it looks for them) if they're
@@ -828,8 +829,13 @@ bound|renew)
     ifconfig $interface $ip netmask ${subnet:-255.255.255.0} ${broadcast:+broadcast $broadcast}
     if [ -n \"$router\" ]; then
         while route del default dev $interface 2>/dev/null; do :; done
+        # A cable comes before Wi-Fi, if both lead out.
+        case $interface in
+        wlan*) metric=600 ;;
+        *) metric=0 ;;
+        esac
         for gateway in $router; do
-            route add default gw $gateway dev $interface && break
+            route add default gw $gateway metric $metric dev $interface && break
         done
     fi
     # Only written if it changed: every write goes to the disk.

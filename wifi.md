@@ -45,8 +45,8 @@ From Linux's `mvm/fw.c` and OpenBSD's `iwm_init_hw`, `iwm_auth` and `iwm_run`, w
 ## Encryption
 
 - **WPA2 with AES (CCMP)** is the goal. The card does the encryption. Velora needs the handshake: PBKDF2, HMAC-SHA1 and AES key unwrapping, which have published test values.
-- **TKIP, only for reading.** A router set to "WPA/WPA2 mixed" encrypts what it sends to everybody with TKIP, the old broken one, even for a WPA2 device. ARP requests come that way, and DHCP offers can. `tkip.rs` reads that, and can't send; our own traffic is always in AES. It's tested with published values and a pretend access point, and once with Wireshark's recording of a real network of this kind: it read all 73 such frames. Still to do when joining: tell the router of forged frames, as the standard wants.
-- **The handshake is written** (`crypto.rs`, `handshake.rs`), but nothing carries its frames to a router yet. It's tested with published values and with a pretend access point (`tests/access_point.py`). Tried once with aircrack-ng's recordings of two real routers too, which aren't kept here: it believed all four handshakes, and gave the same answers as the real laptop, but for header fields that may differ.
+- **TKIP, only for reading.** A router set to "WPA/WPA2 mixed" encrypts what it sends to everybody with TKIP, the old broken one, even for a WPA2 device. ARP requests come that way, and DHCP offers can. `tkip.rs` reads that, and can't send; our own traffic is always in AES. It's tested with published values and a pretend access point, and once with Wireshark's recording of a real network of this kind: it read all 73 such frames. Still to do: tell the router of forged frames, as the standard wants.
+- **The handshake is written** (`crypto.rs`, `handshake.rs`), and `join.rs` carries its frames (step 4). It's tested with published values and with a pretend access point (`tests/access_point.py`). Tried once with aircrack-ng's recordings of two real routers too, which aren't kept here: it believed all four handshakes, and gave the same answers as the real laptop, but for header fields that may differ.
 - **WPA3** needs elliptic curves, and comes later if at all.
 - **Our own, or `wpa_supplicant`?** That speaks to Linux through an interface (nl80211) that would be a big job by itself. WPA2 with a password is small enough to write in Rust.
 
@@ -205,8 +205,8 @@ It's started after the setup program, and told what it needs, in Linux's order (
       [wifi]  Intel 8265: searched for ... ms: ... frames, ... networks
       [wifi]   -48 dBm  channel   6  WPA2       home
 
-- **After it the card is stopped again.**
-- **Sending power, for step 4:** a PC's maker can set limits in its ACPI tables. The ThinkPad's have no table of them (`WRDS` is there, and empty; no `EWRD` or `WGDS`), so the card's own and the country's are what counts. Another laptop's may have some.
+- **After it the card waits** for what's wished next (step 4). It's stopped when Velora shuts down.
+- **Sending power:** a PC's maker can set limits in its ACPI tables. The ThinkPad's have no table of them (`WRDS` is there, and empty; no `EWRD` or `WGDS`), so the card's own and the country's are what counts. Another laptop's may have some.
 
 ### Tests
 
@@ -215,3 +215,42 @@ It's started after the setup program, and told what it needs, in Linux's order (
 - **The pretend card** checks how the scheduler and ring are set up, takes the commands, and has settings in two pieces. It also refuses commands, doesn't answer, never finishes calibrating, has no settings, or sends 700 results, more than there are buffers.
 - **The switch:** a virtual PC with the ThinkPad's name in its tables is recognised, and one with another isn't touched. Setting the pin can't be tried there; on the ThinkPad it turns the radio on.
 - **`tests/wifi.rs`:** commands, ring entries and settings as bytes, wrong ones too.
+
+## Step 4: joining a network
+
+On branch `feat/wifi-join`. **Works with a pretend card and router; not tried on the real card yet.** It's the first step in which the card sends anything.
+
+    wifi              how the connection is
+    wifi list         look for networks
+    wifi join NAME    connect to one (it asks for the password)
+    wifi leave        disconnect
+
+`wifi join` also asks for an address by DHCP. The password isn't kept: after a restart it's asked for again.
+
+### How it's divided
+
+- **`join.rs`** knows what a member of a network says and hears: asking to talk, asking to join, the handshake's frames, then Ethernet frames in Wi-Fi's form and back. It knows nothing of any card, so the Realtek's driver can use it too.
+- **`membership.rs`** makes the Intel firmware's commands for that: the channel, the access point, two queues to send by, and time on the channel; then, once it's taken, its number, the share of air time, and the keys.
+- **`intel.rs`** carries both. To leave a network, or after losing one, the daily program is started anew, so nothing of the old connection is left in it.
+- **`control.rs`** is between that and the rest: `/dev/wifi`, which the `wifi` command (`disk/wifi`) uses, and the frames of `wlan0`.
+- **`wlan0` is an interface of its own** beside `eth0`. If both lead out, the cable is used.
+
+### What it does
+
+- **WPA2 with a password, or no password.** The strongest access point of the wanted name is taken. If a password was given, an open network of that name is never joined, and the other way round.
+- **All that's sent is encrypted with AES,** by the card. What's sent to everybody may come in TKIP ("WPA/WPA2 mixed" routers).
+- **What comes in the clear in a network with a password is dropped,** but for the handshake, and so is a frame whose number isn't a new one. A key that's in use is never installed again.
+- **If the connection is lost,** or the card's program gives up, it's joined again, up to five times in a row. After a wrong password it isn't.
+- **Only root may write to `/dev/wifi`.**
+
+### What it doesn't do yet
+
+- **Speed:** 54 Mb/s at most, on 20 MHz channels; no 802.11n or ac.
+- **Interrupts:** the driver looks at the card at every timer tick, and all the time while there's traffic.
+- **Hidden networks, WPA3, protected management frames,** remembering networks, moving to a stronger access point of the same network, and saving power.
+
+### Tests
+
+- **The commands** are compared, byte for byte, with what a C program makes of Linux's own headers, for a 2.4 GHz and a 5 GHz network. So is what goes with each frame that's sent.
+- **The pretend card has a router** (kept outside the repository) that checks every frame, decrypts and encrypts, and answers DHCP, ARP and `ping`. Its kinds: AES, mixed, 5 GHz, open, another password, no answer, full, a lost fourth message, new group keys and new keys for all, throwing us out, going silent, and the card's program giving up.
+- **`tests/wifi.rs`:** joining from the first frame to the last, frames sent twice, old ones, damaged ones, ones in the clear.
