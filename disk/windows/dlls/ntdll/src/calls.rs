@@ -56,3 +56,26 @@ system_call!(6 NtQueryVirtualMemory(
     length: u64,
     returned: *mut u64,
 ));
+system_call!(7 NtReadFile(
+    file: Handle,
+    event: Handle,
+    apc: *mut c_void,
+    apc_context: *mut c_void,
+    status: *mut IoStatus,
+    buffer: *mut u8,
+    length: u32,
+    offset: *const u64,
+    key: *const u32,
+));
+system_call!(8 NtQueryVolumeInformationFile(
+    file: Handle,
+    status: *mut IoStatus,
+    buffer: *mut c_void,
+    length: u32,
+    what: u32,
+));
+system_call!(
+    /// Velora's own: the console's settings (0 to get them, 1 to set them), and
+    /// 2 to forget what's been typed.
+    9 NtVeloraConsole(file: Handle, what: u32, value: *mut u32)
+);

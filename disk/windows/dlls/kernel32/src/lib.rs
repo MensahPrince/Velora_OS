@@ -8,12 +8,13 @@
 
 #![no_std]
 
+mod console;
+mod file;
 mod memory;
 mod ntdll;
 
-use core::ptr::{null, null_mut};
 use ntdll::*;
-use nt::{Handle, IoStatus, Status, THIS_PROCESS, error};
+use nt::{Handle, Status, THIS_PROCESS, error};
 
 /// A mistake in here.
 #[panic_handler]
@@ -69,46 +70,6 @@ pub extern "system" fn GetStdHandle(which: u32) -> Handle {
         _ => {
             SetLastError(error::INVALID_HANDLE);
             INVALID_HANDLE_VALUE
-        }
-    }
-}
-
-/// `written` may be NULL. `overlapped`, for going on while it's written,
-/// has to be.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn WriteFile(
-    file: Handle,
-    buffer: *const u8,
-    length: u32,
-    written: *mut u32,
-    overlapped: *mut u8,
-) -> Bool {
-    let mut total = 0;
-    // SAFETY: the caller's buffers, which the kernel checks.
-    unsafe {
-        if !written.is_null() {
-            *written = 0;
-        }
-        if !overlapped.is_null() {
-            SetLastError(error::NOT_SUPPORTED);
-            return 0;
-        }
-        loop {
-            let mut done = IoStatus { status: 0, information: 0 };
-            let rest = buffer.wrapping_add(total as usize);
-            let status =
-                NtWriteFile(file, null_mut(), null_mut(), null_mut(), &mut done, rest, length - total, null(), null());
-            if !worked(status) {
-                return 0;
-            }
-            // Less than was asked if it was interrupted: then the rest.
-            total += done.information as u32;
-            if !written.is_null() {
-                *written = total;
-            }
-            if total >= length {
-                return 1;
-            }
         }
     }
 }

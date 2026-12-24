@@ -30,6 +30,7 @@ typedef DWORD NTSTATUS;
 #define STATUS_INFO_LENGTH_MISMATCH 0xC0000004u
 #define STATUS_INVALID_HANDLE 0xC0000008u
 #define STATUS_INVALID_PARAMETER 0xC000000Du
+#define STATUS_END_OF_FILE 0xC0000011u
 #define STATUS_NO_MEMORY 0xC0000017u
 #define STATUS_CONFLICTING_ADDRESSES 0xC0000018u
 #define STATUS_UNABLE_TO_FREE_VM 0xC000001Au
@@ -127,6 +128,8 @@ static inline PEB *peb(void) {
 
 NTAPI_FUNCTION NTSTATUS WINAPI NtWriteFile(HANDLE file, HANDLE event, void *apc, void *apc_context, IO_STATUS_BLOCK *status,
                                            const void *buffer, DWORD length, void *offset, void *key);
+NTAPI_FUNCTION NTSTATUS WINAPI NtReadFile(HANDLE file, HANDLE event, void *apc, void *apc_context, IO_STATUS_BLOCK *status,
+                                          void *buffer, DWORD length, void *offset, void *key);
 NTAPI_FUNCTION NTSTATUS WINAPI NtTerminateProcess(HANDLE process, NTSTATUS status);
 NTAPI_FUNCTION NTSTATUS WINAPI NtProtectVirtualMemory(HANDLE process, void **address, ULONG64 *size, DWORD protection, DWORD *old);
 NTAPI_FUNCTION NTSTATUS WINAPI NtAllocateVirtualMemory(HANDLE process, void **address, ULONG64 zero_bits, ULONG64 *size, DWORD type,
