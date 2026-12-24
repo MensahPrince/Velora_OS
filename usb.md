@@ -4,6 +4,10 @@
 
 What follows was a study, before any code (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
 
+**On the HP (2026-12-24):** `usb` lists all four devices, and the stick that never answered on the ThinkPad (`048d:1234`) is there with its size and partition, plugged straight in. That was a build without the first look and without hubs, so the stick itself is fine. Reading its files there is still to be confirmed.
+
+**With several cores** (branch `feat/usb-cores`, which has `feat/cores` and `feat/usb-write`): in QEMU, three sticks, two of them in a hub, were written at the same time while `coretest` ran three times. All checksums are right, and `fsck.vfat` finds nothing wrong.
+
 ## How it's divided
 
 | Layer | What it does | Linux | ReactOS |
