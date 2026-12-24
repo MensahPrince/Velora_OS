@@ -218,7 +218,9 @@ It's started after the setup program, and told what it needs, in Linux's order (
 
 ## Step 4: joining a network
 
-On branch `feat/wifi-join`. **Works with a pretend card and router; not tried on the real card yet.** It's the first step in which the card sends anything.
+On branch `feat/wifi-join`. **Works on the ThinkPad's real card** (2026-12-24, second try). It's the first step in which the card sends anything.
+
+**First try (2026-12-24):** it never got as far as the driver. `wifi join` said that the card doesn't take the request. Once BusyBox's shell has asked for the password on a terminal, its `printf` writes line by line, and `/dev/wifi` takes a request only in one write. The tests had missed it, since their output went to a file; now the password is also typed at the virtual PC's screen.
 
     wifi              how the connection is
     wifi list         look for networks
