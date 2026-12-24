@@ -111,6 +111,34 @@ const FRAME_MIN: usize = 60;
 /// The largest frame with a 1500-byte MTU.
 const FRAME_MAX: usize = 1514;
 const CHECKSUM: usize = 4;
+/// What the start of a receive buffer is filled with, and how much of it.
+const MARK: u8 = 0xA5;
+const MARKED: usize = 64;
+
+/// Ways to receive, tried in turn while what comes in is junk (see
+/// `Realtek::judge`): on the first real chip most of it was, and it isn't
+/// known why.
+#[derive(Clone, Copy)]
+struct Way {
+    name: &'static str,
+    /// The size of each buffer.
+    size: u64,
+    /// Whether the chip may say, with what it writes, that the processor's
+    /// caches needn't be looked at, or that the order doesn't matter.
+    hints: bool,
+    /// Bits of RX_CONFIG.
+    config: u32,
+}
+
+const WAYS: [Way; 4] = [
+    Way { name: "as first written", size: BUFFER_SIZE, hints: true, config: 1 << 15 | 1 << 14 | 1 << 11 },
+    Way { name: "no PCI Express hints", size: BUFFER_SIZE, hints: false, config: 1 << 15 | 1 << 14 | 1 << 11 },
+    Way { name: "16 KiB buffers", size: BUFFER_LARGEST, hints: false, config: 1 << 15 | 1 << 14 | 1 << 11 },
+    Way { name: "one descriptor at a time", size: BUFFER_LARGEST, hints: false, config: 1 << 11 },
+];
+const BUFFER_LARGEST: u64 = 16384;
+/// Junk frames before the next way is tried.
+const JUNK_MAX: u32 = 3;
 
 static REGISTERS: AtomicU64 = AtomicU64::new(0);
 static IRQ_LINE: AtomicU8 = AtomicU8::new(0xFF);
@@ -285,6 +313,23 @@ impl Ring {
         Some(Ring { phys, buffers, next: 0 })
     }
 
+    /// For receiving: `size` bytes for each of `count` from `area` on, all
+    /// the chip's.
+    fn lay_out(&mut self, area: u64, count: usize, size: u64) {
+        self.buffers = (0..count as u64).map(|index| area + index * size).collect();
+        self.next = 0;
+        for index in 0..count {
+            self.give_empty(index, size);
+        }
+    }
+
+    /// Give a buffer to be received into, marked, to see whether the chip
+    /// has written there.
+    fn give_empty(&mut self, index: usize, size: u64) {
+        unsafe { core::ptr::write_bytes(virt(self.buffers[index]), MARK, MARKED) };
+        self.give(index, 0, (size as usize).min(0x3FFF));
+    }
+
     fn at(&self, index: usize) -> *mut Descriptor {
         unsafe { (virt(self.phys) as *mut Descriptor).add(index) }
     }
@@ -362,6 +407,12 @@ pub struct Realtek {
     tx_pending: usize,
     link: Link,
     notes: Notes,
+    device: pci::Device,
+    /// The receive buffers, and how they're used.
+    area: u64,
+    way: usize,
+    good: u32,
+    junk: u32,
     pub mac: [u8; 6],
     pub model: &'static str,
 }
@@ -424,16 +475,23 @@ impl Realtek {
         let mut card = Realtek {
             registers,
             version,
-            rx: Ring::new(RX_COUNT)?,
+            rx: Ring::new(0)?,
             tx: Ring::new(TX_COUNT)?,
             tx_pending: 0,
             link: Link::DOWN,
             notes: Notes { page: memory::allocate_contiguous(1)?.start_address().as_u64(), due: None, seen: Vec::new() },
+            device: *device,
+            area: memory::allocate_contiguous(RX_COUNT as u64 * BUFFER_LARGEST / 4096)?.start_address().as_u64(),
+            way: 0,
+            good: 0,
+            junk: 0,
             mac,
             model,
         };
-        for index in 0..RX_COUNT {
-            card.rx.give(index, 0, BUFFER_SIZE as usize);
+        card.rx.lay_out(card.area, RX_COUNT, WAYS[0].size);
+        if version != Version::Plus {
+            crate::serial_println!("[net]   its rings are at {:x} and {:x}, its buffers at {:x}", card.rx.phys, card.tx.phys, card.area);
+            start_phy(registers, version);
         }
         card.start();
 
@@ -447,9 +505,6 @@ impl Realtek {
     /// Set the chip up, after its reset, and turn it on.
     fn start(&self) {
         let r = self.registers;
-        if self.version != Version::Plus {
-            start_phy(r, self.version);
-        }
         r.write8(LOCK, UNLOCKED);
         let [a, b, c, d, e, f] = self.mac;
         r.write32(MAC + 4, u32::from_le_bytes([e, f, 0, 0]));
@@ -463,7 +518,7 @@ impl Realtek {
             r.write16(CPLUS_COMMAND, r.read16(CPLUS_COMMAND) & 0x2003);
             settings(r, self.version);
             r.write16(INTERRUPT_DELAY, 0);
-            r.write16(RX_MAX_SIZE, BUFFER_SIZE as u16);
+            r.write16(RX_MAX_SIZE, WAYS[self.way].size as u16);
         }
         for (register, phys) in [(TX_RING_URGENT, 0), (TX_RING, self.tx.phys), (RX_RING, self.rx.phys)] {
             r.write32(register + 4, (phys >> 32) as u32);
@@ -475,7 +530,7 @@ impl Realtek {
         r.write8(COMMAND, COMMAND_RUN);
         let (rx, tx) = match self.version {
             Version::Plus => (7 << 13, 0),
-            _ => (1 << 15 | 1 << 14 | 1 << 11, 1 << 7),
+            _ => (WAYS[self.way].config, 1 << 7),
         };
         r.write32(TX_CONFIG, TX_CONFIG_VALUE | tx);
         r.write32(MULTICAST + 4, !0);
@@ -529,6 +584,57 @@ impl Realtek {
         self.tx_pending += 1;
         self.ring_bell();
         true
+    }
+
+    /// Count a frame as good or junk, and show the junk. In all the junk seen
+    /// so far, the type was also in the sender's
+    /// address, four bytes before, as if four bytes were there again and
+    /// again.
+    fn judge(&mut self, index: usize, state: u32, data: &[u8]) {
+        let unwritten = data[..14].iter().all(|byte| *byte == MARK);
+        if !unwritten && data[8..10] != data[12..14] {
+            self.good += 1;
+            // (Often enough to see that it goes on.)
+            if matches!(self.good, 1 | 10 | 50) {
+                crate::serial_println!("[net]   way {} ({}): {} good, {} junk", self.way, WAYS[self.way].name, self.good, self.junk);
+            }
+            return;
+        }
+        self.junk += 1;
+        if self.junk <= 2 {
+            let hex = |bytes: &[u8]| bytes.iter().map(|byte| alloc::format!("{:02x}", byte)).collect::<alloc::string::String>();
+            let after = unsafe { core::slice::from_raw_parts(virt(self.rx.buffers[index]), 24) };
+            crate::serial_println!(
+                "[net]   junk{}: slot {} state {:x} length {}: {} .. {}, now {}",
+                if unwritten { " (not written)" } else { "" }, index, state, data.len(),
+                hex(&data[..data.len().min(24)]), hex(&data[data.len() - 8..]), hex(after)
+            );
+        }
+    }
+
+    /// Start the chip again to receive in the next way.
+    fn next_way(&mut self) {
+        crate::serial_println!("[net]   way {} ({}): {} good, {} junk", self.way, WAYS[self.way].name, self.good, self.junk);
+        self.way += 1;
+        (self.good, self.junk) = (0, 0);
+        let way = WAYS[self.way];
+        crate::serial_println!("[net]   trying way {} ({})", self.way, way.name);
+        let r = self.registers;
+        r.write16(INTERRUPT_MASK, 0);
+        r.write32(RX_CONFIG, RX_BURST);
+        take_over(r);
+        if !r.reset() {
+            crate::serial_println!("[net]   it doesn't come out of its reset");
+        }
+        if !way.hints {
+            self.device.no_hints();
+        }
+        // What was waiting to be sent is lost, as packets may be.
+        unsafe { core::ptr::write_bytes(virt(self.tx.phys), 0, 4096) };
+        self.tx.next = 0;
+        self.tx_pending = 0;
+        self.rx.lay_out(self.area, RX_COUNT, way.size);
+        self.start();
     }
 
     /// What the chip has counted since it was started, if it's time.
@@ -595,11 +701,18 @@ impl Realtek {
             // One in pieces was too long for its buffer.
             if state & errors == 0 && state & WHOLE_FRAME == WHOLE_FRAME && (CHECKSUM + 14..=BUFFER_SIZE as usize).contains(&length) {
                 let data = unsafe { core::slice::from_raw_parts(virt(self.rx.buffers[index]), length - CHECKSUM) };
-                self.notes.frame(data);
-                frames.push(data.to_vec());
+                let data = data.to_vec();
+                if self.version != Version::Plus {
+                    self.judge(index, state, &data);
+                }
+                self.notes.frame(&data);
+                frames.push(data);
             }
-            self.rx.give(index, 0, BUFFER_SIZE as usize);
+            self.rx.give_empty(index, WAYS[self.way].size);
             self.rx.advance();
+        }
+        if self.version != Version::Plus && self.junk >= JUNK_MAX && self.way + 1 < WAYS.len() {
+            self.next_way();
         }
         self.reclaim();
         if self.tx_pending > 0 {

@@ -170,6 +170,15 @@ impl Device {
         None
     }
 
+    /// Have it leave out two hints about what it writes to memory: that the
+    /// caches needn't be looked at, and that the order doesn't matter.
+    pub fn no_hints(&self) {
+        let Some(at) = self.capability(CAPABILITY_EXPRESS) else { return };
+        let control = self.read32(at + 8) & 0xFFFF;
+        crate::serial_println!("[pci]   device control {:04x}", control);
+        self.write32(at + 8, control & !(1 << 11 | 1 << 4));
+    }
+
     /// Keep its PCI Express link awake: no naps between uses (ASPM), and no
     /// turning its clock off. Some devices hang over them.
     pub fn no_link_naps(&self) {
