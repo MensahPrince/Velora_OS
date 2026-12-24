@@ -2,7 +2,7 @@
 
 Branch `feat/cores`, from `main` (without `feat/usb-hubs` and `feat/usb-write`, which wait for another stick to try).
 
-**So far (steps 1 to 4):** programs run on all of the processor's cores at once, up to 64. The kernel itself runs on one core at a time. The command `cores` lists the cores and how long each has been busy. **Not tried on a real PC yet.**
+**So far (steps 1 to 4):** programs run on all of the processor's cores at once, up to 64. The kernel itself runs on one core at a time. The command `cores` lists the cores and how long each has been busy. **It works on the HP** (8 cores, 2026-12-24); not tried on the ThinkPad yet.
 
 ## How a core is woken (`src/cores.rs`)
 
@@ -56,6 +56,7 @@ The lock adds about 65 cycles more (`getuid` 763 with step 2 and 832 now, one af
 
 ## Tried
 
+- **The HP laptop** (2026-12-24), from the stick: all 8 cores wake (APICs 0, 1, 8, 9, 16, 18, 20 and 22, which look like two kinds of core), and `coretest` passes, run once. Eight threads do 7.68 times the work of one, and a signal to another core takes 5 µs. That sum mostly waits for its own last result, so other programs may gain less.
 - **`coretest`** checks all of this: 30 checks, on Linux first. With the calls to the other cores left out it fails at once, so it does notice.
 - QEMU: 1, 2 and 4 cores with a BIOS, 16 with UEFI from the stick image, with KVM, and 4 without.
 - VirtualBox: 4 cores, all of `coretest`.
@@ -64,6 +65,6 @@ The lock adds about 65 cycles more (`getuid` 763 with step 2 and 832 now, one af
 
 ## What's next
 
-- **A real PC.**
+- **The ThinkPad,** and longer use on the HP.
 - **Smaller locks** (step 5), where measuring shows that cores wait for each other. Programs that calculate have all the cores, but those that mostly ask the kernel for things, or read files, still wait for one another there. The time a core waits counts as busy.
 - Threads go to any core that's free. Staying on the same one would keep what it has in its cache.
