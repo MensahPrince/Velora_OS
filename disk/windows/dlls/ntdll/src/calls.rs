@@ -79,3 +79,4 @@ system_call!(
     /// 2 to forget what's been typed.
     9 NtVeloraConsole(file: Handle, what: u32, value: *mut u32)
 );
+system_call!(10 NtDelayExecution(alertable: u8, time: *const i64));

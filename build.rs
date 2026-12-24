@@ -90,7 +90,7 @@ const MUSL_INTERPRETER: &str = "/lib/ld-musl-x86_64.so.1";
 const WINDOWS: &str = "disk/windows";
 /// Velora's own Windows DLLs, crates in `disk/windows/dlls`. They go in
 /// /windows/system32.
-const WINDOWS_DLLS: &[&str] = &["ntdll", "kernel32"];
+const WINDOWS_DLLS: &[&str] = &["ntdll", "kernel32", "msvcrt"];
 /// Where they're built. It isn't in `OUT_DIR`, of which there are several:
 /// Rust's own library is built for Windows as well, once, and that takes 20
 /// seconds.
@@ -101,6 +101,10 @@ const WINDOWS_TEST_DLLS: &[(&str, &[&str], &str)] = &[("wintwo", &[], "0x1800000
 /// `winmissing` is there to be refused.
 const WINDOWS_PROGRAMS: &[(&str, &[&str])] =
     &[("winhello", &["kernel32"]), ("wintest", &["kernel32", "ntdll", "winone", "wintwo"]), ("winmemory", &["kernel32", "ntdll"]), ("wininput", &["kernel32", "ntdll"]), ("winlocals", &["kernel32", "ntdll", "winlocal", "wintwo"]), ("winmissing", &["winmissing"])];
+/// Windows programs that MinGW builds, as people build theirs: with its
+/// startup code, and the C library in `msvcrt.dll`.
+const MINGW_PROGRAMS: &[&str] = &["wincrt", "winwords"];
+const MINGW: &str = "x86_64-w64-mingw32-gcc";
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of
@@ -445,6 +449,23 @@ fn build_fs_image(
             match which("clang") {
                 Some(_) => build_windows_programs(&disk.join("windows"), out_dir, &linker, &libraries, &tree)?,
                 None => println!("cargo:warning=fs.img: skipping the Windows test programs (`clang` not found)."),
+            }
+            match which(MINGW) {
+                Some(_) => {
+                    for stem in MINGW_PROGRAMS {
+                        let program = out_dir.join(format!("{stem}.exe"));
+                        run(Command::new(MINGW)
+                            .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-s", "-Wl,--no-insert-timestamp"])
+                            .arg(disk.join("windows").join(format!("{stem}.c")))
+                            .arg("-o")
+                            .arg(&program))?;
+                        tree.program(&program, &format!("{stem}.exe"))?;
+                    }
+                }
+                None => println!(
+                    "cargo:warning=fs.img: skipping the Windows programs with a C library (`{MINGW}` not found). \
+                     On Fedora: `dnf install mingw64-gcc`."
+                ),
             }
         }
         None => println!("cargo:warning=fs.img: skipping Windows' DLLs and programs (rustup's `rust-lld` not found)."),

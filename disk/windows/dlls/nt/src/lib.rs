@@ -64,7 +64,9 @@ pub mod error {
     pub const NOT_ENOUGH_MEMORY: u32 = 8;
     pub const NOT_SUPPORTED: u32 = 50;
     pub const INVALID_PARAMETER: u32 = 87;
+    pub const INSUFFICIENT_BUFFER: u32 = 122;
     pub const NO_MORE_ITEMS: u32 = 259;
+    pub const NO_UNICODE_TRANSLATION: u32 = 1113;
 }
 
 /// How memory may be used: PAGE_READONLY and the others.

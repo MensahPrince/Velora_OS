@@ -59,6 +59,7 @@ const NT_QUERY_VOLUME_INFORMATION_FILE: u32 = 8;
 /// Velora's own: the console's settings. (On Windows that's a request to the
 /// console's driver.)
 const NT_VELORA_CONSOLE: u32 = 9;
+const NT_DELAY_EXECUTION: u32 = 10;
 
 /// "MZ", as every Windows program begins. DOS ones do too: `pe::read` tells.
 fn recognizes(header: &[u8]) -> bool {
@@ -312,6 +313,7 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         NT_READ_FILE => read_file(frame),
         NT_QUERY_VOLUME_INFORMATION_FILE => query_volume(frame),
         NT_VELORA_CONSOLE => console::control(frame.r10, frame.rdx as u32, frame.r8),
+        NT_DELAY_EXECUTION => delay(frame.rdx),
         number => {
             crate::serial_println!("[windows] unknown call {}", number);
             Err(Failure::Core(Error::NoSuchCall))
@@ -448,6 +450,32 @@ fn read_file(frame: &SyscallFrame) -> Result<(), Failure> {
     let mut done = [0; 16];
     done[8..].copy_from_slice(&read.to_le_bytes());
     Ok(write(status_block, &done)?)
+}
+
+/// NtDelayExecution(alertable, &time): sleep. The time is in units of 100 ns:
+/// how long if it's negative, or until when, since the start of 1601.
+fn delay(time: u64) -> Result<(), Failure> {
+    /// From 1601 to 1970, in seconds.
+    const TO_1970: u64 = 11_644_473_600;
+    let time = i64::from_le_bytes(read(time)?);
+    let now = crate::time::uptime_nanos();
+    let length = if time <= 0 {
+        time.unsigned_abs().saturating_mul(100)
+    } else {
+        let (seconds, nanos) = crate::time::now();
+        (time as u64).saturating_sub((seconds + TO_1970) * 10_000_000 + nanos / 100).saturating_mul(100)
+    };
+    let deadline = now.saturating_add(length);
+    let wait = scheduler::Wait::new(&[], Some(deadline));
+    while crate::time::uptime_nanos() < deadline {
+        // Only something that ends the program does this: a stop is over when
+        // it returns.
+        if process::interrupted() {
+            return Err(Error::InterruptedEarly.into());
+        }
+        wait.sleep();
+    }
+    Ok(())
 }
 
 /// NtQueryVolumeInformationFile(file, status_block, buffer, length, class):

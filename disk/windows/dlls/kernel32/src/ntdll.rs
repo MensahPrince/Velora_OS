@@ -16,6 +16,7 @@ unsafe extern "system" {
     pub safe fn RtlFlsFree(index: u32) -> Status;
     pub fn RtlFlsGetValue(index: u32, value: *mut *mut c_void) -> Status;
     pub safe fn RtlFlsSetValue(index: u32, value: *mut c_void) -> Status;
+    pub fn NtDelayExecution(alertable: u8, time: *const i64) -> Status;
     pub fn NtTerminateProcess(process: Handle, status: Status) -> Status;
     pub fn NtWriteFile(
         file: Handle,

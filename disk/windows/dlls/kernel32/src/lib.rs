@@ -13,7 +13,11 @@ mod file;
 mod memory;
 mod ntdll;
 mod slots;
+mod text;
 
+use core::ffi::c_void;
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 use ntdll::*;
 use nt::{Handle, Status, THIS_PROCESS, error};
 
@@ -73,4 +77,22 @@ pub extern "system" fn GetStdHandle(which: u32) -> Handle {
             INVALID_HANDLE_VALUE
         }
     }
+}
+
+/// Sleep for so many milliseconds, or for ever if it's INFINITE.
+#[unsafe(no_mangle)]
+pub extern "system" fn Sleep(milliseconds: u32) {
+    let time = if milliseconds == u32::MAX { i64::MIN } else { -(milliseconds as i64) * 10_000 };
+    // SAFETY: `time` is where it says.
+    unsafe { NtDelayExecution(0, &time) };
+}
+
+/// What the program wants called when it crashes. It's only kept: that takes
+/// exceptions, which Velora doesn't have for Windows programs yet.
+static LAST_RESORT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+/// The one there was before.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetUnhandledExceptionFilter(filter: *mut c_void) -> *mut c_void {
+    LAST_RESORT.swap(filter, Relaxed)
 }
