@@ -116,6 +116,44 @@ impl Picture {
         }
     }
 
+    /// What's in `area`, as a picture of its own. Outside of this one it's black.
+    pub fn part(&self, area: Area) -> Picture {
+        let mut part = Picture::new(area.width().max(0) as usize, area.height().max(0) as usize);
+        let there = area.within(self.whole());
+        for y in there.top..there.bottom {
+            let line = &self.line(y as usize)[there.left as usize..there.right as usize];
+            part.line_mut((y - area.top) as usize)[(there.left - area.left) as usize..][..line.len()].copy_from_slice(line);
+        }
+        part
+    }
+
+    /// Blur it there. What's outside doesn't come in.
+    pub fn soften(&mut self, area: Area, radius: usize) {
+        let area = area.within(self.whole());
+        if area.is_empty() || radius == 0 {
+            return;
+        }
+        let (width, height) = (area.width() as usize, area.height() as usize);
+        let (mut line, mut soft) = (vec![0; width.max(height)], vec![0; width.max(height)]);
+        // (Twice looks as smooth as it needs to.)
+        for _ in 0..2 {
+            for y in area.top..area.bottom {
+                let pixels = &mut self.line_mut(y as usize)[area.left as usize..area.right as usize];
+                line[..width].copy_from_slice(pixels);
+                average(&line[..width], pixels, radius);
+            }
+            for x in area.left as usize..area.right as usize {
+                for y in 0..height {
+                    line[y] = self.pixels[(area.top as usize + y) * self.width + x];
+                }
+                average(&line[..height], &mut soft[..height], radius);
+                for y in 0..height {
+                    self.pixels[(area.top as usize + y) * self.width + x] = soft[y];
+                }
+            }
+        }
+    }
+
     /// Copy `area` from the same place in `other`, which is as big.
     pub fn copy(&mut self, other: &Picture, area: Area) {
         assert_eq!((self.width, self.height), (other.width, other.height));
@@ -164,6 +202,29 @@ impl Picture {
                     self.set(x + column, y + row as i32, colour);
                 }
             }
+        }
+    }
+}
+
+/// Each is the average of those up to `radius` away from it.
+fn average(from: &[u32], to: &mut [u32], radius: usize) {
+    let part = |pixel: u32| [pixel >> 16 & 0xFF, pixel >> 8 & 0xFF, pixel & 0xFF];
+    let mut sum = [0u32; 3];
+    let mut count = 0;
+    for &pixel in from.iter().take(radius) {
+        (0..3).for_each(|which| sum[which] += part(pixel)[which]);
+        count += 1;
+    }
+    for at in 0..from.len() {
+        if let Some(&pixel) = from.get(at + radius) {
+            (0..3).for_each(|which| sum[which] += part(pixel)[which]);
+            count += 1;
+        }
+        let [red, green, blue] = sum.map(|sum| (sum + count / 2) / count);
+        to[at] = red << 16 | green << 8 | blue;
+        if at >= radius {
+            (0..3).for_each(|which| sum[which] -= part(from[at - radius])[which]);
+            count -= 1;
         }
     }
 }
@@ -243,4 +304,27 @@ pub fn draw_arrow(picture: &mut Picture, x: i32, y: i32, clip: Area) -> Area {
         }
     }
     Area::new(x, y, 12, ARROW.len() as i32)
+}
+
+#[test]
+fn softens() {
+    let mut picture = Picture::new(40, 30);
+    let whole = picture.whole();
+    picture.fill(whole, 0x123456);
+    picture.soften(whole, 12);
+    assert!((0..30).all(|y| picture.line(y).iter().all(|&pixel| pixel == 0x123456)));
+    picture.fill(Area::new(0, 0, 20, 30), 0xFFFFFF);
+    let before = picture.clone();
+    let area = Area::new(10, 5, 20, 20);
+    picture.soften(area, 4);
+    for y in 0..30 {
+        for x in 0..40 {
+            assert!(area.has(x, y) || picture.line(y as usize)[x as usize] == before.line(y as usize)[x as usize]);
+        }
+        let line = &picture.line(y as usize)[10..30];
+        assert!(line.windows(2).all(|two| two[0] >= two[1]), "{line:X?}");
+    }
+    // Smaller than how far it goes, and beyond the edges.
+    picture.soften(Area::new(38, 28, 90, 90), 50);
+    picture.soften(Area::new(-5, 3, 6, 1), 50);
 }

@@ -42,6 +42,20 @@ By what they're for, in light and dark:
 - **Text:** 12 for notes, 14 for nearly everything, 20 for a heading. Regular, and semibold for titles.
 - **Fonts:** Adwaita Sans for the desktop, and Adwaita Mono, with equal widths, for the terminal and code. Both are free (`font/LICENSE-sans`, `font/LICENSE-mono`), and `scripts/make-desktop-fonts.py` makes our files from them.
 
+## Depth
+
+A child of a window, such as a menu or a question, takes the window's colours: `raised` with a little of the accent in it. The window shines through, blurred. How much shows how high it floats:
+
+| | Its own colour | Shadow | For |
+|---|---|---|---|
+| the window | 100% | large | What one reads and works in |
+| near | 87%, in the dark 94% | light | Menus, the bar below the things that are chosen, notes |
+| far | 97% | darker | Questions that have to be answered first. The window behind is darker too |
+
+- What shines through is always blurred, so letters are never behind letters. The test for contrast covers it.
+- `parts::float` draws it. Nothing else makes something see-through.
+- The desktop's own menu is still solid. The desktop draws only what has changed, and a blur would need everything around that again.
+
 ## Shared parts
 
 Button, switch, choice of a few, text field, list row, slider, scrollbar, card, panel, question ("Turn off?") and menu. Each is drawn in one place, and knows how it looks plain, under the pointer, pressed, chosen, reached by the keyboard, and switched off.
@@ -58,7 +72,7 @@ One family: lines 1.8 thick on a grid of 24, with round ends. A program's icon i
 
 ## What it costs
 
-The processor draws everything, so panels are solid and nothing is blurred.
+The processor draws everything, so large areas are solid. Only what floats is blurred, once each time it's drawn, and it's small.
 
 ## Where it is in the code
 
@@ -66,7 +80,7 @@ All in `disk/velocity/src`:
 
 - `style.rs`: the colours and corners. Nothing else picks a colour of its own.
 - `font.rs`: draws the letters. `icon.rs`: the icons, by the names that a `.desktop` file can give with `Icon=`.
-- `parts.rs`: the shared parts. So far the button and the ring around what's chosen. `field.rs`: the text field.
+- `parts.rs`: the shared parts. So far the button, the ring around what's chosen, the entry of a menu, the button that's only an icon, the scrollbar, and what menus and questions are on. `field.rs`: the text field.
 - `server/look.rs`: the frame and the backgrounds. `server/bar.rs`: the bar and the menu.
 
 ## Still to come
@@ -75,5 +89,5 @@ All in `disk/velocity/src`:
 - Workspaces and the panel on the right, as in the drawing.
 - Motion.
 - Kerning: moving pairs of letters such as "Te" closer.
-- A program that's open when the look is changed keeps its old colours inside, unless it's `settings` itself.
+- A program that's open when the look is changed keeps its old colours inside, except `settings` and Equinox.
 - Pictures as backgrounds. The six drawn ones until then.

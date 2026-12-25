@@ -32,6 +32,8 @@ pub struct Style {
 pub const NOTE: Style = Style { face: Face::Regular, size: 1200, line: 16 };
 pub const BODY: Style = Style { face: Face::Regular, size: 1400, line: 20 };
 pub const TITLE: Style = Style { face: Face::Semibold, size: 1400, line: 20 };
+/// For questions.
+pub const LARGE: Style = Style { face: Face::Semibold, size: 2000, line: 28 };
 /// For the terminal: 0.6 of its size wide, which is just its cells' width.
 const CELL: Style = Style { face: Face::Mono, size: 1333, line: LETTER_HEIGHT };
 const CELL_BOLD: Style = Style { face: Face::MonoBold, ..CELL };

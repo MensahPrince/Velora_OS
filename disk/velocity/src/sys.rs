@@ -19,6 +19,7 @@ unsafe extern "C" {
     fn statfs(path: *const c_char, answer: *mut [u64; 32]) -> c_int;
     fn inotify_init1(flags: c_int) -> c_int;
     fn inotify_add_watch(watcher: c_int, path: *const c_char, what: c_uint) -> c_int;
+    fn access(path: *const c_char, what: c_int) -> c_int;
     fn gethostname(name: *mut c_char, length: usize) -> c_int;
     fn recvmsg(socket: c_int, message: *mut Message, flags: c_int) -> isize;
 }
@@ -46,8 +47,8 @@ pub unsafe fn ask<T>(file: &impl AsRawFd, request: u64, answer: &mut T) -> io::R
 pub fn watch(directories: &[&Path]) -> io::Result<std::fs::File> {
     const DONT_WAIT: c_int = 0o4000;
     const CLOSE_ON_EXEC: c_int = 0o2000000;
-    /// Written and closed, moved away or here, deleted.
-    const CHANGES: c_uint = 0x8 | 0x40 | 0x80 | 0x200;
+    /// Written and closed, moved away or here, made, deleted.
+    const CHANGES: c_uint = 0x8 | 0x40 | 0x80 | 0x100 | 0x200;
     let watcher = unsafe { std::fs::File::from_raw_fd(worked(inotify_init1(DONT_WAIT | CLOSE_ON_EXEC))?) };
     for directory in directories {
         let path = CString::new(directory.as_os_str().as_bytes())?;
@@ -68,6 +69,13 @@ pub fn space(path: &Path) -> Option<(u64, u64)> {
     worked(unsafe { statfs(path.as_ptr(), &mut answer) }).ok()?;
     let [_, block, all, free, ..] = answer;
     Some((free.checked_mul(block)?, all.checked_mul(block)?))
+}
+
+/// Whether something can be changed there, or why not.
+pub fn may_write(path: &Path) -> io::Result<()> {
+    const WRITE: c_int = 2;
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    worked(unsafe { access(path.as_ptr(), WRITE) }).map(drop)
 }
 
 /// What this PC calls itself.

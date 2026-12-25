@@ -59,6 +59,13 @@ impl Field {
         self.follow();
     }
 
+    /// Choose from one place, in bytes, to another, where the cursor is then.
+    pub fn choose(&mut self, from: usize, to: usize) {
+        let known = |at: usize| if self.text.is_char_boundary(at) { at } else { self.text.len() };
+        (self.from, self.at) = (known(from), known(to));
+        self.follow();
+    }
+
     /// Put `text` where the cursor is, in place of what's chosen.
     pub fn insert(&mut self, text: &str) {
         self.erase();

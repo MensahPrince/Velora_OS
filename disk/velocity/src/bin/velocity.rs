@@ -159,7 +159,13 @@ struct Programs {
 impl Programs {
     fn start(&mut self, words: &[String]) {
         let [program, rest @ ..] = words else { return };
-        let started = Command::new(program).args(rest).env("XDG_RUNTIME_DIR", &self.place).env("WAYLAND_DISPLAY", SOCKET).stdin(Stdio::null()).spawn();
+        let mut command = Command::new(program);
+        command.args(rest).env("XDG_RUNTIME_DIR", &self.place).env("WAYLAND_DISPLAY", SOCKET).stdin(Stdio::null());
+        // At home, where a person's files are.
+        if let Some(home) = std::env::var_os("HOME").filter(|home| Path::new(home).is_dir()) {
+            command.current_dir(home);
+        }
+        let started = command.spawn();
         match started {
             Ok(child) => self.running.push(child),
             Err(error) => eprintln!("velocity: {program}: {error}"),
