@@ -45,7 +45,7 @@ pub fn shown(path: &Path) -> String {
     name.to_string_lossy().chars().map(|one| if one.is_control() { '\u{FFFD}' } else { one }).collect()
 }
 
-fn entry(path: PathBuf) -> Option<Entry> {
+pub(crate) fn entry(path: PathBuf) -> Option<Entry> {
     let own = fs::symlink_metadata(&path).ok()?;
     // (A link to a folder can be opened as one.)
     let about = if own.is_symlink() { fs::metadata(&path).unwrap_or(own) } else { own };
@@ -517,12 +517,12 @@ fn erase(entry: &Entry) -> io::Result<()> {
 
 /// As in the address of a web page: all but plain letters are `%` and two
 /// digits.
-fn escaped(path: &Path) -> String {
+pub(crate) fn escaped(path: &Path) -> String {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/-_.~".contains(&byte);
     path.as_os_str().as_bytes().iter().map(|&byte| if plain(byte) { (byte as char).to_string() } else { format!("%{byte:02X}") }).collect()
 }
 
-fn unescaped(text: &str) -> PathBuf {
+pub(crate) fn unescaped(text: &str) -> PathBuf {
     let (mut bytes, mut rest) = (Vec::new(), text.as_bytes());
     while let [first, more @ ..] = rest {
         let digit = |at: usize| more.get(at).and_then(|&digit| (digit as char).to_digit(16));
@@ -565,6 +565,54 @@ pub fn kind(path: &Path) -> io::Result<Kind> {
     Ok(if text && !start.contains(&0) { Kind::Text } else { Kind::Other })
 }
 
+/// Whether the system tells what's there when it's asked, so that it isn't on
+/// any disk. Reading it may have to wait for something to happen.
+pub fn is_told(path: &Path) -> bool {
+    ["/proc", "/sys", "/dev"].iter().any(|place| path.starts_with(place))
+}
+
+/// What something is, in words, and how a text begins.
+pub fn describe(entry: &Entry) -> (String, Option<String>) {
+    const ENDS: [(&str, &str); 34] = [
+        ("md", "Markdown text"), ("txt", "Text"), ("log", "Log"), ("rs", "Rust code"), ("c", "C code"), ("h", "C header"), ("cpp", "C++ code"), ("go", "Go code"), ("py", "Python program"), ("js", "JavaScript"), ("sh", "Shell script"),
+        ("toml", "TOML settings"), ("json", "JSON data"), ("yml", "YAML settings"), ("yaml", "YAML settings"), ("xml", "XML data"), ("csv", "Table"), ("html", "Web page"), ("css", "Style sheet"), ("lua", "Lua code"),
+        ("png", "PNG picture"), ("jpg", "JPEG picture"), ("jpeg", "JPEG picture"), ("gif", "GIF picture"), ("svg", "SVG drawing"), ("bmp", "BMP picture"), ("pdf", "PDF document"), ("zip", "ZIP archive"), ("gz", "Packed file"), ("tar", "Archive"),
+        ("mp3", "Sound"), ("wav", "Sound"), ("mp4", "Video"), ("dll", "Windows library"),
+    ];
+    if entry.folder {
+        return ("Folder".into(), None);
+    }
+    if is_told(&entry.path) {
+        return ("From the system".into(), None);
+    }
+    let kind = kind(&entry.path);
+    let mut start = Vec::new();
+    if matches!(kind, Ok(Kind::Text | Kind::Program)) {
+        let _ = File::open(&entry.path).and_then(|file| file.take(2048).read_to_end(&mut start));
+    }
+    let text = matches!(kind, Ok(Kind::Text)).then(|| String::from_utf8_lossy(&start).trim_end_matches('\u{FFFD}').to_string());
+    let end = entry.name[stem(&entry.name, false)..].trim_start_matches('.').to_lowercase();
+    let words = match (ENDS.iter().find(|(known, _)| *known == end), kind) {
+        (Some((_, words)), _) => words,
+        (None, Ok(Kind::Text)) if start.is_empty() => "Empty file",
+        (None, Ok(Kind::Text)) => "Text",
+        (None, Ok(Kind::Program)) if start.starts_with(b"MZ") => "Windows program",
+        (None, Ok(Kind::Program)) => "Linux program",
+        _ => "File",
+    };
+    (words.into(), text.filter(|text| !text.is_empty()))
+}
+
+/// What one may do with it.
+pub fn may(path: &Path) -> &'static str {
+    match (sys::may_read(path).is_ok(), sys::may_write(path).is_ok()) {
+        (true, true) => "Read and change it",
+        (true, false) => "Only read it",
+        (false, true) => "Only change it",
+        (false, false) => "Nothing",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +633,21 @@ mod tests {
         unsafe { std::env::set_var("XDG_DATA_HOME", place.join("data")) };
         test(&fs::canonicalize(&place).unwrap());
         fs::remove_dir_all(&place).unwrap();
+    }
+
+    #[test]
+    fn tells_what_things_are() {
+        with_place(|place| {
+            let tell = |name: &str, bytes: &[u8]| {
+                fs::write(place.join(name), bytes).unwrap();
+                describe(&entry(place.join(name)).unwrap())
+            };
+            assert_eq!(tell("plan.MD", b"# Plan\n"), ("Markdown text".into(), Some("# Plan\n".into())));
+            assert_eq!(tell("notes", "ü".repeat(1500).as_bytes()), ("Text".into(), Some("ü".repeat(1024))));
+            assert_eq!(tell("odd", format!("a{}", "ü".repeat(1500)).as_bytes()).1.unwrap().chars().count(), 1024);
+            assert_eq!([tell("a.exe", b"MZ\0"), tell("ls", b"\x7FELF"), tell("x.png", b"\x89PNG\0"), tell("none", b""), tell("blob", b"\0")].map(|(words, text)| (words, text.is_none())), ["Windows program", "Linux program", "PNG picture", "Empty file", "File"].map(|words| (words.to_string(), true)));
+            assert_eq!((may(&place.join("ls")), may(&place.join("not there"))), ("Read and change it", "Nothing"));
+        });
     }
 
     /// All that's in a folder, but not when it was changed.

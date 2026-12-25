@@ -9,7 +9,8 @@
 //!   which file it's from
 //! - `programs`, `settings`, `clock`: what can be started, what can be chosen,
 //!   and the time
-//! - `files`: what the file manager does to files
+//! - `files`, `search`, `pins`: what the file manager does to files, how it
+//!   finds them, and the folders at its side
 //! - `monitor`: how busy this PC is, and how full its battery
 //! - `devices`, `picture`, `sys`: the screen, drawing, and the system
 
@@ -24,8 +25,10 @@ pub mod icon;
 pub mod monitor;
 pub mod parts;
 pub mod picture;
+pub mod pins;
 pub mod programs;
 pub mod protocol;
+pub mod search;
 pub mod server;
 pub mod settings;
 pub mod style;

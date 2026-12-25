@@ -74,8 +74,17 @@ pub fn space(path: &Path) -> Option<(u64, u64)> {
 /// Whether something can be changed there, or why not.
 pub fn may_write(path: &Path) -> io::Result<()> {
     const WRITE: c_int = 2;
+    may(path, WRITE)
+}
+
+pub fn may_read(path: &Path) -> io::Result<()> {
+    const READ: c_int = 4;
+    may(path, READ)
+}
+
+fn may(path: &Path, what: c_int) -> io::Result<()> {
     let path = CString::new(path.as_os_str().as_bytes())?;
-    worked(unsafe { access(path.as_ptr(), WRITE) }).map(drop)
+    worked(unsafe { access(path.as_ptr(), what) }).map(drop)
 }
 
 /// What this PC calls itself.

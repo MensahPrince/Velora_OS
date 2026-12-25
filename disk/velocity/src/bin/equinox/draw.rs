@@ -6,11 +6,13 @@ use velocity::font::{self, BODY, LARGE, NOTE, TITLE};
 use velocity::icon::{self, Icon};
 use velocity::parts::{self, Height, State};
 use velocity::picture::{Area, Picture, mix};
+use velocity::search;
 use velocity::server::look::draw_panel;
 use velocity::style::{Palette, ROUND_BUTTON, ROUND_SMALL, SIGNS};
+use velocity::text::page::fold;
 use velocity::{clock, sys};
 
-use crate::{Action, Answer, Equinox, Over, Place, Press, Question};
+use crate::{About, Action, Answer, Equinox, Over, Place, Press, Question};
 
 const SIDE: i32 = 184;
 const TOOLS: i32 = 52;
@@ -20,6 +22,16 @@ const ROW: i32 = 40;
 /// Room below for the bar that floats there.
 const BELOW: i32 = 72;
 const PICTURE: i32 = 56;
+/// The panel with all about something, at the right.
+const INFO: i32 = 240;
+/// The field for searching, and the room for what's typed there.
+const SEEK: i32 = 200;
+pub const SEEK_ROOM: i32 = SEEK - 34 - 30;
+
+/// Whether that's at the side, where the places are.
+pub fn is_side(at: Option<(i32, i32)>) -> bool {
+    at.is_some_and(|(x, _)| x < SIDE)
+}
 
 /// Where the things in the folder are.
 #[derive(Clone, Copy)]
@@ -31,9 +43,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn of(window: Area, grid: bool) -> Layout {
+    pub fn of(window: Area, grid: bool, info: bool) -> Layout {
         let top = TOOLS + if grid { 0 } else { HEAD };
-        let area = Area { left: SIDE, top, right: window.right.max(SIDE + 120), bottom: window.bottom.max(top) };
+        let area = Area { left: SIDE, top, right: (window.right - if info { INFO } else { 0 }).max(SIDE + 120), bottom: window.bottom.max(top) };
         Layout { area, grid, columns: if grid { ((area.width() - 32) / CELL.0).max(1) } else { 1 } }
     }
 
@@ -139,12 +151,15 @@ pub fn draw(equinox: &Equinox, to: &mut Picture) -> Vec<(Area, Press)> {
     let mouse = equinox.mouse;
     let mut pen = Pen { to, palette, hits: Vec::new(), mouse: mouse.filter(|_| !covered), pressed: equinox.pressed, whole };
     pen.to.fill(whole, palette.ground);
-    let layout = Layout::of(whole, equinox.grid);
+    let layout = Layout::of(whole, equinox.is_grid(), equinox.info);
     things(equinox, &mut pen, layout);
+    if equinox.info {
+        info(equinox, &mut pen, layout);
+    }
     side(equinox, &mut pen);
     tools(equinox, &mut pen);
     if !covered {
-        bar(equinox, &mut pen);
+        bar(equinox, &mut pen, layout);
     }
     pen.mouse = mouse;
     match &equinox.over {
@@ -162,10 +177,20 @@ fn side(equinox: &Equinox, pen: &mut Pen) {
     let (above, below) = equinox.places();
     let lowest = area.bottom - 60 - below.len() as i32 * 32;
     let split = lowest.max(12 + above.len() as i32 * 32);
-    let tops = (0..above.len() as i32).map(|row| 12 + row * 32).chain((0..below.len() as i32).map(|row| split + row * 32));
-    for ((icon, name, place), top) in above.iter().chain(&below).zip(tops) {
+    // The pinned ones have what's between; the wheel gets to those that don't
+    // fit.
+    let start = 12 + above.len() as i32 * 32 + 16;
+    let fit = ((split - 8 - start) / 32).max(0) as usize;
+    let pins = equinox.pinned();
+    let skip = equinox.pins_shift.min(pins.len().saturating_sub(fit));
+    let pins: Vec<(&Icon, String, Place)> = pins.into_iter().skip(skip).take(fit).map(|path| (&icon::FOLDER_SIGN, equinox.name_of(&path), Place::Folder(path))).collect();
+    let rows = |start: i32, count: usize| (0..count as i32).map(move |row| start + row * 32);
+    let tops = rows(12, above.len()).chain(rows(start, pins.len())).chain(rows(split, below.len()));
+    // What was found belongs to the folder that was looked through.
+    let here = if let Place::Found { folder, .. } = &equinox.place { Place::Folder(folder.clone()) } else { equinox.place.clone() };
+    for ((icon, name, place), top) in above.iter().chain(&pins).chain(&below).zip(tops) {
         let row = Area::new(8, top, SIDE - 16, 32);
-        let chosen = *place == equinox.place;
+        let chosen = *place == here;
         let state = pen.state(row, chosen);
         if chosen || state.on {
             let under = if chosen { pen.palette.soft } else { mix(pen.palette.sunk, pen.palette.words, 14) };
@@ -179,7 +204,7 @@ fn side(equinox: &Equinox, pen: &mut Pen) {
     }
     // How full it is here.
     let here = match &equinox.place {
-        Place::Folder(folder) => folder.clone(),
+        Place::Folder(folder) | Place::Found { folder, .. } => folder.clone(),
         Place::Trash => files::home(),
     };
     let top = split + below.len() as i32 * 32 + 8;
@@ -213,10 +238,26 @@ fn tools(equinox: &Equinox, pen: &mut Pen) {
         button(pen, right, &icon::PLUS, false, true, Press::Do(Action::NewFolder));
         right -= 40;
     }
-    button(pen, right, &icon::LIST, !equinox.grid, true, Press::Grid(false));
-    button(pen, right - 36, &icon::GRID, equinox.grid, true, Press::Grid(true));
+    button(pen, right, &icon::LIST, !equinox.is_grid(), true, Press::Grid(false));
+    button(pen, right - 36, &icon::GRID, equinox.is_grid(), true, Press::Grid(true));
     // The way here, or the last part of it.
-    let room = Area { left: SIDE + 92, right: right - 48, ..area };
+    let mut room = Area { left: SIDE + 92, right: right - 48, ..area };
+    if equinox.place != Place::Trash {
+        let found = matches!(equinox.place, Place::Found { .. });
+        if room.width() >= SEEK + 120 {
+            room.right -= SEEK + 16;
+            seek(equinox, pen, Area::new(room.right + 12, 10, SEEK, 32));
+        } else if equinox.seeking || found {
+            // There's no room for both.
+            return seek(equinox, pen, Area { left: room.left, right: room.right + 4, top: 10, bottom: 42 });
+        } else {
+            room.right -= 36;
+            let small = Area::new(room.right + 4, 10, 32, 32);
+            let state = pen.state(small, false);
+            parts::icon_button(pen.to, small, &icon::SEARCH, state, true, &pen.palette, small);
+            pen.hit(small, Press::Seek(small));
+        }
+    }
     let steps = equinox.steps();
     let last = steps.len() - 1;
     let width = |at: usize| font::width(&steps[at].0, if at == last { TITLE } else { BODY });
@@ -243,6 +284,103 @@ fn tools(equinox: &Equinox, pen: &mut Pen) {
         }
         left = part.right + 20;
     }
+}
+
+fn seek(equinox: &Equinox, pen: &mut Pen, area: Area) {
+    let palette = pen.palette;
+    if equinox.seeking {
+        draw_panel(pen.to, area.grown(2), ROUND_BUTTON + 2, palette.accent, 255, pen.whole);
+    }
+    draw_panel(pen.to, area, ROUND_BUTTON, palette.sunk, 255, area);
+    icon::draw(pen.to, Area::new(area.left + 10, area.top + 8, 16, 16), &icon::SEARCH, palette.faint, area);
+    let inner = Area { left: area.left + 34, right: area.right - 30, ..area };
+    let text = equinox.seek.text();
+    // (Without the keys there's no cursor in it.)
+    if equinox.seeking {
+        equinox.seek.draw(pen.to, inner, "Search", &palette, area);
+    } else {
+        let (words, colour) = if text.is_empty() { ("Search", palette.faint) } else { (text, palette.words) };
+        pen.write(inner.left, inner, words, BODY, colour, inner);
+    }
+    pen.hit(area, Press::Seek(inner));
+    if !text.is_empty() {
+        let end = Area::new(area.right - 28, area.top + 4, 24, 24);
+        let colour = if pen.over(end) { palette.words } else { palette.faint };
+        icon::draw(pen.to, end.grown(-6), &icon::CLOSE, colour, area);
+        pen.hit(end, Press::EndSeek);
+    }
+}
+
+/// All about what's chosen, or about the folder.
+fn info(equinox: &Equinox, pen: &mut Pen, layout: Layout) {
+    let About { entry, name, what, facts, start } = equinox.about();
+    let palette = pen.palette;
+    let area = Area { left: layout.area.right, right: pen.whole.right, top: TOOLS, bottom: pen.whole.bottom };
+    pen.to.fill(area, palette.ground);
+    pen.hit(area, Press::Nothing);
+    let (line, much) = palette.line;
+    draw_panel(pen.to, Area { right: area.left + 1, ..area }, 0, line, much, area);
+    let inner = Area { left: area.left + 16, right: area.right - 16, ..area };
+    let mut top = area.top + 16;
+    match &entry {
+        Some(entry) => picture(pen, entry, inner.left + (inner.width() - 64) / 2, top, area),
+        None => icon::draw(pen.to, Area::new(inner.left + (inner.width() - 40) / 2, top + 8, 40, 40), if equinox.place == Place::Trash { &icon::TRASH } else { &icon::FOLDER_SIGN }, palette.accent, area),
+    }
+    top += PICTURE + 12;
+    // The whole name, in as many rows as it needs, but not without end.
+    const ROWS: usize = 4;
+    let rows = folded(&name, TITLE, inner.width());
+    for (at, row) in rows.iter().enumerate().take(ROWS) {
+        let row = if at + 1 == ROWS && rows.len() > ROWS { font::shortened(&format!("{row}……"), TITLE, inner.width()) } else { row.to_string() };
+        font::write_in(pen.to, Area::new(inner.left, top, inner.width(), 20), row.trim_end(), TITLE, palette.words, area);
+        top += 20;
+    }
+    font::write_in(pen.to, Area::new(inner.left, top + 2, inner.width(), 16), &what, NOTE, palette.faint, area);
+    top += 34;
+    for (what, fact) in &facts {
+        font::write(pen.to, inner.left, top, what, NOTE, palette.faint, area);
+        let left = inner.left + 80;
+        font::write(pen.to, left, top, &font::shortened(fact, NOTE, inner.right - left), NOTE, palette.words, area);
+        top += 24;
+    }
+    let Some(start) = start else { return };
+    let small = font::even(11);
+    let text = start.replace('\t', "    ");
+    let text = text.lines().flat_map(|line| folded(line, small, inner.width() - 24));
+    let rows = ((area.bottom - 16 - top - 8 - 20) / small.line).clamp(0, 16) as usize;
+    let text: Vec<String> = text.take(rows).collect();
+    if text.is_empty() {
+        return;
+    }
+    let paper = Area::new(inner.left, top + 8, inner.width(), text.len() as i32 * small.line + 20);
+    draw_panel(pen.to, paper, ROUND_BUTTON, palette.sunk, 255, area);
+    for (row, line) in text.iter().enumerate() {
+        let line: String = line.chars().map(|one| if one.is_control() { ' ' } else { one }).collect();
+        font::write(pen.to, paper.left + 12, paper.top + 10 + row as i32 * small.line, &line, small, palette.words, paper);
+    }
+}
+
+/// `text` in rows that aren't wider than `room`.
+fn folded(text: &str, style: font::Style, room: i32) -> Vec<String> {
+    let folds = fold(text, room as f32, &font::Ruler::new(style));
+    let starts = std::iter::once(0).chain(folds.iter().map(|at| *at as usize));
+    let ends = folds.iter().map(|at| *at as usize).chain([text.len()]);
+    starts.zip(ends).map(|(from, to)| text[from..to].to_string()).collect()
+}
+
+/// A name, with what was looked for marked.
+fn write_name(equinox: &Equinox, pen: &mut Pen, mut left: i32, area: Area, name: &str, clip: Area) {
+    let palette = pen.palette;
+    let marks = if let Place::Found { words, .. } = &equinox.place { search::marks(name, words) } else { Vec::new() };
+    let mut at = 0;
+    for (from, to) in marks {
+        pen.write(left, area, &name[at..from], BODY, palette.words, clip);
+        left += font::width(&name[at..from], BODY);
+        pen.write(left, area, &name[from..to], TITLE, palette.accent, clip);
+        left += font::width(&name[from..to], TITLE);
+        at = to;
+    }
+    pen.write(left, area, &name[at..], BODY, palette.words, clip);
 }
 
 /// A folder, or a sheet of paper with what kind it is.
@@ -284,6 +422,8 @@ fn things(equinox: &Equinox, pen: &mut Pen, layout: Layout) {
             (Some(trouble), _) => trouble.clone(),
             (None, Place::Trash) => "The Trash is empty".into(),
             (None, Place::Folder(_)) => "Nothing in here yet".into(),
+            (None, Place::Found { .. }) if equinox.search.is_some() => if equinox.is_long() { "Searching…".into() } else { String::new() },
+            (None, Place::Found { .. }) => "Nothing found".into(),
         };
         font::write_in(pen.to, Area { bottom: layout.area.bottom - 40, ..layout.area }, &words, BODY, palette.faint, clip);
     }
@@ -316,17 +456,25 @@ fn things(equinox: &Equinox, pen: &mut Pen, layout: Layout) {
             picture(pen, entry, place.left + (place.width() - 64) / 2, place.top + 12, clip);
             if own.is_none() {
                 let name = font::shortened(&entry.name, BODY, area.width());
-                font::write_in(pen.to, area, &name, BODY, palette.words, clip);
+                let left = area.left + (area.width() - font::width(&name, BODY)) / 2;
+                write_name(equinox, pen, left, area, &name, clip);
             }
         } else {
             let (sign, colour) = if entry.folder { (&icon::FOLDER_SIGN, palette.accent) } else { (&icon::DOCUMENT, palette.faint) };
             icon::draw(pen.to, Area::new(place.left + 12, place.top + 12, 16, 16), sign, colour, clip);
             if own.is_none() {
                 let name = font::shortened(&entry.name, BODY, area.width());
-                pen.write(area.left, place, &name, BODY, palette.words, clip);
+                write_name(equinox, pen, area.left, place, &name, clip);
             }
             if columns(place) > 0 {
-                let size = if entry.folder { equinox.count(entry) } else { size(entry.size) };
+                let size = if let Place::Found { .. } = equinox.place {
+                    let folder = entry.path.parent().map(|folder| equinox.name_of(folder)).unwrap_or_default();
+                    font::shortened(&folder, NOTE, SIZE)
+                } else if entry.folder {
+                    equinox.count(entry)
+                } else {
+                    size(entry.size)
+                };
                 pen.write(place.right - WHEN - 24 - font::width(&size, NOTE), place, &size, NOTE, palette.faint, clip);
                 let when = clock::when(entry.changed, equinox.now, equinox.settings.zone, equinox.settings.twelve_hours);
                 pen.write(place.right - WHEN, place, &when, NOTE, palette.faint, clip);
@@ -367,7 +515,12 @@ fn head(equinox: &Equinox, pen: &mut Pen, layout: Layout) {
     let when = if equinox.place == Place::Trash { "Thrown away" } else { "Changed" };
     let mut columns_ = vec![("Name", By::Name, row.left + 36)];
     if columns(row) > 0 {
-        columns_.push(("Size", By::Size, row.right - WHEN - 24 - font::width("Size", NOTE)));
+        // (One can't sort by the folder, so that's only a heading.)
+        if let Place::Found { .. } = equinox.place {
+            pen.write(row.right - WHEN - 24 - font::width("Folder", NOTE), row, "Folder", NOTE, pen.palette.faint, row);
+        } else {
+            columns_.push(("Size", By::Size, row.right - WHEN - 24 - font::width("Size", NOTE)));
+        }
         columns_.push((when, By::Changed, row.right - WHEN));
     }
     for (words, by, left) in columns_ {
@@ -389,10 +542,12 @@ fn head(equinox: &Equinox, pen: &mut Pen, layout: Layout) {
 }
 
 /// What the bar below has: words, and what can be done.
-fn bar(equinox: &Equinox, pen: &mut Pen) {
+fn bar(equinox: &Equinox, pen: &mut Pen, layout: Layout) {
     let Some((words, buttons)) = equinox.bar() else { return };
     let palette = pen.palette;
-    let most = pen.whole.right - SIDE - 32;
+    // (Beside the panel, unless that leaves too little.)
+    let right = if layout.area.width() < 400 { pen.whole.right } else { layout.area.right };
+    let most = right - SIDE - 32;
     let named = |icons: bool| buttons.iter().map(|&(action, main)| parts::action_width(action.words(), icons && !main && action.icon().is_some()) + 4).sum::<i32>() + 12;
     // Where it's narrow, the icons go first, and then the words.
     let icons = named(true) + if words.is_empty() { 0 } else { 120 } <= most;
@@ -400,7 +555,7 @@ fn bar(equinox: &Equinox, pen: &mut Pen) {
     let words = font::shortened(&words, BODY, most - buttons_width - 16);
     let words_width = if words.is_empty() { 0 } else { font::width(&words, BODY) + 16 };
     let width = (buttons_width + words_width).min(most);
-    let area = Area::new(SIDE + (pen.whole.right - SIDE - width) / 2, pen.whole.bottom - 64, width, 48);
+    let area = Area::new(SIDE + (right - SIDE - width) / 2, pen.whole.bottom - 64, width, 48);
     parts::float(pen.to, area, Height::Near, &palette);
     pen.hit(area, Press::Nothing);
     let trouble = equinox.note.as_ref().is_some_and(|note| note.bad);

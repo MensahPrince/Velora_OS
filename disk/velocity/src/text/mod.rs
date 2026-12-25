@@ -407,23 +407,31 @@ impl Text {
     /// Everywhere that `wanted`, a part of a line, is. Capitals don't matter.
     pub fn find(&self, wanted: &str) -> Vec<Found> {
         let wanted: Vec<char> = wanted.chars().map(small).collect();
-        let Some(&first) = wanted.first() else { return Vec::new() };
-        let mut all = Vec::new();
-        for (line, text) in self.lines.iter().enumerate() {
-            let mut letters = text.char_indices();
-            while let Some((at, letter)) = letters.next() {
-                if small(letter) != first {
-                    continue;
-                }
-                let mut ahead = letters.clone();
-                if wanted[1..].iter().all(|wanted| ahead.next().is_some_and(|(_, one)| small(one) == *wanted)) {
-                    all.push(Found { line, from: at, to: text.len() - ahead.as_str().len() });
-                    letters = ahead;
-                }
-            }
-        }
-        all
+        let lines = self.lines.iter().enumerate();
+        lines.flat_map(|(line, text)| parts(text, &wanted).into_iter().map(move |(from, to)| Found { line, from, to })).collect()
     }
+}
+
+/// Where in `text` something is. Capitals don't matter.
+pub fn find_in(text: &str, wanted: &str) -> Vec<(usize, usize)> {
+    parts(text, &wanted.chars().map(small).collect::<Vec<_>>())
+}
+
+fn parts(text: &str, wanted: &[char]) -> Vec<(usize, usize)> {
+    let mut all = Vec::new();
+    let Some(&first) = wanted.first() else { return all };
+    let mut letters = text.char_indices();
+    while let Some((at, letter)) = letters.next() {
+        if small(letter) != first {
+            continue;
+        }
+        let mut ahead = letters.clone();
+        if wanted[1..].iter().all(|wanted| ahead.next().is_some_and(|(_, one)| small(one) == *wanted)) {
+            all.push((at, text.len() - ahead.as_str().len()));
+            letters = ahead;
+        }
+    }
+    all
 }
 
 /// (One letter for one: a few have two when they're small.)
