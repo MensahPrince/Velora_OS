@@ -244,9 +244,12 @@ pub fn letter(id: u32) -> usize {
 
 pub fn read_sectors(id: u32, first: u64, buffers: &mut [&mut [u8]]) -> Result<(), Error> {
     let mut at = first * SECTOR_SIZE as u64;
+    let mut left: usize = buffers.iter().map(|buffer| buffer.len()).sum();
     for buffer in buffers {
-        read(id, at, buffer)?;
+        // One command for all of them, as far as they fit.
+        read_more(id, at, buffer, left)?;
         at += buffer.len() as u64;
+        left -= buffer.len();
     }
     Ok(())
 }
@@ -393,7 +396,13 @@ fn ask(controller: usize, request: Request) -> Result<(), Error> {
 
 /// Read from byte `at` of disk `id` on. DeviceFailed if it's been pulled
 /// out, or that isn't all on it.
-fn read(id: u32, mut at: u64, mut buffer: &mut [u8]) -> Result<(), Error> {
+fn read(id: u32, at: u64, buffer: &mut [u8]) -> Result<(), Error> {
+    let count = buffer.len();
+    read_more(id, at, buffer, count)
+}
+
+/// The same, when `coming` bytes from there on will be read.
+fn read_more(id: u32, mut at: u64, mut buffer: &mut [u8], mut coming: usize) -> Result<(), Error> {
     const SECTOR: u64 = SECTOR_SIZE as u64;
     let (controller, sectors) = sectors_of(id).ok_or(Error::DeviceFailed)?;
     if at.checked_add(buffer.len() as u64).is_none_or(|end| end > sectors * SECTOR) {
@@ -408,7 +417,7 @@ fn read(id: u32, mut at: u64, mut buffer: &mut [u8]) -> Result<(), Error> {
             before => {
                 // Going on where the last one ended, there will be more.
                 let goes_on = before.is_some_and(|before| before.id == id && before.first + before.count as u64 == first);
-                let wanted = if goes_on { MOST } else { (within + buffer.len()).div_ceil(SECTOR_SIZE).next_multiple_of(8) };
+                let wanted = if goes_on { MOST } else { (within + coming).div_ceil(SECTOR_SIZE).next_multiple_of(8) };
                 let request = Request { id, what: What::Read, first, count: (wanted.min(MOST) as u64).min(sectors - first) as u16 };
                 *held = None;
                 ask(controller, request)?;
@@ -421,6 +430,7 @@ fn read(id: u32, mut at: u64, mut buffer: &mut [u8]) -> Result<(), Error> {
         let (now, later) = core::mem::take(&mut buffer).split_at_mut(count);
         unsafe { core::ptr::copy_nonoverlapping(xhci::sectors_at(controller).add(from), now.as_mut_ptr(), count) };
         at += count as u64;
+        coming -= count;
         buffer = later;
     }
     Ok(())

@@ -13,7 +13,7 @@
 
 use crate::error::Error;
 use crate::usb::storage;
-use crate::{ahci, ata, pci};
+use crate::{ahci, ata, behind, pci};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -97,7 +97,7 @@ impl Drive {
                 Ok(())
             }
             Drive::Sata(index) => ahci::read(index, lba, buffers),
-            Drive::Usb(id) => storage::read_sectors(id, lba, buffers),
+            Drive::Usb(id) => behind::read(id, lba, buffers),
             Drive::Memory => {
                 let mut from = in_memory(lba, buffers.iter().map(|buffer| buffer.len()).sum())?;
                 for buffer in buffers {
@@ -118,7 +118,7 @@ impl Drive {
                 Ok(())
             }
             Drive::Sata(index) => ahci::write(index, lba, buffers),
-            Drive::Usb(id) => storage::write_sectors(id, lba, buffers),
+            Drive::Usb(id) => behind::write(id, lba, buffers),
             Drive::Memory => {
                 let mut to = in_memory(lba, buffers.iter().map(|buffer| buffer.len()).sum())?;
                 for buffer in buffers {
@@ -138,8 +138,18 @@ impl Drive {
                 Ok(())
             }
             Drive::Sata(index) => ahci::flush(index),
-            Drive::Usb(id) => storage::flush(id),
+            Drive::Usb(id) => behind::flush(id),
             Drive::Memory => Ok(()),
+        }
+    }
+
+    /// Have what's written from now on only stored after what's been
+    /// written so far. That takes no waiting where a thread does the
+    /// writing (src/behind.rs).
+    pub fn barrier(self) -> Result<(), Error> {
+        match self {
+            Drive::Usb(id) => behind::barrier(id),
+            _ => self.flush(),
         }
     }
 

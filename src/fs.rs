@@ -232,6 +232,9 @@ fn uuid(text: &[u8]) -> Option<[u8; 16]> {
 
 /// Mount what's on `disk`, and remember what it's called.
 fn open(disk: Disk) -> Option<Volume> {
+    if let Drive::Usb(id) = disk.drive {
+        crate::behind::start(id);
+    }
     let name = disk.drive.name(disk.partition);
     let mut volume = Volume::mount(disk, CACHE_BYTES)?;
     let (major, minor) = disk.drive.number(disk.partition);
@@ -271,7 +274,7 @@ impl Device for Disk {
 
     fn store(&mut self) -> Result<(), Error> {
         if UNFLUSHED.swap(false, Ordering::Relaxed)
-            && let Err(why) = self.drive.flush()
+            && let Err(why) = self.drive.barrier()
         {
             UNFLUSHED.store(true, Ordering::Relaxed); // still to be done
             return Err(why);
@@ -328,19 +331,41 @@ pub fn lock() -> Result<Locked, Error> {
     Ok(Locked(guard))
 }
 
-/// Have the drive store what's been written for good. The lock must be
-/// held: the drive does one thing at a time.
-fn flush_drive(volume: &mut MutexGuard<'static, Option<Volume>>) -> Result<(), Error> {
-    volume.as_mut().map_or(Ok(()), |volume| volume.device().store())
-}
-
 /// Write everything but files' contents to the disk, and have the drive
 /// store it: for fsync, and, with `mark_clean` once those are written too,
 /// for sync and shutting down (see `ext2::Volume::flush`).
 pub fn flush(mark_clean: bool) -> Result<(), Error> {
     let mut guard = lock_volume();
-    let result = guard.as_mut().map_or(Ok(()), |volume| volume.flush(mark_clean));
-    result.and(flush_drive(&mut guard))
+    let Some(volume) = guard.as_mut() else { return Ok(()) };
+    volume.flush(mark_clean)?;
+    volume.device().store()?;
+    let drive = volume.device().drive;
+    drop(guard);
+    // A stick can take its time, but nobody else has to wait for it.
+    if let Drive::Usb(id) = drive { crate::behind::flush(id) } else { Ok(()) }
+}
+
+/// The programs that somebody will want soon, one to a line (build.rs).
+const PRELOAD: &str = "/etc/preload";
+
+/// A thread that reads the desktop's programs into memory while nothing
+/// else is going on, and ends. From a stick, that takes long enough to be
+/// noticed when they're started.
+pub fn preloader() -> ! {
+    crate::scheduler::set_current_name(b"preloader");
+    let list = read_file(PRELOAD).unwrap_or_default();
+    for path in core::str::from_utf8(&list).unwrap_or("").lines() {
+        let Ok(inode) = crate::file::open_inode(path) else { continue };
+        // A byte of each page brings that and those after it.
+        for at in (0..inode.size()).step_by(crate::ext2::PAGE_SIZE) {
+            if inode.read(at, &mut [0]).is_err() {
+                break;
+            }
+            // Whoever is waiting for the volume goes first.
+            crate::scheduler::yield_now();
+        }
+    }
+    crate::scheduler::exit_current_thread()
 }
 
 /// The thread that writes changes to the disk (Linux's writeback threads).
@@ -358,7 +383,11 @@ pub fn flusher() -> ! {
         if let Some(volume) = guard.as_mut()
             && volume.needs_flush()
         {
-            let _ = volume.flush(true);
+            // Marking it clean takes a stick long, and has to be undone for
+            // the next change. So that's for when nothing has changed since
+            // the last time.
+            let quiet = !volume.has_changes();
+            let _ = volume.flush(quiet);
         }
     }
 }

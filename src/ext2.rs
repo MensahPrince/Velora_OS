@@ -83,8 +83,9 @@ pub trait Device {
     /// is a whole number of 512-byte sectors.
     fn read(&mut self, sector: u64, buffers: &mut [&mut [u8]]) -> Result<()>;
     fn write(&mut self, sector: u64, buffers: &[&[u8]]) -> Result<()>;
-    /// Have what's been written stored for good. Until then a drive may
-    /// have any of it when the power goes, whatever the order was.
+    /// Have what's been written stored before anything that's written from
+    /// now on. Without that a drive may have any of it when the power goes,
+    /// whatever the order was.
     fn store(&mut self) -> Result<()>;
     fn now(&self) -> Time;
 }
@@ -499,9 +500,14 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
-    /// Whether anything here has changed since the last `flush`.
+    /// Whether anything has changed that the disk hasn't got.
+    pub fn has_changes(&self) -> bool {
+        self.slots.iter().any(|slot| slot.dirty)
+    }
+
+    /// Whether `flush` has anything to do.
     pub fn needs_flush(&self) -> bool {
-        self.slots.iter().any(|slot| slot.dirty) || (self.was_clean && !self.marked_clean && self.orphans == 0)
+        self.has_changes() || (self.was_clean && !self.marked_clean && self.orphans == 0)
     }
 
     /// Write everything that's changed to the disk. With `mark_clean` (the

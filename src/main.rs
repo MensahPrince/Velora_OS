@@ -447,6 +447,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     {
         // What programs write reaches the disk through this thread.
         velora_os::scheduler::spawn(velora_os::fs::flusher);
+        if velora_os::fs::kept() == velora_os::fs::Kept::Yes {
+            velora_os::scheduler::spawn(velora_os::fs::preloader);
+        }
         // What they print too fast to draw at once, through this one.
         velora_os::scheduler::spawn(velora_os::vga_buffer::refresher);
         velora_os::scheduler::spawn(velora_os::mouse::run);

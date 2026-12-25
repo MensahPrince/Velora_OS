@@ -1336,6 +1336,7 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, Error> {
                 }
                 return Ok(Written::Count(data.len())); // a device
             };
+            crate::behind::pace();
             if flags & O_APPEND != 0 {
                 f.offset = inode.size() as usize;
             }
