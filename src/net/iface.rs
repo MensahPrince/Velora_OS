@@ -940,6 +940,25 @@ pub fn proc_dev() -> String {
     out
 }
 
+/// /proc/net/wireless: how well each Wi-Fi card hears what it's connected to,
+/// from 0 (not connected) to 70, as Linux makes it from the strength.
+pub fn proc_wireless() -> String {
+    let mut out = String::from(
+        "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n \
+         face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n",
+    );
+    if let Some(device) = device(WLAN0) {
+        let strength = super::wifi::strength();
+        let link = strength.map_or(0, |strength| strength.clamp(-109, -40) + 110);
+        let _ = writeln!(
+            out,
+            "{:>6}: {:04x}  {:3}.  {:3}.  {:3}. {:6} {:6} {:6} {:6} {:6}   {:6}",
+            device.name, 0, link, strength.unwrap_or(-256), -256, 0, 0, 0, 0, 0, 0
+        );
+    }
+    out
+}
+
 /// /proc/net/route: addresses in hexadecimal, as a little-endian machine
 /// reads them, and each line filled up to 127 characters.
 pub fn proc_route() -> String {

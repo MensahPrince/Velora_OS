@@ -11,11 +11,11 @@ use velocity::font::{self, BODY, NOTE, TITLE};
 use velocity::parts::{self, State};
 use velocity::picture::{Area, Picture, mix};
 use velocity::server::look;
-use velocity::settings::{ACCENTS, BACKGROUNDS, FARTHEST_EAST, FARTHEST_WEST, Settings};
+use velocity::settings::{ACCENTS, BACKGROUNDS, DOCKS, FARTHEST_EAST, FARTHEST_WEST, LEAST_SOLID, Settings};
 use velocity::style::{Palette, ROUND_BUTTON};
 
 const WIDTH: i32 = 480;
-const HEIGHT: i32 = 476;
+const HEIGHT: i32 = 548;
 const LEFT: i32 = 24;
 const SECOND: i32 = 240;
 const SKY: (i32, i32) = (136, 72);
@@ -23,8 +23,10 @@ const DOT: i32 = 28;
 
 const TAB: u32 = 15;
 const ENTER: [u32; 3] = [28, 96, 57];
-const BACK: [u32; 2] = [103, 105];
-const ON: [u32; 3] = [TAB, 106, 108];
+const BACK: [u32; 2] = [103, LESS];
+const LESS: u32 = 105;
+const MORE: u32 = 106;
+const ON: [u32; 3] = [TAB, MORE, 108];
 
 /// What can be clicked.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -33,11 +35,18 @@ enum Choice {
     Background(usize),
     Accent(usize),
     TwelveHours(bool),
+    /// So much hides what's behind the islands and the dock.
+    Solid(u8),
+    Dock(usize),
     /// So many minutes more.
     Zone(i32),
 }
 
-const HEADINGS: [(i32, i32, &str); 5] = [(LEFT, 20, "Look"), (LEFT, 92, "Background"), (LEFT, 296, "Colour"), (LEFT, 368, "Clock"), (SECOND, 368, "Time zone")];
+const HEADINGS: [(i32, i32, &str); 7] = [(LEFT, 20, "Look"), (LEFT, 92, "Background"), (LEFT, 296, "Colour"), (LEFT, 368, "Panel opacity"), (SECOND, 368, "Dock size"), (LEFT, 440, "Clock"), (SECOND, 440, "Time zone")];
+
+/// How solid the islands and the dock are is pulled here.
+const SOLID: Area = Area { left: LEFT, top: 396, right: LEFT + 140, bottom: 424 };
+const STEP: u8 = 5;
 
 fn choices() -> Vec<(Choice, Area)> {
     let look = [(Choice::Dark(false), Area::new(LEFT, 48, 72, 28)), (Choice::Dark(true), Area::new(LEFT + 80, 48, 72, 28))];
@@ -46,9 +55,12 @@ fn choices() -> Vec<(Choice, Area)> {
         (Choice::Background(index), Area::new(LEFT + column * (SKY.0 + 12), 120 + row * (SKY.1 + 12), SKY.0, SKY.1))
     });
     let accents = (0..ACCENTS.len()).map(|index| (Choice::Accent(index), Area::new(LEFT + index as i32 * (DOT + 16), 324, DOT, DOT)));
-    let clock = [(Choice::TwelveHours(false), Area::new(LEFT, 396, 72, 28)), (Choice::TwelveHours(true), Area::new(LEFT + 80, 396, 72, 28))];
-    let zone = [(Choice::Zone(-30), Area::new(SECOND, 396, 32, 28)), (Choice::Zone(30), Area::new(SECOND + 132, 396, 32, 28))];
-    look.into_iter().chain(backgrounds).chain(accents).chain(clock).chain(zone).collect()
+    // (The first is all of the slider. Which it is depends on where.)
+    let solid = std::iter::once((Choice::Solid(0), SOLID));
+    let docks = (0..DOCKS.len()).map(|index| (Choice::Dock(index), Area::new(SECOND + index as i32 * 72, 396, 64, 28)));
+    let clock = [(Choice::TwelveHours(false), Area::new(LEFT, 468, 72, 28)), (Choice::TwelveHours(true), Area::new(LEFT + 80, 468, 72, 28))];
+    let zone = [(Choice::Zone(-30), Area::new(SECOND, 468, 32, 28)), (Choice::Zone(30), Area::new(SECOND + 132, 468, 32, 28))];
+    look.into_iter().chain(backgrounds).chain(accents).chain(solid).chain(docks).chain(clock).chain(zone).collect()
 }
 
 /// Which of the choices the pointer is on, is pressed, and the keyboard has
@@ -73,7 +85,8 @@ fn draw(picture: &mut Picture, settings: &Settings, small: &[Picture], hands: Ha
             Choice::Background(index) => index == settings.background,
             Choice::Accent(index) => index == settings.accent,
             Choice::TwelveHours(twelve) => twelve == settings.twelve_hours,
-            Choice::Zone(_) => false,
+            Choice::Dock(index) => index == settings.dock,
+            Choice::Solid(_) | Choice::Zone(_) => false,
         };
         let on = hands.on == Some(choice);
         let state = State { chosen, on, pressed: on && hands.pressed, reached: hands.reached == Some(index) };
@@ -98,8 +111,14 @@ fn draw(picture: &mut Picture, settings: &Settings, small: &[Picture], hands: Ha
                 let (_, light, dark) = ACCENTS[index];
                 look::draw_panel(picture, area, DOT / 2, if settings.dark { dark } else { light }, 255, whole);
             }
+            Choice::Solid(_) => {
+                let range = 100 - LEAST_SOLID as u32;
+                parts::slider(picture, area, (settings.solid - LEAST_SOLID) as u32 * 100 / range, state, &palette, whole);
+                font::write(picture, area.right + 12, area.top + 4, &format!("{}%", settings.solid), BODY, palette.words, whole);
+            }
             _ => {
                 let words = match choice {
+                    Choice::Dock(index) => ["Small", "Medium", "Large"][index],
                     Choice::Dark(true) => "Dark",
                     Choice::Dark(false) => "Light",
                     Choice::TwelveHours(true) => "12 h",
@@ -111,9 +130,9 @@ fn draw(picture: &mut Picture, settings: &Settings, small: &[Picture], hands: Ha
             }
         }
     }
-    font::write_in(picture, Area::new(SECOND + 32, 396, 100, 28), &clock::zone(settings.zone), BODY, palette.words, whole);
+    font::write_in(picture, Area::new(SECOND + 32, 468, 100, 28), &clock::zone(settings.zone), BODY, palette.words, whole);
     let (words, colour) = if trouble.is_empty() { (format!("It's {}", now(settings)), palette.faint) } else { (trouble.to_string(), palette.danger) };
-    font::write(picture, LEFT, 440, &words, NOTE, colour, whole);
+    font::write(picture, LEFT, 512, &words, NOTE, colour, whole);
 }
 
 fn now(settings: &Settings) -> String {
@@ -121,11 +140,19 @@ fn now(settings: &Settings) -> String {
     clock::text(seconds as i64, settings.zone, settings.twelve_hours)
 }
 
+/// What the slider says at `x`, in whole steps.
+fn solid_at(x: i32) -> Choice {
+    let steps = ((100 - LEAST_SOLID) / STEP) as u32;
+    Choice::Solid(LEAST_SOLID + ((parts::slider_at(SOLID, x) * steps + 50) / 100) as u8 * STEP)
+}
+
 fn choose(settings: &mut Settings, choice: Choice) {
     match choice {
         Choice::Dark(dark) => settings.dark = dark,
         Choice::Background(index) => settings.background = index,
         Choice::Accent(index) => settings.accent = index,
+        Choice::Solid(solid) => settings.solid = solid.clamp(LEAST_SOLID, 100),
+        Choice::Dock(index) => settings.dock = index,
         Choice::TwelveHours(twelve) => settings.twelve_hours = twelve,
         Choice::Zone(minutes) => settings.zone = (settings.zone + minutes).clamp(FARTHEST_WEST, FARTHEST_EAST),
     }
@@ -140,9 +167,12 @@ fn run() -> std::io::Result<()> {
     let mut settings = Settings::load();
     let (mut at, mut trouble, mut before) = (None, String::new(), None);
     let mut hands = Hands::default();
+    // The slider is being pulled: also when the pointer has left it.
+    let mut pulled = false;
     let count = choices().len();
     loop {
-        hands.on = at.and_then(|(x, y)| choices().into_iter().find(|(_, area)| area.has(x, y))).map(|(choice, _)| choice);
+        let under = at.and_then(|(x, y)| choices().into_iter().find(|(_, area)| area.has(x, y))).map(|(choice, _)| choice);
+        hands.on = if pulled { Some(Choice::Solid(0)) } else { under };
         let seen = Some((settings, hands, trouble.clone(), now(&settings), window.picture.width, window.picture.height));
         if seen != before {
             // It may be smaller for a moment, whatever was asked for.
@@ -160,19 +190,27 @@ fn run() -> std::io::Result<()> {
         let chosen = match window.event(Some(Duration::from_secs(1)))? {
             Some(Event::Pointer(x, y)) => {
                 at = Some((x, y));
-                None
+                pulled.then(|| solid_at(x))
             }
             Some(Event::Away) => {
-                (at, hands.pressed) = (None, false);
+                (at, hands.pressed, pulled) = (None, false, false);
                 None
             }
             Some(Event::Button(code, down)) if code == LEFT_BUTTON as u32 => {
                 (hands.pressed, hands.reached) = (down, None);
-                hands.on.filter(|_| down)
+                pulled = down && matches!(hands.on, Some(Choice::Solid(_)));
+                match (at, hands.on.filter(|_| down)) {
+                    (Some((x, _)), Some(Choice::Solid(_))) => Some(solid_at(x)),
+                    (_, choice) => choice,
+                }
             }
             Some(Event::Close) => return Ok(()),
             Some(Event::Key(code, true)) => match code {
                 code if code == ESCAPE as u32 => return Ok(()),
+                LESS | MORE if hands.reached.is_some_and(|index| matches!(choices()[index].0, Choice::Solid(_))) => {
+                    let less = settings.solid.saturating_sub(STEP);
+                    Some(Choice::Solid(if code == LESS { less } else { settings.solid + STEP }))
+                }
                 code if ON.contains(&code) => {
                     hands.reached = Some(hands.reached.map_or(0, |index| (index + 1) % count));
                     None
@@ -181,13 +219,17 @@ fn run() -> std::io::Result<()> {
                     hands.reached = Some(hands.reached.map_or(count - 1, |index| (index + count - 1) % count));
                     None
                 }
-                code if ENTER.contains(&code) => hands.reached.map(|index| choices()[index].0),
+                code if ENTER.contains(&code) => hands.reached.map(|index| choices()[index].0).filter(|choice| !matches!(choice, Choice::Solid(_))),
                 _ => None,
             },
             _ => None,
         };
         if let Some(choice) = chosen {
+            let old = settings;
             choose(&mut settings, choice);
+            if settings == old {
+                continue; // The slider moved less than a step.
+            }
             trouble = settings.save().err().map_or(String::new(), |error| format!("It can't be kept: {error}"));
         }
     }

@@ -28,7 +28,7 @@ pub mod settings;
 mod switch;
 pub mod tkip;
 
-pub use control::{link_up, receive, send};
+pub use control::{link_up, receive, send, strength};
 
 use crate::pci;
 use crate::scheduler;

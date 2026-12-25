@@ -923,7 +923,7 @@ impl Running<'_, '_> {
                     Act::In => {
                         crate::serial_println!("[wifi]  {}: connected to {}", self.card.name, name);
                         (goal.left, *went_well) = (TRIES, true);
-                        control::set(State::In(name.clone(), format!("channel {}, {} dBm", network.channel, network.strength)));
+                        control::set(State::In(name.clone(), network.channel, network.strength));
                         super::super::netlink::link_changed(super::super::iface::WLAN0);
                     }
                     Act::Deliver(frame) => {

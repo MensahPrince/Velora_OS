@@ -19,7 +19,13 @@ pub const ACCENTS: [(&str, u32, u32); 6] = [
 pub const FARTHEST_WEST: i32 = -12 * 60;
 pub const FARTHEST_EAST: i32 = 14 * 60;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// How large the dock is.
+pub const DOCKS: [&str; 3] = ["small", "medium", "large"];
+/// How little there can be of the colour of the islands, the dock and the
+/// menu, in hundredths. With less, what's on them couldn't be read.
+pub const LEAST_SOLID: u8 = 70;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Settings {
     pub dark: bool,
     /// Which of the lists above.
@@ -29,6 +35,16 @@ pub struct Settings {
     pub twelve_hours: bool,
     /// How many minutes this place's time is ahead of Greenwich's.
     pub zone: i32,
+    /// How much of what's behind them the islands, the dock and the menu hide,
+    /// in hundredths.
+    pub solid: u8,
+    pub dock: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { dark: false, background: 0, accent: 0, twelve_hours: false, zone: 0, solid: 90, dock: 1 }
+    }
 }
 
 /// Where the file is.
@@ -48,6 +64,8 @@ impl Settings {
                 "accent" => settings.accent = ACCENTS.iter().position(|(name, ..)| *name == value).unwrap_or(0),
                 "clock" => settings.twelve_hours = value == "12",
                 "zone" => settings.zone = value.parse().unwrap_or(0).clamp(FARTHEST_WEST, FARTHEST_EAST),
+                "solid" => settings.solid = value.parse().unwrap_or(settings.solid).clamp(LEAST_SOLID, 100),
+                "dock" => settings.dock = DOCKS.iter().position(|name| *name == value).unwrap_or(settings.dock),
                 _ => {}
             }
         }
@@ -56,8 +74,8 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "look = {}\nbackground = {}\naccent = {}\nclock = {}\nzone = {}\n",
-            if self.dark { "dark" } else { "light" }, BACKGROUNDS[self.background], ACCENTS[self.accent].0, if self.twelve_hours { 12 } else { 24 }, self.zone
+            "look = {}\nbackground = {}\naccent = {}\nclock = {}\nzone = {}\nsolid = {}\ndock = {}\n",
+            if self.dark { "dark" } else { "light" }, BACKGROUNDS[self.background], ACCENTS[self.accent].0, if self.twelve_hours { 12 } else { 24 }, self.zone, self.solid, DOCKS[self.dock]
         )
     }
 
@@ -79,7 +97,7 @@ impl Settings {
 
 #[test]
 fn there_and_back() {
-    let some = Settings { dark: true, background: 3, accent: 2, twelve_hours: true, zone: -210 };
+    let some = Settings { dark: true, background: 3, accent: 2, twelve_hours: true, zone: -210, solid: 75, dock: 2 };
     assert_eq!(Settings::read(&some.text()), some);
-    assert_eq!(Settings::read("background=none\nzone = 99999\nclock\n=\naccent = \u{1F600}"), Settings { zone: FARTHEST_EAST, ..Settings::default() });
+    assert_eq!(Settings::read("background=none\nzone = 99999\nclock\n=\nsolid = 3\ndock = 7\naccent = \u{1F600}"), Settings { zone: FARTHEST_EAST, solid: LEAST_SOLID, ..Settings::default() });
 }

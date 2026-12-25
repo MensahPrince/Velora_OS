@@ -2,7 +2,7 @@
 
 The rules for everything Velocity and its programs draw. A program doesn't pick its own colours or sizes: it takes them from here. If a rule turns out wrong, change it here and in the code together.
 
-`design/look.html` is a drawing of it to click through in a browser. It shows more than what's built: see the end. (Its windows still have the buttons from before the circles.)
+`design/islands.html` is a drawing of the desktop to click through in a browser. `design/look.html` is an older one, from before the circles, the islands and the dock. It shows more than what's built: see the end.
 
 ## What it should feel like
 
@@ -10,7 +10,7 @@ The rules for everything Velocity and its programs draw. A program doesn't pick 
 - **Calm.** One accent colour, for what's chosen or in front. Space instead of lines.
 - **Honest.** Only controls that work. No sound slider before there's sound.
 - **Quick.** A press shows at once. Nothing makes anyone wait for an animation.
-- **Its own.** We learn from other desktops and don't copy their looks: no dock, and the title is on a slanted tab. The one thing taken over is the three circles at the left of a window: red closes it, yellow puts it away, green fills the screen. The user wants them.
+- **Its own.** We learn from other desktops and don't copy their looks: the title is on a slanted tab, and the top is two islands, not a bar. Taken over because the user wants them are the dock, and the three circles at the left of a window: red closes it, yellow puts it away, green fills the screen.
   Their colours stay the same in light and dark and with every accent. Behind other windows they're grey, and under the pointer they show their signs.
 
 ## Colours
@@ -19,7 +19,7 @@ By what they're for, in light and dark:
 
 | Name | Light | Dark | For |
 |---|---|---|---|
-| ground | `F4F5F8` | `212329` | Windows, panels, the bar |
+| ground | `F4F5F8` | `212329` | Windows, panels |
 | raised | `FFFFFF` | `2C2F37` | Cards on a panel |
 | sunk | `E6E8EE` | `17191E` | Text fields, side lists, title bars |
 | words | `1B1D23` | `ECEDF1` | Text |
@@ -39,7 +39,7 @@ By what they're for, in light and dark:
 
 - **Space:** 4, 8, 12, 16 or 24. Nothing in between.
 - **Corners:** 6 for small things, 8 for buttons and fields, 12 for windows, 14 for panels.
-- **Heights:** the bar 32, a title bar 34, a row 32, a button at least 26.
+- **Heights:** the islands 40, the dock 60 (small 52, large 68), a title bar 34, a row 32, a button at least 26.
 - **Text:** 12 for notes, 14 for nearly everything, 20 for a heading. Regular, and semibold for titles.
 - **Fonts:** Adwaita Sans for the desktop, and Adwaita Mono, with equal widths, for the terminal and code. Both are free (`font/LICENSE-sans`, `font/LICENSE-mono`), and `scripts/make-desktop-fonts.py` makes our files from them.
 
@@ -55,7 +55,8 @@ A child of a window, such as a menu or a question, takes the window's colours: `
 
 - What shines through is always blurred, so letters are never behind letters. The test for contrast covers it.
 - `parts::float` draws it. Nothing else makes something see-through.
-- The desktop's own menu is still solid. The desktop draws only what has changed, and a blur would need everything around that again.
+- **The desktop's own panels,** which are the islands, the dock, the menu and the panel for turning off, are as solid as the user chooses, from 70% to 100%. 90% to begin with. With less than 70%, words on them couldn't be read over a white window. Where much shows through, the words are all white or all dark, and none are `faint`.
+- The desktop draws only what has changed. A blur can't be drawn in part, so a change behind a panel draws all of that panel again.
 
 ## Shared parts
 
@@ -69,7 +70,7 @@ One family: lines 1.8 thick on a grid of 24, with round ends. A program's icon i
 
 - 120 ms for small things, 180 ms for windows. Fast at first, then slowing down.
 - Only to show where something came from or went. Never for typing or scrolling.
-- It can be switched off.
+- Built so far: the dock's sliding. To come: a way to switch motion off.
 
 ## What it costs
 
@@ -81,14 +82,14 @@ All in `disk/velocity/src`:
 
 - `style.rs`: the colours and corners. Nothing else picks a colour of its own.
 - `font.rs`: draws the letters. `icon.rs`: the icons, by the names that a `.desktop` file can give with `Icon=`.
-- `parts.rs`: the shared parts. So far the button, the ring around what's chosen, the entry of a menu, the button that's only an icon, the scrollbar, and what menus and questions are on. `field.rs`: the text field.
-- `server/look.rs`: the frame and the backgrounds. `server/bar.rs`: the bar and the menu.
+- `parts.rs`: the shared parts. So far the button, the ring around what's chosen, the entry of a menu, the button that's only an icon, the scrollbar, the slider, and what menus, questions and the desktop's panels are on. `field.rs`: the text field.
+- `server/look.rs`: the frame and the backgrounds. `server/panels.rs`: what floats over the windows, from `islands.rs`, `dock.rs` and `menu.rs`.
 
 ## Still to come
 
 - The other shared parts, each with the first program that needs it.
 - Workspaces and the panel on the right, as in the drawing.
-- Motion.
+- More motion: windows and menus.
 - Kerning: moving pairs of letters such as "Te" closer.
 - A program that's open when the look is changed keeps its old colours inside, except `settings` and Equinox.
 - Pictures as backgrounds. The six drawn ones until then.
