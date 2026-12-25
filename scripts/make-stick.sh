@@ -8,7 +8,9 @@
 #   -s SIZE   how big the volume in memory is, such as 1G (default: 256M)
 #   -k SIZE   a second partition of that size, which keeps the files: Velora
 #             runs from it, and only falls back on memory if it can't be
-#             reached. It's only in target/stick.img.
+#             reached. It's only in target/stick.img, which
+#             scripts/write-stick.py writes to a stick. SIZE can be the stick
+#             (/dev/sdX): then it's all that fits.
 #   -u DIR    a newer Velora for a stick made with -k, whose first partition
 #             is at DIR: copy target/stick there. What's saved on the stick
 #             stays, and Velora's own files there are brought up to date
@@ -30,6 +32,9 @@ set -euo pipefail
 fail() { echo "make-stick.sh: $*" >&2; exit 1; }
 
 size= no_usb= keep= update=
+# The first partition of a stick that keeps files, in MiB: newer versions of
+# Velora have to fit there.
+ROOM=256
 while [ $# -gt 0 ]; do
     case $1 in
         -s) [ $# -ge 2 ] || fail "-s needs a size"; size=$2; shift ;;
@@ -69,7 +74,13 @@ if [ "$no_usb" ]; then
     debugfs -R "stat /etc/no-usb" "$work/files" 2>/dev/null | grep -q Inode || fail "debugfs failed"
 fi
 if [ "$keep" ]; then
-    bytes=$(($(numfmt --from=iec "$keep") >> 20 << 20))
+    if [ -b "$keep" ]; then
+        bytes=$(lsblk -bdno SIZE "$keep")
+        [ "$bytes" -gt $((1 << 30)) ] || fail "$keep is too small"
+        bytes=$((((bytes >> 20) - 1 - ROOM) << 20))
+    else
+        bytes=$(($(numfmt --from=iec "$keep") >> 20 << 20))
+    fi
     [ "$bytes" -ge "$(stat -c %s $files)" ] || fail "-k has to be at least $(stat -c %s $files | numfmt --to=iec)"
     # The same files, in a volume of its own number, which those in memory
     # know it by.
@@ -116,6 +127,10 @@ PYTHON
 
 # A FAT32 partition from 1 MiB on, with room to spare.
 start=1 room=$(($(du -sm "$work/stick" | cut -f1) + 64))
+if [ "$keep" ]; then
+    [ $room -le $ROOM ] || fail "Velora has become too big for the stick's first partition: see ROOM"
+    room=$ROOM
+fi
 truncate -s ${room}M "$work/partition"
 mformat -i "$work/partition" -F -v VELORA ::
 mcopy -s -i "$work/partition" "$work/stick/EFI" "$work/stick/VELORA" ::

@@ -1,22 +1,44 @@
 # Starting on a real PC, from a USB stick
 
-Velora starts from a USB stick and runs from memory, without touching the PC's own disk. **It runs on a real PC:** the ThinkPad it's developed on (2026-12-24).
+Velora starts from a USB stick, without touching the PC's own disk. It runs from memory, or from a second partition on the stick, which keeps what's saved. **It runs on a real PC:** the ThinkPad it's developed on (2026-12-24).
 
 ## Making the stick
 
-`scripts/make-stick.sh` makes two things. It only makes files, and never writes to a stick.
+`scripts/make-stick.sh` makes two things. It only makes files, and never writes to a stick. (For a stick that keeps files, see the next part.)
 
 - **`target/stick/`**: copy what's in it to a stick with a FAT32 partition. Nothing else on the stick changes.
 - **`target/stick.img`**: an image to write over a whole stick, which erases it.
 
 Then, on the PC: Secure Boot off, and choose the stick in the firmware's boot menu (F12 on a ThinkPad).
 
+## Keeping files
+
+A stick made with `-k` has two partitions: a small one to start from, and one named `velora` for everything else. Velora runs from the second, so files are still there next time.
+
+```
+scripts/make-stick.sh -k /dev/sdX        # makes target/stick.img, as large as that stick
+sudo scripts/write-stick.py /dev/sdX     # ERASES the stick, after showing what's on it and asking
+```
+
+**A newer Velora** goes on it without losing anything. No root is needed:
+
+```
+scripts/make-stick.sh -u /run/media/you/VELORA
+cp -r target/stick/* /run/media/you/VELORA/
+```
+
+- **Finding it:** the files that go to memory have the partition's number (`/etc/velora-volume`). Velora waits up to 15 seconds for the stick that has it. Without one, it says so and runs from memory, and what's saved then is gone afterwards.
+- **Updating** (`src/update.rs`): the next start compares the files it started with to a list of what it put on the stick last time (`/etc/velora-system`). New versions replace the old ones. A file that somebody has changed stays, and what's been deleted from `/root` or `/home` doesn't come back.
+- **Pulled out too early:** Velora repairs the volume when it next starts (`ext2.md`). What was saved in the last few seconds may be gone. An update that was cut short is finished.
+- **Pulled out while it runs:** programs get "I/O error", and Velora has to be started again.
+- **Tried in QEMU:** volumes of 1 and 28 GB, the plug pulled while writing and during an update, no volume, and two such sticks at once. `write-stick.py` was tried on a file full of random bytes. **None of it has been tried on a real stick yet.**
+
 ## How it works
 
 - **The loader** (`uefi/`, built with `--stick`) reads the files from the stick into memory, using the firmware, so Velora needs no USB driver. It reads only the stick it was started from. It checks a checksum and stops with a message if anything's wrong.
 - **`FILES.PAK`** is the same volume as `fs.img`, without its empty parts: 68 MB rather than 256.
 - **The disks stay out of it.** `disk::init` (`src/disk.rs`) is told that the files are in memory, and returns before the IDE and SATA drivers are started. The volume is `/dev/ram0`.
-- **What you save is gone** when Velora stops. The shell says so as it starts.
+- **What you save is gone** when Velora stops, unless the stick keeps files. The shell says which it is as it starts.
 
 ## What a real PC does differently
 
@@ -46,5 +68,5 @@ If the last line on the screen is "Velora: starting the kernel", it stopped befo
 
 ## Not there yet
 
-- Keeping files, which needs USB drivers.
+- Keeping files on a real stick: it's only been tried in virtual machines.
 - This laptop's wired port (Intel I219-V): there's a driver, not tried on it yet (`i219.md`). Its Wi-Fi works (`wifi.md`).
