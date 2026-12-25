@@ -140,6 +140,7 @@ impl Desktop {
     }
 
     pub(super) fn toggle_menu(&mut self) {
+        self.press_beside_popups(None);
         if self.menu.is_some() { self.close_panels() } else { self.open_menu() }
     }
 

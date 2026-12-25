@@ -3,6 +3,7 @@
 //!
 //! - `requests`: what programs ask for
 //! - `windows`: where windows are, and what the mouse and the keys do to them
+//! - `popups`: programs' menus and hints, which belong to a window
 //! - `panels`: what floats over them: `islands`, `dock` and `menu`
 //! - `clipboard`: what was copied, for pasting
 //! - `look`: how it looks
@@ -16,6 +17,7 @@ mod islands;
 pub mod look;
 mod menu;
 mod panels;
+mod popups;
 mod requests;
 mod windows;
 
@@ -40,6 +42,7 @@ use islands::Power;
 use menu::Menu;
 pub use panels::Wish;
 use panels::Seen;
+use popups::Popup;
 use requests::Client;
 use windows::{Grab, Window};
 
@@ -72,6 +75,8 @@ pub struct Desktop {
     next_client: ClientId,
     /// From the one furthest behind to the one in front.
     windows: Vec<Window>,
+    /// Each after the one that it belongs to.
+    popups: Vec<Popup>,
     /// How many were opened, for where the next one goes.
     opened: usize,
     serial: u32,
@@ -83,9 +88,11 @@ pub struct Desktop {
     /// Caps Lock is on.
     capitals: bool,
     grab: Grab,
-    /// Whose surface the pointer is over, and who gets the keys.
+    /// Whose surface the pointer is over.
     over: Option<(ClientId, u32)>,
+    /// Which window is in front, and who gets the keys: that, or a menu of it.
     focus: Option<(ClientId, u32)>,
+    types: Option<(ClientId, u32)>,
     /// When and where the bar of a window was clicked last.
     clicked: Option<(Instant, i32, i32)>,
     background: Picture,
@@ -122,6 +129,7 @@ impl Desktop {
             clients: BTreeMap::new(),
             next_client: 1,
             windows: Vec::new(),
+            popups: Vec::new(),
             opened: 0,
             serial: 0,
             start: Instant::now(),
@@ -132,6 +140,7 @@ impl Desktop {
             grab: Grab::None,
             over: None,
             focus: None,
+            types: None,
             clicked: None,
             shown: background.clone(),
             changed: vec![background.whole()],
@@ -243,6 +252,7 @@ impl Desktop {
 
     /// It has ended, or is to be shut out.
     fn forget(&mut self, who: ClientId) {
+        self.remove_popups_of_client(who);
         while let Some(at) = self.windows.iter().position(|window| window.client == who) {
             self.remove_window(at);
         }
@@ -261,9 +271,14 @@ impl Desktop {
     /// Whether a picture is due: something changed, or a program waits to
     /// draw its next one.
     fn is_due(&self) -> bool {
-        !self.changed.is_empty() || self.is_moving() || self.windows.iter().any(|window| {
-            window.is_visible() && self.clients.get(&window.client).and_then(|client| client.surfaces.get(&window.surface)).is_some_and(|surface| !surface.callbacks.is_empty())
+        !self.changed.is_empty() || self.is_moving() || self.surfaces_shown().into_iter().any(|(who, surface)| {
+            self.clients.get(&who).and_then(|client| client.surfaces.get(&surface)).is_some_and(|surface| !surface.callbacks.is_empty())
         })
+    }
+
+    fn surfaces_shown(&self) -> Vec<(ClientId, u32)> {
+        let windows = self.windows.iter().filter(|window| window.is_visible()).map(|window| (window.client, window.surface));
+        windows.chain(self.popups_shown()).collect()
     }
 
     /// Draw what changed, and tell the programs that it's time for more.
@@ -276,6 +291,7 @@ impl Desktop {
             let count = self.windows.len();
             for index in 0..count {
                 self.draw_window(index, area);
+                self.draw_popups(index, area);
             }
             self.draw_panels(area);
             look::draw_pointer(&mut self.shown, self.pointer.0, self.pointer.1, self.shape, area);
@@ -284,9 +300,9 @@ impl Desktop {
             output.show(&self.shown, area);
         }
         let time = self.time();
-        for window in self.windows.iter().filter(|window| window.is_visible()) {
-            let Some(client) = self.clients.get_mut(&window.client) else { continue };
-            let Some(surface) = client.surfaces.get_mut(&window.surface) else { continue };
+        for (who, surface) in self.surfaces_shown() {
+            let Some(client) = self.clients.get_mut(&who) else { continue };
+            let Some(surface) = client.surfaces.get_mut(&surface) else { continue };
             for id in std::mem::take(&mut surface.callbacks) {
                 client.wire.say(id, callback::DONE, Arguments::new().number(time));
                 client.wire.say(DISPLAY, display::DELETE_ID, Arguments::new().number(id));

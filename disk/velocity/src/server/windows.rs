@@ -124,6 +124,8 @@ pub enum Grab {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Part {
     Inside,
+    /// One of its menus: which of all.
+    Popup(usize),
     Bar,
     Button(usize),
     Edge(u32),
@@ -145,8 +147,10 @@ impl Desktop {
         self.windows.iter().position(|window| (window.client, window.surface) == key)
     }
 
+    /// It's to be drawn again, with what belongs to it.
     fn change_window(&mut self, index: usize) {
         self.change(self.windows[index].reach());
+        self.change_popups_of(index);
     }
 
     /// Which window is in front.
@@ -190,7 +194,9 @@ impl Desktop {
         }
         self.windows.iter().enumerate().rev().filter(|(_, window)| window.is_visible()).find_map(|(index, window)| {
             let outer = window.outer();
-            let part = if outer.has(x, y) {
+            let part = if let Some(popup) = self.popup_at(index, x, y) {
+                Part::Popup(popup)
+            } else if outer.has(x, y) {
                 if y >= outer.top + window.bar() {
                     Part::Inside
                 } else {
@@ -253,15 +259,22 @@ impl Desktop {
 
     pub(super) fn remove_window(&mut self, index: usize) {
         self.change_window(index);
+        self.orphan((self.windows[index].client, self.windows[index].surface));
         let window = self.windows.remove(index);
         let key = (window.client, window.surface);
+        self.forget_surface(key);
+        self.lit = self.lit.filter(|(of, _)| *of != key);
+        self.look_again();
+    }
+
+    /// It's gone, so nothing is told about it any more.
+    pub(super) fn forget_surface(&mut self, key: (ClientId, u32)) {
         if matches!(self.grab, Grab::Move(of, ..) | Grab::Resize(of, ..) | Grab::Button(of, _) if of == key) || self.grab == Grab::Inside && self.over == Some(key) {
             self.grab = Grab::Nothing;
         }
         self.over = self.over.filter(|over| *over != key);
         self.focus = self.focus.filter(|focus| *focus != key);
-        self.lit = self.lit.filter(|(of, _)| *of != key);
-        self.look_again();
+        self.types = self.types.filter(|types| *types != key);
     }
 
     pub(super) fn bring_to_front(&mut self, index: usize) {
@@ -281,22 +294,31 @@ impl Desktop {
     /// See who's in front now, and over whom the pointer is.
     pub(super) fn look_again(&mut self) {
         let front = self.front().map(|index| (self.windows[index].client, self.windows[index].surface));
-        if front != self.focus {
-            let before = std::mem::replace(&mut self.focus, front);
-            if let Some((who, surface)) = before {
-                let serial = self.next_serial();
-                for id in self.keyboards(who) {
-                    self.say(who, id, keyboard::LEAVE, Arguments::new().number(serial).number(surface));
-                }
+        self.dismiss_behind();
+        let before = std::mem::replace(&mut self.focus, front);
+        let types = self.who_types();
+        let typed = std::mem::replace(&mut self.types, types);
+        if types != typed
+            && let Some((who, surface)) = typed
+        {
+            let serial = self.next_serial();
+            for id in self.keyboards(who) {
+                self.say(who, id, keyboard::LEAVE, Arguments::new().number(serial).number(surface));
             }
+        }
+        if front != before {
             for index in [before, front].into_iter().flatten().filter_map(|key| self.index_of(key)).collect::<Vec<_>>() {
                 self.change_window(index);
                 let (width, height) = self.windows[index].size_asked;
                 self.configure(index, width, height);
             }
-            if let Some((who, _)) = front {
+        }
+        if types != typed {
+            if let Some((who, _)) = types {
                 // (First what it could paste.)
-                self.offer(who);
+                if typed.is_none_or(|(before, _)| before != who) {
+                    self.offer(who);
+                }
                 for id in self.keyboards(who) {
                     self.give_keys(who, id);
                 }
@@ -397,6 +419,9 @@ impl Desktop {
         if window.is_visible() && (old != new || old_mode != window.mode) {
             self.change(old);
             self.change(new);
+            if self.has_popups(index) {
+                self.refresh(); // They're somewhere else now.
+            }
             self.look_under_pointer();
         }
         self.pull(index);
@@ -501,7 +526,8 @@ impl Desktop {
 
     /// Where on a surface the pointer is.
     fn place_on(&self, surface: u32, who: ClientId) -> Option<(f64, f64)> {
-        let window = &self.windows[self.index_of((who, surface))?];
+        let Some(index) = self.index_of((who, surface)) else { return self.place_on_popup((who, surface)) };
+        let window = &self.windows[index];
         let x = self.pointer.0 - window.x + window.from.0;
         let y = self.pointer.1 - window.y - window.bar() + window.from.1;
         Some((x as f64, y as f64))
@@ -532,7 +558,11 @@ impl Desktop {
                 self.change(Area { bottom: outer.top + TITLE, ..outer });
             }
         }
-        let over = found.filter(|(_, part)| *part == Part::Inside).map(|(index, _)| (self.windows[index].client, self.windows[index].surface));
+        let over = found.and_then(|(index, part)| match part {
+            Part::Inside => Some((self.windows[index].client, self.windows[index].surface)),
+            Part::Popup(popup) => Some(self.popup_key(popup)),
+            _ => None,
+        });
         if over == self.over {
             return;
         }
@@ -598,6 +628,8 @@ impl Desktop {
     fn press(&mut self, code: u32) {
         self.grab = Grab::Nothing;
         let (x, y) = self.pointer;
+        let found = self.window_at(x, y);
+        self.press_beside_popups(found.filter(|(_, part)| matches!(part, Part::Inside | Part::Popup(_))).map(|(index, _)| self.windows[index].client));
         // The desktop's own are in front of everything.
         if self.press_panel(code) {
             return;
@@ -609,7 +641,7 @@ impl Desktop {
             return;
         };
         let key = (self.windows[index].client, self.windows[index].surface);
-        if part == Part::Inside {
+        if matches!(part, Part::Inside | Part::Popup(_)) {
             // (Before it's in front: which may tell it that the pointer came.)
             self.grab = Grab::Inside;
         }
@@ -619,7 +651,7 @@ impl Desktop {
         let Some(index) = self.index_of(key) else { return };
         let window = &self.windows[index];
         match part {
-            Part::Inside => self.pass_button(code, true),
+            Part::Inside | Part::Popup(_) => self.pass_button(code, true),
             _ if code != LEFT_BUTTON => {}
             Part::Button(which) => {
                 self.grab = Grab::Button(key, which);
@@ -774,7 +806,7 @@ impl Desktop {
 
     /// Tell keyboard `id` of `who` that the keys go to it, if they do.
     pub(super) fn give_keys(&mut self, who: ClientId, id: u32) {
-        let Some((of, surface)) = self.focus else { return };
+        let Some((of, surface)) = self.types else { return };
         if of != who {
             return;
         }
@@ -816,7 +848,7 @@ impl Desktop {
         if down { self.keys.push(code) } else { self.keys.retain(|key| *key != code) }
         self.capitals ^= down && code == CAPS_LOCK;
         let changed = self.modifiers() != before;
-        let Some((who, _)) = self.focus else { return };
+        let Some((who, _)) = self.types else { return };
         let (serial, time) = (self.next_serial(), self.time());
         for id in self.keyboards(who) {
             self.say(who, id, keyboard::KEY, Arguments::new().number(serial).number(time).number(code).number(down as u32));
