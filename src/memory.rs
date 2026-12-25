@@ -1411,6 +1411,48 @@ fn map_marker(l4_frame: PhysFrame, addr: u64, offset: VirtAddr, marker: x86_64::
     })
 }
 
+/// Whether new pages can go on after the program's page at page-aligned
+/// `addr` without a file to take them from: it's private memory that began as
+/// zeros. Same precondition as `map_user_pages`.
+pub fn grows_with_zeros(l4_frame: PhysFrame, addr: u64, offset: VirtAddr) -> bool {
+    leaf_entry(l4_frame, addr, offset).is_some_and(|entry| {
+        let flags = entry.flags();
+        programs_entry(flags) && !past_end(flags) && !flags.intersects(SHARED_MAPPING | PRIVATE_FILE)
+    })
+}
+
+/// mremap(): move the `count` pages from page-aligned `from` to `to`, both in
+/// the address space rooted at `l4_frame`, with all there is to know about
+/// each: its frame, its protection, who shares it. All of them must be the
+/// program's (`all_programs_pages`), and there must be nothing at `to`.
+/// False, with nothing moved, if there's no memory for page tables. Same
+/// precondition as `map_user_pages`.
+pub fn move_user_pages(l4_frame: PhysFrame, from: u64, to: u64, count: u64, offset: VirtAddr) -> bool {
+    // Every table first, by way of pages that nobody may touch.
+    for i in 0..count {
+        if !map_marker(l4_frame, to + i * 4096, offset, ZERO_FILL | INACCESSIBLE) {
+            unmap_user_pages(l4_frame, to, i, offset);
+            return false;
+        }
+    }
+    for i in 0..count {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let (old, new) = (leaf_entry(l4_frame, from + i * 4096, offset), leaf_entry(l4_frame, to + i * 4096, offset));
+            // (Another thread may have unmapped either of them meanwhile.)
+            if let (Some(old), Some(new)) = (old, new)
+                && zero_fill(new.flags())
+            {
+                *new = old.clone();
+                old.set_unused();
+            }
+        });
+    }
+    // Nothing's left there to unmap, but the tables, and what other cores
+    // remember of them.
+    unmap_user_pages(l4_frame, from, count, offset);
+    true
+}
+
 /// Give the `ZERO_FILL` page at `addr` in the active address space its
 /// frame: zeroed, with the protection the marker kept. False if there's
 /// no such marker there, it's PROT_NONE, or there's no memory. Called with

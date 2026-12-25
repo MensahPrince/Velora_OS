@@ -30,7 +30,7 @@ pub fn spawn_program(path: &str, name: &str, args: &[u8]) -> Option<scheduler::P
 /// to find programs, the home directory, and what kind of terminal this
 /// is (one that understands the Linux console's escape sequences: see
 /// src/vga_buffer.rs), showing UTF-8.
-pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/", b"HOME=/root", b"TERM=linux", b"LANG=C.UTF-8", b"PWD=/"];
+pub const DEFAULT_ENVIRONMENT: &[&[u8]] = &[b"PATH=/bin:/:/apps/bin", b"HOME=/root", b"TERM=linux", b"LANG=C.UTF-8", b"PWD=/"];
 
 /// That, and COLORTERM on a screen that shows any colour: how Neovim, tmux
 /// and others know they can use them.

@@ -6,7 +6,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-pub const PLACES: [&str; 2] = ["/usr/share/applications", "/usr/local/share/applications"];
+use crate::apps;
+
+const PLACES: [&str; 2] = ["/usr/share/applications", "/usr/local/share/applications"];
+/// Where something changes when there's a program more or less.
+pub const WATCHED: [&str; 3] = [PLACES[0], PLACES[1], apps::APPS];
 const TERMINAL: &str = "/bin/terminal";
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -23,11 +27,22 @@ pub struct Program {
 
 /// All that are there, by name.
 pub fn find() -> Vec<Program> {
-    let files = PLACES.iter().filter_map(|place| fs::read_dir(place).ok()).flatten().flatten().map(|entry| entry.path());
-    let texts = files.filter(|path| path.extension().is_some_and(|end| end == "desktop")).filter_map(|path| fs::read_to_string(path).ok());
-    let mut programs: Vec<Program> = texts.filter_map(|text| read(&text, &is_there)).collect();
+    let mut programs = find_in("", &is_there);
+    // Those from elsewhere (`apps`), each of which it starts in its own place.
+    for mut program in find_in(apps::ALPINE, &|program| apps::find(program).is_some()) {
+        // (Behind the terminal it's in, if it is.)
+        let at = if program.words[0] == TERMINAL { 3 } else { 0 };
+        program.words.splice(at..at, [apps::PROGRAM, "run"].map(String::from));
+        programs.push(program);
+    }
     programs.sort_by_key(|program| program.name.to_lowercase());
     programs
+}
+
+fn find_in(root: &str, is_there: &dyn Fn(&str) -> bool) -> Vec<Program> {
+    let files = PLACES.iter().filter_map(|place| fs::read_dir(format!("{root}{place}")).ok()).flatten().flatten().map(|entry| entry.path());
+    let texts = files.filter(|path| path.extension().is_some_and(|end| end == "desktop")).filter_map(|path| fs::read_to_string(path).ok());
+    texts.filter_map(|text| read(&text, is_there)).collect()
 }
 
 fn is_there(program: &str) -> bool {

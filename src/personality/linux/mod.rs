@@ -94,6 +94,7 @@ const SYS_LSEEK: u64 = 8;
 const SYS_MMAP: u64 = 9;
 const SYS_MPROTECT: u64 = 10;
 const SYS_MUNMAP: u64 = 11;
+const SYS_MREMAP: u64 = 25;
 const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
@@ -392,6 +393,7 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         SYS_REBOOT => linux_reboot(a1, a2, a3),
         SYS_MMAP => linux_mmap(a1, a2, a3, frame.r10, frame.r8, frame.r9),
         SYS_MUNMAP => linux_munmap(a1, a2),
+        SYS_MREMAP => linux_mremap(a1, a2, a3, frame.r10, frame.r8),
         // No NX yet, and nothing maps pages read-only that a program later
         // asks to make writable, so there's nothing to change: succeed.
         SYS_MPROTECT => linux_mprotect(a1, a2, a3),
@@ -3159,6 +3161,112 @@ fn linux_munmap(addr: u64, length: u64) -> i64 {
     let table = scheduler::current_page_table();
     with_kernel_page_table(|| sync_mapped_files(table, addr, length / PAGE_SIZE, true));
     0
+}
+
+/// mremap(old, old_length, new_length, flags, new): make a mapping longer or
+/// shorter, where it is if there's room, and otherwise, with MREMAP_MAYMOVE,
+/// elsewhere; with MREMAP_FIXED, at `new`. Its pages move, nothing is copied:
+/// how `realloc` grows something large.
+///
+/// Only private memory that began as zeros can grow: the pages of a file
+/// don't say which file it was, so that's ENOMEM, and programs map the file
+/// again. MREMAP_DONTUNMAP is EINVAL, as on a Linux before 5.7.
+fn linux_mremap(old: u64, old_length: u64, new_length: u64, flags: u64, new: u64) -> i64 {
+    const MAYMOVE: u64 = 1;
+    const FIXED: u64 = 2;
+    let fixed = flags & FIXED != 0;
+    if flags & !(MAYMOVE | FIXED) != 0 || (fixed && flags & MAYMOVE == 0) || old % PAGE_SIZE != 0 {
+        return -EINVAL;
+    }
+    let (Some(old_length), Some(new_length)) = (page_align_up(old_length), page_align_up(new_length)) else { return -EINVAL };
+    let inside = |start: u64, length: u64| start.checked_add(length).is_some_and(|end| end <= crate::elf::USER_LIMIT);
+    if new_length == 0 || old_length == 0 {
+        return -EINVAL; // (from 0: a second mapping of shared memory)
+    }
+    if fixed && (new % PAGE_SIZE != 0 || !inside(new, new_length) || (new < old.saturating_add(old_length) && old < new + new_length)) {
+        return -EINVAL;
+    }
+    if !inside(old, old_length) {
+        return -EFAULT;
+    }
+    let table = scheduler::current_page_table();
+    let physical = crate::memory::physical_memory_offset();
+    let (old_pages, new_pages) = (old_length / PAGE_SIZE, new_length / PAGE_SIZE);
+    if !with_kernel_page_table(|| crate::memory::all_programs_pages(table, old, old_pages, physical)) {
+        return -EFAULT;
+    }
+    // New pages are like the last one.
+    let last = old + old_length - PAGE_SIZE;
+    let grows = new_length > old_length;
+    let protection = with_kernel_page_table(|| crate::memory::protection_at(table, last, physical));
+    if grows {
+        let may = with_kernel_page_table(|| {
+            crate::memory::grows_with_zeros(table, last, physical) && new_length <= crate::memory::memory_stats().0
+        });
+        if !may || protection.is_none() {
+            return -ENOMEM;
+        }
+    }
+    // The pages from `start` on that are more than there were.
+    let add = |start: u64| -> bool {
+        let Some(protection) = protection else { return false };
+        with_kernel_page_table(|| {
+            for i in old_pages..new_pages {
+                if !crate::memory::map_zero_fill(table, start + i * PAGE_SIZE, physical, protection.write, protection.execute) {
+                    crate::memory::unmap_user_pages(table, start + old_length, i - old_pages, physical);
+                    return false;
+                }
+            }
+            protection.access || crate::memory::protect_user_pages(table, start + old_length, new_pages - old_pages, protection, false, physical).is_ok()
+        })
+    };
+    if !grows {
+        // What's too much goes first, wherever the rest will be.
+        with_kernel_page_table(|| sync_mapped_files(table, old + new_length, old_pages - new_pages, true));
+        if !fixed {
+            return old as i64;
+        }
+    } else if !fixed {
+        // Where it is, if the addresses after it are free.
+        let (start, more) = (old + old_length, new_length - old_length);
+        let room = inside(start, more)
+            && scheduler::claim_mmap(more, |busy| {
+                crate::memory::find_free_range(table, start, start + more, more, physical, busy).filter(|&found| found == start)
+            })
+            .is_some();
+        if room {
+            let _claim = MmapClaim;
+            return if add(old) { old as i64 } else { -ENOMEM };
+        }
+        if flags & MAYMOVE == 0 {
+            return -ENOMEM;
+        }
+    }
+    let claimed = scheduler::claim_mmap(new_length, |busy| {
+        if fixed { Some(new) } else { crate::memory::find_free_range(table, MMAP_BASE, MMAP_LIMIT, new_length, physical, busy) }
+    });
+    let Some(start) = claimed else { return -ENOMEM };
+    let _claim = MmapClaim;
+    if fixed {
+        let replaced = with_kernel_page_table(|| {
+            let may = crate::memory::user_pages_replaceable(table, start, new_pages, false, physical);
+            if may {
+                sync_mapped_files(table, start, new_pages, true);
+            }
+            may
+        });
+        if !replaced {
+            return -ENOMEM;
+        }
+    }
+    if grows && !add(start) {
+        return -ENOMEM;
+    }
+    if !with_kernel_page_table(|| crate::memory::move_user_pages(table, old, start, old_pages.min(new_pages), physical)) {
+        with_kernel_page_table(|| crate::memory::unmap_user_pages(table, start, new_pages, physical));
+        return -ENOMEM;
+    }
+    start as i64
 }
 
 /// madvise(addr, length, advice). Most advice is only that, and nothing
