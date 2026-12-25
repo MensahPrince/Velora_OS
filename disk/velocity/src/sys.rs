@@ -10,6 +10,7 @@ unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn mmap(address: *mut c_void, length: usize, protection: c_int, flags: c_int, fd: c_int, offset: c_long) -> *mut c_void;
     fn munmap(address: *mut c_void, length: usize) -> c_int;
+    fn setsid() -> c_int;
     fn poll(descriptors: *mut Poll, count: c_ulong, milliseconds: c_int) -> c_int;
     fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
     fn sendmsg(socket: c_int, message: *const Message, flags: c_int) -> isize;
@@ -32,6 +33,11 @@ pub fn tell(file: &impl AsRawFd, request: u64, value: u64) -> io::Result<()> {
 /// The request must be one that writes no more than a `T`.
 pub unsafe fn ask<T>(file: &impl AsRawFd, request: u64, answer: &mut T) -> io::Result<()> {
     worked(unsafe { ioctl(file.as_raw_fd(), request, answer as *mut T) }).map(drop)
+}
+
+/// Leave the terminal that this was started from.
+pub fn new_session() -> io::Result<()> {
+    worked(unsafe { setsid() }).map(drop)
 }
 
 /// A file's memory, or a device's, shared with it.

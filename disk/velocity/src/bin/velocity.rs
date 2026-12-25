@@ -1,5 +1,5 @@
-//! velocity [PROGRAM ...]: Velora's desktop. It starts the programs, or two
-//! windows to draw in, and goes on until Ctrl+Alt+Backspace.
+//! velocity [PROGRAM ...]: Velora's desktop. It starts the programs, or a
+//! terminal, and goes on until Ctrl+Alt+Backspace.
 
 use std::fs::{self, DirBuilder};
 use std::io;
@@ -14,7 +14,7 @@ use velocity::picture::{Area, Picture};
 use velocity::server::{self, Desktop, Output};
 
 const SOCKET: &str = "wayland-0";
-const DRAWPAD: &str = "/bin/drawpad";
+const TERMINAL: &str = "/bin/terminal";
 
 struct Devices {
     keyboard: Input,
@@ -131,7 +131,7 @@ fn run(programs: &[String]) -> io::Result<()> {
     programs.iter().for_each(|program| started.start(program));
     desktop.run(&listener, &mut Devices { keyboard, mouse, tablet, size }, &mut OnScreen(screen), |desktop| {
         if std::mem::take(&mut desktop.wants_more) {
-            started.start(DRAWPAD);
+            started.start(TERMINAL);
         }
         // (So that none is left behind as a zombie.)
         started.running.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
@@ -142,7 +142,7 @@ fn run(programs: &[String]) -> io::Result<()> {
 fn main() -> ExitCode {
     let mut programs: Vec<String> = std::env::args().skip(1).collect();
     if programs.is_empty() {
-        programs = vec![DRAWPAD.to_string(); 2];
+        programs = vec![TERMINAL.to_string()];
     }
     match run(&programs) {
         Ok(()) => ExitCode::SUCCESS,

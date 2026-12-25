@@ -246,7 +246,7 @@ pub fn background(width: usize, height: usize) -> Picture {
         let mix = |from: usize, to: usize| ((from * (height - y) + to * y) / height) as u32;
         picture.line_mut(y).fill(mix(0x1B, 0x5A) << 16 | mix(0x24, 0x3F) << 8 | mix(0x4A, 0x73));
     }
-    let help = ["Right button: another window", "Alt+Tab: the next one", "Ctrl+Alt+Backspace: back to the text screen"];
+    let help = ["Right button: another terminal", "Alt+Tab: the next one", "Ctrl+Alt+Backspace: back to the text screen"];
     for (row, words) in help.iter().enumerate() {
         let left = (width as i32 - words.len() as i32 * LETTER_WIDTH) / 2;
         picture.text(left, 20 + 20 * row as i32, words, 0x8E93B0);
