@@ -24,6 +24,7 @@ use crate::picture::{Area, Picture};
 use crate::programs::Program;
 use crate::protocol::{DISPLAY, callback, display, surface};
 use crate::settings::Settings;
+use crate::style::Palette;
 use crate::sys;
 use crate::wire::{Arguments, Wire};
 pub use bar::{Status, Wish};
@@ -81,14 +82,15 @@ pub struct Desktop {
     changed: Vec<Area>,
     /// How the pointer looks: the edges it could pull.
     shape: u32,
-    /// Whose round buttons the pointer is on.
-    lit: Option<(ClientId, u32)>,
+    /// The button on a window's bar that the pointer is on.
+    lit: Option<((ClientId, u32), usize)>,
     menu: Option<Menu>,
     /// The bar and the menu as they were drawn last.
     seen: Seen,
     /// The Windows key went down, and nothing else since.
     tapped: bool,
     settings: Settings,
+    palette: Palette,
     /// What the menu has, and what the bar says at its end.
     pub programs: Vec<Program>,
     pub status: Status,
@@ -125,6 +127,7 @@ impl Desktop {
             seen: Seen::default(),
             tapped: false,
             settings: Settings::default(),
+            palette: Palette::of(&Settings::default()),
             programs: Vec::new(),
             status: Status::default(),
             wishes: Vec::new(),
@@ -167,9 +170,11 @@ impl Desktop {
     pub fn set(&mut self, settings: Settings) {
         if settings.background != self.settings.background {
             self.background = look::background(self.width as usize, self.height as usize, settings.background);
+        }
+        if settings != self.settings {
             self.refresh();
         }
-        self.settings = settings;
+        (self.settings, self.palette) = (settings, Palette::of(&settings));
     }
 
     pub fn settings(&self) -> Settings {

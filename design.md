@@ -2,7 +2,7 @@
 
 The rules for everything Velocity and its programs draw. A program doesn't pick its own colours or sizes: it takes them from here. If a rule turns out wrong, change it here and in the code together.
 
-`design/look.html` is a drawing of it to click through in a browser. It shows what's planned, not what's built.
+`design/look.html` is a drawing of it to click through in a browser. It shows more than what's built: see the end.
 
 ## What it should feel like
 
@@ -26,11 +26,11 @@ By what they're for, in light and dark:
 | line | `1B1D23`, 14% | `FFFFFF`, 12% | Edges |
 | accent | `0E7489` | `4FC3D9` | What's chosen or in front |
 | on accent | `FFFFFF` | `0C2026` | Text on the accent |
-| soft | `D3E8ED` | `23454E` | The chosen row in a list |
+| soft | `D3E3E8` | `2B454E` | The chosen row in a list |
 | danger | `B3372F` | `FF8A80` | What can't be undone |
 
 - The accent can be changed in the settings. Each choice has a shade for light and one for dark, and its own `soft`.
-- Text has a contrast of at least 4.5 to 1 with what's under it. Those above do.
+- Text has a contrast of at least 4.5 to 1 with what's under it. A test checks that for every accent, light and dark.
 - Colour is never the only sign: what's chosen also has a mark, a line or bolder text.
 - The terminal stays dark in both.
 
@@ -40,7 +40,7 @@ By what they're for, in light and dark:
 - **Corners:** 6 for small things, 8 for buttons and fields, 12 for windows, 14 for panels.
 - **Heights:** the bar 32, a title bar 34, a row 32, a button at least 26.
 - **Text:** 12 for notes, 14 for nearly everything, 20 for a heading. Regular, and semibold for titles.
-- **Font:** a smooth one for the desktop, and one with equal widths for the terminal and code.
+- **Fonts:** Adwaita Sans for the desktop, and Adwaita Mono, with equal widths, for the terminal and code. Both are free (`font/LICENSE-sans`, `font/LICENSE-mono`), and `scripts/make-desktop-fonts.py` makes our files from them.
 
 ## Shared parts
 
@@ -60,6 +60,20 @@ One family: lines 1.8 thick on a grid of 24, with round ends. A program's icon i
 
 The processor draws everything, so panels are solid and nothing is blurred.
 
+## Where it is in the code
+
+All in `disk/velocity/src`:
+
+- `style.rs`: the colours and corners. Nothing else picks a colour of its own.
+- `font.rs`: draws the letters. `icon.rs`: the icons, by the names that a `.desktop` file can give with `Icon=`.
+- `parts.rs`: the shared parts. So far the button and the ring around what's chosen.
+- `server/look.rs`: the frame and the backgrounds. `server/bar.rs`: the bar and the menu.
+
 ## Still to come
 
+- The other shared parts, each with the first program that needs it.
+- Workspaces and the panel on the right, as in the drawing.
+- Motion.
+- Kerning: moving pairs of letters such as "Te" closer.
+- A program that's open when the look is changed keeps its old colours inside, unless it's `settings` itself.
 - Pictures as backgrounds. The six drawn ones until then.

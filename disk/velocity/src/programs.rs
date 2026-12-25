@@ -17,6 +17,8 @@ pub struct Program {
     /// What its windows go by: its file's name, or its own if it's in a
     /// terminal.
     pub known_as: String,
+    /// Its icon's name: see `icon`.
+    pub icon: String,
 }
 
 /// All that are there, by name.
@@ -56,7 +58,7 @@ fn read(text: &str, is_there: &dyn Fn(&str) -> bool) -> Option<Program> {
         known_as = name.clone();
         words.splice(..0, [TERMINAL, "--name", &name].map(String::from));
     }
-    (!name.is_empty()).then_some(Program { name, words, known_as })
+    (!name.is_empty()).then_some(Program { name, words, known_as, icon: fact("Icon").unwrap_or_default().to_string() })
 }
 
 /// The words of a command. Those with spaces are in quotes, in which some
@@ -90,10 +92,11 @@ fn words(command: &str) -> Option<Vec<String>> {
 #[test]
 fn reads_what_files_tell() {
     let all = |_: &str| true;
-    let text = "# a comment\n[Other]\nName=No\n[Desktop Entry]\nType=Application\nName = Notes\nName[de]=Notizen\nExec=/bin/vi \"a \\\"b\\\" c\" %F 100%%\nTerminal=true\n[Desktop Action New]\nExec=no\n";
+    let text = "# a comment\n[Other]\nName=No\n[Desktop Entry]\nType=Application\nName = Notes\nName[de]=Notizen\nExec=/bin/vi \"a \\\"b\\\" c\" %F 100%%\nTerminal=true\nIcon=pen\n[Desktop Action New]\nExec=no\n";
     let found = read(text, &all).unwrap();
     assert_eq!((found.name.as_str(), found.words.join("|").as_str(), found.known_as.as_str()), ("Notes", "/bin/terminal|--name|Notes|/bin/vi|a \"b\" c|100%", "Notes"));
     assert_eq!(read(&text.replace("Terminal", "Other"), &all).unwrap().known_as, "vi");
+    assert_eq!(found.icon, "pen");
     assert_eq!(read(text, &|_| false), None);
     assert_eq!(read(&text.replace("Terminal", "NoDisplay"), &all), None);
     for bad in ["", "Exec=", "Exec=\"open", "Exec=%", "Exec=\"\\"] {

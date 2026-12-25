@@ -154,7 +154,7 @@ velora_os/
 │   ├── *.c                      Linux test programs (hello, memtest, filetest), built with musl-gcc
 │   ├── less, vi                 BusyBox's, as files in /bin for programs that run them by name
 │   └── shutdown                 The `shutdown` command (a shell script, put in /bin)
-├── font/                  The Spleen font (BSD licence), made by scripts/make-font.py
+├── font/                  The console's font, Spleen (BSD licence), and the desktop's, Adwaita Sans and Mono (OFL)
 ├── scripts/build-busybox.sh  Builds a static BusyBox into disk/busybox
 ├── scripts/build-curl.sh     Builds a static curl with TLS into disk/curl
 ├── scripts/build-git.sh      Builds a static git with HTTPS into disk/git*
@@ -232,6 +232,7 @@ See `milestones.md` for what is left, in order: the rest of networking, then ino
 - [`bootloader` crate](https://crates.io/crates/bootloader) — the BIOS bootloader used to enter long mode.
 - *AT Attachment (ATA/ATAPI) specification* — the legacy PIO command interface implemented in `src/ata.rs`.
 - *Spleen* 2.3.0 (Frederic Cambus, BSD 2-Clause) — the console's font; its licence is in `font/LICENSE`.
+- *Adwaita Sans* and *Adwaita Mono* (The Inter Project Authors, Renzhi Li and others, SIL Open Font License 1.1) — the desktop's fonts; their licences are in `font/LICENSE-sans` and `font/LICENSE-mono`.
 - *Serial ATA Advanced Host Controller Interface (AHCI) 1.3.1* (Intel) — the controller interface implemented in `src/ahci.rs`.
 - *The Second Extended File System* (Dave Poirier) — the on-disk superblock, block groups, inodes and directory entries handled by `src/ext2.rs`.
 - [*Executable and Linkable Format (ELF) specification*](https://refspecs.linuxfoundation.org/elf/elf.pdf) — the binary format implemented, as a subset, in `src/elf.rs`.

@@ -6,14 +6,22 @@ use std::{fs, io};
 
 /// The backgrounds and the accent colours, by the names in the file.
 pub const BACKGROUNDS: [&str; 6] = ["evening", "night", "dawn", "forest", "ember", "graphite"];
-pub const ACCENTS: [(&str, u32); 6] =
-    [("cyan", 0x4FC3D9), ("blue", 0x4DA3FF), ("violet", 0xA78BFA), ("pink", 0xF472B6), ("orange", 0xF59E4B), ("green", 0x4ADE80)];
+/// (Each has a shade for light and one for dark.)
+pub const ACCENTS: [(&str, u32, u32); 6] = [
+    ("cyan", 0x0E7489, 0x4FC3D9),
+    ("blue", 0x2868C8, 0x6CB2FF),
+    ("violet", 0x7259B0, 0xB09AFA),
+    ("pink", 0xB0426F, 0xF58CC2),
+    ("orange", 0x9C5717, 0xF5A55A),
+    ("green", 0x2B7541, 0x5FDD8C),
+];
 /// The time zones there are, in minutes east of Greenwich.
 pub const FARTHEST_WEST: i32 = -12 * 60;
 pub const FARTHEST_EAST: i32 = 14 * 60;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Settings {
+    pub dark: bool,
     /// Which of the lists above.
     pub background: usize,
     pub accent: usize,
@@ -35,8 +43,9 @@ impl Settings {
         for (name, value) in text.lines().filter_map(|line| line.split_once('=')) {
             let value = value.trim();
             match name.trim() {
+                "look" => settings.dark = value == "dark",
                 "background" => settings.background = BACKGROUNDS.iter().position(|name| *name == value).unwrap_or(0),
-                "accent" => settings.accent = ACCENTS.iter().position(|(name, _)| *name == value).unwrap_or(0),
+                "accent" => settings.accent = ACCENTS.iter().position(|(name, ..)| *name == value).unwrap_or(0),
                 "clock" => settings.twelve_hours = value == "12",
                 "zone" => settings.zone = value.parse().unwrap_or(0).clamp(FARTHEST_WEST, FARTHEST_EAST),
                 _ => {}
@@ -47,8 +56,8 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "background = {}\naccent = {}\nclock = {}\nzone = {}\n",
-            BACKGROUNDS[self.background], ACCENTS[self.accent].0, if self.twelve_hours { 12 } else { 24 }, self.zone
+            "look = {}\nbackground = {}\naccent = {}\nclock = {}\nzone = {}\n",
+            if self.dark { "dark" } else { "light" }, BACKGROUNDS[self.background], ACCENTS[self.accent].0, if self.twelve_hours { 12 } else { 24 }, self.zone
         )
     }
 
@@ -66,15 +75,11 @@ impl Settings {
         fs::write(&new, self.text())?;
         fs::rename(&new, &place)
     }
-
-    pub fn accent_colour(&self) -> u32 {
-        ACCENTS[self.accent].1
-    }
 }
 
 #[test]
 fn there_and_back() {
-    let some = Settings { background: 3, accent: 2, twelve_hours: true, zone: -210 };
+    let some = Settings { dark: true, background: 3, accent: 2, twelve_hours: true, zone: -210 };
     assert_eq!(Settings::read(&some.text()), some);
     assert_eq!(Settings::read("background=none\nzone = 99999\nclock\n=\naccent = \u{1F600}"), Settings { zone: FARTHEST_EAST, ..Settings::default() });
 }
