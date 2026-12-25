@@ -93,7 +93,7 @@ impl Desktop {
     }
 
     /// A window that has the whole screen has the islands' place too.
-    fn has_islands(&self) -> bool {
+    pub(super) fn has_islands(&self) -> bool {
         self.menu.is_some() || self.front().is_none_or(|index| self.windows[index].mode != Mode::Fullscreen)
     }
 

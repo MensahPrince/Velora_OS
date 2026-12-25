@@ -155,12 +155,7 @@ pub fn draw_window(to: &mut Picture, frame: &Frame, clip: Area) {
             match inside.and_then(|inside| inside.get((x - outer.left + frame.from.0) as usize)) {
                 None => palette.ground,
                 Some(&pixel) if !frame.clear || pixel >> 24 == 255 => pixel & 0xFFFFFF,
-                // (It has been multiplied by how much it hides already.)
-                Some(&pixel) => {
-                    let through = 255 - (pixel >> 24);
-                    let part = |shift: u32| ((pixel >> shift & 0xFF) + (behind >> shift & 0xFF) * through / 255).min(255) << shift;
-                    part(16) | part(8) | part(0)
-                }
+                Some(&pixel) => over(behind, pixel),
             }
         };
         // What's in the middle needs no thought.
@@ -240,6 +235,25 @@ fn draw_bar(to: &mut Picture, frame: &Frame, clip: Area) {
     frame.sign.draw(to, outer.left + SIGN_LEFT, outer.top + (TITLE - SIGN) / 2, SIGN, clip);
     let (style, colour) = if frame.in_front { (TITLE_WORDS, palette.on_accent) } else { (BODY, palette.faint) };
     font::write(to, outer.left + TITLE_LEFT, outer.top + (TITLE - style.line) / 2, &title(frame), style, colour, clip);
+}
+
+/// A program's `picture` at `area`, as it is. One may see through some of it.
+pub fn draw_clear(to: &mut Picture, area: Area, picture: &Picture, clear: bool, clip: Area) {
+    let clip = clip.within(area).within(to.whole()).within(picture.whole().moved(area.left, area.top));
+    for y in clip.top..clip.bottom {
+        let from = &picture.line((y - area.top) as usize)[(clip.left - area.left) as usize..];
+        for (to, &pixel) in to.line_mut(y as usize)[clip.left as usize..clip.right as usize].iter_mut().zip(from) {
+            *to = if clear { over(*to, pixel) } else { pixel & 0xFFFFFF };
+        }
+    }
+}
+
+/// A program's pixel in front of what's behind it. (It has been multiplied by
+/// how much it hides already.)
+fn over(behind: u32, pixel: u32) -> u32 {
+    let through = 255 - (pixel >> 24);
+    let part = |shift: u32| ((pixel >> shift & 0xFF) + (behind >> shift & 0xFF) * through / 255).min(255) << shift;
+    part(16) | part(8) | part(0)
 }
 
 /// `picture`, with its corner at that of `area` and round corners.

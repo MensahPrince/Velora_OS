@@ -150,11 +150,23 @@ pub mod wm_base {
     pub const PING: u16 = 0;
     pub const ROLE: u32 = 0;
     pub const DEFUNCT_SURFACES: u32 = 1;
+    pub const INVALID_POPUP_PARENT: u32 = 3;
     pub const INVALID_SURFACE_STATE: u32 = 4;
+    pub const INVALID_POSITIONER: u32 = 5;
 }
 pub mod positioner {
     pub const DESTROY: u16 = 0;
-    pub const LAST: u16 = 9;
+    pub const SET_SIZE: u16 = 1;
+    pub const SET_ANCHOR_RECT: u16 = 2;
+    pub const SET_ANCHOR: u16 = 3;
+    pub const SET_GRAVITY: u16 = 4;
+    pub const SET_ADJUSTMENT: u16 = 5;
+    pub const SET_OFFSET: u16 = 6;
+    pub const SET_REACTIVE: u16 = 7;
+    pub const SET_PARENT_SIZE: u16 = 8;
+    pub const SET_PARENT_CONFIGURE: u16 = 9;
+    pub const LAST_SIDE: u32 = 8;
+    pub const INVALID_INPUT: u32 = 0;
 }
 pub mod xdg_surface {
     pub const DESTROY: u16 = 0;
@@ -197,8 +209,12 @@ pub mod toplevel {
 }
 pub mod popup {
     pub const DESTROY: u16 = 0;
-    pub const LAST: u16 = 2;
+    pub const GRAB: u16 = 1;
+    pub const REPOSITION: u16 = 2;
+    pub const CONFIGURE: u16 = 0;
     pub const DONE: u16 = 1;
+    pub const REPOSITIONED: u16 = 2;
+    pub const INVALID_GRAB: u32 = 0;
 }
 pub mod decoration_manager {
     pub const NAME: &str = "zxdg_decoration_manager_v1";

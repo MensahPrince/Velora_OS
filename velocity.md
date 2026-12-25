@@ -97,7 +97,7 @@ If a program doesn't answer, the second click on its cross, at least two seconds
 
 ### Not there yet
 
-- Menus and other small windows that belong to a window: a program that opens one is told at once that it's closed.
+- Menus that move along when their window changes its size while they're open.
 - A table of what the keys mean (`xkb`). Programs get only the keys' numbers, as `drawpad` needs. Most Linux programs want the table: step 5.
 - Copy and paste, a program's own pointers, and drawing with the graphics card's help.
 
@@ -183,6 +183,16 @@ Everything is drawn after `design.md` since then: smooth letters, line icons, li
 - **On Velora in QEMU,** from the disk and from the stick's image: the menu, light and dark, Settings by keyboard, Neovim, turning off.
 - **In VirtualBox** it works on the user's own machine (2026-12-25).
 - **Not tried yet:** a real PC.
+
+## Programs' menus
+
+A menu, a list to choose from or a hint is a small window that belongs to a larger one (Wayland's `xdg_popup`). Its program says beside what it should be, and what may be done if there's no room: the other side, further along, or smaller. So it stays between the islands and the dock.
+
+- One that was opened by a click gets the keys. A click elsewhere, Velora's own menu, or another window in front closes it.
+- Hints leave the mouse to what's under them, if the program says so.
+- The program draws all of it, its shadow included.
+
+How it's built: `server/popups.rs`. Tried on Linux with GNOME's calculator (all its menus, choosing, Escape, clicks beside, switching windows), with 9 rounds of random messages, and in QEMU with Alpine's calculator.
 
 ## Copying and pasting
 

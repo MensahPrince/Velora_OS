@@ -7,6 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 
 use super::clipboard::Copied;
+use super::popups::Rules;
 use super::windows::{Mode, Window};
 use super::{ClientId, Desktop, Gone};
 use crate::picture::{Area, Picture};
@@ -32,7 +33,8 @@ pub(super) enum Object {
     Display,
     Registry,
     Compositor,
-    Region,
+    /// What was added to it and taken away, in turn.
+    Region(Rc<RefCell<Vec<(bool, Area)>>>),
     Memory,
     Pool(Rc<Pool>),
     Buffer(Rc<Buffer>),
@@ -44,11 +46,11 @@ pub(super) enum Object {
     Touch,
     Output,
     WindowBase,
-    Positioner,
+    Positioner(Rc<Cell<Rules>>),
     /// The surface each of these is about.
     XdgSurface(u32),
     Toplevel(u32),
-    Popup,
+    Popup(u32),
     FrameManager,
     Frame(u32),
     DataManager,
@@ -82,12 +84,23 @@ pub struct Surface {
     next_changed: Area,
     next_callbacks: Vec<u32>,
     next_part: Option<Area>,
+    next_input: Option<Option<Vec<(bool, Area)>>>,
+    /// Where it wants the mouse, if it said so (as `Region`).
+    input: Option<Vec<(bool, Area)>>,
     /// Who wants to know when it's been shown.
     pub callbacks: Vec<u32>,
     pub content: Option<Content>,
     /// Its `xdg_surface`, and whether it's a pointer's picture.
     xdg: Option<u32>,
     cursor: bool,
+}
+
+impl Surface {
+    /// Whether it wants the mouse at this place. None if it didn't say.
+    pub fn takes_mouse(&self, x: i32, y: i32) -> Option<bool> {
+        let input = self.input.as_ref()?;
+        Some(input.iter().rev().find(|(_, area)| area.has(x, y)).is_some_and(|(added, _)| *added))
+    }
 }
 
 pub struct Content {
@@ -135,6 +148,14 @@ impl Client {
         let mut ids: Vec<u32> = self.objects.iter().filter(|(_, (object, _))| which(object)).map(|(id, _)| *id).collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Those of positioner `id`.
+    pub(super) fn rules(&self, id: u32) -> Option<Rules> {
+        match self.object(id) {
+            Some(Object::Positioner(rules)) => Some(rules.get()),
+            _ => None,
+        }
     }
 
     pub fn outputs(&self) -> Vec<u32> {
@@ -209,14 +230,21 @@ impl Desktop {
                 let new = arguments.number()?;
                 Some(match message.code {
                     compositor::CREATE_SURFACE => client.add(new, Object::Surface, version).map(|()| drop(client.surfaces.insert(new, Surface::default()))),
-                    compositor::CREATE_REGION => client.add(new, Object::Region, version),
+                    compositor::CREATE_REGION => client.add(new, Object::Region(Rc::default()), version),
                     _ => return None,
                 })
             })(),
-            Object::Region => (|| {
+            Object::Region(areas) => (|| {
                 match message.code {
                     region::DESTROY => client.remove(id),
-                    region::ADD | region::SUBTRACT => {}
+                    region::ADD | region::SUBTRACT => {
+                        let (x, y, width, height) = (arguments.signed()?, arguments.signed()?, arguments.signed()?, arguments.signed()?);
+                        let mut areas = areas.borrow_mut();
+                        if areas.len() >= MOST_OBJECTS {
+                            return Some(fault(DISPLAY, display::NO_MEMORY, "too much in a region"));
+                        }
+                        areas.push((message.code == region::ADD, Area { left: x, top: y, right: x.saturating_add(width), bottom: y.saturating_add(height) }));
+                    }
                     _ => return None,
                 }
                 Some(Ok(()))
@@ -247,18 +275,14 @@ impl Desktop {
             // (Each has only its release.)
             Object::Keyboard | Object::Touch | Object::Output => (message.code == 0).then(|| Ok(client.remove(id))),
             Object::WindowBase => self.on_base(who, id, version, message.code, &mut arguments),
-            Object::Positioner => (message.code <= positioner::LAST).then(|| {
-                if message.code == positioner::DESTROY {
-                    client.remove(id);
-                }
-                Ok(())
-            }),
-            Object::Popup => (message.code <= popup::LAST).then(|| {
-                if message.code == popup::DESTROY {
-                    client.remove(id);
-                }
-                Ok(())
-            }),
+            Object::Positioner(_) if message.code == positioner::DESTROY => Some(Ok(client.remove(id))),
+            Object::Positioner(rules) => {
+                let mut new = rules.get();
+                let result = new.set(id, message.code, &mut arguments);
+                rules.set(new);
+                result
+            }
+            Object::Popup(surface) => self.on_popup(who, id, surface, message.code, &mut arguments),
             Object::XdgSurface(surface) => self.on_xdg_surface(who, id, surface, version, message.code, &mut arguments),
             Object::Toplevel(surface) => self.on_toplevel(who, id, surface, message.code, &mut arguments),
             Object::FrameManager => self.on_frame_manager(who, id, version, message.code, &mut arguments),
@@ -381,6 +405,7 @@ impl Desktop {
             if let Some(index) = self.index_of((who, id)) {
                 self.remove_window(index);
             }
+            self.remove_popup((who, id));
             let client = self.clients.get_mut(&who)?;
             client.surfaces.remove(&id);
             client.remove(id);
@@ -416,7 +441,15 @@ impl Desktop {
                 }
                 surface.next_callbacks.push(new);
             }
-            surface::SET_OPAQUE_REGION | surface::SET_INPUT_REGION | surface::SET_BUFFER_TRANSFORM => {}
+            surface::SET_INPUT_REGION => {
+                let region = arguments.number()?;
+                surface.next_input = Some(match client.objects.get(&region) {
+                    Some((Object::Region(areas), _)) => Some(areas.borrow().clone()),
+                    _ if region == 0 => None,
+                    _ => return Some(fault(DISPLAY, display::INVALID_OBJECT, "that's no region")),
+                });
+            }
+            surface::SET_OPAQUE_REGION | surface::SET_BUFFER_TRANSFORM => {}
             surface::SET_BUFFER_SCALE => {
                 if arguments.signed()? != 1 {
                     return Some(fault(id, surface::INVALID_SCALE, "this screen has a scale of 1"));
@@ -431,15 +464,22 @@ impl Desktop {
     /// last time.
     fn commit(&mut self, who: ClientId, id: u32) -> Result<(), Fault> {
         let index = self.index_of((who, id));
+        let popup = self.popup_of((who, id));
         let Some(client) = self.clients.get_mut(&who) else { return Ok(()) };
         let Some(surface) = client.surfaces.get_mut(&id) else { return Ok(()) };
+        if let Some(input) = surface.next_input.take() {
+            surface.input = input;
+        }
         surface.callbacks.append(&mut surface.next_callbacks);
         let changed = std::mem::replace(&mut surface.next_changed, Area::NONE);
         let next = surface.next.take();
         let part = surface.next_part.take();
         if let (Some(xdg), Some(Some(_))) = (surface.xdg, &next) {
             match index {
-                None => return fault(xdg, xdg_surface::NOT_CONSTRUCTED, "it isn't a window yet"),
+                None if popup.is_none() => return fault(xdg, xdg_surface::NOT_CONSTRUCTED, "it isn't a window yet"),
+                None if popup.is_some_and(|popup| !self.popups[popup].is_ready()) => {
+                    return fault(xdg, xdg_surface::UNCONFIGURED_BUFFER, "it has to acknowledge a configuration first");
+                }
                 Some(index) if !self.windows[index].configured || !self.windows[index].open && self.windows[index].taken.is_none() => {
                     return fault(xdg, xdg_surface::UNCONFIGURED_BUFFER, "it has to acknowledge a configuration first");
                 }
@@ -462,7 +502,7 @@ impl Desktop {
             Some(None) => surface.content = None,
             None => {}
         }
-        if surface.cursor || index.is_none() {
+        if surface.cursor || index.is_none() && popup.is_none_or(|popup| self.popups[popup].done) {
             // It's never shown, so nothing is to be waited for.
             let time = self.time();
             let Some(client) = self.clients.get_mut(&who) else { return Ok(()) };
@@ -471,8 +511,11 @@ impl Desktop {
                 client.wire.say(DISPLAY, display::DELETE_ID, Arguments::new().number(id));
             }
         }
-        let Some(index) = index else { return Ok(()) };
         let size = surface_size(self.clients.get(&who), id);
+        if let Some(popup) = popup {
+            self.popup_committed(popup, size, part, drawn);
+        }
+        let Some(index) = index else { return Ok(()) };
         if part.is_some() {
             self.windows[index].part = part;
         }
@@ -511,7 +554,7 @@ impl Desktop {
                 client.remove(id);
                 Ok(())
             }
-            wm_base::CREATE_POSITIONER => client.add(arguments.number()?, Object::Positioner, version),
+            wm_base::CREATE_POSITIONER => client.add(arguments.number()?, Object::Positioner(Rc::default()), version),
             wm_base::GET_XDG_SURFACE => {
                 let (new, number) = (arguments.number()?, arguments.number()?);
                 let Some(surface) = client.surfaces.get_mut(&number) else {
@@ -539,12 +582,14 @@ impl Desktop {
 
     fn on_xdg_surface(&mut self, who: ClientId, id: u32, number: u32, version: u32, code: u16, arguments: &mut Reader) -> Option<Result<(), Fault>> {
         let index = self.index_of((who, number));
+        let popup = self.popup_of((who, number));
         let client = self.clients.get_mut(&who)?;
         match code {
             xdg_surface::DESTROY => {
                 if let Some(index) = index {
                     self.remove_window(index);
                 }
+                self.remove_popup((who, number));
                 let client = self.clients.get_mut(&who)?;
                 if let Some(surface) = client.surfaces.get_mut(&number) {
                     (surface.xdg, surface.content) = (None, None);
@@ -552,7 +597,7 @@ impl Desktop {
                 client.remove(id);
             }
             xdg_surface::GET_TOPLEVEL => {
-                if index.is_some() {
+                if index.or(popup).is_some() {
                     return Some(fault(id, xdg_surface::ALREADY_CONSTRUCTED, "it's a window already"));
                 }
                 let new = arguments.number()?;
@@ -591,14 +636,21 @@ impl Desktop {
                     silent: None,
                 });
             }
-            // Menus and the like aren't there yet, and a desktop may close
-            // them at any time: so at once.
             xdg_surface::GET_POPUP => {
-                let new = arguments.number()?;
-                if let Err(fault) = client.add(new, Object::Popup, version) {
-                    return Some(Err(fault));
+                let (new, parent, rules) = (arguments.number()?, arguments.number()?, arguments.number()?);
+                if index.or(popup).is_some() {
+                    return Some(fault(id, xdg_surface::ALREADY_CONSTRUCTED, "it's a window already"));
                 }
-                client.wire.say(new, popup::DONE, Arguments::new());
+                let parent = match client.object(parent) {
+                    Some(Object::XdgSurface(surface)) => Some(*surface),
+                    _ => None,
+                };
+                let Some(rules) = client.rules(rules) else {
+                    return Some(fault(DISPLAY, display::INVALID_OBJECT, "that's no positioner"));
+                };
+                let base = client.base().unwrap_or(id);
+                let added = client.add(new, Object::Popup(number), version);
+                return Some(added.and_then(|()| self.add_popup(who, base, [number, id, new], parent, rules)));
             }
             xdg_surface::SET_WINDOW_GEOMETRY => {
                 let (x, y, width, height) = (arguments.signed()?, arguments.signed()?, arguments.signed()?, arguments.signed()?);
@@ -611,6 +663,12 @@ impl Desktop {
             }
             xdg_surface::ACK_CONFIGURE => {
                 let serial = arguments.number()?;
+                if let Some(popup) = popup {
+                    if !self.popup_acknowledges(popup, serial) {
+                        return Some(fault(id, xdg_surface::INVALID_SERIAL, "there was no such configuration"));
+                    }
+                    return Some(Ok(()));
+                }
                 let Some(window) = index.map(|index| &mut self.windows[index]) else {
                     return Some(fault(id, xdg_surface::NOT_CONSTRUCTED, "it isn't a window yet"));
                 };

@@ -37,12 +37,12 @@ On Linux this takes mounts, which Velora doesn't have. Here it's a rule of the p
 
 ## What works
 
-Tried in a virtual machine: Python (with its TLS and SQLite), Node, htop, file, and GNOME's calculator, which opens in about 2 seconds.
+Tried in a virtual machine: Python (with its TLS and SQLite), Node, htop, file, and GNOME's calculator, which opens in about 2 seconds, with its menus.
 
 ## What's missing
 
 - **Only root** can start them, because only root may change a program's root.
-- **Menus inside GTK programs** don't open: the desktop has no pop-up windows yet. Their icons in Velora's menu are just a letter.
+- **Icons:** in Velora's menu, these apps only have a letter.
 - **`foot`** and others that need `timerfd` or Wayland's `wl_subcompositor`.
 - **No drawing with the graphics card.** GTK is told to do without (`GSK_RENDERER=cairo`).
 - **Whole libraries are read when a program starts,** not only the parts it uses. From a slow USB stick, a large app's first start will take a while.
