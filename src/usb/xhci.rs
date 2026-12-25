@@ -8,14 +8,15 @@
 //   2. Give it memory: a list of devices, pages of its own if
 //      it wants some, a ring for commands and one for its events.
 //   3. Start it, and see that it answers a command that does nothing.
-//   4. Watch its ports. What's plugged in is for xhci/devices.rs, and hubs
-//      are for xhci/hubs.rs.
+//   4. Watch its ports. What's plugged in is for xhci/devices.rs, hubs
+//      are for xhci/hubs.rs, and mice and keyboards for xhci/inputs.rs.
 //
 // One that hangs or reports an error is started anew, a few times.
 // ============================================================
 
 mod devices;
 mod hubs;
+mod inputs;
 mod sticks;
 
 use super::ports::{self, Group};
@@ -23,6 +24,7 @@ use super::ring::{Entry, Events, Ring};
 use super::storage;
 use devices::{Device, Fault};
 use hubs::Hub;
+use inputs::Input;
 use crate::scheduler::{self, Channel, Wait};
 use crate::time::uptime_nanos;
 use crate::{memory, pci};
@@ -311,6 +313,7 @@ struct Controller<'a> {
     ports: Vec<Port>,
     roots: usize,
     hubs: Vec<Hub>,
+    inputs: Vec<Input>,
     legacy: Option<u64>,
     /// Whether its interrupts come.
     interrupts: bool,
@@ -335,6 +338,7 @@ pub fn run(index: usize, device: &pci::Device) {
         let begun = uptime_nanos();
         let Err(why) = controller.start().and_then(|()| controller.watch());
         let quiet = controller.stop();
+        controller.release_inputs();
         super::take_off_list(index, None);
         storage::remove(index, None);
         storage::answer(index, Err(crate::error::Error::DeviceFailed));
@@ -427,6 +431,7 @@ impl<'a> Controller<'a> {
             ports: kinds.into_iter().map(|usb| Port { usb, connected: false, changed: None, replaced: false, device: None, hub: None }).collect(),
             roots: count as usize,
             hubs: Vec::new(),
+            inputs: Vec::new(),
             legacy,
             interrupts: false,
             buffers,
@@ -597,7 +602,7 @@ impl<'a> Controller<'a> {
                 CONTROLLER_EVENT => {
                     crate::serial_println!("[usb]   {}: it reports code {}", self.name, event.code());
                 }
-                devices::TRANSFER_DONE if self.hub_reported(&event) => {}
+                devices::TRANSFER_DONE if self.hub_reported(&event) || self.input_reported(&event) => {}
                 _ => answer(event),
             }
         }
@@ -624,6 +629,7 @@ impl<'a> Controller<'a> {
             self.listen(|_| {})?;
             // (Sleeping for as long as was right before would be too long.)
             let mut seen = self.see_to_hubs()?;
+            seen |= self.see_to_inputs()?;
             seen |= self.next_look() != next;
             for number in 1..=self.ports.len() {
                 if self.ports[number - 1].changed.is_some_and(|at| now >= at + STEADY) {

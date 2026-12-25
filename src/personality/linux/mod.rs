@@ -1524,8 +1524,9 @@ fn input_ioctl(reader: &alloc::sync::Arc<crate::input::Reader>, request: u64, ar
         return -EFAULT;
     }
     copy_to_user(arg, &answer[..count]);
-    // The version, the maker's numbers and the repeat rate are of one size.
-    if number < 6 { 0 } else { count as i64 }
+    // The version, the maker's numbers, the repeat rate and what ways there
+    // are (from 0x40 on) are of one size.
+    if number < 6 || number >= 0x40 { 0 } else { count as i64 }
 }
 
 /// The screen's, as Linux's `do_fb_ioctl`. It has one size, which nothing

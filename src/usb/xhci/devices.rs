@@ -8,8 +8,8 @@
 //      address.
 //   3. Ask what it is, by its control endpoint, which all devices have.
 //
-// Then its driver switches it on, if there's one: so far, sticks.rs
-// and hubs.rs.
+// Then its driver switches it on, if there's one: sticks.rs,
+// hubs.rs or inputs.rs.
 //
 // A device that doesn't do its part is tried again, and then left alone. It
 // doesn't cost the controller, and with that the other devices, anything.
@@ -49,7 +49,7 @@ pub const SHORT: u32 = 13;
 /// The control endpoint's number for the controller.
 const CONTROL: u32 = 1;
 /// Asking a device for a block about itself.
-const GET_DESCRIPTION: u32 = 0x80 | 6 << 8;
+pub const GET_DESCRIPTION: u32 = 0x80 | 6 << 8;
 
 const TRIES: u32 = 3;
 const RESET_TIME: u64 = 1000 * MILLISECOND;
@@ -83,6 +83,8 @@ pub struct Device {
 enum Driver {
     Stick(describe::Storage),
     Hub(describe::Watch),
+    /// Mice and keyboards: a device may be several at once.
+    Inputs(Vec<describe::Input>),
 }
 
 /// Whose fault it was.
@@ -173,6 +175,7 @@ impl Controller<'_> {
             None => return Ok(text),
             Some(Driver::Stick(parts)) => self.start_stick(device, &parts, &text),
             Some(Driver::Hub(watch)) => self.start_hub(device, &watch),
+            Some(Driver::Inputs(parts)) => self.start_inputs(device, &parts),
         };
         match started {
             Ok(what) => Ok(format!("{text}: {what}")),
@@ -275,7 +278,10 @@ impl Controller<'_> {
         text += &format!("({}, {})", describe::kind(about.class, &parts), ports::speed_name(device.speed));
         let driver = match describe::storage(&configuration, device.speed) {
             Some(parts) => Some(Driver::Stick(parts)),
-            None => describe::hub(&configuration).map(Driver::Hub),
+            None => describe::hub(&configuration).map(Driver::Hub).or_else(|| {
+                let parts = describe::inputs(&configuration);
+                (!parts.is_empty()).then_some(Driver::Inputs(parts))
+            }),
         };
         Ok((text, driver))
     }
@@ -440,6 +446,7 @@ impl Controller<'_> {
     /// It has been pulled out, or can't be used.
     pub fn forget(&mut self, device: Device) -> Result<(), String> {
         let hub = self.forget_hub(device.slot)?;
+        let inputs = self.forget_inputs(device.slot);
         crate::usb::take_off_list(self.index, Some(device.slot));
         storage::remove(self.index, Some(device.port));
         // Without that its memory may still be written to, so it's kept.
@@ -448,6 +455,7 @@ impl Controller<'_> {
             self.buffers.spare.extend([device.context, device.ring]);
             self.buffers.spare.extend(device.stick.iter().flat_map(Stick::pages));
             self.buffers.spare.extend(hub);
+            self.buffers.spare.extend(inputs);
         }
         Ok(())
     }

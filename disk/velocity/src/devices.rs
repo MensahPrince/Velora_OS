@@ -95,11 +95,14 @@ pub const MOVE: u16 = 2;
 pub const X: u16 = 0;
 pub const Y: u16 = 1;
 pub const WHEEL: u16 = 8;
+/// A place on the screen, each way from 0 to `FARTHEST`.
+pub const PLACE: u16 = 3;
+pub const FARTHEST: i32 = 32767;
 pub const LEFT_BUTTON: u16 = 0x110;
 pub const RIGHT_BUTTON: u16 = 0x111;
 pub const ESCAPE: u16 = 1;
 
-/// The keyboard or the mouse.
+/// The keyboard, the mouse, or a tablet or touch screen.
 pub struct Input {
     file: File,
 }
@@ -110,6 +113,9 @@ impl Input {
     }
     pub fn mouse() -> io::Result<Input> {
         Input::open("/dev/input/event1")
+    }
+    pub fn tablet() -> io::Result<Input> {
+        Input::open("/dev/input/event2")
     }
 
     fn open(path: &str) -> io::Result<Input> {

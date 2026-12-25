@@ -56,11 +56,13 @@ const DEVICES: &[(&str, u32, u32, u32)] = &[
     ("tty", 0o666, 5, 0),
     ("ptmx", 0o666, 5, 2),
     ("console", 0o600, 5, 1),
-    // The screen's pixels, the keyboard and the mouse (src/display.rs,
-    // src/input.rs), for programs that draw their own windows.
+    // The screen's pixels, the keyboard, the mouse and what points at places
+    // (src/display.rs, src/input.rs), for programs that draw their own
+    // windows.
     ("fb0", 0o600, 29, 0),
     ("input/event0", 0o600, 13, 64),
     ("input/event1", 0o600, 13, 65),
+    ("input/event2", 0o600, 13, 66),
 ];
 
 /// Every disk-resident assembly program this kernel ships, as (source file

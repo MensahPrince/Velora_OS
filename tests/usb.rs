@@ -479,3 +479,30 @@ fn the_way_to_a_device_goes_from_hub_to_hub() {
     assert_eq!(hub::route(&[20, 2]), 0x2F);
     assert_eq!(hub::route(&[1; 9]), 0x11111);
 }
+
+#[test_case]
+fn mice_and_keyboards_are_found() {
+    // A receiver: a keyboard, a mouse and something of its own, each with
+    // its description's length and its endpoint.
+    let part = |number: u8, kind: [u8; 3], length: u8, endpoint: u8, packet: u8| {
+        [&[9, 4, number, 0, 1, kind[0], kind[1], kind[2], 0][..], &[9, 0x21, 0x11, 1, 0, 1, 0x22, length, 0], &[7, 5, endpoint, 3, packet, 0, 8]].concat()
+    };
+    let parts = [part(0, [3, 1, 1], 59, 0x81, 8), part(1, [3, 1, 2], 148, 0x82, 20), part(2, [3, 0, 0], 93, 0x83, 32), part(3, [8, 6, 0x50], 1, 0x84, 8)].concat();
+    let whole = [&[9, 2, 9 + parts.len() as u8, 0, 4, 7, 0, 0xA0, 49][..], &parts].concat();
+    let found = describe::inputs(&whole);
+    let all: Vec<_> = found.iter().map(|i| (i.configuration, i.interface, i.simple, i.description, i.address, i.packet, i.interval)).collect();
+    assert_eq!(all, [(7, 0, Some(true), 59, 0x81, 8, 8), (7, 1, Some(false), 148, 0x82, 20, 8), (7, 2, None, 93, 0x83, 32, 8)]);
+    // Two that say they have the same endpoint: only the first.
+    let twice = [part(0, [3, 1, 1], 59, 0x81, 8), part(1, [3, 1, 2], 148, 0x81, 20)].concat();
+    assert_eq!(describe::inputs(&[&[9, 2, 9 + twice.len() as u8, 0, 2, 1, 0, 0xA0, 49][..], &twice].concat()).len(), 1);
+    for at in 0..whole.len() {
+        for value in 0..=255 {
+            let mut wrong = whole.clone();
+            wrong[at] = value;
+            for input in describe::inputs(&wrong) {
+                assert!((1..=1024).contains(&input.packet) && input.address & 0x80 != 0 && input.address & 0xF != 0);
+            }
+        }
+        describe::inputs(&whole[..at]);
+    }
+}

@@ -14,9 +14,10 @@
 // the interrupt handler only wakes it.
 //
 // Taking a controller stops the firmware from using it, and with that from
-// passing a USB keyboard off as an old one. There's no USB keyboard driver
-// yet, so a PC that has no other keyboard needs a file /etc/no-usb (or
-// `make-stick.sh -n`), and the controllers are left alone.
+// passing a USB keyboard off as an old one. Velora has a driver of its own
+// for those (xhci/inputs.rs). Should that fail on a PC with no other
+// keyboard, a file /etc/no-usb (or `make-stick.sh -n`) has the controllers
+// left alone.
 // ============================================================
 
 pub mod describe;

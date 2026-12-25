@@ -92,6 +92,7 @@ impl Board {
     /// False if it's to end.
     fn handle(&mut self, events: &[Event]) -> bool {
         let (mut x, mut y) = (0, 0);
+        let mut place = [None; 2];
         for event in events {
             match (event.kind, event.code) {
                 (devices::MOVE, devices::X) => x += event.value,
@@ -99,6 +100,17 @@ impl Board {
                 (devices::MOVE, devices::WHEEL) => {
                     self.seen.steps += event.value;
                     self.brush = (self.brush as i32 + event.value).clamp(0, 30) as usize;
+                }
+                (devices::PLACE, way @ (devices::X | devices::Y)) => {
+                    let size = if way == devices::X { self.screen.width } else { self.screen.height } as i64;
+                    place[way as usize] = Some((event.value as i64 * (size - 1) / devices::FARTHEST as i64) as i32);
+                    // At once: a button pressed there comes next.
+                    if let [Some(x), Some(y)] = place
+                        && (x, y) != (self.x, self.y)
+                    {
+                        self.seen.movements += 1;
+                        self.go_to(x, y);
+                    }
                 }
                 (devices::SYNC, devices::DROPPED) => self.drawing_now = false,
                 (devices::SYNC, _) => {
@@ -156,7 +168,7 @@ impl Board {
 }
 
 fn run(trouble: Option<&str>) -> std::io::Result<()> {
-    let (mut keyboard, mut mouse) = (Input::keyboard()?, Input::mouse()?);
+    let (mut keyboard, mut mouse, mut tablet) = (Input::keyboard()?, Input::mouse()?, Input::tablet()?);
     let mut board = Board::new()?;
     board.show();
     let start = Instant::now();
@@ -169,11 +181,11 @@ fn run(trouble: Option<&str>) -> std::io::Result<()> {
                 },
             }
         }
-        let [typed, moved] = sys::wait([keyboard.descriptor(), mouse.descriptor()], trouble.map(|_| 100))?;
-        if typed && !board.handle(&keyboard.events()?) || moved && !board.handle(&mouse.events()?) {
+        let [typed, moved, placed] = sys::wait([keyboard.descriptor(), mouse.descriptor(), tablet.descriptor()], trouble.map(|_| 100))?;
+        if typed && !board.handle(&keyboard.events()?) || moved && !board.handle(&mouse.events()?) || placed && !board.handle(&tablet.events()?) {
             return Ok(());
         }
-        if typed || moved {
+        if typed || moved || placed {
             board.show();
         }
     }
