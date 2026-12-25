@@ -197,12 +197,12 @@ pub fn user_range_mapped(
     addr: VirtAddr,
     len: usize,
     need_write: bool,
-) -> bool {
+) -> Filled {
     if len == 0 {
-        return true;
+        return Filled::Yes;
     }
     let Some(last_byte) = addr.as_u64().checked_add(len as u64 - 1) else {
-        return false;
+        return Filled::No;
     };
 
     let first_page = Page::<Size4KiB>::containing_address(addr);
@@ -210,11 +210,9 @@ pub fn user_range_mapped(
 
     let mut page = first_page;
     loop {
-        if !page_accessible(physical_memory_offset, page.start_address(), need_write) {
-            return false;
-        }
-        if page == last_page {
-            return true;
+        let there = page_accessible(physical_memory_offset, page.start_address(), need_write);
+        if there != Filled::Yes || page == last_page {
+            return there;
         }
         page += 1;
     }
@@ -228,7 +226,7 @@ pub fn user_range_mapped(
 /// inaccessible rather than guessed at, the same conservative choice
 /// `translate_addr_inner` makes by panicking on one instead of pretending
 /// to understand it.
-fn page_accessible(physical_memory_offset: VirtAddr, addr: VirtAddr, need_write: bool) -> bool {
+fn page_accessible(physical_memory_offset: VirtAddr, addr: VirtAddr, need_write: bool) -> Filled {
     use x86_64::registers::control::Cr3;
     use x86_64::structures::paging::PageTableFlags;
     use x86_64::structures::paging::page_table::FrameError;
@@ -249,25 +247,31 @@ fn page_accessible(physical_memory_offset: VirtAddr, addr: VirtAddr, need_write:
 
         if !entry.flags().contains(PageTableFlags::PRESENT) {
             // A page of BSS not touched yet: give it its frame; below the
-            // stack's lowest page: grow it; as a fault would.
-            return (populate_zero_fill(addr) || populate_stack_page(addr))
-                && page_accessible(physical_memory_offset, addr, need_write);
+            // stack's lowest page: grow it; one of a file: read it; as a
+            // fault would.
+            if !populate_zero_fill(addr) && !populate_stack_page(addr) {
+                let filled = populate_file_page(addr);
+                if filled != Filled::Yes {
+                    return filled;
+                }
+            }
+            return page_accessible(physical_memory_offset, addr, need_write);
         }
         if !entry.flags().contains(required) {
             // A copy-on-write page isn't writable until it's copied: do
             // that now, before the kernel writes to it.
             let cow = level == 3 && need_write && entry.flags().contains(COPY_ON_WRITE | (required - PageTableFlags::WRITABLE));
-            return cow && resolve_copy_on_write(addr);
+            return if cow && resolve_copy_on_write(addr) { Filled::Yes } else { Filled::No };
         }
 
         frame = match entry.frame() {
             Ok(frame) => frame,
-            Err(FrameError::FrameNotPresent) => return false,
-            Err(FrameError::HugeFrame) => return false,
+            Err(FrameError::FrameNotPresent) => return Filled::No,
+            Err(FrameError::HugeFrame) => return Filled::No,
         };
     }
 
-    true
+    Filled::Yes
 }
 
 use x86_64:: structures::paging::{
@@ -851,6 +855,12 @@ fn kernel_image_index() -> usize {
     usize::from(VirtAddr::from_ptr(&FRAME_ALLOCATOR as *const _).p4_index())
 }
 
+/// The addresses under the L4 entry that has the map of all physical memory.
+fn window(physical_memory_offset: VirtAddr) -> core::ops::Range<u64> {
+    let start = physical_memory_offset.as_u64() & !((1 << 39) - 1);
+    start..start.saturating_add(1 << 39)
+}
+
 /// Whether the kernel's own page tables map anything in the 2 MiB region
 /// containing `addr`, so a program may not map there. In low memory (L4
 /// entry 0, which every process shares with the kernel) a user mapping
@@ -860,12 +870,17 @@ fn kernel_image_index() -> usize {
 /// its threads' kernel stacks, and the physical-memory window. A program
 /// mapping over the heap range would make mapping a new thread's kernel
 /// stack there fail (a kernel panic on `fork`), and would turn a stray
-/// heap access under its page table into a read of its own memory.
+/// heap access under its page table into a read of its own memory. All 512 GiB
+/// of the window's L4 entry count, as every address space has the same tables
+/// under it, not only as much as there's memory.
 pub fn kernel_uses_region(addr: u64, physical_memory_offset: VirtAddr) -> bool {
     use x86_64::structures::paging::PageTableFlags;
 
     // All the heap may grow into, not only what it has.
     if (crate::allocator::HEAP_START & !0x1F_FFFF..crate::allocator::HEAP_START + crate::allocator::HEAP_MAX).contains(&addr) {
+        return true;
+    }
+    if window(physical_memory_offset).contains(&addr) {
         return true;
     }
     let mut table = unsafe { table_at(kernel_l4_frame(), physical_memory_offset) };
@@ -1026,7 +1041,8 @@ pub fn unmap_user_pages(l4_frame: PhysFrame, start: u64, count: u64, physical_me
             let frame = PhysFrame::containing_address(entry.addr());
             entry.set_unused();
             gone.add(frame);
-        } else if past_end(flags) || zero_fill(flags) {
+        } else if past_end(flags) || zero_fill(flags) || file_page(flags) {
+            forget_file_page(entry);
             entry.set_unused();
         }
         true
@@ -1322,10 +1338,10 @@ pub fn find_free_range(
         // The kernel's own regions (its heap above all, which a program's
         // table maps only where its threads' kernel stacks are), in the
         // 2 MiB granules `kernel_uses_region` refuses.
-        let mut kernel = None;
+        let mut kernel = Some(window(offset)).filter(|window| start < window.end && window.start < end).map(|window| window.end);
         let (from, to) = (start & !0x1F_FFFF, (end + 0x1F_FFFF) & !0x1F_FFFF);
         walk_range(kernel_l4_frame(), from, to.min(crate::elf::USER_LIMIT), offset, &mut |addr, _| {
-            kernel = Some((addr & !0x1F_FFFF) + 0x20_0000);
+            kernel = kernel.max(Some((addr & !0x1F_FFFF) + 0x20_0000));
             false
         });
         if let Some(next) = kernel {
@@ -1395,6 +1411,17 @@ pub fn map_zero_fill(l4_frame: PhysFrame, addr: u64, offset: VirtAddr, writable:
 /// page-aligned `addr` in the address space rooted at `l4_frame`, which
 /// must have nothing there.
 fn map_marker(l4_frame: PhysFrame, addr: u64, offset: VirtAddr, marker: x86_64::structures::paging::PageTableFlags) -> bool {
+    map_marker_with(l4_frame, addr, offset, PhysAddr::new(0), marker)
+}
+
+/// The same, with something in place of the frame's address.
+fn map_marker_with(
+    l4_frame: PhysFrame,
+    addr: u64,
+    offset: VirtAddr,
+    instead: PhysAddr,
+    marker: x86_64::structures::paging::PageTableFlags,
+) -> bool {
     use x86_64::structures::paging::{Page, PageTableFlags};
     let Ok(page) = VirtAddr::try_new(addr).map(Page::<Size4KiB>::containing_address) else { return false };
     if kernel_uses_region(addr, offset) {
@@ -1404,11 +1431,55 @@ fn map_marker(l4_frame: PhysFrame, addr: u64, offset: VirtAddr, marker: x86_64::
     // Never as present, not even for a moment: another core may be running
     // the program.
     let mut mapper = unsafe { OffsetPageTable::new(table_at(l4_frame, offset), offset) };
-    let nowhere = PhysFrame::containing_address(PhysAddr::new(0));
-    map_whole(&mut mapper, page, nowhere, marker - PageTableFlags::PRESENT).is_ok_and(|flush| {
+    let instead = PhysFrame::containing_address(instead);
+    map_whole(&mut mapper, page, instead, marker - PageTableFlags::PRESENT).is_ok_and(|flush| {
         flush.ignore();
         true
     })
+}
+
+/// Put a `FILE_PAGE` marker for page `index` of `file` at page-aligned `addr`
+/// in the address space rooted at `l4_frame`, which must have nothing there.
+/// `flags` are what the page has when it's touched, without PRESENT and
+/// USER_ACCESSIBLE. False as for `map_past_end`, and if the file is too long.
+pub fn map_file_page(
+    l4_frame: PhysFrame,
+    addr: u64,
+    offset: VirtAddr,
+    file: &crate::mapped::Held,
+    index: u64,
+    flags: x86_64::structures::paging::PageTableFlags,
+) -> bool {
+    file.entry(index).is_some_and(|entry| map_counted(l4_frame, addr, offset, entry, FILE_PAGE | flags))
+}
+
+/// Say that the address space rooted at `l4_frame` runs `file`: with a marker
+/// above all that a program can use (src/mapped.rs).
+pub fn map_program(l4_frame: PhysFrame, offset: VirtAddr, file: &crate::mapped::Held) -> bool {
+    map_counted(l4_frame, crate::elf::USER_LIMIT, offset, file.program(), FILE_PAGE | INACCESSIBLE)
+}
+
+/// Take that marker away: nothing runs there any more.
+pub fn unmap_program(l4_frame: PhysFrame, offset: VirtAddr) {
+    if let Some(entry) = leaf_entry(l4_frame, crate::elf::USER_LIMIT, offset) {
+        forget_file_page(entry);
+        entry.set_unused();
+    }
+}
+
+/// Put a `FILE_PAGE` marker there that has been counted (src/mapped.rs).
+fn map_counted(
+    l4_frame: PhysFrame,
+    addr: u64,
+    offset: VirtAddr,
+    entry: PhysAddr,
+    flags: x86_64::structures::paging::PageTableFlags,
+) -> bool {
+    let done = map_marker_with(l4_frame, addr, offset, entry, flags);
+    if !done {
+        crate::mapped::let_go(entry);
+    }
+    done
 }
 
 /// Whether new pages can go on after the program's page at page-aligned
@@ -1484,6 +1555,129 @@ pub fn populate_zero_fill(addr: VirtAddr) -> bool {
         x86_64::instructions::tlb::flush(VirtAddr::new(page));
         true
     })
+}
+
+/// What came of giving a page its contents.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Filled {
+    Yes,
+    /// There's nothing there that could be.
+    No,
+    /// It's a file's, and can't be read just now, with interrupts off.
+    Later,
+    /// They can't be had: the disk failed, the file has become shorter, or
+    /// there's no memory.
+    Failed,
+}
+
+/// How many pages one fault maps at most, those around it that are in memory
+/// already: programs seldom stay within a page.
+const AROUND: usize = 16;
+
+/// Give the `FILE_PAGE` at `addr` in the active address space its page, from
+/// the page cache or the disk, and the ones around it theirs if they're in the
+/// cache. Called with the program's page table active, as `populate_zero_fill`
+/// is, but with interrupts on, as it may have to wait for the disk: with them
+/// off it's `Later`.
+///
+/// While it waits, another of the program's threads may touch the same page, or
+/// unmap it, or map something else there. So the entry is looked at again
+/// before it's changed, and if it isn't what it was, that's `Yes` too: whoever
+/// asked tries again, and finds what's there now.
+pub fn populate_file_page(addr: VirtAddr) -> Filled {
+    use x86_64::registers::control::Cr3;
+    use x86_64::instructions::interrupts;
+
+    let active = Cr3::read().0;
+    if active == kernel_l4_frame() || !file_page_at(addr) {
+        return Filled::No;
+    }
+    if !interrupts::are_enabled() {
+        return Filled::Later;
+    }
+    let offset = physical_memory_offset();
+    let page = addr.as_u64() & !0xfff;
+    crate::scheduler::with_kernel_page_table(|| {
+        // The file, and what the entries around the page are, all of one table.
+        let first = page & !(AROUND as u64 * 4096 - 1);
+        let own = ((page - first) / 4096) as usize;
+        let mut entries: [Option<PageTableEntry>; AROUND] = [const { None }; AROUND];
+        let found = interrupts::without_interrupts(|| {
+            let usable = |entry: &PageTableEntry| file_page(entry.flags()) && !entry.flags().contains(INACCESSIBLE);
+            for (i, copy) in entries.iter_mut().enumerate() {
+                *copy = leaf_entry(active, first + i as u64 * 4096, offset).filter(|entry| usable(entry)).map(|entry| entry.clone());
+            }
+            crate::mapped::file(entries[own].as_ref()?.addr())
+        });
+        // (Gone since, or something else by now: whoever asked looks again.)
+        let Some((file, index)) = found else { return Filled::Yes };
+        let Some(entry) = entries[own].take() else { return Filled::Yes };
+        let frame = match file.map_page(index, false) {
+            Ok(frame) => frame,
+            // As many have it already as can be counted: a copy, then.
+            Err(Error::OutOfMemory) if entry.flags().contains(PRIVATE_FILE) => match copy_of_page(&file, index) {
+                Some(frame) => frame,
+                None => return Filled::Failed,
+            },
+            Err(_) => return Filled::Failed,
+        };
+        put_file_page(active, page, &entry, frame, offset);
+
+        // Those of the same file, as many pages before or after as addresses.
+        let same = |i: usize, other: &PageTableEntry| {
+            let apart = (i as u64).wrapping_sub(own as u64).wrapping_mul(4096);
+            other.addr().as_u64() == entry.addr().as_u64().wrapping_add(apart)
+        };
+        let wanted = core::array::from_fn(|i| {
+            entries[i].as_ref().filter(|other| same(i, other)).map(|_| index.wrapping_add(i as u64).wrapping_sub(own as u64))
+        });
+        for (i, frame) in file.map_cached::<AROUND>(&wanted).into_iter().enumerate() {
+            if let (Some(frame), Some(entry)) = (frame, &entries[i]) {
+                put_file_page(active, first + i as u64 * 4096, entry, frame, offset);
+            }
+        }
+        Filled::Yes
+    })
+}
+
+/// Whether there's a `FILE_PAGE` marker at `addr` in the active address space,
+/// of a page that may be touched.
+pub fn file_page_at(addr: VirtAddr) -> bool {
+    let table = x86_64::registers::control::Cr3::read().0;
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        leaf_entry(table, addr.as_u64() & !0xfff, physical_memory_offset())
+            .is_some_and(|entry| file_page(entry.flags()) && !entry.flags().contains(INACCESSIBLE))
+    })
+}
+
+/// A frame of its own with page `index` of `file`.
+fn copy_of_page(file: &crate::cache::Inode, index: u64) -> Option<PhysFrame> {
+    let frame = GlobalFrameAllocator.allocate_frame()?;
+    let at = physical_memory_offset() + frame.start_address().as_u64();
+    let bytes = unsafe { &mut *at.as_mut_ptr::<[u8; 4096]>() };
+    bytes.fill(0);
+    if !matches!(file.read(index * 4096, bytes), Ok(count) if count != 0) {
+        unsafe { GlobalFrameAllocator.deallocate_frame(frame) };
+        return None;
+    }
+    Some(frame)
+}
+
+/// Turn the `FILE_PAGE` marker at `page` into a page with `frame`, if it's
+/// still `was`; if not, `frame` (or this share of it) is given back.
+fn put_file_page(table: PhysFrame, page: u64, was: &PageTableEntry, frame: PhysFrame, offset: VirtAddr) {
+    use x86_64::structures::paging::PageTableFlags;
+    let put = x86_64::instructions::interrupts::without_interrupts(|| {
+        let same = |entry: &&mut PageTableEntry| entry.addr() == was.addr() && entry.flags() == was.flags();
+        let Some(entry) = leaf_entry(table, page, offset).filter(same) else { return false };
+        let flags = (was.flags() - FILE_PAGE) | PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        entry.set_addr(frame.start_address(), flags);
+        crate::mapped::let_go(was.addr());
+        true
+    });
+    if !put {
+        unsafe { GlobalFrameAllocator.deallocate_frame(frame) };
+    }
 }
 
 /// Whether `addr` falls on a `PAST_END` marker in the active address
@@ -1698,6 +1892,9 @@ unsafe fn free_private_copy(
     let shift = 12 + 9 * (level as u32 - 1);
     for (i, (entry, kernel_entry)) in table.iter().zip(kernel_table.iter()).enumerate() {
         if !entry.flags().contains(PageTableFlags::PRESENT) {
+            if level == 1 {
+                forget_file_page(entry);
+            }
             continue;
         }
         let kernel_present = kernel_entry.flags().contains(PageTableFlags::PRESENT);
@@ -1777,6 +1974,9 @@ unsafe fn free_table(
     let shift = 12 + 9 * (level as u32 - 1);
     for (i, entry) in table.iter().enumerate() {
         if !entry.flags().contains(PageTableFlags::PRESENT) {
+            if level == 1 {
+                forget_file_page(entry);
+            }
             continue;
         }
         let child = entry.frame().expect("present page-table entry with no frame (huge page?)");
@@ -1932,7 +2132,7 @@ fn past_end(flags: x86_64::structures::paging::PageTableFlags) -> bool {
 /// Whether a leaf entry with `flags` is part of a mapping of the
 /// program's: a page of its own (`programs_page`) or a `PAST_END` marker.
 fn programs_entry(flags: x86_64::structures::paging::PageTableFlags) -> bool {
-    programs_page(flags) || past_end(flags) || zero_fill(flags)
+    programs_page(flags) || past_end(flags) || zero_fill(flags) || file_page(flags)
 }
 
 /// The page is the screen's, and writes to it are gathered and sent many at
@@ -2053,6 +2253,35 @@ pub(crate) fn user_table_flags() -> x86_64::structures::paging::PageTableFlags {
     PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE
 }
 
+/// Another bit in an entry that isn't present: a page of a file, which hasn't
+/// been touched yet, or not since it was mapped here. The entry's address says
+/// which page of which file (src/mapped.rs), and its other flags are those the
+/// page will have. `populate_file_page` turns it into a real page.
+pub const FILE_PAGE: x86_64::structures::paging::PageTableFlags =
+    x86_64::structures::paging::PageTableFlags::BIT_56;
+
+/// Whether a leaf entry with `flags` is a `FILE_PAGE` marker.
+fn file_page(flags: x86_64::structures::paging::PageTableFlags) -> bool {
+    !flags.contains(x86_64::structures::paging::PageTableFlags::PRESENT) && flags.contains(FILE_PAGE)
+}
+
+/// `entry` is about to go, or its table is: if it's a `FILE_PAGE` marker, the
+/// file has one less.
+fn forget_file_page(entry: &PageTableEntry) {
+    if file_page(entry.flags()) {
+        crate::mapped::let_go(entry.addr());
+    }
+}
+
+/// The flags of a page of a private file mapping: what's written to it stays
+/// the program's own.
+pub fn private_file(writable: bool, executable: bool) -> x86_64::structures::paging::PageTableFlags {
+    use x86_64::structures::paging::PageTableFlags;
+    PRIVATE_FILE
+        | if writable { COPY_ON_WRITE } else { PageTableFlags::empty() }
+        | if executable { PageTableFlags::empty() } else { no_execute() }
+}
+
 /// The address space for a `fork` child: a new address space
 /// (`new_address_space`) mapping every page the parent program can reach
 /// (every page mapped USER_ACCESSIBLE) at the same address, sharing the
@@ -2094,6 +2323,10 @@ pub fn fork_address_space(l4_frame: PhysFrame) -> Option<(PhysFrame, OffsetPageT
         }
         if zero_fill(entry.flags()) {
             return map_marker(child_frame, addr, offset, entry.flags()); // still untouched in both
+        }
+        if file_page(entry.flags()) {
+            crate::mapped::another(entry.addr());
+            return map_counted(child_frame, addr, offset, entry.addr(), entry.flags());
         }
         let Ok(parent_frame) = entry.frame() else { return false };
         let mut flags = entry.flags() & keep;
@@ -2228,7 +2461,7 @@ pub struct Protection {
 pub fn protection_at(l4_frame: PhysFrame, addr: u64, physical_memory_offset: VirtAddr) -> Option<Protection> {
     use x86_64::structures::paging::PageTableFlags;
     let flags = leaf_entry(l4_frame, addr, physical_memory_offset)?.flags();
-    if !programs_page(flags) && !zero_fill(flags) {
+    if !programs_page(flags) && !zero_fill(flags) && !file_page(flags) {
         return None;
     }
     Some(Protection {
@@ -2309,7 +2542,7 @@ pub fn protect_user_pages(
             }
             return Ok(Some((page, new)));
         }
-        if !programs_page(flags) {
+        if !programs_page(flags) && !file_page(flags) {
             return Err(Error::OutOfMemory);
         }
         let frame = PhysFrame::<Size4KiB>::containing_address(frame.start_address());
@@ -2318,7 +2551,7 @@ pub fn protect_user_pages(
             new = (new - PageTableFlags::USER_ACCESSIBLE - PageTableFlags::WRITABLE - COPY_ON_WRITE) | INACCESSIBLE;
             return Ok(Some((page, new | no_execute())));
         }
-        new = (new - INACCESSIBLE) | PageTableFlags::USER_ACCESSIBLE;
+        new = (new - INACCESSIBLE) | PageTableFlags::USER_ACCESSIBLE; // (a marker's say nothing until it's present)
         if write {
             if !flags.intersects(PageTableFlags::WRITABLE | COPY_ON_WRITE) {
                 new |= if flags.contains(SHARED_MAPPING) {
@@ -2326,8 +2559,8 @@ pub fn protect_user_pages(
                         return Err(Error::AccessDenied);
                     }
                     PageTableFlags::WRITABLE // the same frame, written in place
-                } else if frame_is_shared(frame) {
-                    COPY_ON_WRITE
+                } else if file_page(flags) || frame_is_shared(frame) {
+                    COPY_ON_WRITE // (the frame it'll get is the page cache's)
                 } else {
                     PageTableFlags::WRITABLE
                 };

@@ -4,7 +4,8 @@
 // whichever system the program is for: never trusting the address.
 // ============================================================
 
-use crate::{memory, scheduler};
+use crate::memory::{self, Filled};
+use crate::scheduler;
 use x86_64::VirtAddr;
 
 /// Whether `[ptr, ptr + len)` is entirely mapped in the calling thread's
@@ -24,19 +25,28 @@ pub(crate) fn user_range_ok(ptr: u64, len: usize, need_write: bool) -> bool {
     match VirtAddr::try_new(ptr) {
         Ok(addr) => {
             let mapped = || memory::user_range_mapped(memory::physical_memory_offset(), addr, len, need_write);
+            let can_read = x86_64::instructions::interrupts::are_enabled();
             // If not, another of its threads may be putting something else
             // there just now: then wait for that, and look again. (Both
-            // questions at once, or it might be done in between.)
-            while !mapped() {
-                let wait = x86_64::instructions::interrupts::without_interrupts(|| {
-                    mapped() || scheduler::being_mapped(ptr, len as u64)
+            // questions at once, or it might be done in between.) What it put
+            // there may be a file's, still to be read.
+            loop {
+                match mapped() {
+                    Filled::Yes => return true,
+                    Filled::Failed => return false,
+                    Filled::Later if !can_read => return false,
+                    Filled::No | Filled::Later => {}
+                }
+                let wait = x86_64::instructions::interrupts::without_interrupts(|| match mapped() {
+                    Filled::Yes | Filled::Later => true,
+                    Filled::No => scheduler::being_mapped(ptr, len as u64),
+                    Filled::Failed => false,
                 });
                 if !wait {
                     return false;
                 }
                 scheduler::yield_now();
             }
-            true
         }
         Err(_) => false,
     }
@@ -73,15 +83,14 @@ const CHUNK: usize = 64 * 1024;
 /// program's threads may have unmapped it since it was checked, but can't
 /// with interrupts off. If it did, that's as if it had never been mapped.
 fn while_mapped(ptr: u64, len: usize, need_write: bool, copy: impl FnOnce()) {
-    let mapped = x86_64::instructions::interrupts::without_interrupts(|| {
-        let mapped = user_range_ok(ptr, len, need_write);
-        if mapped {
-            copy();
+    let mut copy = Some(copy);
+    while !x86_64::instructions::interrupts::without_interrupts(|| {
+        user_range_ok(ptr, len, need_write) && copy.take().is_some_and(|copy| { copy(); true })
+    }) {
+        // A page of a file mapped there meanwhile can't be read with them off.
+        if !user_range_ok(ptr, len, need_write) {
+            scheduler::kill_current_thread("syscall argument unmapped while in use");
         }
-        mapped
-    });
-    if !mapped {
-        scheduler::kill_current_thread("syscall argument unmapped while in use");
     }
 }
 

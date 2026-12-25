@@ -3089,6 +3089,30 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
                     (false, true) => crate::memory::COPY_ON_WRITE,
                     (false, false) => PageTableFlags::empty(),
                 };
+            // Read when it's touched, if it can only be read or is copied when
+            // it's written: a page whose changes go to the file needs its
+            // place on the disk now, as there's nobody to tell later that the
+            // disk is full.
+            let first = offset / PAGE_SIZE;
+            if !may_write
+                && let file::MmapSource::File(inode, _) = &*source
+                && let Some(held) = crate::mapped::hold(inode)
+            {
+                let end = inode.size().div_ceil(PAGE_SIZE);
+                for i in 0..pages {
+                    let at = start + i * PAGE_SIZE;
+                    let done = if first + i < end {
+                        crate::memory::map_file_page(table, at, physical, &held, first + i, flags)
+                    } else {
+                        crate::memory::map_past_end(table, at, physical)
+                    };
+                    if !done {
+                        crate::memory::unmap_user_pages(table, start, i, physical);
+                        return Err(ENOMEM);
+                    }
+                }
+                return Ok(());
+            }
             for i in 0..pages {
                 let frame = match source.page(offset / PAGE_SIZE + i, may_write) {
                     Ok(frame) => frame,

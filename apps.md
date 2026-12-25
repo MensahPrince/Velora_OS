@@ -39,14 +39,39 @@ On Linux this takes mounts, which Velora doesn't have. Here it's a rule of the p
 
 Tried in a virtual machine: Python (with its TLS and SQLite), Node, htop, file, and GNOME's calculator, which opens in about 2 seconds, with its menus, and the terminal `foot`, with its search field.
 
+## Starting large apps
+
+An app's program and libraries are read a part at a time, when the app first uses that part, as on Linux. Before, all of it was read at the start: for GNOME's calculator 191 MB, of which it uses less than half.
+
+Until it's touched, a page of a mapped file is only a note in the page table: which file, and which page of it (`src/mapped.rs`). The first touch brings that page and its neighbours from the page cache, or 128 KB around it from the disk. Processes that run the same program share its pages.
+
+Measured in QEMU, with a disk held to the speed of a USB stick (20 MB/s, 400 reads a second), 1 GB of memory, each program told only to say its version or do nothing:
+
+| | First start, before | First start, now | Read, before | Read, now |
+|---|---|---|---|---|
+| Python | 0.33 s | 0.23 s | 6 MB | 5 MB |
+| Node | 4.4 s | 2.3 s | 80 MB | 44 MB |
+| GNOME's calculator | 14.9 s | 4.2 s | 191 MB | 80 MB |
+
+The calculator's second start took 13.2 s before, as its libraries alone were more than the page cache may hold there; now it takes 0.2 s. With more memory it was only the first start that was slow.
+
+On a stick as slow as that, typing `velocity` right after the start brings the desktop in about 60% of the time it took. Once Velora has had a moment to read it ahead, there's no difference.
+
+Two older faults came to light, and are fixed: a program that crashed while its files were busy could stop everything for good (its end was dealt with while interrupts were off, so the disk's never came), and memory asked for at an address in the kernel's own map of memory was refused, which ended Node about one start in ten.
+
+What comes with it:
+
+- **A program that runs can't be written to** (`ETXTBSY`), as on Linux, since not all of it may have been read. It can be removed or replaced by another file of its name, which is what installing does.
+- **A file that's cut short, or a stick pulled out,** while a program uses it: touching what's gone ends the program with SIGBUS.
+- **Read when they're mapped, still:** files mapped to be written to for all to see, as such a page needs its place on the disk first, and the first and last page of each part of a program.
+
 ## What's missing
 
 - **Only root** can start them, because only root may change a program's root.
 - **Icons:** in Velora's menu, these apps only have a letter.
 - **No drawing with the graphics card.** GTK is told to do without (`GSK_RENDERER=cairo`).
-- **Whole libraries are read when a program starts,** not only the parts it uses. From a slow USB stick, a large app's first start will take a while.
 - `copy_file_range`, `unshare`, `statx`, `fadvise64` and a few other calls. Programs do without them so far.
 
 ## Tests
 
-`hometest` (what leads out of such a folder, and what doesn't), the `mremap` part of `vmtest`, and unit tests of the menu's list in `programs.rs`. By hand, in QEMU: no network, set-up cut short at three points, a disk too small for `gcc`, and starting the calculator from the menu. On a copy of a stick: installed, then updated twice; the apps stayed.
+`hometest` (what leads out of such a folder, and what doesn't), the `mremap` part of `vmtest`, `lazytest` (files read as they're touched: contents, private writes, `fork`, `mprotect`, system calls, files removed or cut short, threads, and programs that can't be written to; it passes on Linux too), and unit tests of the menu's list in `programs.rs`. By hand, in QEMU: no network, set-up cut short at three points, a disk too small for `gcc`, and starting the calculator from the menu. On a copy of a stick: installed, then updated twice; the apps stayed.
