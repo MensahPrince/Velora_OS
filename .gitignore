@@ -35,3 +35,6 @@
 # Built by scripts/build-tmux.sh, copied onto fs.img by build.rs.
 /disk/tmux
 /disk/terminfo/
+
+# Left by running cargo inside disk/velocity.
+/disk/velocity/target/
