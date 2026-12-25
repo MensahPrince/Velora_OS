@@ -1,7 +1,7 @@
 //! Pictures in memory, and drawing on them.
 
 /// From `left` and `top` up to, but without, `right` and `bottom`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Area {
     pub left: i32,
     pub top: i32,
@@ -14,6 +14,27 @@ impl Area {
 
     pub fn new(left: i32, top: i32, width: i32, height: i32) -> Area {
         Area { left, top, right: left + width, bottom: top + height }
+    }
+
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+
+    pub fn has(&self, x: i32, y: i32) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+
+    /// With `margin` more on every side.
+    pub fn grown(self, margin: i32) -> Area {
+        Area { left: self.left - margin, top: self.top - margin, right: self.right + margin, bottom: self.bottom + margin }
+    }
+
+    pub fn moved(self, x: i32, y: i32) -> Area {
+        Area { left: self.left + x, top: self.top + y, right: self.right + x, bottom: self.bottom + y }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -48,7 +69,8 @@ impl Area {
     }
 }
 
-/// Pixels, each 0xRRGGBB.
+/// Pixels, each 0xRRGGBB. In a window's picture, what's above that is how much
+/// of what's behind it is hidden, from 0 to 255.
 #[derive(Clone)]
 pub struct Picture {
     pub width: usize,
@@ -86,6 +108,14 @@ impl Picture {
         }
     }
 
+    /// Have `colour` over it there, hiding `much` of it, from 0 to 255.
+    pub fn tint(&mut self, x: i32, y: i32, colour: u32, much: u32) {
+        if (0..self.width as i32).contains(&x) && (0..self.height as i32).contains(&y) {
+            let pixel = &mut self.pixels[y as usize * self.width + x as usize];
+            *pixel = mix(*pixel, colour, much);
+        }
+    }
+
     /// Copy `area` from the same place in `other`, which is as big.
     pub fn copy(&mut self, other: &Picture, area: Area) {
         assert_eq!((self.width, self.height), (other.width, other.height));
@@ -110,11 +140,16 @@ impl Picture {
 
     /// `text` with its top left corner at (`x`, `y`). Where it is.
     pub fn text(&mut self, x: i32, y: i32, text: &str, colour: u32) -> Area {
+        self.text_within(x, y, text, colour, self.whole())
+    }
+
+    /// The same, but only what's in `clip` of it.
+    pub fn text_within(&mut self, x: i32, y: i32, text: &str, colour: u32, clip: Area) -> Area {
         let mut at = x;
         for character in text.chars() {
             for (row, bits) in glyph(character).enumerate() {
                 for column in 0..LETTER_WIDTH {
-                    if bits & 0x8000 >> column != 0 {
+                    if bits & 0x8000 >> column != 0 && clip.has(at + column, y + row as i32) {
                         self.set(at + column, y + row as i32, colour);
                     }
                 }
@@ -123,6 +158,15 @@ impl Picture {
         }
         Area::new(x, y, at - x, LETTER_HEIGHT)
     }
+}
+
+/// `much` of `above` over `below`, from 0 to 255.
+pub fn mix(below: u32, above: u32, much: u32) -> u32 {
+    let part = |shift: u32| {
+        let sum = (above >> shift & 0xFF) * much + (below >> shift & 0xFF) * (255 - much);
+        (sum + 127) / 255 << shift
+    };
+    part(16) | part(8) | part(0)
 }
 
 pub const LETTER_WIDTH: i32 = 8;
@@ -166,9 +210,15 @@ const ARROW: [&str; 19] = [
 
 /// Draw the pointer with its tip at (`x`, `y`). Where it is.
 pub fn draw_pointer(picture: &mut Picture, x: i32, y: i32) -> Area {
+    draw_arrow(picture, x, y, picture.whole())
+}
+
+/// The same, but only what's in `clip` of it.
+pub fn draw_arrow(picture: &mut Picture, x: i32, y: i32, clip: Area) -> Area {
     for (row, line) in ARROW.iter().enumerate() {
         for (column, dot) in line.bytes().enumerate() {
             match dot {
+                _ if !clip.has(x + column as i32, y + row as i32) => {}
                 b'#' => picture.set(x + column as i32, y + row as i32, 0x101010),
                 b'.' => picture.set(x + column as i32, y + row as i32, 0xFFFFFF),
                 _ => {}

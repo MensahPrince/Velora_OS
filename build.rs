@@ -82,7 +82,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/personality/linux/mod.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest"), ("ptytest", "ptytest"), ("locktest", "locktest"), ("inotifytest", "inotifytest"), ("coretest", "coretest"), ("inputtest", "inputtest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest"), ("ptytest", "ptytest"), ("locktest", "locktest"), ("inotifytest", "inotifytest"), ("coretest", "coretest"), ("inputtest", "inputtest"), ("sharetest", "sharetest")];
 
 /// C programs built the same way but without a C library (`-nostdlib`):
 /// they start at their own `_start` and make raw syscalls. `bare` is what
@@ -117,7 +117,7 @@ const MINGW: &str = "x86_64-w64-mingw32-gcc";
 /// Velocity, the desktop (see velocity.md): a crate of its own, and its
 /// programs, which go in /bin.
 const VELOCITY: &str = "disk/velocity";
-const VELOCITY_PROGRAMS: &[&str] = &["pointer"];
+const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "pointer", "velocity"];
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of

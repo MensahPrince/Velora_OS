@@ -23,7 +23,7 @@ pub mod errno;
 
 use crate::this_core;
 use crate::error::Error;
-use errno::{EACCES, EAGAIN, EBADF, EEXIST, EFAULT, EINTR, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTTY, ENXIO, EOPNOTSUPP, EPERM, ERESTARTSYS, ESPIPE, ESRCH, ERANGE};
+use errno::{EACCES, EAGAIN, EBADF, EEXIST, EFAULT, EINTR, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTTY, ENXIO, EOPNOTSUPP, EPERM, ERESTARTSYS, ESPIPE, ESRCH, ERANGE};
 use crate::descriptor;
 use crate::locks;
 use crate::cred;
@@ -176,6 +176,7 @@ const SYS_GETITIMER: u64 = 36;
 const SYS_ALARM: u64 = 37;
 const SYS_SETITIMER: u64 = 38;
 const SYS_GETRANDOM: u64 = 318;
+const SYS_MEMFD_CREATE: u64 = 319;
 const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_UTIMES: u64 = 235;
@@ -469,6 +470,7 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         SYS_CLOCK_GETTIME => linux_clock_gettime(a1, a2),
         SYS_CLOCK_GETRES => linux_clock_getres(a1, a2),
         SYS_GETRANDOM => linux_getrandom(a1, a2, a3),
+        SYS_MEMFD_CREATE => linux_memfd_create(a1, a2),
         SYS_GETTIMEOFDAY => linux_gettimeofday(a1),
         SYS_NANOSLEEP => linux_nanosleep(1, 0, a1, a2),
         SYS_CLOCK_NANOSLEEP => linux_nanosleep(a1, a2, a3, a4),
@@ -1385,6 +1387,8 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     const F_SETFL: u64 = 4;
     const F_DUPFD_CLOEXEC: u64 = 1030;
     const F_GETPIPE_SZ: u64 = 1032;
+    const F_ADD_SEALS: u64 = 1033;
+    const F_GET_SEALS: u64 = 1034;
     const FD_CLOEXEC: u64 = 1;
     match cmd {
         F_DUPFD => process::dup(fd, arg, false),
@@ -1404,11 +1408,43 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             true => Ok(file::PIPE_CAPACITY as i64),
             false => Err(EBADF),
         }),
+        // What may still be done with shared memory (src/memfile.rs).
+        F_ADD_SEALS => kernel(|| match file::memory_file_of(fd)? {
+            (_, false) => Err(EPERM),
+            (file, true) => file.add_seals(arg as u32).map(|()| 0),
+        }),
+        F_GET_SEALS => kernel(|| Ok(file::memory_file_of(fd)?.0.seals() as i64)),
         // F_GETLK, F_SETLK and F_SETLKW, then the same for F_OFD_ locks.
         5..=7 => linux_record_lock(fd, cmd - 5, arg, false),
         36..=38 => linux_record_lock(fd, cmd - 36, arg, true),
         _ => -EINVAL,
     }
+}
+
+/// memfd_create(name, flags): a file that's only in memory, for sharing it
+/// (src/memfile.rs). The name is only for looking at.
+fn linux_memfd_create(name: u64, flags: u64) -> i64 {
+    const CLOSE_ON_EXEC: u64 = 1;
+    const MAY_SEAL: u64 = 2;
+    /// Whether it may be run as a program, which nothing here can be.
+    const NOT_A_PROGRAM: u64 = 8;
+    const A_PROGRAM: u64 = 16;
+    const LONGEST: usize = 249;
+    let flags = flags as u32 as u64;
+    if flags & !(CLOSE_ON_EXEC | MAY_SEAL | NOT_A_PROGRAM | A_PROGRAM) != 0 || flags & (NOT_A_PROGRAM | A_PROGRAM) == NOT_A_PROGRAM | A_PROGRAM {
+        return -EINVAL;
+    }
+    let mut text = [0; 256];
+    let name = match copy_c_string(name, &mut text) {
+        Ok(length) if length <= LONGEST => &text[..length],
+        Ok(_) | Err(ENAMETOOLONG) => return -EINVAL,
+        Err(errno) => return -errno,
+    };
+    kernel(|| {
+        let handle = file::memory_file(&alloc::string::String::from_utf8_lossy(name), flags & (MAY_SEAL | NOT_A_PROGRAM) != 0);
+        let fd = scheduler::fd_install(handle, flags & CLOSE_ON_EXEC != 0, 0).ok_or(EMFILE)?;
+        Ok(fd as i64)
+    })
 }
 
 /// ioctl(fd, request, arg): the requests any descriptor answers (FIONBIO,
@@ -2826,10 +2862,14 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
     });
     // Checked before MAP_FIXED unmaps anything, so a refused mapping
     // leaves the old one in place.
-    if let file::MmapSource::File(_, writable_fd) | file::MmapSource::Screen(_, writable_fd) = &*source {
+    if let file::MmapSource::File(_, writable_fd) | file::MmapSource::Shared(_, writable_fd) | file::MmapSource::Screen(_, writable_fd) = &*source {
         if shared && prot & PROT_WRITE != 0 && !*writable_fd {
             return -EACCES;
         }
+    }
+    let sealed = matches!(&*source, file::MmapSource::Shared(file, _) if with_kernel_page_table(|| !file.may_write()));
+    if sealed && shared && prot & PROT_WRITE != 0 {
+        return -EPERM;
     }
     let Some(length) = page_align_up(length) else { return -ENOMEM };
     if let file::MmapSource::Screen(screen, _) = &*source {
@@ -2921,7 +2961,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
             }
             Ok(())
         }
-        file::MmapSource::File(inode, writable_fd) => {
+        file::MmapSource::File(_, writable_fd) | file::MmapSource::Shared(_, writable_fd) => {
             let write = prot & PROT_WRITE != 0;
             if shared && write && !*writable_fd {
                 return Err(EACCES);
@@ -2929,7 +2969,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
             // A shared mapping of a file open for writing may be made
             // writable later (`mprotect`), so its pages are tracked for
             // write-back from the start.
-            let may_write = shared && *writable_fd;
+            let may_write = shared && *writable_fd && !sealed;
             let flags = executable
                 | if may_write { crate::memory::MAY_WRITE } else { PageTableFlags::empty() }
                 | if shared { PageTableFlags::empty() } else { crate::memory::PRIVATE_FILE }
@@ -2940,7 +2980,7 @@ fn linux_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u6
                     (false, false) => PageTableFlags::empty(),
                 };
             for i in 0..pages {
-                let frame = match inode.map_page(offset / PAGE_SIZE + i, may_write) {
+                let frame = match source.page(offset / PAGE_SIZE + i, may_write) {
                     Ok(frame) => frame,
                     Err(ENXIO) => {
                         // Past the end of the file: the rest are markers.

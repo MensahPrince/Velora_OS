@@ -37,6 +37,7 @@ use crate::cache;
 use crate::ext2::{self, Inode, Time};
 use crate::inotify;
 use crate::input;
+use crate::memfile::MemoryFile;
 use crate::fs::{self, Last, Locked, Walk};
 use crate::procfs;
 use crate::pty;
@@ -156,6 +157,8 @@ enum Contents {
     /// Made in memory when opened: a /proc file, or a file opened through
     /// Velora's own read-only `open`.
     Memory(Vec<u8>),
+    /// Shared memory (src/memfile.rs).
+    Shared(Arc<MemoryFile>),
     /// /dev/null: reads see end-of-file, writes vanish.
     Null,
     /// /dev/zero: reads fill the buffer with zeros, writes vanish.
@@ -223,7 +226,7 @@ impl Contents {
             Contents::Screen(_) => Some(DEV_SCREEN),
             // (It has a position, unlike the others.)
             Contents::Disk(_) | Contents::Stick(_) => None,
-            Contents::Cached(_) | Contents::Memory(_) => None,
+            Contents::Cached(_) | Contents::Memory(_) | Contents::Shared(_) => None,
         }
     }
 }
@@ -233,6 +236,7 @@ impl RegularFile {
         match &self.contents {
             Contents::Cached(inode) => inode.size() as usize,
             Contents::Memory(data) => data.len(),
+            Contents::Shared(file) => file.size() as usize,
             Contents::Disk(place) => place.bytes() as usize,
             Contents::Stick(file) => file.found().item.size as usize,
             Contents::Null | Contents::Zero | Contents::Random { .. } | Contents::Wifi(_) | Contents::Screen(_) => 0,
@@ -757,6 +761,23 @@ pub fn eventfd(count: u64, flags: u64, semaphore: bool) -> Handle {
     new_handle(Object::EventFd(alloc::boxed::Box::new(state)), O_RDWR | (flags & O_NONBLOCK), String::from("anon_inode:[eventfd]"))
 }
 
+/// A new file in memory only, which is called `name` in /proc/<pid>/fd.
+pub fn memory_file(name: &str, may_seal: bool) -> Handle {
+    let contents = Contents::Shared(Arc::new(MemoryFile::new(may_seal)));
+    let file = RegularFile { path: String::new(), contents, offset: 0, readable: true, writable: true };
+    new_handle(Object::File(file), O_RDWR, alloc::format!("/memfd:{name} (deleted)"))
+}
+
+/// The file in memory that `fd` is, and whether it's open for writing.
+/// InvalidArgument if it's something else.
+pub fn memory_file_of(fd: u64) -> Result<(Arc<MemoryFile>, bool), Error> {
+    let handle = handle(fd)?;
+    match &*handle.object.lock() {
+        Object::File(RegularFile { contents: Contents::Shared(file), writable, .. }) => Ok((file.clone(), *writable)),
+        _ => Err(Error::InvalidArgument),
+    }
+}
+
 /// A description for something that's only waited for.
 pub fn waitable(object: Arc<crate::waitable::Waitable>) -> Handle {
     let name = alloc::format!("anon_inode:[{}]", object.kind.name());
@@ -1139,6 +1160,7 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, Error> {
         Object::File(f) if f.readable => {
             let count = match &mut f.contents {
                 Contents::Cached(inode) => inode.read(f.offset as u64, buf)?,
+                Contents::Shared(file) => file.read(f.offset as u64, buf),
                 Contents::Memory(data) | Contents::Wifi(data) => {
                     let start = f.offset.min(data.len());
                     let count = (data.len() - start).min(buf.len());
@@ -1281,6 +1303,14 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, Error> {
         Object::Console | Object::Slave(_) => Ok(Written::ToTerminal),
         Object::Master(master) => master.write(data).map(Written::Count),
         Object::File(f) if f.writable => {
+            if let Contents::Shared(file) = &f.contents {
+                if flags & O_APPEND != 0 {
+                    f.offset = file.size() as usize;
+                }
+                let count = file.write(f.offset as u64, data)?;
+                f.offset += count;
+                return Ok(Written::Count(count));
+            }
             let Contents::Cached(inode) = &f.contents else {
                 match f.contents {
                     Contents::Random { .. } => crate::random::mix(data),
@@ -1463,6 +1493,11 @@ pub fn fstat(fd: u64) -> Result<Stat, Error> {
     let object = handle.object.lock();
     Ok(match &*object {
         Object::File(RegularFile { path, contents: Contents::Stick(file), .. }) => Stat::stick(path, file.found()),
+        // (It has no name.)
+        Object::File(RegularFile { contents: Contents::Shared(file), .. }) => {
+            let (size, sectors) = (file.size(), file.taken() / 512);
+            Stat { links: 0, size, sectors, ..Stat::other(ext2::S_IFREG | 0o777, file.number) }
+        }
         Object::File(f) => Stat::proc(&f.path, false),
         // (The same as `stat` says, which programs compare.)
         Object::Dir(d) => procfs::lookup(&d.path).map_or_else(|_| Stat::proc(&d.path, true), |node| Stat::node(&d.path, &node)),
@@ -1619,6 +1654,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, Error> {
         Object::File(f) => Ok(match &f.contents {
             Contents::Cached(inode) => (inode.size() as usize).saturating_sub(f.offset),
             Contents::Memory(data) => data.len().saturating_sub(f.offset),
+            Contents::Shared(file) => (file.size() as usize).saturating_sub(f.offset),
             Contents::Stick(file) => (file.found().item.size as usize).saturating_sub(f.offset),
             // Linux's FIONREAD only answers for regular files, leaving the
             // rest to the device: /dev/null and /dev/zero have no ioctl
@@ -1873,6 +1909,7 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), Error> {
                 handle.tell(inotify::IN_MODIFY);
                 Ok(())
             }
+            Contents::Shared(file) => file.set_size(length),
             // Not a regular file: InvalidArgument, as Linux's `do_ftruncate`.
             Contents::Memory(_) => Ok(()),
             _ => Err(Error::InvalidArgument),
@@ -2075,6 +2112,7 @@ pub fn sync(fd: u64) -> Result<(), Error> {
             fs::flush(false)
         }
         Object::Dir(_) => fs::flush(false),
+        Object::File(RegularFile { contents: Contents::Shared(_), .. }) => Ok(()),
         _ => Err(Error::InvalidArgument), // nothing to write, as on Linux
     }
 }
@@ -2115,10 +2153,24 @@ pub enum MmapSource {
     /// A file on the disk, through the page cache, and whether the
     /// descriptor is open for writing (a shared, writable mapping needs it).
     File(Arc<cache::Inode>, bool),
+    /// A file in memory, and the same.
+    Shared(Arc<MemoryFile>, bool),
     /// /dev/zero: the same as anonymous memory.
     Zero,
     /// /dev/fb0, and whether the descriptor is open for writing.
     Screen(crate::display::Screen, bool),
+}
+
+impl MmapSource {
+    /// Page `index` of a file (see `cache::Inode::map_page`). `writable`: it
+    /// may be written there, and others are to see that.
+    pub fn page(&self, index: u64, writable: bool) -> Result<x86_64::structures::paging::PhysFrame, Error> {
+        match self {
+            MmapSource::File(inode, _) => inode.map_page(index, writable),
+            MmapSource::Shared(file, _) => file.map_page(index, writable),
+            MmapSource::Zero | MmapSource::Screen(..) => Err(Error::NoSuchDevice),
+        }
+    }
 }
 
 /// The file behind `fd`, for `mmap`. AccessDenied if it isn't open for reading,
@@ -2132,6 +2184,7 @@ pub fn mmap_source(fd: u64) -> Result<MmapSource, Error> {
         Object::File(f) => match &f.contents {
             _ if access == O_WRONLY => Err(Error::AccessDenied),
             Contents::Cached(inode) => Ok(MmapSource::File(inode.clone(), access == O_RDWR)),
+            Contents::Shared(file) => Ok(MmapSource::Shared(file.clone(), access == O_RDWR)),
             Contents::Zero => Ok(MmapSource::Zero),
             Contents::Screen(screen) => Ok(MmapSource::Screen(*screen, access == O_RDWR)),
             _ => Err(Error::NoSuchDevice),

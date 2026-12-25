@@ -1,0 +1,287 @@
+//! The desktop: programs' windows on the screen, and the mouse and keyboard
+//! for them. It speaks Wayland with them.
+//!
+//! - `requests`: what programs ask for
+//! - `windows`: where windows are, and what the mouse and the keys do to them
+//! - `look`: how it looks
+//!
+//! What a program draws is copied when it says that it's done, so it can do
+//! what it likes with its own memory after that, and can't harm this one.
+
+pub mod look;
+mod requests;
+mod windows;
+
+use std::collections::BTreeMap;
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::{Duration, Instant};
+
+use crate::picture::{Area, Picture};
+use crate::protocol::{DISPLAY, callback, display, surface};
+use crate::sys;
+use crate::wire::{Arguments, Wire};
+use requests::Client;
+use windows::{Grab, Window};
+
+/// Where the desktop is shown.
+pub trait Output {
+    /// Show this part of `picture`, which is as big as the screen.
+    fn show(&mut self, picture: &Picture, area: Area);
+}
+
+/// What the mouse and keyboard say.
+pub trait Input {
+    /// What to wait for.
+    fn descriptors(&self) -> Vec<RawFd>;
+    /// Pass on what there is. False if it's all to end.
+    fn events(&mut self, desktop: &mut Desktop) -> io::Result<bool>;
+}
+
+/// A program, by the number it got when it came.
+type ClientId = usize;
+
+/// The shortest time between two pictures.
+const FRAME: Duration = Duration::from_millis(16);
+/// The most separate places that are drawn again at a time.
+const MOST_PLACES: usize = 8;
+
+pub struct Desktop {
+    width: i32,
+    height: i32,
+    clients: BTreeMap<ClientId, Client>,
+    next_client: ClientId,
+    /// From the one furthest behind to the one in front.
+    windows: Vec<Window>,
+    /// How many were opened, for where the next one goes.
+    opened: usize,
+    serial: u32,
+    start: Instant,
+    pointer: (i32, i32),
+    /// Which mouse buttons and keys are down.
+    buttons: Vec<u32>,
+    keys: Vec<u32>,
+    /// Caps Lock is on.
+    capitals: bool,
+    grab: Grab,
+    /// Whose surface the pointer is over, and who gets the keys.
+    over: Option<(ClientId, u32)>,
+    focus: Option<(ClientId, u32)>,
+    /// When and where the bar of a window was clicked last.
+    clicked: Option<(Instant, i32, i32)>,
+    background: Picture,
+    shown: Picture,
+    changed: Vec<Area>,
+    /// How the pointer looks: the edges it could pull.
+    shape: u32,
+    /// Whose round buttons the pointer is on.
+    lit: Option<(ClientId, u32)>,
+    /// Somebody asked for another window, by a click where there's nothing.
+    pub wants_more: bool,
+}
+
+impl Desktop {
+    pub fn new(width: usize, height: usize) -> Desktop {
+        let background = look::background(width, height);
+        Desktop {
+            width: width as i32,
+            height: height as i32,
+            clients: BTreeMap::new(),
+            next_client: 1,
+            windows: Vec::new(),
+            opened: 0,
+            serial: 0,
+            start: Instant::now(),
+            pointer: (width as i32 / 2, height as i32 / 2),
+            buttons: Vec::new(),
+            keys: Vec::new(),
+            capitals: false,
+            grab: Grab::None,
+            over: None,
+            focus: None,
+            clicked: None,
+            shown: background.clone(),
+            changed: vec![background.whole()],
+            background,
+            shape: 0,
+            lit: None,
+            wants_more: false,
+        }
+    }
+
+    /// Milliseconds, for programs to compare.
+    fn time(&self) -> u32 {
+        self.start.elapsed().as_millis() as u32
+    }
+
+    fn next_serial(&mut self) -> u32 {
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.serial
+    }
+
+    fn whole(&self) -> Area {
+        Area::new(0, 0, self.width, self.height)
+    }
+
+    /// `area` has to be drawn again.
+    fn change(&mut self, area: Area) {
+        let area = area.within(self.whole());
+        if area.is_empty() {
+            return;
+        }
+        // Together with those it touches: nothing is drawn twice.
+        let mut all = area;
+        while let Some(at) = self.changed.iter().position(|other| !other.within(all).is_empty()) {
+            all = all.with(self.changed.swap_remove(at));
+        }
+        self.changed.push(all);
+        if self.changed.len() > MOST_PLACES {
+            all = self.changed.drain(..).fold(Area::NONE, Area::with);
+            self.changed.push(all);
+        }
+    }
+
+    /// Have everything drawn again.
+    pub fn refresh(&mut self) {
+        self.change(self.whole());
+    }
+
+    pub fn connect(&mut self, socket: UnixStream) -> io::Result<()> {
+        let client = Client::new(Wire::new(socket)?);
+        self.clients.insert(self.next_client, client);
+        self.next_client += 1;
+        Ok(())
+    }
+
+    fn say(&mut self, who: ClientId, object: u32, code: u16, arguments: Arguments) {
+        if let Some(client) = self.clients.get_mut(&who) {
+            client.wire.say(object, code, arguments);
+        }
+    }
+
+    /// Hear what `who` has to say.
+    fn hear(&mut self, who: ClientId) {
+        let result = (|| -> Result<(), Gone> {
+            let client = self.clients.get_mut(&who).ok_or("it's gone")?;
+            let there = client.wire.receive()?;
+            for message in client.wire.messages()? {
+                self.request(who, &message)?;
+            }
+            if there { Ok(()) } else { Err(Gone) }
+        })();
+        // (What's wrong it has been told: see `request`.)
+        if let Err(Gone) = result {
+            self.forget(who);
+        }
+    }
+
+    /// It has ended, or is to be shut out.
+    fn forget(&mut self, who: ClientId) {
+        while let Some(at) = self.windows.iter().position(|window| window.client == who) {
+            self.remove_window(at);
+        }
+        if let Some(mut client) = self.clients.remove(&who) {
+            let _ = client.wire.send();
+        }
+        self.look_again();
+    }
+
+    /// Whether a picture is due: something changed, or a program waits to
+    /// draw its next one.
+    fn is_due(&self) -> bool {
+        !self.changed.is_empty() || self.windows.iter().any(|window| {
+            window.is_visible() && self.clients.get(&window.client).and_then(|client| client.surfaces.get(&window.surface)).is_some_and(|surface| !surface.callbacks.is_empty())
+        })
+    }
+
+    /// Draw what changed, and tell the programs that it's time for more.
+    pub fn draw(&mut self, output: &mut dyn Output) {
+        let changed = std::mem::take(&mut self.changed);
+        for &area in &changed {
+            self.shown.copy(&self.background, area);
+            let count = self.windows.len();
+            for index in 0..count {
+                self.draw_window(index, area);
+            }
+            let away: Vec<usize> = (0..count).filter(|&index| self.windows[index].is_away()).collect();
+            for (place, &index) in away.iter().enumerate() {
+                let at = look::shelf_place(self.width, self.height, place, away.len());
+                look::draw_on_shelf(&mut self.shown, at, &self.windows[index].title, area);
+            }
+            look::draw_pointer(&mut self.shown, self.pointer.0, self.pointer.1, self.shape, area);
+        }
+        for area in changed {
+            output.show(&self.shown, area);
+        }
+        let time = self.time();
+        for window in self.windows.iter().filter(|window| window.is_visible()) {
+            let Some(client) = self.clients.get_mut(&window.client) else { continue };
+            let Some(surface) = client.surfaces.get_mut(&window.surface) else { continue };
+            for id in std::mem::take(&mut surface.callbacks) {
+                client.wire.say(id, callback::DONE, Arguments::new().number(time));
+                client.wire.say(DISPLAY, display::DELETE_ID, Arguments::new().number(id));
+            }
+        }
+    }
+
+    fn send_all(&mut self) {
+        let gone: Vec<ClientId> = self.clients.iter_mut().filter_map(|(&who, client)| client.wire.send().is_err().then_some(who)).collect();
+        gone.into_iter().for_each(|who| self.forget(who));
+    }
+
+    /// Run until `input` says it's over, or `each`, which is asked every time
+    /// something happened.
+    pub fn run(&mut self, listener: &UnixListener, input: &mut dyn Input, output: &mut dyn Output, mut each: impl FnMut(&mut Desktop) -> io::Result<()>) -> io::Result<()> {
+        listener.set_nonblocking(true)?;
+        let mut last = Instant::now() - FRAME;
+        loop {
+            self.send_all();
+            let mut files = vec![(listener.as_raw_fd(), false)];
+            files.extend(input.descriptors().into_iter().map(|file| (file, false)));
+            let inputs = files.len();
+            let clients: Vec<ClientId> = self.clients.keys().copied().collect();
+            files.extend(self.clients.values().map(|client| (client.wire.descriptor(), client.wire.is_full())));
+            let due = self.is_due().then(|| FRAME.saturating_sub(last.elapsed()));
+            // (Now and then in any case, for who doesn't answer.)
+            let patience = due.map_or(1000, |time| time.as_millis() as u32);
+            let ready = sys::wait(&files, Some(patience))?;
+            if ready[0] {
+                match listener.accept() {
+                    Ok((socket, _)) => self.connect(socket)?,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if ready[1..inputs].contains(&true) && !input.events(self)? {
+                return Ok(());
+            }
+            for (who, _) in clients.into_iter().zip(&ready[inputs..]).filter(|(_, ready)| **ready) {
+                self.hear(who);
+            }
+            each(self)?;
+            if self.is_due() && last.elapsed() >= FRAME {
+                last = Instant::now();
+                self.draw(output);
+            }
+        }
+    }
+}
+
+/// A program whose connection is over. (What was wrong it was told.)
+struct Gone;
+
+impl From<&str> for Gone {
+    fn from(_: &str) -> Gone {
+        Gone
+    }
+}
+
+impl From<io::Error> for Gone {
+    fn from(_: io::Error) -> Gone {
+        Gone
+    }
+}
+
+/// `wl_surface.enter`: a window is on this screen.
+const ON_SCREEN: u16 = surface::ENTER;
