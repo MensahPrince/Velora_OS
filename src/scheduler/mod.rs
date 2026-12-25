@@ -1695,16 +1695,22 @@ pub fn close_file(fd: u64) -> bool {
 /// there's no thread-exit support yet, see the module docs on `Thread`).
 /// It joins the round-robin rotation immediately.
 pub fn spawn(entry: fn() -> !) {
+    spawn_with_stack(entry, STACK_SIZE);
+}
+
+/// The same, for one that nests deeper than others: with a stack of `size`
+/// bytes, whole pages.
+pub fn spawn_with_stack(entry: fn() -> !, size: usize) {
     // Disabled for the whole call, not just the SCHEDULER lock: this also
     // allocates the thread's stack, and holding the global allocator's own
     // lock with interrupts enabled would risk the timer ISR's scheduling
     // code trying to lock it too (see the ready_queue capacity note in
     // `init`).
     interrupts::without_interrupts(|| {
-        let layout = Layout::from_size_align(STACK_SIZE, 4096).unwrap();
+        let layout = Layout::from_size_align(size, 4096).unwrap();
         let stack_base = unsafe { alloc::alloc::alloc(layout) };
         assert!(!stack_base.is_null(), "kernel thread stack allocation failed");
-        let stack_pointer = unsafe { build_initial_stack(stack_base) };
+        let stack_pointer = unsafe { build_initial_stack(stack_base, size) };
 
         let mut guard = SCHEDULER.lock();
         let state = guard
@@ -1714,7 +1720,7 @@ pub fn spawn(entry: fn() -> !) {
         let id = free_slot(state).expect("thread table full (MAX_THREADS exceeded)");
         state.slot_generations[id] += 1;
 
-        fill_slot(state, id, Thread::new(stack_pointer, stack_base, STACK_SIZE, Some(entry), None, None));
+        fill_slot(state, id, Thread::new(stack_pointer, stack_base, size, Some(entry), None, None));
         state.make_ready(id);
     });
 }
@@ -1800,7 +1806,7 @@ fn spawn_isolated_inner(
         if stack_base.is_null() {
             return None;
         }
-        let stack_pointer = unsafe { build_initial_stack(stack_base) };
+        let stack_pointer = unsafe { build_initial_stack(stack_base, STACK_SIZE) };
 
         // This thread's kernel-mode stack lives in the shared kernel heap,
         // which the isolated address space otherwise can't see at all —
@@ -1905,10 +1911,10 @@ pub const INIT_PID: Pid = 1;
 /// `context::switch_to`'s doc comment for the frame layout this mirrors.
 ///
 /// # Safety
-/// `stack_base` must point to a live allocation of at least `STACK_SIZE`
+/// `stack_base` must point to a live allocation of at least `size`
 /// bytes, 16-byte aligned.
-unsafe fn build_initial_stack(stack_base: *mut u8) -> u64 {
-    let stack_end = unsafe { stack_base.add(STACK_SIZE) } as u64;
+unsafe fn build_initial_stack(stack_base: *mut u8, size: usize) -> u64 {
+    let stack_end = unsafe { stack_base.add(size) } as u64;
 
     // SysV requires RSP == 8 (mod 16) when a function is entered via
     // `call` (a 16-aligned RSP, minus the 8 bytes `call` just pushed). We

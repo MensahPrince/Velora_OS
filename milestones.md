@@ -78,14 +78,12 @@ None at the moment.
 - **A real PC:** Velora starts from a USB stick and runs from memory on two laptops (`stick.md`). The wired port works on one of them (`rtl8168.md`), Wi-Fi finds and joins networks on the other (`wifi.md`). It can't keep files yet.
 - **Power:** the power button, sleep, and an RTC alarm.
 - **More of the disks,** when something needs it: several commands at once (NCQ), disks plugged in while running, 4096-byte sectors, NVMe, and `/dev/sda` itself. See the end of `sata.md`.
-- **Mice and touchpads on real PCs.** On the HP (2026-12-24), neither its touchpad nor a mouse in a USB port moves the arrow in `pointer`. Velora only has a driver for mice on the old keyboard controller (PS/2, `src/mouse.rs`). Linux and ReactOS were read to see what's missing:
-  1. **USB mice: confirmed missing.** Both systems have a driver of their own for them (Linux's `usbhid`, ReactOS's `hidusb` and `mouhid`), on top of the USB controller's. Velora has the controller, and hubs on `feat/usb-cores`, but nothing that asks a mouse for its movements. Most mice offer a simple fixed format (the "boot protocol"), which is the place to start; wheels and extra buttons need the mouse's own description of its format read. USB keyboards can follow the same way.
-  2. **The HP's touchpad: its kind isn't known yet.** Linux has a driver for touchpads on I2C (`i2c-hid`), found through the firmware's ACPI tables (`PNP0C50`), and needs one for the I2C controller too. But it also lists several HP laptops whose touchpads answer on PS/2, so being an HP doesn't settle it. ReactOS's `drivers/` has nothing for I2C touchpads, so Linux is the one to learn from.
-     - To find out: `dmesg | grep mouse` on the HP. "none on the keyboard controller" points to I2C, though not for certain. "a mouse" means it's on PS/2 and the fault is in Velora's driver. The HP's ACPI tables would settle it.
-     - One thing to fix first: Linux waits up to 1 second for a touchpad to acknowledge a reset, and Velora 0.3 seconds (`send` in `src/mouse.rs`). A slow PS/2 touchpad would then be reported as "none" too.
-     - If it's I2C, it takes four parts: finding it in the ACPI tables (which means running their code), the I2C controller, its interrupt, and its format. That's much more than a USB mouse.
-  3. **Order:** USB mice first, since one driver serves both laptops, then the HP's touchpad. The ThinkPad's touchpad and red stick are on PS/2, and still to be tried.
-- **USB** (`usb.md`): the controller (xHCI) works in QEMU, and says what's plugged in, and reads sticks and the files on them (`/usb`), behind hubs too. Next is writing to them, then keyboards and mice.
+- **Mice and touchpads on real PCs.** On the HP (2026-12-24), neither its touchpad nor a mouse in a USB port moved the arrow in `pointer`. There are drivers for both now, tried in QEMU and not yet on a real PC:
+  1. **USB mice, keyboards and tablets** (`usb.md`), behind hubs too.
+  2. **Touchpads and touch screens on I2C** (`touchpad.md`), which is what the HP's touchpad most likely is. To check on the HP: `dmesg | grep -e touch -e mouse`.
+  3. **PS/2 touchpads** get the full second that some need to answer a reset. The ThinkPad's touchpad and red stick are of this kind, and still to be tried.
+  4. **Still missing:** gestures (two fingers to scroll, tapping), the lights on USB keyboards, gamepads, and the older USB controllers.
+- **USB** (`usb.md`): the controller (xHCI) says what's plugged in, reads sticks and the files on them (`/usb`), and has mice and keyboards, behind hubs too. Next is writing to sticks.
 
 ## Programs from Linux distributions
 
