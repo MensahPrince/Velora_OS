@@ -59,7 +59,7 @@ The ThinkPad's controller is an Intel Sunrise Point-LP (`8086:9d2f`), with 12 US
 
 When looked at, the stick and a slow (1.5 Mb/s) device for input were plugged into a hub, not into the laptop. So **hubs come before keyboards**, and a slow device behind a faster hub needs the controller to be told which hub and port it's behind.
 
-If Velora takes the controller, the firmware can no longer imitate an old keyboard for a USB one. Until there's a keyboard driver, a PC that has only a USB keyboard must be able to leave USB off.
+If Velora takes the controller, the firmware can no longer imitate an old keyboard for a USB one. So Velora has a driver for USB keyboards (below). Should it fail on a PC that has no other, `make-stick.sh -n` leaves USB off.
 
 ## Order
 
@@ -145,6 +145,18 @@ They came before writing, because the ThinkPad's stick is behind one. What's in 
 - **What can't be used** in a hub is cut off there, as it might listen at the address that the next new device has at first.
 - **Tried in QEMU:** both controllers; five hubs in a row; sticks, mice and hubs plugged in and pulled out, full hubs too, and more often than there are places; a stick, and a hub with one, pulled out during a read. All 157 files on FAT12, FAT16 and FAT32 volumes, behind two hubs, with the right checksums.
 - **QEMU can't show:** its hub is an old one, of 12 Mb/s. Faster ones, for USB 3 too, are only tested in what they say, and so is the way by which a fast hub talks to slow devices. The ThinkPad's hub is of that kind.
+
+## Mice, keyboards and tablets
+
+A device for input says what its reports look like: which bits are which button or key, and how far it moved. Velora reads that description, so wheels, extra buttons and odd formats work without knowing the model.
+
+- **`src/hid.rs`:** reads the description, and then the reports. It touches no hardware, and touchpads on I2C use it too (`touchpad.md`). `tests/hid.rs` has a real mouse's description among others.
+- **`src/hid/keys.rs`:** turns the keys into what an old keyboard would send, so everything above works as before. A held key repeats.
+- **`xhci/inputs.rs`:** up to eight reports are always asked for in advance, and read as soon as they come, also while a stick is being read.
+- **What's held when a device is pulled out** counts as let go.
+- **If a description makes no sense,** the simple fixed format that mice and keyboards also have is used.
+- **Tried in QEMU:** a keyboard and a mouse, directly and behind a hub; a tablet; held keys, wheel and buttons; pulled out with a key and a button held, and plugged in again; moving the mouse while a stick is read. In VirtualBox they're recognised with its USB 3 controller.
+- **Missing:** the lights on keyboards, gamepads, finer steps for wheels, and controllers older than USB 3, on which VirtualBox puts its mouse and keyboard by default (its old-style ones work instead).
 
 ## Trying it
 

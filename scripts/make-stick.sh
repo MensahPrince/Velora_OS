@@ -6,8 +6,8 @@
 #   scripts/make-stick.sh [-s SIZE] [-n]
 #
 #   -s SIZE   how big the volume in memory is, such as 1G (default: 256M)
-#   -n        leave USB alone: for a PC that has only a USB keyboard, which
-#             Velora has no driver for yet, but the firmware may help with
+#   -n        leave USB alone: for a PC that has only a USB keyboard, if
+#             Velora's driver fails there; the firmware may help with it
 #
 # It makes two things, for either way of getting it on a stick:
 #

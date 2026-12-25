@@ -423,6 +423,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // that handles packets, before anything that might use a socket.
     velora_os::net::init();
     velora_os::usb::init();
+    velora_os::i2c::init();
 
     // The interactive shell. With BusyBox on the disk, that's its `sh`,
     // run (and re-run whenever it exits) by `init_loop` below, a kernel

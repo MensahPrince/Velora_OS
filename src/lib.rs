@@ -65,6 +65,7 @@ pub mod entry;
 pub mod epoll;
 pub mod error;
 pub mod hid;
+pub mod i2c;
 pub mod inotify;
 pub mod input;
 pub mod socket;
@@ -266,3 +267,4 @@ pub fn hlt_loop() -> ! {
 extern crate alloc;
 
 pub mod allocator;
+pub mod aml;

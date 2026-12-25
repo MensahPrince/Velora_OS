@@ -34,7 +34,6 @@ It starts out like a Mac's, and gets a character of its own in step 4.
 
 ## What's missing in the kernel
 
-- **A mouse in a USB port:** it needs a driver, and the hubs from `feat/usb-cores`. The HP's touchpad hasn't been looked at.
 - **Shared memory without a file** (`memfd_create`).
 
 ## Steps
@@ -56,8 +55,8 @@ It starts out like a Mac's, and gets a character of its own in step 4.
 
 Type `pointer` at the shell. The left button draws, the right one wipes the screen, the wheel changes the brush, and Esc ends it. The corner shows what comes from the mouse and the keyboard.
 
-- **`src/mouse.rs`** gets the mouse on the keyboard controller going, and reads it: movements, up to five buttons, and a wheel. Touchpads speak the same language when nobody asks for more, so they work as plain mice: one finger, and no gestures.
-- **`src/input.rs`** gives programs every press, release and movement, in `/dev/input/event0` (keyboard) and `event1` (mouse), as Linux does.
+- **`src/mouse.rs`** gets the mouse on the keyboard controller going, and reads it: movements, up to five buttons, and a wheel. Touchpads speak the same language when nobody asks for more, so they work as plain mice: one finger, and no gestures. Mice in a USB port (`usb.md`) and touchpads on I2C (`touchpad.md`) have drivers of their own, and end up in the same events.
+- **`src/input.rs`** gives programs every press, release and movement, in `/dev/input/event0` (keyboard) and `event1` (mouse), as Linux does. `event2` is for what says where it is on the screen, not how far it moved: tablets, touch screens, and the mouse that virtual machines give.
 - **`src/display.rs`** lends the screen to one program, through `/dev/fb0`. The program has the pixels in its own memory.
 - **`disk/velocity`** is Velocity's own code, in Rust. So far it has the devices, drawing in memory, and `pointer`.
 
@@ -67,7 +66,7 @@ All of it is for root only, since who reads the keyboard reads passwords.
 
 ### Tests
 
-- **`/inputtest`** checks the three devices: what they say about themselves, who may have them alone, mapping the screen and sharing it with a child, that no memory is lost, and that the text comes back after an exit, a crash and a kill. `inputtest watch 20` prints events as they come. The numbers in it were compared with Linux's headers.
+- **`/inputtest`** checks the devices: what they say about themselves, who may have them alone, mapping the screen and sharing it with a child, that no memory is lost, and that the text comes back after an exit, a crash and a kill. `inputtest watch 20` prints events as they come. The numbers in it were compared with Linux's headers.
 - **In QEMU,** with a pretend mouse: drawing, buttons and wheel, checked in pictures; 400 movements in a row with one core and two other programs keeping it busy; a display in text mode, where `pointer` says there's no screen for it; and a crash of the kernel itself, whose message shows over the program's picture.
 - **`cargo test`** checks the packets, also cut short and out of step, and the keys' codes.
 - **From the stick,** under UEFI in QEMU, and in VirtualBox (where the mouse was found, but nothing could move it).

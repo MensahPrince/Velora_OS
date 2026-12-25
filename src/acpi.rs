@@ -6,10 +6,10 @@
 // firmware's tables say: UEFI gives the address of the first one (see
 // src/handoff.rs), and a BIOS leaves it where it can be searched for.
 //
-// What to write is in the "DSDT", which is a program for an interpreter
-// this kernel doesn't have. But it's a constant named _S5_ there, in every
-// firmware that small kernels are known to run on, so it's looked for by
-// its name.
+// What to write is in the "DSDT", which is a program (aml.rs runs those, for
+// src/i2c). But it's a constant named _S5_ there, in every firmware that
+// small kernels are known to run on, so it's looked for by its name: that
+// also works while the kernel is panicking.
 // ============================================================
 
 use alloc::vec::Vec;
@@ -55,9 +55,14 @@ static POWER_OFF: OnceCell<PowerOff> = OnceCell::uninit();
 const ENABLED: u16 = 1;
 const SLEEP: u16 = 1 << 13;
 
+/// The first table's address, or 0.
+static ROOT: AtomicU64 = AtomicU64::new(0);
+
 /// Read the tables. `root` is the first one's address, if the loader said.
 pub fn init(root: Option<u64>) {
-    let tables = root.or_else(search).and_then(read_tables).unwrap_or_default();
+    let root = root.or_else(search);
+    ROOT.store(root.unwrap_or(0), Ordering::Relaxed);
+    let tables = root.and_then(read_tables).unwrap_or_default();
     if let Some(address) = tables.iter().find(|table| table.starts_with(b"HPET")).and_then(|table| {
         // Its address, after what kind that is: 0 for memory.
         number::<8>(table, 44).filter(|_| table.get(40) == Some(&0))
@@ -219,6 +224,20 @@ fn finds_the_cores() {
     assert_eq!(list(&[]), [NONE; 4]);
 }
 
+/// The tables that are programs, for `aml::Programs`: the DSDT first.
+pub fn programs() -> Vec<Vec<u8>> {
+    let mut tables = read_tables(ROOT.load(Ordering::Relaxed)).unwrap_or_default();
+    let Some(first) = tables.iter().find(|table| table.starts_with(b"FACP")).and_then(|fixed| program_of(fixed)) else { return Vec::new() };
+    tables.retain(|table| table.starts_with(b"SSDT"));
+    tables.insert(0, first);
+    tables
+}
+
+/// The DSDT, which the FADT says the address of.
+fn program_of(fixed: &[u8]) -> Option<Vec<u8>> {
+    number::<8>(fixed, 140).filter(|address| *address != 0).or_else(|| number::<4>(fixed, 40)).and_then(table)
+}
+
 fn how_to_power_off(tables: &[Vec<u8>]) -> Option<PowerOff> {
     let fixed = tables.iter().find(|table| table.starts_with(b"FACP"))?;
 
@@ -235,7 +254,7 @@ fn how_to_power_off(tables: &[Vec<u8>]) -> Option<PowerOff> {
     controls[0]?;
     let (command, enable) = (number::<4>(fixed, 48)? as u16, *fixed.get(52)?);
 
-    let program = number::<8>(fixed, 140).filter(|address| *address != 0).or_else(|| number::<4>(fixed, 40)).and_then(table);
+    let program = program_of(fixed);
     let types = program.iter().chain(tables.iter().filter(|table| table.starts_with(b"SSDT"))).find_map(|program| off_types(program))?;
     Some(PowerOff { controls, types, enable: (command != 0 && enable != 0).then_some((command, enable)) })
 }
