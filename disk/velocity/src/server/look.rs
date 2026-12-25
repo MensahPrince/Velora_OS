@@ -1,7 +1,8 @@
-//! How it looks: the background, the frames around windows, and the shelf
-//! with those that were put away.
+//! How it looks: the background, and the frames around windows. (The bar and
+//! the menu are in `bar`.)
 
-use crate::picture::{Area, LETTER_HEIGHT, LETTER_WIDTH, Picture, mix};
+pub use crate::picture::mix;
+use crate::picture::{Area, LETTER_HEIGHT, LETTER_WIDTH, Picture};
 
 /// How high the bar above a window is.
 pub const TITLE: i32 = 30;
@@ -83,7 +84,7 @@ fn covered(area: Area, round: i32, x: i32, y: i32) -> f32 {
     (round as f32 + 0.5 - across.hypot(down)).clamp(0.0, 1.0)
 }
 
-fn draw_shadow(to: &mut Picture, outer: Area, in_front: bool, clip: Area) {
+pub fn draw_shadow(to: &mut Picture, outer: Area, in_front: bool, clip: Area) {
     let dark = if in_front { 120.0 } else { 70.0 };
     let strength = |far: f32| {
         let left = (1.0 - far / SHADOW as f32).max(0.0);
@@ -216,7 +217,7 @@ fn draw_bar(to: &mut Picture, frame: &Frame, clip: Area) {
     to.text_within(left, outer.top + (TITLE - LETTER_HEIGHT) / 2, &title, colour, clip);
 }
 
-fn shortened(text: &str, most: i32) -> String {
+pub fn shortened(text: &str, most: i32) -> String {
     let most = most.max(0) as usize;
     if text.chars().count() <= most {
         return text.to_string();
@@ -239,40 +240,64 @@ fn draw_disc(to: &mut Picture, x: i32, y: i32, round: f32, colour: u32, clip: Ar
     }
 }
 
-/// Evening, from the top down.
-pub fn background(width: usize, height: usize) -> Picture {
-    let mut picture = Picture::new(width, height);
-    for y in 0..height {
-        let mix = |from: usize, to: usize| ((from * (height - y) + to * y) / height) as u32;
-        picture.line_mut(y).fill(mix(0x1B, 0x5A) << 16 | mix(0x24, 0x3F) << 8 | mix(0x4A, 0x73));
-    }
-    let help = ["Right button: another terminal", "Alt+Tab: the next one", "Ctrl+Alt+Backspace: back to the text screen"];
-    for (row, words) in help.iter().enumerate() {
-        let left = (width as i32 - words.len() as i32 * LETTER_WIDTH) / 2;
-        picture.text(left, 20 + 20 * row as i32, words, 0x8E93B0);
-    }
-    picture
-}
-
-/// Where the shelf has place `index` of `count`, at the bottom of a screen of
-/// this size.
-pub fn shelf_place(width: i32, height: i32, index: usize, count: usize) -> Area {
-    const GAP: i32 = 10;
-    let each = ((width - GAP) / count.max(1) as i32 - GAP).clamp(1, 190);
-    let left = (width - (each + GAP) * count as i32 + GAP) / 2;
-    Area::new(left + (each + GAP) * index as i32, height - 44, each, 32)
-}
-
-pub fn draw_on_shelf(to: &mut Picture, area: Area, title: &str, clip: Area) {
+/// `much` of `colour` in `area`, with round corners.
+pub fn draw_panel(to: &mut Picture, area: Area, round: i32, colour: u32, much: u32, clip: Area) {
     let clip = clip.within(area).within(to.whole());
     for y in clip.top..clip.bottom {
         for x in clip.left..clip.right {
-            to.tint(x, y, BAR, (covered(area, ROUND, x, y) * 225.0) as u32);
+            to.tint(x, y, colour, (covered(area, round, x, y) * much as f32) as u32);
         }
     }
-    let title = shortened(title, (area.width() - 20) / LETTER_WIDTH);
-    let left = area.left + (area.width() - title.chars().count() as i32 * LETTER_WIDTH) / 2;
-    to.text_within(left, area.top + (area.height() - LETTER_HEIGHT) / 2, &title, WORDS, clip);
+}
+
+/// How much of Velora's V is at a place: across and down it goes from -1 to
+/// 1, and `sharp` is how many pixels that 1 is.
+pub fn part_of_mark(across: f32, down: f32, sharp: f32) -> f32 {
+    // Two strokes, which meet at the bottom.
+    let middle = (1.0 - down) / 2.0 * 0.76;
+    let away = (across.abs() - middle).abs() - 0.24;
+    let ends = down.abs() - 1.0;
+    (0.5 - away.max(ends) * sharp).clamp(0.0, 1.0)
+}
+
+/// For each of `settings::BACKGROUNDS`: the colour at the top and the bottom,
+/// and of the light on it.
+const SKIES: [[u32; 3]; crate::settings::BACKGROUNDS.len()] = [
+    [0x18204A, 0x5A3F73, 0xC06A8E],
+    [0x080C1C, 0x14233F, 0x2B5C8A],
+    [0x34466E, 0xC98A78, 0xFFD9A0],
+    [0x0E2420, 0x24513F, 0x7DB46C],
+    [0x241018, 0x6E2B22, 0xF08A3C],
+    [0x1B1C20, 0x34363D, 0x6D7380],
+];
+
+/// Background `which`: a sky with a light low on the right, and Velora's V,
+/// hardly to be seen.
+pub fn background(width: usize, height: usize, which: usize) -> Picture {
+    /// So that the steps between two colours don't show as stripes.
+    const GRAIN: [[f32; 4]; 4] = [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
+    let part = |colour: u32, shift: u32| (colour >> shift & 0xFF) as f32;
+    let sky = SKIES[which % SKIES.len()].map(|colour| [part(colour, 16), part(colour, 8), part(colour, 0)]);
+    let mut picture = Picture::new(width, height);
+    let size = height as f32 * 0.3;
+    for y in 0..height {
+        let down = y as f32 / height as f32;
+        let mark_down = (y as f32 - height as f32 * 0.52) / size;
+        for (x, pixel) in picture.line_mut(y).iter_mut().enumerate() {
+            let across = x as f32 / width as f32;
+            let far = ((across - 0.82) * 1.1).hypot((down - 1.05) * 1.3);
+            let light = (1.0 - far).max(0.0).powi(2) * 0.55;
+            let mark = if mark_down.abs() < 1.1 { part_of_mark((x as f32 - width as f32 / 2.0) / size, mark_down, size) * (0.075 - 0.03 * mark_down) } else { 0.0 };
+            let grain = (GRAIN[y % 4][x % 4] + 0.5) / 16.0;
+            let mix = |at: usize| {
+                let plain = sky[0][at] + (sky[1][at] - sky[0][at]) * down;
+                let lit = plain + (sky[2][at] - plain) * light;
+                (lit + (255.0 - lit) * mark + grain).min(255.0) as u32
+            };
+            *pixel = mix(0) << 16 | mix(1) << 8 | mix(2);
+        }
+    }
+    picture
 }
 
 /// Which way an edge can be pulled: as the numbers in `xdg_toplevel` have it.

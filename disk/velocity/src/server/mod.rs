@@ -3,11 +3,13 @@
 //!
 //! - `requests`: what programs ask for
 //! - `windows`: where windows are, and what the mouse and the keys do to them
+//! - `bar`: the bar at the top, and the menu
 //! - `look`: how it looks
 //!
 //! What a program draws is copied when it says that it's done, so it can do
 //! what it likes with its own memory after that, and can't harm this one.
 
+mod bar;
 pub mod look;
 mod requests;
 mod windows;
@@ -19,9 +21,13 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
 use crate::picture::{Area, Picture};
+use crate::programs::Program;
 use crate::protocol::{DISPLAY, callback, display, surface};
+use crate::settings::Settings;
 use crate::sys;
 use crate::wire::{Arguments, Wire};
+pub use bar::{Status, Wish};
+use bar::{Menu, Seen};
 use requests::Client;
 use windows::{Grab, Window};
 
@@ -77,13 +83,22 @@ pub struct Desktop {
     shape: u32,
     /// Whose round buttons the pointer is on.
     lit: Option<(ClientId, u32)>,
-    /// Somebody asked for another window, by a click where there's nothing.
-    pub wants_more: bool,
+    menu: Option<Menu>,
+    /// The bar and the menu as they were drawn last.
+    seen: Seen,
+    /// The Windows key went down, and nothing else since.
+    tapped: bool,
+    settings: Settings,
+    /// What the menu has, and what the bar says at its end.
+    pub programs: Vec<Program>,
+    pub status: Status,
+    /// What somebody chose that isn't the desktop's to do.
+    pub wishes: Vec<Wish>,
 }
 
 impl Desktop {
     pub fn new(width: usize, height: usize) -> Desktop {
-        let background = look::background(width, height);
+        let background = look::background(width, height, 0);
         Desktop {
             width: width as i32,
             height: height as i32,
@@ -106,7 +121,13 @@ impl Desktop {
             background,
             shape: 0,
             lit: None,
-            wants_more: false,
+            menu: None,
+            seen: Seen::default(),
+            tapped: false,
+            settings: Settings::default(),
+            programs: Vec::new(),
+            status: Status::default(),
+            wishes: Vec::new(),
         }
     }
 
@@ -140,6 +161,19 @@ impl Desktop {
             all = self.changed.drain(..).fold(Area::NONE, Area::with);
             self.changed.push(all);
         }
+    }
+
+    /// Do as was chosen.
+    pub fn set(&mut self, settings: Settings) {
+        if settings.background != self.settings.background {
+            self.background = look::background(self.width as usize, self.height as usize, settings.background);
+            self.refresh();
+        }
+        self.settings = settings;
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings
     }
 
     /// Have everything drawn again.
@@ -197,6 +231,7 @@ impl Desktop {
 
     /// Draw what changed, and tell the programs that it's time for more.
     pub fn draw(&mut self, output: &mut dyn Output) {
+        self.look_at_bar();
         let changed = std::mem::take(&mut self.changed);
         for &area in &changed {
             self.shown.copy(&self.background, area);
@@ -204,11 +239,7 @@ impl Desktop {
             for index in 0..count {
                 self.draw_window(index, area);
             }
-            let away: Vec<usize> = (0..count).filter(|&index| self.windows[index].is_away()).collect();
-            for (place, &index) in away.iter().enumerate() {
-                let at = look::shelf_place(self.width, self.height, place, away.len());
-                look::draw_on_shelf(&mut self.shown, at, &self.windows[index].title, area);
-            }
+            self.draw_bar(area);
             look::draw_pointer(&mut self.shown, self.pointer.0, self.pointer.1, self.shape, area);
         }
         for area in changed {
@@ -230,13 +261,14 @@ impl Desktop {
         gone.into_iter().for_each(|who| self.forget(who));
     }
 
-    /// Run until `input` says it's over, or `each`, which is asked every time
+    /// Run until `input` says it's over, or `each` with a false, which is asked every time
     /// something happened.
-    pub fn run(&mut self, listener: &UnixListener, input: &mut dyn Input, output: &mut dyn Output, mut each: impl FnMut(&mut Desktop) -> io::Result<()>) -> io::Result<()> {
+    pub fn run(&mut self, listener: &UnixListener, input: &mut dyn Input, output: &mut dyn Output, mut each: impl FnMut(&mut Desktop) -> io::Result<bool>) -> io::Result<()> {
         listener.set_nonblocking(true)?;
         let mut last = Instant::now() - FRAME;
         loop {
             self.send_all();
+            self.look_at_bar();
             let mut files = vec![(listener.as_raw_fd(), false)];
             files.extend(input.descriptors().into_iter().map(|file| (file, false)));
             let inputs = files.len();
@@ -259,7 +291,10 @@ impl Desktop {
             for (who, _) in clients.into_iter().zip(&ready[inputs..]).filter(|(_, ready)| **ready) {
                 self.hear(who);
             }
-            each(self)?;
+            if !each(self)? {
+                return Ok(());
+            }
+            self.look_at_bar();
             if self.is_due() && last.elapsed() >= FRAME {
                 last = Instant::now();
                 self.draw(output);

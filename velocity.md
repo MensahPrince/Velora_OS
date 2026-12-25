@@ -1,6 +1,6 @@
 # Velocity, Velora's desktop: the plan
 
-Windows on the screen, a pointer, and programs from Linux and Windows side by side. Steps 1 to 3, the pointer, windows and a terminal, are built. The rest isn't.
+Windows on the screen, a pointer, and programs from Linux and Windows side by side. Steps 1 to 4, the pointer, windows, a terminal and the desktop itself, are built. The rest isn't.
 
 ## How it would work
 
@@ -24,7 +24,7 @@ The Wayland part is our own, written in Rust from the protocol's description. No
 - **Windows programs** get theirs from our `user32.dll`, which leaves the frame to Velocity. Message boxes and the windows to open and save files come from our DLLs too, in the same look.
 - **The exception:** programs that insist on drawing their own title bar, such as many of GNOME's, and Chrome. Velocity must not add a second one. Where they let the desktop choose the buttons' order, it does.
 
-It starts out like a Mac's, and gets a character of its own in step 4.
+The frame is like a Mac's. The bar, the menu and the backgrounds are Velocity's own.
 
 ## What's there already
 
@@ -38,13 +38,12 @@ It starts out like a Mac's, and gets a character of its own in step 4.
 1. **The pointer** (built): the PS/2 mouse, events for programs, and the screen for one program. `pointer` moves an arrow about. To try on the ThinkPad.
 2. **Windows** (built): Velocity shows windows that can be moved, resized, closed and put in front, for its own test programs.
 3. **A terminal in a window** (built), so that everything Velora runs today can be used from the desktop.
-4. **The desktop itself:** a bar with a clock and the open windows, a way to start programs, a background, settings.
+4. **The desktop itself** (built): a bar with a clock and the open windows, a way to start programs, a background, settings.
 5. **Linux programs** made for Wayland, small ones first.
 6. **Windows programs with windows:** the first `user32.dll` and `gdi32.dll`. Exceptions and `LoadLibrary` probably come before that.
 
 ## Not decided
 
-- How it looks beyond the frame.
 - Whether Velora starts in the desktop or in the shell. The shell until the desktop is solid, with `velocity` to start it.
 - For the Windows side: writing those DLLs or adapting Wine's (see `notes.md`).
 
@@ -80,11 +79,12 @@ Type `velocity` at the shell. It opens a terminal, or the programs named after i
 | Move a window | Pull its title bar |
 | Change its size | Pull an edge or a corner |
 | Fill the screen, and back | The green button, or click the title bar twice |
-| Put it away | The yellow button. It waits at the bottom of the screen: click it there |
+| Put it away | The yellow button, or click it on the bar. Another click there brings it back |
 | Close it | The red button, or Alt+F4 |
 | Go to the next window | Alt+Tab |
 | Open another terminal | The right button, on the background |
-| Leave the desktop | Ctrl+Alt+Backspace |
+| Start a program | The Velora button or the Windows key, then click it, or type some of its name and press Enter |
+| Leave the desktop, restart, turn off | At the end of the same menu, twice to be sure. Ctrl+Alt+Backspace leaves at once |
 
 If a program doesn't answer, the second click on its red button, at least two seconds after the first, shuts it out.
 
@@ -107,7 +107,7 @@ If a program doesn't answer, the second click on its red button, at least two se
 - **5,800 messages of nonsense** from badly behaved connections: no crash, and nothing left open.
 - **On Velora in QEMU:** the same actions with a mouse, checked in pictures, and programs that end or are killed.
 - **`/sharetest`** checks the shared memory. It passes on Linux too.
-- **Not tried yet:** a real PC.
+- **On a real PC:** the HP (2026-12-25).
 
 ## The terminal, step 3
 
@@ -131,4 +131,34 @@ How it's built, in `disk/velocity/src/terminal`: `mod.rs` is the screen of chara
 - **900 random mixtures of text and escape sequences,** each also given to tmux, comparing the screens. The 22 that differ were looked at: they come from how tmux stores tabs, or are rare cases where this follows xterm.
 - **83 MB of garbage** with random sizes: no crash.
 - **On Velora in QEMU,** checked in pictures: colours, Neovim (also with its window pulled larger and filling the screen), tmux, Ctrl+C on a program that never stops, a held key, the wheel, and that nothing is left running after the window is closed. `cat` of 29,000 lines takes 0.03 s.
-- **Not tried yet:** a real PC.
+- **On a real PC:** the HP (2026-12-25).
+
+## The desktop itself, step 4
+
+- **The bar** at the top has the Velora button, the open windows in the order they were opened, the battery (if there is one: see `battery.md`) and the clock. A window that fills the screen by itself, as a film would, covers the bar. The Windows key brings it back with the menu.
+- **The menu** has the programs that can be started. Typing searches them, the arrows and Enter pick, and Esc closes it.
+- **`settings`** has six backgrounds, six colours, and the clock: 12 or 24 hours, and the time zone. A change counts at once. What's chosen is in `/etc/velocity/settings`, which can be edited by hand too. When Velora runs from a stick, it's gone when the PC is turned off, as all files are.
+
+**To add a program to the menu,** put a file that ends in `.desktop` in `/usr/share/applications`, as on Linux. The desktop sees it without a restart:
+
+    [Desktop Entry]
+    Type=Application
+    Name=Notes
+    Exec=/bin/nvim /home/velora/notes.md
+    Terminal=true
+
+How it's built: `server/bar.rs` works out before each picture what the bar and the menu show, and draws them again only if that has changed. `programs.rs` reads the `.desktop` files, `settings.rs` and `clock.rs` do what they're called, and `bin/velocity.rs` reads the battery and starts what was chosen.
+
+### Not there yet
+
+- Pictures as backgrounds, and programs' own icons: each has its first letter now.
+- The network, and a warning when the battery is nearly empty.
+- Summer time: the time zone is a fixed difference. It's for the desktop's clock only, and `date` in a shell still says UTC.
+- Windows side by side by pulling them to an edge, and other keys of one's own.
+
+### Tests
+
+- **On Linux, without a screen:** the bar and the menu by mouse and by keys, and that programs hear nothing of what's done there; turning off only after asking; full screen; 14 windows on the bar and 40 programs in the menu.
+- **About 23,000 random steps,** comparing the screen drawn bit by bit with one drawn afresh. With the test before, this found two mistakes, both fixed: the button's light and the menu's colour stayed as they were.
+- **On Velora in QEMU,** checked in pictures: starting programs, all of the settings, a made-up battery, leaving, coming back and turning off; and from the stick's image, by UEFI.
+- **Not tried yet:** a real PC. The version before this, with steps 1 to 3, works on the HP (2026-12-25).

@@ -42,7 +42,7 @@ If asking the firmware ever makes trouble on a PC, make a file `/etc/no-battery`
 - **QEMU** with made-up batteries (`-acpitable`): in mAh with a current below 0, in mWh, one that comes and goes, one that's not in this model, and one whose answers make no sense. This found a mistake: a number that a list only names was taken for 0.
 - **QEMU without a battery,** and started by UEFI, on the text screen and in a window.
 - **`velofetch` on Linux** with the files of made-up PCs: one put together by hand, one with three batteries, and one that tells nothing.
-- **Not tried yet:** a real PC running Velora, so also not the controller's ports on real hardware.
+- **On a real PC:** `velofetch` works on the HP (2026-12-25). Not tried on the ThinkPad.
 
 ## A crash at boot, found on the way
 

@@ -4,7 +4,7 @@
 
 use std::process::ExitCode;
 
-use velocity::client::{Event, Window};
+use velocity::client::{self, Event, Window};
 use velocity::devices::{ESCAPE, LEFT_BUTTON, RIGHT_BUTTON};
 use velocity::picture::{Area, LETTER_HEIGHT, Picture};
 
@@ -100,11 +100,5 @@ fn run(title: &str) -> std::io::Result<()> {
 
 fn main() -> ExitCode {
     let title = std::env::args().nth(1).unwrap_or("Drawing".to_string());
-    match run(&title) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("drawpad: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    client::end("drawpad", run(&title))
 }
