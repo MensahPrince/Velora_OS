@@ -23,11 +23,7 @@ use alloc::vec::Vec;
 pub fn spawn_program(path: &str, name: &str, args: &[u8]) -> Option<scheduler::Pid> {
     // The terminal before it can run: a shell that finds it has none goes on
     // without job control.
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        let pid = spawn_from_path(path, name, args)?;
-        crate::tty::give_to_session(pid);
-        Some(pid)
-    })
+    start(path, name, args, crate::tty::give_to_session)
 }
 
 /// The environment a program started by Velora's own `spawn` gets: where
@@ -52,6 +48,14 @@ fn default_environment() -> &'static [&'static [u8]] {
 }
 
 pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler::Pid> {
+    start(path, argv0, args, |_| ())
+}
+
+/// Start it, with `before` done to the new process before it can run.
+///
+/// Call this with interrupts on: it reads files. Whoever has the disk at the
+/// time may be asleep, and is only woken if the timer can come.
+fn start(path: &str, argv0: &str, args: &[u8], before: impl FnOnce(scheduler::Pid)) -> Option<scheduler::Pid> {
     // It has to be a program the caller may run, not only read. Unlike
     // `execve`, set-user-ID means nothing here: it runs as the caller.
     crate::file::access(path, crate::cred::EXECUTE as u64, true, true).ok()?;
@@ -72,9 +76,9 @@ pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler
     // kernel's own, per sys_spawn's CR3 switch above).
     let mut kernel_mapper = unsafe { memory::current_mapper(physical_memory_offset) };
     let brk_start = loaded.brk_start;
+    let exe = crate::file::open_program(path).ok().map(|(_, _, exe)| exe);
     // Interrupts off from starting the process until it's set up, so it
-    // can't run before then. (Velora's own syscalls already run with them
-    // off, but the init thread calls this with them on.)
+    // can't run before then. Nothing in here may wait for anything.
     x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = scheduler::spawn_user(
             loaded.entry,
@@ -91,9 +95,10 @@ pub fn spawn_from_path(path: &str, argv0: &str, args: &[u8]) -> Option<scheduler
         scheduler::set_regions_of(pid, loaded.regions);
         scheduler::init_user_memory(pid, brk_start, memory::MMAP_BASE);
         scheduler::set_identity_of(pid, scheduler::Identity::new(path.as_bytes(), &argv));
-        if let Ok((_, _, exe)) = crate::file::open_program(path) {
+        if let Some(exe) = exe {
             scheduler::set_exe_of(pid, exe);
         }
+        before(pid);
         Some(pid)
     })
 }
