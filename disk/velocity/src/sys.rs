@@ -17,6 +17,8 @@ unsafe extern "C" {
     fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
     fn sendmsg(socket: c_int, message: *const Message, flags: c_int) -> isize;
     fn statfs(path: *const c_char, answer: *mut [u64; 32]) -> c_int;
+    fn inotify_init1(flags: c_int) -> c_int;
+    fn inotify_add_watch(watcher: c_int, path: *const c_char, what: c_uint) -> c_int;
     fn gethostname(name: *mut c_char, length: usize) -> c_int;
     fn recvmsg(socket: c_int, message: *mut Message, flags: c_int) -> isize;
 }
@@ -37,6 +39,24 @@ pub fn tell(file: &impl AsRawFd, request: u64, value: u64) -> io::Result<()> {
 /// The request must be one that writes no more than a `T`.
 pub unsafe fn ask<T>(file: &impl AsRawFd, request: u64, answer: &mut T) -> io::Result<()> {
     worked(unsafe { ioctl(file.as_raw_fd(), request, answer as *mut T) }).map(drop)
+}
+
+/// A file that has something to read each time that something in one of these
+/// directories is written, comes or goes. Those that aren't there don't count.
+pub fn watch(directories: &[&Path]) -> io::Result<std::fs::File> {
+    const DONT_WAIT: c_int = 0o4000;
+    const CLOSE_ON_EXEC: c_int = 0o2000000;
+    /// Written and closed, moved away or here, deleted.
+    const CHANGES: c_uint = 0x8 | 0x40 | 0x80 | 0x200;
+    let watcher = unsafe { std::fs::File::from_raw_fd(worked(inotify_init1(DONT_WAIT | CLOSE_ON_EXEC))?) };
+    for directory in directories {
+        let path = CString::new(directory.as_os_str().as_bytes())?;
+        match worked(unsafe { inotify_add_watch(watcher.as_raw_fd(), path.as_ptr(), CHANGES) }) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(watcher)
 }
 
 /// How many bytes are free where `path` is, and how many there are.

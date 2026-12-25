@@ -1,0 +1,102 @@
+//! The programs that can be started from the desktop: each has a file that
+//! ends in `.desktop` and tells of it, as on Linux (freedesktop.org's "Desktop
+//! Entry Specification"), so those of Linux programs count too.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+pub const PLACES: [&str; 2] = ["/usr/share/applications", "/usr/local/share/applications"];
+const TERMINAL: &str = "/bin/terminal";
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Program {
+    pub name: String,
+    /// The program, and what it's told.
+    pub words: Vec<String>,
+    /// What its windows go by: its file's name, or its own if it's in a
+    /// terminal.
+    pub known_as: String,
+}
+
+/// All that are there, by name.
+pub fn find() -> Vec<Program> {
+    let files = PLACES.iter().filter_map(|place| fs::read_dir(place).ok()).flatten().flatten().map(|entry| entry.path());
+    let texts = files.filter(|path| path.extension().is_some_and(|end| end == "desktop")).filter_map(|path| fs::read_to_string(path).ok());
+    let mut programs: Vec<Program> = texts.filter_map(|text| read(&text, &is_there)).collect();
+    programs.sort_by_key(|program| program.name.to_lowercase());
+    programs
+}
+
+fn is_there(program: &str) -> bool {
+    let runs = |path: &Path| fs::metadata(path).is_ok_and(|about| about.is_file() && about.permissions().mode() & 0o111 != 0);
+    if program.contains('/') {
+        return runs(Path::new(program));
+    }
+    let path = std::env::var_os("PATH").unwrap_or("/bin:/usr/bin".into());
+    std::env::split_paths(&path).any(|place| runs(&place.join(program)))
+}
+
+fn read(text: &str, is_there: &dyn Fn(&str) -> bool) -> Option<Program> {
+    // (Other parts of the file are about something else.)
+    let lines = text.lines().skip_while(|line| line.trim() != "[Desktop Entry]").skip(1).take_while(|line| !line.starts_with('['));
+    let facts: Vec<(&str, &str)> = lines.filter_map(|line| line.split_once('=')).map(|(name, value)| (name.trim(), value.trim())).collect();
+    let fact = |wanted: &str| facts.iter().find(|(name, _)| *name == wanted).map(|(_, value)| *value);
+    let yes = |name: &str| fact(name) == Some("true");
+    if fact("Type") != Some("Application") || yes("NoDisplay") || yes("Hidden") {
+        return None;
+    }
+    let mut words = words(fact("Exec")?)?;
+    if !is_there(words.first()?) || !fact("TryExec").is_none_or(is_there) {
+        return None;
+    }
+    let name: String = fact("Name")?.chars().filter(|character| !character.is_control()).take(60).collect();
+    let mut known_as = words[0].rsplit('/').next().unwrap_or("").to_string();
+    if yes("Terminal") {
+        known_as = name.clone();
+        words.splice(..0, [TERMINAL, "--name", &name].map(String::from));
+    }
+    (!name.is_empty()).then_some(Program { name, words, known_as })
+}
+
+/// The words of a command. Those with spaces are in quotes, in which some
+/// characters have a backslash before them. `%f` and the like stand for files
+/// to open, of which there are none.
+fn words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quoted = false;
+    let mut rest = command.chars();
+    while let Some(character) = rest.next() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                word.get_or_insert_default();
+            }
+            '\\' if quoted => word.get_or_insert_default().push(rest.next()?),
+            ' ' | '\t' if !quoted => words.extend(word.take()),
+            '%' => {
+                if rest.next()? == '%' {
+                    word.get_or_insert_default().push('%');
+                }
+            }
+            character => word.get_or_insert_default().push(character),
+        }
+    }
+    words.extend(word);
+    (!quoted).then_some(words)
+}
+
+#[test]
+fn reads_what_files_tell() {
+    let all = |_: &str| true;
+    let text = "# a comment\n[Other]\nName=No\n[Desktop Entry]\nType=Application\nName = Notes\nName[de]=Notizen\nExec=/bin/vi \"a \\\"b\\\" c\" %F 100%%\nTerminal=true\n[Desktop Action New]\nExec=no\n";
+    let found = read(text, &all).unwrap();
+    assert_eq!((found.name.as_str(), found.words.join("|").as_str(), found.known_as.as_str()), ("Notes", "/bin/terminal|--name|Notes|/bin/vi|a \"b\" c|100%", "Notes"));
+    assert_eq!(read(&text.replace("Terminal", "Other"), &all).unwrap().known_as, "vi");
+    assert_eq!(read(text, &|_| false), None);
+    assert_eq!(read(&text.replace("Terminal", "NoDisplay"), &all), None);
+    for bad in ["", "Exec=", "Exec=\"open", "Exec=%", "Exec=\"\\"] {
+        assert_eq!(read(&format!("[Desktop Entry]\nType=Application\nName=x\n{bad}"), &all), None, "{bad}");
+    }
+}

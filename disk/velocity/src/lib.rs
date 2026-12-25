@@ -3,13 +3,18 @@
 //! - `server`: the desktop itself, which `velocity` runs
 //! - `client`: for programs that have a window
 //! - `wire`, `protocol`: Wayland, which the two speak
+//! - `programs`, `settings`, `clock`: what can be started, what can be chosen,
+//!   and the time
 //! - `devices`, `picture`, `sys`: the screen, drawing, and the system
 
 pub mod client;
+pub mod clock;
 pub mod devices;
 pub mod picture;
+pub mod programs;
 pub mod protocol;
 pub mod server;
+pub mod settings;
 pub mod sys;
 pub mod terminal;
 pub mod wire;

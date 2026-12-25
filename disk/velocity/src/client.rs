@@ -10,6 +10,7 @@ use std::os::fd::RawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use crate::picture::{Area, Picture};
@@ -102,6 +103,17 @@ pub fn address() -> io::Result<PathBuf> {
     Ok(place.join(display))
 }
 
+/// How a program ends. That the desktop has gone is no fault of its.
+pub fn end(name: &str, result: io::Result<()>) -> ExitCode {
+    match result {
+        Err(error) if error.kind() != io::ErrorKind::ConnectionAborted => {
+            eprintln!("{name}: {error}");
+            ExitCode::FAILURE
+        }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
 impl Window {
     /// Open a window with an inside of this size, if the desktop has nothing
     /// against it.
@@ -159,6 +171,9 @@ impl Window {
         window.wire.say(XDG_SURFACE, xdg_surface::GET_TOPLEVEL, number(TOPLEVEL));
         window.wire.say(FRAMES, decoration_manager::GET_TOPLEVEL_DECORATION, number(FRAME).number(TOPLEVEL));
         window.set_title(title);
+        // (Its program's name, by which the desktop knows it.)
+        let program = std::env::args().next().unwrap_or_default();
+        window.set_program(program.rsplit('/').next().unwrap_or(""));
         window.wire.say(SURFACE, surface::COMMIT, Arguments::new());
         while window.asked.is_none() {
             for message in window.wait(None)? {
@@ -179,8 +194,16 @@ impl Window {
         self.wire.say(TOPLEVEL, toplevel::SET_TITLE, Arguments::new().text(title));
     }
 
+    pub fn set_program(&mut self, name: &str) {
+        self.wire.say(TOPLEVEL, toplevel::SET_APP_ID, Arguments::new().text(name));
+    }
+
     pub fn set_least(&mut self, width: i32, height: i32) {
         self.wire.say(TOPLEVEL, toplevel::SET_MIN_SIZE, Arguments::new().signed(width).signed(height));
+    }
+
+    pub fn set_most(&mut self, width: i32, height: i32) {
+        self.wire.say(TOPLEVEL, toplevel::SET_MAX_SIZE, Arguments::new().signed(width).signed(height));
     }
 
     /// Have `area` of the picture shown, soon.

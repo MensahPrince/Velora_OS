@@ -43,6 +43,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Windows on the desktop: Velocity shows programs in windows that can be moved, resized, put away and closed, through Wayland.
 - `velofetch`: which system this is, on what PC, and how full the battery is, on any PC whose firmware tells (see `battery.md`). To check on the HP and the ThinkPad: `velofetch`, and `dmesg | grep power`.
 - A terminal in a window: everything that runs in Velora's shell can be used from the desktop.
+- The desktop itself: a bar with the open windows, the battery and a clock, a menu to start programs, and settings.
 
 ## Where we are
 

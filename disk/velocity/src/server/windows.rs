@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::look::{self, BOTTOM, LEFT, RIGHT, TITLE, TOP};
-use super::{ClientId, Desktop, ON_SCREEN};
+use super::{ClientId, Desktop, ON_SCREEN, Wish};
 use crate::picture::Area;
 use crate::protocol::{keyboard, pointer, toplevel, wm_base, xdg_surface};
 use crate::wire::Arguments;
@@ -34,6 +34,10 @@ pub struct Window {
     /// The program leaves the frame to the desktop.
     pub framed: bool,
     pub title: String,
+    /// Its program's name.
+    pub app: String,
+    /// Which it was of those that were opened, for its place on the bar.
+    pub number: usize,
     /// Its corner, with the frame.
     pub x: i32,
     pub y: i32,
@@ -52,7 +56,7 @@ pub struct Window {
     pub most: (i32, i32),
     /// It has something to show.
     pub open: bool,
-    /// Put away, by its yellow button.
+    /// Put away, by its yellow button: only the bar has it still.
     pub away: bool,
     /// Configurations that it hasn't acknowledged yet, and the mode in each;
     /// and what it has since the last picture.
@@ -72,10 +76,6 @@ pub struct Window {
 impl Window {
     pub fn is_visible(&self) -> bool {
         self.open && !self.away
-    }
-
-    pub fn is_away(&self) -> bool {
-        self.open && self.away
     }
 
     pub fn bar(&self) -> i32 {
@@ -132,6 +132,9 @@ const TAB: u32 = 15;
 const F4: u32 = 62;
 const CAPS_LOCK: u32 = 58;
 const ALT: u32 = 56;
+const WINDOWS: [u32; 2] = [125, 126];
+/// Those that only mean something with others, or lock.
+const HELD: [u32; 11] = [29, 97, 42, 54, 56, 100, 125, 126, 58, 69, 70];
 
 impl Desktop {
     pub(super) fn index_of(&self, key: (ClientId, u32)) -> Option<usize> {
@@ -142,13 +145,8 @@ impl Desktop {
         self.change(self.windows[index].reach());
     }
 
-    /// The shelf, before and after something is put there or taken away.
-    fn change_shelf(&mut self) {
-        self.change(Area { top: self.height - 48, ..self.whole() });
-    }
-
     /// Which window is in front.
-    fn front(&self) -> Option<usize> {
+    pub(super) fn front(&self) -> Option<usize> {
         self.windows.iter().rposition(Window::is_visible)
     }
 
@@ -180,6 +178,9 @@ impl Desktop {
 
     /// The window at (`x`, `y`), and what of it.
     fn window_at(&self, x: i32, y: i32) -> Option<(usize, Part)> {
+        if self.is_on_bar(x, y) {
+            return None;
+        }
         self.windows.iter().enumerate().rev().filter(|(_, window)| window.is_visible()).find_map(|(index, window)| {
             let outer = window.outer();
             let part = if outer.has(x, y) {
@@ -217,12 +218,13 @@ impl Desktop {
         const STEP: (i32, i32) = (56, 42);
         let place = self.opened as i32 % 7;
         self.opened += 1;
-        let (width, height) = (self.width, self.height);
+        let (width, height, room) = (self.width, self.height, self.room());
         let window = &mut self.windows[index];
         window.open = true;
+        window.number = self.opened;
         let outer = window.outer();
         window.x = (width / 10 + place * STEP.0).clamp(0, (width - outer.width()).max(0));
-        window.y = (height / 10 + place * STEP.1).clamp(0, (height - outer.height()).max(0));
+        window.y = (height / 10 + place * STEP.1).clamp(room.top, (height - outer.height()).max(room.top));
         let (who, id) = (window.client, window.surface);
         let screens = self.clients.get(&who).map(|client| client.outputs()).unwrap_or_default();
         for screen in screens {
@@ -234,7 +236,6 @@ impl Desktop {
     /// It has nothing to show any more.
     pub(super) fn close_window(&mut self, index: usize) {
         self.change_window(index);
-        self.change_shelf();
         let window = &mut self.windows[index];
         (window.open, window.away, window.configured, window.anchor, window.before) = (false, false, false, None, None);
         (window.mode, window.wanted, window.taken) = (Mode::Normal, Mode::Normal, None);
@@ -244,7 +245,6 @@ impl Desktop {
 
     pub(super) fn remove_window(&mut self, index: usize) {
         self.change_window(index);
-        self.change_shelf();
         let window = self.windows.remove(index);
         let key = (window.client, window.surface);
         if matches!(self.grab, Grab::Move(of, ..) | Grab::Resize(of, ..) | Grab::Button(of, _) if of == key) || self.grab == Grab::Inside && self.over == Some(key) {
@@ -256,12 +256,9 @@ impl Desktop {
         self.look_again();
     }
 
-    fn bring_to_front(&mut self, index: usize) {
+    pub(super) fn bring_to_front(&mut self, index: usize) {
         let mut window = self.windows.remove(index);
-        if window.away {
-            window.away = false;
-            self.change_shelf();
-        }
+        window.away = false;
         self.windows.push(window);
         self.change_window(self.windows.len() - 1);
         self.look_again();
@@ -270,7 +267,6 @@ impl Desktop {
     fn put_away(&mut self, index: usize) {
         self.windows[index].away = true;
         self.change_window(index);
-        self.change_shelf();
         self.look_again();
     }
 
@@ -337,7 +333,7 @@ impl Desktop {
     }
 
     pub(super) fn set_mode(&mut self, index: usize, mode: Mode) {
-        let (screen_width, screen_height) = (self.width, self.height);
+        let (screen_width, screen_height, room) = (self.width, self.height, self.room());
         let window = &mut self.windows[index];
         if window.wanted == mode {
             // It's to be told in any case.
@@ -351,7 +347,7 @@ impl Desktop {
         window.anchor = None;
         let (width, height) = match mode {
             Mode::Normal => window.before.map_or((0, 0), |area| (area.width(), area.height())),
-            Mode::Maximized => (screen_width, screen_height - if window.framed { TITLE } else { 0 }),
+            Mode::Maximized => (room.width(), room.height() - if window.framed { TITLE } else { 0 }),
             Mode::Fullscreen => (screen_width, screen_height),
         };
         self.configure(index, width, height);
@@ -359,6 +355,7 @@ impl Desktop {
 
     /// A window's program has drawn it, with an inside of this size.
     pub(super) fn drawn(&mut self, index: usize, width: i32, height: i32, from: (i32, i32)) {
+        let top = self.room().top;
         let window = &mut self.windows[index];
         let (old, old_mode) = (window.reach(), window.mode);
         window.waiting = false;
@@ -371,7 +368,8 @@ impl Desktop {
                     window.before = None;
                 }
                 (Mode::Normal, None) => {}
-                _ => (window.x, window.y) = (0, 0),
+                (Mode::Maximized, _) => (window.x, window.y) = (0, top),
+                (Mode::Fullscreen, _) => (window.x, window.y) = (0, 0),
             }
         }
         (window.width, window.height, window.from) = (width, height, from);
@@ -402,7 +400,9 @@ impl Desktop {
         if key != (window.client, window.surface) || window.waiting {
             return;
         }
-        let (x, y) = (self.pointer.0 - from.0, self.pointer.1 - from.1);
+        // (Its own bar doesn't go under the desktop's.)
+        let highest = if edges & TOP != 0 { self.room().top - area.top } else { i32::MIN };
+        let (x, y) = (self.pointer.0 - from.0, (self.pointer.1 - from.1).max(highest));
         let along = |size: i32, moved: i32, first: u32, last: u32| {
             if edges & first != 0 { size - moved } else if edges & last != 0 { size + moved } else { size }
         };
@@ -437,10 +437,10 @@ impl Desktop {
                     return self.pull_down(index, x);
                 }
                 self.change_window(index);
-                let height = self.height;
+                let (height, top) = (self.height, self.room().top);
                 let window = &mut self.windows[index];
                 // (Its bar stays in reach.)
-                (window.x, window.y) = (to.0 - x, (to.1 - y).clamp(0, height - 10));
+                (window.x, window.y) = (to.0 - x, (to.1 - y).clamp(top, (height - 10).max(top)));
                 window.anchor = None;
                 self.change_window(index);
             }
@@ -455,6 +455,7 @@ impl Desktop {
                 }
             }
             Grab::None | Grab::Inside | Grab::Nothing => {
+                self.point_at_menu();
                 self.look_under_pointer();
                 if let Some((who, surface)) = self.over
                     && let Some((x, y)) = self.place_on(surface, who)
@@ -472,7 +473,7 @@ impl Desktop {
     /// A window that fills the screen is pulled by its bar: it's as large as
     /// before again, under the pointer.
     fn pull_down(&mut self, index: usize, on_bar: i32) {
-        let (pointer, screen) = (self.pointer, self.width);
+        let (pointer, screen, top) = (self.pointer, self.width, self.room().top);
         let window = &mut self.windows[index];
         if window.wanted == Mode::Normal {
             return; // It's about to be.
@@ -480,9 +481,9 @@ impl Desktop {
         if let Some(before) = window.before {
             // At the same place on the bar, relatively.
             let left = pointer.0 - on_bar * before.width() / screen.max(1);
-            window.before = Some(Area::new(left, 0, before.width(), before.height()));
+            window.before = Some(Area::new(left, top, before.width(), before.height()));
             let key = (window.client, window.surface);
-            self.grab = Grab::Move(key, pointer.0 - left, pointer.1);
+            self.grab = Grab::Move(key, pointer.0 - left, pointer.1 - top);
         }
         self.set_mode(index, Mode::Normal);
     }
@@ -555,6 +556,7 @@ impl Desktop {
     }
 
     pub fn button(&mut self, code: u32, down: bool) {
+        self.tapped = false;
         if down == self.buttons.contains(&code) {
             return;
         }
@@ -582,13 +584,14 @@ impl Desktop {
     fn press(&mut self, code: u32) {
         self.grab = Grab::Nothing;
         let (x, y) = self.pointer;
-        // The shelf is in front of everything.
-        let away: Vec<usize> = (0..self.windows.len()).filter(|&index| self.windows[index].is_away()).collect();
-        if let Some(place) = (0..away.len()).find(|&place| look::shelf_place(self.width, self.height, place, away.len()).has(x, y)) {
-            return self.bring_to_front(away[place]);
+        // The bar is in front of everything.
+        if self.press_bar(code == LEFT_BUTTON) {
+            return;
         }
         let Some((index, part)) = self.window_at(x, y) else {
-            self.wants_more |= code == RIGHT_BUTTON;
+            if code == RIGHT_BUTTON {
+                self.wishes.push(Wish::Terminal);
+            }
             return;
         };
         let key = (self.windows[index].client, self.windows[index].surface);
@@ -723,6 +726,9 @@ impl Desktop {
         const STEP: f64 = 15.0;
         const WHEEL: u32 = 0;
         const DOWN: u32 = 0;
+        if self.wheel_menu(steps) {
+            return;
+        }
         let Some((who, _)) = self.over else { return };
         let time = self.time();
         for id in self.pointers(who) {
@@ -769,16 +775,29 @@ impl Desktop {
         if down == self.keys.contains(&code) {
             return;
         }
+        if WINDOWS.contains(&code) {
+            if !down && std::mem::take(&mut self.tapped) {
+                self.toggle_menu();
+            } else {
+                self.tapped = down;
+            }
+        } else if down {
+            self.tapped = false;
+        }
         let before = self.modifiers();
         let with_alt = self.keys.contains(&ALT);
         if down && with_alt && (code == TAB || code == F4) {
             // (Its release then isn't passed on either.)
+            self.close_menu();
             match (code, self.front()) {
                 (TAB, _) => self.next_window(),
                 (_, Some(index)) => self.ask_to_close(index),
                 _ => {}
             }
             return;
+        }
+        if down && self.menu.is_some() && !HELD.contains(&code) {
+            return self.key_for_menu(code);
         }
         if down { self.keys.push(code) } else { self.keys.retain(|key| *key != code) }
         self.capitals ^= down && code == CAPS_LOCK;

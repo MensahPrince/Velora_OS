@@ -117,7 +117,7 @@ const MINGW: &str = "x86_64-w64-mingw32-gcc";
 /// Velocity, the desktop (see velocity.md): a crate of its own, and its
 /// programs, which go in /bin.
 const VELOCITY: &str = "disk/velocity";
-const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "pointer", "terminal", "velocity", "velofetch"];
+const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "pointer", "settings", "terminal", "velocity", "velofetch"];
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of
@@ -193,6 +193,18 @@ ListenAddress 0.0.0.0
 Subsystem sftp /usr/libexec/sftp-server
 SetEnv LANG=C.UTF-8
 ";
+
+/// What the desktop's menu has, as files in `/usr/share/applications`: a name,
+/// the command, and whether it needs a terminal. It leaves out those whose
+/// program isn't there.
+const MENU: &[(&str, &str, &str, bool)] = &[
+    ("terminal", "Terminal", "/bin/terminal", false),
+    ("nvim", "Neovim", "/bin/nvim", true),
+    ("drawpad", "Drawing", "/bin/drawpad", false),
+    ("settings", "Settings", "/bin/settings", false),
+    ("top", "What's running", "/bin/top", true),
+    ("velofetch", "About this PC", "/bin/sh -c \"velofetch; echo 'Enter closes this.'; read -r line\"", true),
+];
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -453,6 +465,10 @@ fn build_fs_image(
     // (which write /etc/resolv.conf).
     for (name, contents, mode) in ETC_FILES {
         tree.write(&format!("etc/{name}"), contents.as_bytes(), *mode)?;
+    }
+    for (file, name, command, terminal) in MENU {
+        let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={command}\nTerminal={terminal}\n");
+        tree.write(&format!("usr/share/applications/{file}.desktop"), text.as_bytes(), 0o644)?;
     }
     tree.write("bin/netcheck", NETCHECK_SCRIPT.as_bytes(), 0o755)?;
     tree.write("usr/share/udhcpc/default.script", UDHCPC_SCRIPT.as_bytes(), 0o755)?;

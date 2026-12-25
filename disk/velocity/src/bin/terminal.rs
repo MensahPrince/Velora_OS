@@ -1,5 +1,5 @@
-//! terminal [PROGRAM ARGUMENT ...]: a window with a shell, or another program
-//! that needs a terminal.
+//! terminal [--name NAME] [PROGRAM ARGUMENT ...]: a window with a shell, or
+//! another program that needs a terminal, which the desktop then knows by NAME.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -8,7 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
-use velocity::client::{Event, Window};
+use velocity::client::{self, Event, Window};
 use velocity::devices::{LEFT_BUTTON, RIGHT_BUTTON};
 use velocity::picture::{LETTER_HEIGHT, LETTER_WIDTH};
 use velocity::sys;
@@ -146,9 +146,12 @@ impl Session {
     }
 }
 
-fn run(program: &[String]) -> io::Result<()> {
+fn run(program: &[String], name: Option<&str>) -> io::Result<()> {
     let across = |letters: usize, letter: i32| (letters as i32 * letter + MARGIN * 2) as usize;
-    let mut window = Window::open(TITLE, across(SIZE.0, LETTER_WIDTH), across(SIZE.1, LETTER_HEIGHT))?;
+    let mut window = Window::open(name.unwrap_or(TITLE), across(SIZE.0, LETTER_WIDTH), across(SIZE.1, LETTER_HEIGHT))?;
+    if let Some(name) = name {
+        window.set_program(name);
+    }
     window.set_least(across(20, LETTER_WIDTH) as i32, across(4, LETTER_HEIGHT) as i32);
     let size = paint::fits(window.picture.width, window.picture.height);
     let master = start(program, size)?;
@@ -168,7 +171,7 @@ fn run(program: &[String]) -> io::Result<()> {
             Event::File => {
                 there = session.exchange()?;
                 if let Some(title) = session.terminal.take_title() {
-                    window.set_title(if title.is_empty() { TITLE } else { &title });
+                    window.set_title(if title.is_empty() { name.unwrap_or(TITLE) } else { &title });
                 }
             }
             Event::Size => {
@@ -214,14 +217,12 @@ fn run(program: &[String]) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let mut program: Vec<String> = std::env::args().skip(1).collect();
+    let mut name = None;
+    if program.len() >= 2 && program[0] == "--name" {
+        name = program.drain(..2).nth(1);
+    }
     if program.is_empty() {
         program = vec![std::env::var("SHELL").unwrap_or("/bin/sh".to_string())];
     }
-    match run(&program) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("terminal: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    client::end("terminal", run(&program, name.as_deref()))
 }

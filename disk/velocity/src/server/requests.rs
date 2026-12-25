@@ -539,6 +539,8 @@ impl Desktop {
                     height: 0,
                     from: (0, 0),
                     part: None,
+                    app: String::new(),
+                    number: 0,
                     mode: Mode::Normal,
                     wanted: Mode::Normal,
                     before: None,
@@ -607,15 +609,14 @@ impl Desktop {
             toplevel::SET_TITLE => {
                 let title: String = arguments.text()?.chars().filter(|character| !character.is_control()).take(200).collect();
                 self.windows[index].title = title;
-                let window = &self.windows[index];
-                let (area, away) = (window.outer(), window.is_away());
-                if away {
-                    self.change(Area { top: self.height - 48, ..self.whole() });
-                } else if window.is_visible() {
-                    self.change(area);
+                if self.windows[index].is_visible() {
+                    self.change(self.windows[index].outer());
                 }
             }
-            toplevel::SET_PARENT | toplevel::SET_APP_ID | toplevel::SHOW_WINDOW_MENU => {}
+            toplevel::SET_APP_ID => {
+                self.windows[index].app = arguments.text()?.chars().filter(|character| !character.is_control()).take(200).collect();
+            }
+            toplevel::SET_PARENT | toplevel::SHOW_WINDOW_MENU => {}
             toplevel::MOVE => self.hand_over(index, 0),
             toplevel::RESIZE => {
                 let (_, _, edges) = (arguments.number()?, arguments.number()?, arguments.number()?);
