@@ -266,6 +266,18 @@ impl State {
         Ok(page)
     }
 
+    /// Have page `index` cached, for a program that touched it: read together
+    /// with those around it, before it too, as programs jump back and forth in
+    /// their code. Only a start: `page` says whether it's there.
+    fn read_around(&mut self, index: u64) {
+        if self.pages.contains_key(&index) {
+            return;
+        }
+        let window = index - index % READ_AHEAD;
+        let start = (window..index).rev().take_while(|i| !self.pages.contains_key(i)).last().unwrap_or(index);
+        let _ = self.page(start);
+    }
+
     /// Write every dirty page back. With `mapped`, also those a program has
     /// mapped shared and writable: whether they changed can't be seen, so
     /// that says they did.
@@ -500,6 +512,7 @@ impl Inode {
         if index * PAGE_SIZE as u64 >= state.size {
             return Err(Error::NothingThere);
         }
+        state.read_around(index);
         state.page(index)?;
         if shared_writable {
             // Writes to it can't fail later, so it needs its blocks now.
@@ -519,10 +532,24 @@ impl Inode {
     }
 }
 
+impl Inode {
+    /// Those of `wanted` pages that are cached, as `map_page` gives them; the
+    /// others aren't read.
+    pub fn map_cached<const N: usize>(&self, wanted: &[Option<u64>; N]) -> [Option<PhysFrame>; N] {
+        let state = lock(&self.state);
+        let end = state.size.div_ceil(PAGE_SIZE as u64);
+        core::array::from_fn(|i| {
+            let page = wanted[i].filter(|&index| index < end).and_then(|index| state.pages.get(&index))?;
+            memory::share_frame(page.frame).then_some(page.frame)
+        })
+    }
+}
+
 /// Write back every file with pages a shared mapping may have changed.
 /// Called on `munmap`, `msync`, `execve` and exit; does nothing unless a
 /// shared writable mapping has been made.
 pub fn sync_shared() {
+    crate::mapped::sweep();
     if SHARED_WRITABLE.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -554,6 +581,7 @@ pub fn sync_frames(frames: &[PhysFrame]) {
 
 /// Write back every cached file, and settle the disk: `sync`.
 pub fn sync_all() {
+    crate::mapped::sweep();
     let inodes: Vec<Arc<Inode>> = lock(&INODES).values().cloned().collect();
     for inode in inodes {
         let _ = inode.flush();
@@ -565,6 +593,7 @@ pub fn sync_all() {
 /// couple of seconds. What they've written through shared mappings isn't
 /// known, so that waits for `sync_shared` or `sync_all`.
 pub fn write_dirty() {
+    crate::mapped::sweep();
     if !CHANGED.swap(false, Ordering::Relaxed) {
         return;
     }

@@ -7,6 +7,7 @@ use lazy_static::lazy_static;
 // in src/interrupts.rs
 
 use crate::gdt;
+use crate::memory::Filled;
 use crate::kernel_lock::{self, Interrupt};
 use crate::this_core;
 
@@ -257,7 +258,7 @@ fn fault_name(vector: u64) -> &'static str {
 /// access (at the address: SEGV_MAPERR if nothing is mapped there,
 /// SEGV_ACCERR if the access isn't allowed) or a protection fault, SIGBUS
 /// for misalignment and segment faults.
-fn fault_signal(frame: &FaultFrame, cr2: u64) -> (u8, crate::signal::SigInfo) {
+fn fault_signal(frame: &FaultFrame, cr2: u64, unreadable: bool) -> (u8, crate::signal::SigInfo) {
     use crate::signal::*;
     let info = |code: i32, addr: u64| SigInfo { code, addr, ..SigInfo::default() };
     match frame.vector {
@@ -266,8 +267,8 @@ fn fault_signal(frame: &FaultFrame, cr2: u64) -> (u8, crate::signal::SigInfo) {
         14 => {
             let present = PageFaultErrorCode::from_bits_truncate(frame.error_code)
                 .contains(PageFaultErrorCode::PROTECTION_VIOLATION);
-            if !present && crate::memory::past_end_at(cr2) {
-                return (SIGBUS, info(BUS_ADRERR, cr2)); // a file mapping past the file's end
+            if unreadable || !present && crate::memory::past_end_at(cr2) {
+                return (SIGBUS, info(BUS_ADRERR, cr2)); // a file mapping past the file's end, or the disk failed
             }
             (SIGSEGV, info(if present { SEGV_ACCERR } else { SEGV_MAPERR }, cr2))
         }
@@ -320,6 +321,7 @@ extern "C" fn fault_body(frame: &mut FaultFrame) {
     use x86_64::registers::control::Cr2;
     let cr2 = if frame.vector == 14 { Cr2::read().as_u64() } else { 0 };
     let _kernel = Interrupt::enter(frame.cs);
+    let mut unreadable = false;
     if frame.vector == 14 {
         let error = PageFaultErrorCode::from_bits_truncate(frame.error_code);
         // Another thread of the program, on another core, may have come here
@@ -342,6 +344,21 @@ extern "C" fn fault_body(frame: &mut FaultFrame) {
         if crate::memory::populate_zero_fill(address) || crate::memory::populate_stack_page(address) {
             return;
         }
+        // A page of a file, touched for the first time. That may take a read
+        // from the disk, for which this goes on as a system call would, with
+        // interrupts on: only a program can have come here for it. (Whether
+        // there is one is asked with them off, together with all the rest:
+        // else another thread could put it there after it was looked for, and
+        // be done by the time it's asked if one is.)
+        if frame.cs & 3 == 3 && crate::memory::file_page_at(address) {
+            x86_64::instructions::interrupts::enable();
+            let filled = crate::memory::populate_file_page(address);
+            x86_64::instructions::interrupts::disable();
+            match filled {
+                Filled::Failed => unreadable = true,
+                _ => return, // it tries again
+            }
+        }
     }
     if frame.cs & 3 != 3 {
         panic!(
@@ -353,7 +370,7 @@ extern "C" fn fault_body(frame: &mut FaultFrame) {
         crate::scheduler::yield_now();
         return; // it tries again
     }
-    let (signal, info) = fault_signal(frame, cr2);
+    let (signal, info) = fault_signal(frame, cr2, unreadable);
     crate::serial_println!(
         "[proc]  {} at rip {:#x} (address {:#x}): signal {}",
         fault_name(frame.vector), frame.rip, info.addr, signal

@@ -51,6 +51,10 @@ const CHANNEL_FUTEX: Channel = 0xF7 << 56;
 /// The channel waiters on the word at `addr` sleep on (see the top of this
 /// file).
 pub fn channel(addr: u64) -> Channel {
+    // (A page of a file has to be there to say where it is.)
+    if x86_64::instructions::interrupts::are_enabled() {
+        crate::memory::populate_file_page(VirtAddr::new_truncate(addr));
+    }
     let key = match crate::memory::shared_physical_address(VirtAddr::new_truncate(addr)) {
         Some(physical) => physical ^ 0x5348_4152_4544, // "SHARED": apart from private keys
         None => scheduler::current_page_table().start_address().as_u64().rotate_left(23) ^ addr,

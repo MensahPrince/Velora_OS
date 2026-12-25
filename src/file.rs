@@ -976,6 +976,9 @@ pub fn open_handle(path: &str, flags: u64, mode: u64) -> Result<Handle, Error> {
     let object = match inode.kind() {
         ext2::S_IFREG => {
             let cached = cache::open(number, inode.size);
+            if (writable || cut) && crate::mapped::runs(&cached) {
+                return Err(Error::Running);
+            }
             if writable && cut {
                 drop_set_ids(&mut volume, &who, number)?;
             }
@@ -2035,8 +2038,12 @@ pub fn truncate_path(path: &str, length: u64) -> Result<(), Error> {
             _ => return Err(Error::InvalidArgument),
         }
         who.may(&inode, cred::WRITE)?;
+        let cached = cache::open(number, inode.size);
+        if crate::mapped::runs(&cached) {
+            return Err(Error::Running);
+        }
         drop_set_ids(&mut volume, &who, number)?;
-        (cache::open(number, inode.size), walk)
+        (cached, walk)
     };
     cached.set_size(length)?;
     inotify::named(walk.parent, &walk.name, cached.number(), inotify::IN_MODIFY, false);

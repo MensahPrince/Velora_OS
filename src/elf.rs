@@ -68,7 +68,7 @@ pub const STACK_END: u64 = 0x0000_7FFF_FFFF_0000;
 const PROGRAM_LIMIT: u64 = 0x0000_7F80_0000_0000;
 /// One past the highest address a program can map anything at: the top of
 /// the user half (the stack and argument page included).
-pub const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+pub const USER_LIMIT: u64 = 0x0000_7FFF_FFFF_F000;
 
 /// Where a position-independent program (ET_DYN: static-PIE, or PIE with
 /// an interpreter) is loaded, as Linux's 0x5555_5555_4000 without its
@@ -255,6 +255,15 @@ impl<'a> ElfFile<'a> {
         let mut out = alloc::vec![0u8; len];
         self.read(offset, &mut out)?;
         Some(out)
+    }
+
+    /// The file, for mapping its pages without reading them. None if it's
+    /// only in memory.
+    fn hold(&self) -> Option<crate::mapped::Held> {
+        match &self.source {
+            Source::Bytes(_) => None,
+            Source::File(inode) => crate::mapped::hold(inode),
+        }
     }
 
     /// How long the file is.
@@ -452,6 +461,12 @@ fn load_segments_and_stack(
         }
         None => (program.entry, 0),
     };
+    // It can't be written to while it runs.
+    if let Some(file) = elf.hold()
+        && !memory::map_program(l4_frame, physical_memory_offset, &file)
+    {
+        return Err(Error::OutOfMemory);
+    }
     let phdr_vaddr = program.phdr;
     let phentsize = program.phentsize;
     let phnum = program.phnum;
@@ -544,6 +559,8 @@ fn map_image(
     // BSS pages past each segment's file data, given ZERO_FILL markers
     // once every segment is mapped (a later segment may start in one).
     let mut zero_fill: alloc::vec::Vec<(u64, u64, bool, bool)> = alloc::vec::Vec::new();
+    // The file, if its pages can be read later.
+    let later = elf.hold();
 
     let mut highest = 0u64;
     // Where the program headers themselves end up in memory, for AT_PHDR:
@@ -589,12 +606,39 @@ fn map_image(
         if p_offset.checked_add(p_filesz).is_none_or(|file_end| file_end > elf.size) {
             return Err(Error::NotAProgram);
         }
-        // Frames for the pages the file's bytes are in (the last one's
-        // tail zeroed); the pages after them only when touched.
+        // The pages wholly of the file's bytes are read when they're touched
+        // (`from`..`to`). The others that some of its bytes are in get their
+        // frames now, with zeros around those; the pages after them, when
+        // they're touched.
         let eager_end = if p_filesz == 0 { vaddr & !(PAGE_SIZE - 1) } else { align_up(vaddr + p_filesz, PAGE_SIZE).or_noexec()? };
         let eager_size = eager_end.saturating_sub(vaddr).min(p_memsz);
-        map_segment(mapper, physical_memory_offset, frame_allocator, &[], vaddr, eager_size, writable, executable)?;
-        copy_segment(elf, p_offset, p_filesz, vaddr, mapper, physical_memory_offset)?;
+        let file_end = vaddr + p_filesz;
+        let (from, to) = match &later {
+            Some(_) if p_offset % PAGE_SIZE == vaddr % PAGE_SIZE && !shares_pages(elf, i, phoff as usize, phentsize, phnum) => {
+                (align_up(vaddr, PAGE_SIZE).or_noexec()?, file_end & !(PAGE_SIZE - 1))
+            }
+            _ => (0, 0),
+        };
+        if let Some(file) = &later
+            && from < to
+        {
+            for page in (from..to).step_by(PAGE_SIZE as usize) {
+                if memory::kernel_uses_region(page, physical_memory_offset) {
+                    return Err(Error::NotAProgram);
+                }
+                let index = (p_offset + (page - vaddr)) / PAGE_SIZE;
+                if !memory::map_file_page(l4_frame, page, physical_memory_offset, file, index, memory::private_file(writable, executable)) {
+                    return Err(Error::OutOfMemory);
+                }
+            }
+            for (start, end) in [(vaddr, from), (to, file_end)] {
+                map_segment(mapper, physical_memory_offset, frame_allocator, &[], start, end - start, writable, executable)?;
+                copy_segment(elf, p_offset + (start - vaddr), end - start, start, mapper, physical_memory_offset)?;
+            }
+        } else {
+            map_segment(mapper, physical_memory_offset, frame_allocator, &[], vaddr, eager_size, writable, executable)?;
+            copy_segment(elf, p_offset, p_filesz, vaddr, mapper, physical_memory_offset)?;
+        }
         let lazy_start = eager_end.max(vaddr & !(PAGE_SIZE - 1));
         let lazy_end = align_up(end, PAGE_SIZE).or_noexec()?;
         if lazy_start < lazy_end {
@@ -622,6 +666,21 @@ fn map_image(
         highest,
         executable_stack,
     })
+}
+
+/// Whether segment `i` has a page that another of the segments has too. Both
+/// put something there, so it can't be just a page of the file.
+fn shares_pages(elf: &ElfFile, i: usize, phoff: usize, phentsize: usize, phnum: usize) -> bool {
+    let pages = |i: usize| {
+        let ph = phoff + i * phentsize;
+        if read_u32(elf, ph, 0)? != PT_LOAD {
+            return None;
+        }
+        let (start, size) = (read_u64(elf, ph, 16)?, read_u64(elf, ph, 40)?);
+        Some((start / PAGE_SIZE, start.saturating_add(size).div_ceil(PAGE_SIZE))).filter(|_| size != 0)
+    };
+    let Some((start, end)) = pages(i) else { return false };
+    (0..phnum).filter(|&other| other != i).filter_map(pages).any(|(from, to)| start < to && from < end)
 }
 
 /// A BSS page of a segment past its file data: a `ZERO_FILL` marker if

@@ -76,7 +76,7 @@ pub fn of(error: Error) -> u32 {
         Error::NotEmpty => DIRECTORY_NOT_EMPTY,
         Error::OtherFilesystem => NOT_SAME_DEVICE,
         Error::TooManyLinksFollowed => OBJECT_PATH_NOT_FOUND,
-        Error::Busy => SHARING_VIOLATION,
+        Error::Busy | Error::Running => SHARING_VIOLATION,
         Error::TooManyOpen => TOO_MANY_OPENED_FILES,
         Error::FileTooLarge => FILE_TOO_LARGE,
         Error::NoPosition => INVALID_DEVICE_REQUEST,

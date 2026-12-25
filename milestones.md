@@ -54,7 +54,11 @@ Users and permissions came on 2026-12-22 (branch `feat/users`), right after ext2
 
 ## Known bugs
 
-None at the moment.
+Found by trying apps in VirtualBox (2026-12-25), on the branch `feat/lazy-files`. For later:
+
+- **The first apps installed don't show in the menu until Velocity is started again.** Velocity asks to be told when something changes in `/apps`, but only when it starts, and on a new Velora `/apps` isn't there until the first `apps install`. A directory that isn't there is passed over (`sys::watch`), so nothing tells it later. Once `/apps` is there at the start, new apps should show by themselves. To do: have `/apps` there from the beginning, and test from a disk where nothing was ever installed.
+- **Velora's own commands don't work in an installed terminal,** such as `foot`: `velofetch`, `apps`, `equinox` and the rest are "not found". For everything started from there, `/` is Alpine's folder (`/apps/alpine`), and Velora's `/bin` is outside of it. Velora's own Terminal has both. To do, for every terminal alike and without changing any of them: a terminal starts the shell that the system names (`SHELL`, or the one in `/etc/passwd`), so name one there that leads to Velora's own shell, outside of that folder. How it gets out has to be worked out: a program can't leave its root by itself. Try it with more than one terminal.
+- **GNOME's apps don't have the three circles.** Seen with the calculator. They draw their own title bar, with their own buttons at the right, and don't let the desktop do it. To do, if wanted: GTK's own settings can move the buttons to the left, and a style file can make them look like the circles. The Slant frame on top of that would give two title bars.
 
 ## Networking
 

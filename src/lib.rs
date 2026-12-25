@@ -54,6 +54,7 @@ pub mod cache;
 pub mod fat;
 pub mod file;
 pub mod locks;
+pub mod mapped;
 pub mod personality;
 pub mod process;
 pub mod regions;

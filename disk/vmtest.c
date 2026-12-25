@@ -148,6 +148,17 @@ static void munmap_part(void) {
 // ---- MAP_FIXED_NOREPLACE and MAP_SHARED_VALIDATE ----
 
 static void flags_part(void) {
+    // Anywhere a program asks for memory it gets some, there or elsewhere:
+    // the kernel's own addresses are nobody's business.
+    int ok = 1;
+    for (unsigned long at = 0x7ff0000000UL; at < 0x7f0000000000UL; at += 0x4000000000UL) {
+        char *p = mmap((void *)at, 5 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) { ok = 0; continue; }
+        ok &= p[4 * PAGE] == 0;
+        p[4 * PAGE] = 1;
+        munmap(p, 5 * PAGE);
+    }
+    check(ok, "memory asked for at any address: there or elsewhere");
     long p = raw_mmap(SPOT, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     check(p == (long)SPOT, "a mapping to collide with");
     long q = raw_mmap(SPOT + PAGE, 2 * PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);

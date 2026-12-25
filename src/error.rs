@@ -33,6 +33,8 @@ pub enum Error {
     /// Not the program's own memory.
     BadAddress,
     Busy,
+    /// A program that's running can't be written to.
+    Running,
     AlreadyExists,
     OtherFilesystem,
     NoSuchDevice,

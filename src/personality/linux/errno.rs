@@ -43,6 +43,7 @@ errnos! {
     EACCES = 13, AccessDenied;
     EFAULT = 14, BadAddress;
     EBUSY = 16, Busy;
+    ETXTBSY = 26, Running;
     EEXIST = 17, AlreadyExists;
     EXDEV = 18, OtherFilesystem;
     ENODEV = 19, NoSuchDevice;

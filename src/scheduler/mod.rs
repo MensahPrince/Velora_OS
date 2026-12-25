@@ -2667,6 +2667,15 @@ pub fn exit_current_thread() -> ! {
     let id = state.current();
     assert_ne!(id, 0, "the boot thread can't exit");
     vfork_done(state);
+    // Whoever waits for the process may write to its program next, but its
+    // memory is freed only later.
+    if let Some(table) = state.threads[id].as_ref().and_then(|thread| thread.page_table) {
+        let others = state.threads[..state.top].iter().enumerate();
+        let mut others = others.filter_map(|(slot, thread)| thread.as_ref().filter(|thread| slot != id && !thread.exited));
+        if !others.any(|thread| thread.page_table == Some(table)) {
+            crate::memory::unmap_program(table, crate::memory::physical_memory_offset());
+        }
+    }
     record_exit(state, id);
 
     // Not pushed back into ready_queue — that omission is what actually
@@ -3094,6 +3103,7 @@ fn record_exit(state: &mut SchedulerState, id: ThreadId) {
 /// A thread that was told to end already (see `zap_siblings`) only ends
 /// itself: the process's exit, or another thread's `execve`, is under way.
 pub fn exit_with_status(status: u32) -> ! {
+    interrupts::enable(); // as in `exit_thread`
     if !zap_siblings(Some(status), false) {
         exit_thread(None);
     }
@@ -3110,6 +3120,12 @@ pub fn exit_with_status(status: u32) -> ! {
 /// the one already set (a thread ending because another one ended the
 /// process).
 pub fn exit_thread(status: Option<u32>) -> ! {
+    // They're off if it ends in an interrupt that came while its program ran
+    // (a fault, or the timer that found a signal for it). It holds nothing
+    // then, and closing its files may mean waiting for whoever has one locked,
+    // who may wait for the disk: with them off on the first core, neither the
+    // disk's interrupt nor the clock's would ever come.
+    interrupts::enable();
     if let Some(status) = status {
         // Told to end while it was ending by itself: the process's status
         // is set already, and this thread may be the last one out.
