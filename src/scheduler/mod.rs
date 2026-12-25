@@ -2300,12 +2300,27 @@ impl Wait {
         wait
     }
 
-    fn arm(&self) {
-        let mut wake_at = self.deadline.unwrap_or(0);
+    /// Wake up at `deadline` instead of the one given before, for the next
+    /// `sleep` only: this is for when what's waited for has a time
+    /// of its own. A wakeup that came since the wait was armed still counts.
+    pub fn until(&self, deadline: Option<u64>) {
+        let wake_at = self.wake_at(deadline);
+        with_running(|thread| thread.wake_at = wake_at);
+    }
+
+    /// `deadline` as a thread keeps it.
+    fn wake_at(&self, deadline: Option<u64>) -> u64 {
+        // (0 is never.)
+        let mut wake_at = deadline.map_or(0, |deadline| deadline.max(1));
         if self.fallback {
             let soon = crate::time::uptime_nanos() + FALLBACK_POLL_NANOS;
             wake_at = if wake_at == 0 { soon } else { wake_at.min(soon) };
         }
+        wake_at
+    }
+
+    fn arm(&self) {
+        let wake_at = self.wake_at(self.deadline);
         with_running(|thread| {
             thread.wake_at = wake_at;
             thread.armed = true;

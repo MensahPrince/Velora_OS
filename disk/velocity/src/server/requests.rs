@@ -7,9 +7,10 @@ use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 
 use super::clipboard::Copied;
+use super::layers::{Layers, Next};
 use super::popups::Rules;
 use super::windows::{Mode, Window};
-use super::{ClientId, Desktop, Gone};
+use super::{ClientId, Desktop, Gone, keymap};
 use crate::picture::{Area, Picture};
 use crate::protocol::*;
 use crate::wire::{Arguments, Message, Reader, Wire};
@@ -53,6 +54,8 @@ pub(super) enum Object {
     Popup(u32),
     FrameManager,
     Frame(u32),
+    LayerManager,
+    Layer(u32),
     DataManager,
     DataDevice,
     /// Something to paste, and the kinds that it can be had as.
@@ -79,23 +82,26 @@ pub(super) struct Buffer {
 
 #[derive(Default)]
 pub struct Surface {
-    /// What it's to show from the next `commit` on: Some(None) is nothing.
-    next: Option<Option<(u32, Rc<Buffer>)>>,
-    next_changed: Area,
-    next_callbacks: Vec<u32>,
-    next_part: Option<Area>,
-    next_input: Option<Option<Vec<(bool, Area)>>>,
+    /// How it's to be from the next `commit` on.
+    pub next: Next,
     /// Where it wants the mouse, if it said so (as `Region`).
-    input: Option<Vec<(bool, Area)>>,
+    pub input: Option<Vec<(bool, Area)>>,
     /// Who wants to know when it's been shown.
     pub callbacks: Vec<u32>,
     pub content: Option<Content>,
+    /// Those in it, and what it's in.
+    pub layers: Layers,
     /// Its `xdg_surface`, and whether it's a pointer's picture.
     xdg: Option<u32>,
     cursor: bool,
 }
 
 impl Surface {
+    /// It isn't used for anything yet.
+    pub fn is_free(&self) -> bool {
+        self.xdg.is_none() && !self.cursor && !self.layers.is_part()
+    }
+
     /// Whether it wants the mouse at this place. None if it didn't say.
     pub fn takes_mouse(&self, x: i32, y: i32) -> Option<bool> {
         let input = self.input.as_ref()?;
@@ -118,7 +124,7 @@ pub(super) fn fault<T>(object: u32, code: u32, text: &str) -> Result<T, Fault> {
 }
 
 /// What's there to be used, and in which version.
-const GLOBALS: [(&str, u32); 7] = [
+const GLOBALS: [(&str, u32); 8] = [
     (compositor::NAME, compositor::VERSION),
     (shm::NAME, 1),
     (seat::NAME, seat::VERSION),
@@ -126,6 +132,7 @@ const GLOBALS: [(&str, u32); 7] = [
     (wm_base::NAME, wm_base::VERSION),
     (decoration_manager::NAME, 1),
     (data_device_manager::NAME, data_device_manager::VERSION),
+    (subcompositor::NAME, 1),
 ];
 
 /// Numbers from here on are the desktop's to give.
@@ -261,8 +268,8 @@ impl Desktop {
                     pointer::SET_CURSOR => {
                         let (_, surface) = (arguments.number()?, arguments.number()?);
                         if let Some(surface) = client.surfaces.get_mut(&surface) {
-                            if surface.xdg.is_some() {
-                                return Some(fault(id, 0, "that surface is a window"));
+                            if !surface.is_free() && !surface.cursor {
+                                return Some(fault(id, 0, "that surface is something already"));
                             }
                             surface.cursor = true;
                         }
@@ -287,6 +294,8 @@ impl Desktop {
             Object::Toplevel(surface) => self.on_toplevel(who, id, surface, message.code, &mut arguments),
             Object::FrameManager => self.on_frame_manager(who, id, version, message.code, &mut arguments),
             Object::Frame(surface) => self.on_frame(who, id, surface, message.code),
+            Object::LayerManager => self.on_layers(who, id, message.code, &mut arguments),
+            Object::Layer(surface) => self.on_layer(who, id, surface, message.code, &mut arguments),
             Object::DataManager => self.on_data_manager(who, version, message.code, &mut arguments),
             Object::DataDevice => self.on_data_device(who, id, message.code, &mut arguments),
             Object::DataSource(kinds) => self.on_data_source(who, id, &kinds, message.code, &mut arguments),
@@ -333,6 +342,7 @@ impl Desktop {
             output::NAME => Object::Output,
             wm_base::NAME => Object::WindowBase,
             data_device_manager::NAME => Object::DataManager,
+            subcompositor::NAME => Object::LayerManager,
             _ => Object::FrameManager,
         };
         let (width, height) = (self.width, self.height);
@@ -384,10 +394,9 @@ impl Desktop {
         match code {
             seat::GET_POINTER => self.enter(who, new),
             seat::GET_KEYBOARD => {
-                // No table of what the keys mean yet, only their numbers.
-                const NONE: u32 = 0;
-                if let Ok(nothing) = File::open("/dev/null") {
-                    self.say(who, new, keyboard::KEYMAP, Arguments::new().number(NONE).file(nothing.into()).number(0));
+                const XKB: u32 = 1;
+                if let Ok((table, length)) = keymap::file() {
+                    self.say(who, new, keyboard::KEYMAP, Arguments::new().number(XKB).file(table.into()).number(length));
                 }
                 if version >= 4 {
                     // So often a second, after so many milliseconds.
@@ -406,6 +415,7 @@ impl Desktop {
                 self.remove_window(index);
             }
             self.remove_popup((who, id));
+            self.remove_layers(who, id);
             let client = self.clients.get_mut(&who)?;
             client.surfaces.remove(&id);
             client.remove(id);
@@ -419,7 +429,7 @@ impl Desktop {
         match code {
             surface::ATTACH => {
                 let buffer = arguments.number()?;
-                surface.next = Some(match client.objects.get(&buffer) {
+                surface.next.picture = Some(match client.objects.get(&buffer) {
                     Some((Object::Buffer(about), _)) => Some((buffer, about.clone())),
                     _ if buffer == 0 => None,
                     _ => return Some(fault(DISPLAY, display::INVALID_OBJECT, "that's no buffer")),
@@ -431,19 +441,19 @@ impl Desktop {
                 let (x, y) = (arguments.signed()?, arguments.signed()?);
                 let (width, height) = (arguments.signed()?, arguments.signed()?);
                 let area = Area { left: x, top: y, right: x.saturating_add(width), bottom: y.saturating_add(height) };
-                surface.next_changed = surface.next_changed.with(area);
+                surface.next.changed = surface.next.changed.with(area);
             }
             surface::FRAME => {
                 let new = arguments.number()?;
                 // (Its number is taken until it's been called.)
-                if new == 0 || client.objects.contains_key(&new) || surface.next_callbacks.len() > 1000 {
+                if new == 0 || client.objects.contains_key(&new) || surface.next.callbacks.len() > 1000 {
                     return Some(fault(DISPLAY, display::INVALID_OBJECT, "a number that can't be given to something new"));
                 }
-                surface.next_callbacks.push(new);
+                surface.next.callbacks.push(new);
             }
             surface::SET_INPUT_REGION => {
                 let region = arguments.number()?;
-                surface.next_input = Some(match client.objects.get(&region) {
+                surface.next.input = Some(match client.objects.get(&region) {
                     Some((Object::Region(areas), _)) => Some(areas.borrow().clone()),
                     _ if region == 0 => None,
                     _ => return Some(fault(DISPLAY, display::INVALID_OBJECT, "that's no region")),
@@ -466,15 +476,13 @@ impl Desktop {
         let index = self.index_of((who, id));
         let popup = self.popup_of((who, id));
         let Some(client) = self.clients.get_mut(&who) else { return Ok(()) };
-        let Some(surface) = client.surfaces.get_mut(&id) else { return Ok(()) };
-        if let Some(input) = surface.next_input.take() {
-            surface.input = input;
+        if client.keep(id) {
+            return Ok(());
         }
-        surface.callbacks.append(&mut surface.next_callbacks);
-        let changed = std::mem::replace(&mut surface.next_changed, Area::NONE);
-        let next = surface.next.take();
-        let part = surface.next_part.take();
-        if let (Some(xdg), Some(Some(_))) = (surface.xdg, &next) {
+        let Some(surface) = client.surfaces.get_mut(&id) else { return Ok(()) };
+        let next = std::mem::take(&mut surface.next);
+        let part = next.part;
+        if let (Some(xdg), Some(Some(_))) = (surface.xdg, &next.picture) {
             match index {
                 None if popup.is_none() => return fault(xdg, xdg_surface::NOT_CONSTRUCTED, "it isn't a window yet"),
                 None if popup.is_some_and(|popup| !self.popups[popup].is_ready()) => {
@@ -486,23 +494,14 @@ impl Desktop {
                 _ => {}
             }
         }
-        let mut drawn = Area::NONE;
-        match next {
-            Some(Some((number, buffer))) => {
-                let result = take_picture(&mut surface.content, &buffer, changed);
-                // It has been copied: the program can have it back.
-                if client.objects.contains_key(&number) {
-                    client.wire.say(number, buffer::RELEASE, Arguments::new());
-                }
-                match result {
-                    Ok(area) => drawn = area,
-                    Err(why) => return fault(DISPLAY, display::NO_MEMORY, &why),
-                }
-            }
-            Some(None) => surface.content = None,
-            None => {}
+        let (is_cursor, is_part) = (surface.cursor, surface.layers.is_part());
+        let drawn = client.apply(id, next)?;
+        if is_part {
+            self.layer_changed(who, id, drawn);
+            return Ok(());
         }
-        if surface.cursor || index.is_none() && popup.is_none_or(|popup| self.popups[popup].done) {
+        client.put_together(id, drawn);
+        if is_cursor || index.is_none() && popup.is_none_or(|popup| self.popups[popup].done) {
             // It's never shown, so nothing is to be waited for.
             let time = self.time();
             let Some(client) = self.clients.get_mut(&who) else { return Ok(()) };
@@ -560,10 +559,10 @@ impl Desktop {
                 let Some(surface) = client.surfaces.get_mut(&number) else {
                     return Some(fault(DISPLAY, display::INVALID_OBJECT, "that's no surface"));
                 };
-                if surface.xdg.is_some() || surface.cursor {
+                if !surface.is_free() {
                     return Some(fault(id, wm_base::ROLE, "that surface is something already"));
                 }
-                if surface.content.is_some() || matches!(surface.next, Some(Some(_))) {
+                if surface.content.is_some() || matches!(surface.next.picture, Some(Some(_))) {
                     return Some(fault(id, wm_base::INVALID_SURFACE_STATE, "that surface has a picture already"));
                 }
                 surface.xdg = Some(new);
@@ -658,7 +657,7 @@ impl Desktop {
                     return Some(fault(id, xdg_surface::INVALID_SIZE, "a window has to have a size"));
                 }
                 if let Some(surface) = client.surfaces.get_mut(&number) {
-                    surface.next_part = Some(Area { left: x, top: y, right: x.saturating_add(width), bottom: y.saturating_add(height) });
+                    surface.next.part = Some(Area { left: x, top: y, right: x.saturating_add(width), bottom: y.saturating_add(height) });
                 }
             }
             xdg_surface::ACK_CONFIGURE => {
@@ -837,7 +836,7 @@ fn on_pool(client: &mut Client, id: u32, pool: &Rc<Pool>, code: u16, arguments: 
 /// Copy what changed of a program's picture. Where that is. It's read like
 /// any file: were its memory mapped here, a program could take that away and
 /// crash the desktop.
-fn take_picture(content: &mut Option<Content>, buffer: &Buffer, changed: Area) -> Result<Area, String> {
+pub(super) fn take_picture(content: &mut Option<Content>, buffer: &Buffer, changed: Area) -> Result<Area, String> {
     let (width, height) = (buffer.width as usize, buffer.height as usize);
     let whole = Area::new(0, 0, buffer.width, buffer.height);
     let same = content.as_ref().is_some_and(|old| (old.picture.width, old.picture.height, old.clear) == (width, height, buffer.clear));

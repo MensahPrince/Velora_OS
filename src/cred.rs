@@ -41,6 +41,7 @@ pub const CAP_SYS_NICE: u32 = 23;
 pub const CAP_SYS_RESOURCE: u32 = 24;
 pub const CAP_SYS_TTY_CONFIG: u32 = 26;
 pub const CAP_MKNOD: u32 = 27;
+pub const CAP_WAKE_ALARM: u32 = 35;
 /// The last one there is (CAP_CHECKPOINT_RESTORE).
 pub const CAP_LAST: u32 = 40;
 const ALL: u64 = (1 << (CAP_LAST + 1)) - 1;

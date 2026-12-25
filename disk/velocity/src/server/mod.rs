@@ -14,6 +14,8 @@
 mod clipboard;
 mod dock;
 mod islands;
+mod keymap;
+mod layers;
 pub mod look;
 mod menu;
 mod panels;
@@ -278,7 +280,14 @@ impl Desktop {
 
     fn surfaces_shown(&self) -> Vec<(ClientId, u32)> {
         let windows = self.windows.iter().filter(|window| window.is_visible()).map(|window| (window.client, window.surface));
-        windows.chain(self.popups_shown()).collect()
+        let mut shown: Vec<(ClientId, u32)> = windows.chain(self.popups_shown()).collect();
+        // And what's in them.
+        let inner: Vec<(ClientId, u32)> = shown.iter().flat_map(|&(who, surface)| {
+            let inner = self.clients.get(&who).map(|client| client.shown_in(surface)).unwrap_or_default();
+            inner.into_iter().map(move |surface| (who, surface))
+        }).collect();
+        shown.extend(inner);
+        shown
     }
 
     /// Draw what changed, and tell the programs that it's time for more.

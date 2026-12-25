@@ -207,7 +207,7 @@ impl Desktop {
     }
 
     /// Where its picture is on the screen.
-    fn popup_area(&self, index: usize) -> Option<Area> {
+    pub(super) fn popup_area(&self, index: usize) -> Option<Area> {
         let popup = &self.popups[index];
         let (window, (x, y)) = self.root_of(index)?;
         let (left, top) = self.windows[window].inside();
@@ -235,9 +235,9 @@ impl Desktop {
         for index in self.popups_of(window) {
             let popup = &self.popups[index];
             if let Some(area) = self.popup_area(index)
-                && let Some(content) = self.clients.get(&popup.client).and_then(|client| client.surfaces.get(&popup.surface)?.content.as_ref())
+                && let Some((picture, clear)) = self.clients.get(&popup.client).and_then(|client| client.surfaces.get(&popup.surface)?.looks())
             {
-                look::draw_clear(&mut self.shown, area, &content.picture, content.clear, clip);
+                look::draw_clear(&mut self.shown, area, picture, clear, clip);
             }
         }
     }
@@ -502,12 +502,6 @@ impl Desktop {
         } else {
             self.look_under_pointer();
         }
-    }
-
-    /// Where the pointer is on a popup's surface.
-    pub(super) fn place_on_popup(&self, key: (ClientId, u32)) -> Option<(f64, f64)> {
-        let area = self.popup_area(self.popup_of(key)?)?;
-        Some(((self.pointer.0 - area.left) as f64, (self.pointer.1 - area.top) as f64))
     }
 }
 

@@ -1532,11 +1532,13 @@ impl PollEntries<'_> {
 /// What poll reports in revents for one descriptor, given the events
 /// asked for: as Linux, POLLERR, POLLHUP and POLLNVAL whether asked for or
 /// not, and POLLRDNORM and POLLWRNORM alongside POLLIN and POLLOUT.
-fn revents_of(fd: i32, events: u16) -> u16 {
+/// `again` becomes when to look again, if that's sooner.
+fn revents_of(fd: i32, events: u16, again: &mut Option<u64>) -> u16 {
     if fd < 0 {
         return 0;
     }
     let Some(status) = file::poll_status(fd as u64) else { return POLLNVAL };
+    *again = file::sooner(*again, status.due);
     let mut mask = 0;
     if status.readable {
         mask |= POLLIN | POLLRDNORM;
@@ -1583,10 +1585,11 @@ fn poll_wait(mut entries: PollEntries, deadline: Option<u64>, ready: impl Fn(u16
 
     loop {
         let mut count = 0;
+        let mut again = deadline;
         entries.for_each(true, |entry| {
             let fd = i32::from_le_bytes(entry[0..4].try_into().unwrap());
             let events = u16::from_le_bytes(entry[4..6].try_into().unwrap());
-            let revents = revents_of(fd, events);
+            let revents = revents_of(fd, events, &mut again);
             entry[6..8].copy_from_slice(&revents.to_le_bytes());
             count += ready(events, revents);
         });
@@ -1596,6 +1599,7 @@ fn poll_wait(mut entries: PollEntries, deadline: Option<u64>, ready: impl Fn(u16
         if interrupted() {
             return -EINTR;
         }
+        wait.until(again);
         wait.sleep();
     }
 }

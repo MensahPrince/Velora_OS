@@ -140,8 +140,8 @@ impl Entry {
     }
 
     /// What it has to report now (of what it asks for), and the target's
-    /// event counts. `None` if the target has gone.
-    fn look(&self, depth: usize) -> Option<(u32, EventCounts)> {
+    /// event counts, and when to look again. `None` if the target has gone.
+    fn look(&self, depth: usize) -> Option<(u32, EventCounts, Option<u64>)> {
         let target = self.target.upgrade()?;
         let status = file::status_of(&target, depth + 1);
         let mut mask = 0;
@@ -160,7 +160,7 @@ impl Entry {
         if status.read_hung_up {
             mask |= EPOLLRDHUP;
         }
-        Some((mask & self.events, status.events))
+        Some((mask & self.events, status.events, status.due))
     }
 
     /// Whether it may be reported: always, unless edge-triggered and
@@ -218,7 +218,8 @@ impl Epoll {
         self.prune();
         let mut counts = EventCounts { input: self.changes, output: 0 };
         for entry in self.entries.iter_mut().filter(|entry| entry.active()) {
-            let Some((events, now)) = entry.look(depth) else { continue };
+            let Some((events, now, due)) = entry.look(depth) else { continue };
+            status.due = file::sooner(status.due, due);
             counts.input = counts.input.wrapping_add(now.input).wrapping_add(now.output);
             if entry.armed(now) {
                 if events != 0 {
@@ -234,15 +235,17 @@ impl Epoll {
 
     /// What `epoll_wait` would report, at most `max` entries, without
     /// marking anything reported yet (`reported` does, for what reached
-    /// the program).
-    fn ready(&mut self, max: usize) -> Vec<Ready> {
+    /// the program). And when to look again, if there's nothing.
+    fn ready(&mut self, max: usize) -> (Vec<Ready>, Option<u64>) {
         self.prune();
+        let mut again = None;
         let mut found = Vec::new();
         for entry in self.entries.iter_mut().filter(|entry| entry.active()) {
             if found.len() == max {
                 break;
             }
-            let Some((events, counts)) = entry.look(0) else { continue };
+            let Some((events, counts, due)) = entry.look(0) else { continue };
+            again = file::sooner(again, due);
             if !entry.armed(counts) {
                 continue;
             }
@@ -252,7 +255,7 @@ impl Epoll {
                 entry.seen = Some(counts);
             }
         }
-        found
+        (found, again)
     }
 
     /// Mark what reached the program as reported: a one-shot entry asks
@@ -483,7 +486,7 @@ pub fn wait(epfd: u64, events_ptr: u64, max: u64, deadline: Option<u64>) -> i64 
         let Some(instance) = found else { return -EBADF };
         let wait = scheduler::Wait::new(&channels[..watched], deadline);
 
-        let delivered = deliver(&instance, events_ptr, max as usize);
+        let (delivered, again) = deliver(&instance, events_ptr, max as usize);
         with_kernel_page_table(|| drop(instance));
         if delivered != 0 || deadline.is_some_and(|d| crate::time::uptime_nanos() >= d) {
             return delivered;
@@ -491,16 +494,17 @@ pub fn wait(epfd: u64, events_ptr: u64, max: u64, deadline: Option<u64>) -> i64 
         if process::interrupted() {
             return -EINTR;
         }
+        wait.until(file::sooner(deadline, again));
         wait.sleep();
     }
 }
 
 /// Hand what's ready on `instance` to the program's array: how many went
 /// there, 0 if nothing was ready, or EFAULT if none could be written.
-/// Only what was written counts as reported.
-fn deliver(instance: &Description, events_ptr: u64, max: usize) -> i64 {
+/// Only what was written counts as reported. And when to look again.
+fn deliver(instance: &Description, events_ptr: u64, max: usize) -> (i64, Option<u64>) {
     // On the heap, so only touched under the kernel's page table.
-    let ready = with_kernel_page_table(|| file::with_epoll(instance, |epoll| epoll.ready(max)).unwrap_or_default());
+    let (ready, again) = with_kernel_page_table(|| file::with_epoll(instance, |epoll| epoll.ready(max)).unwrap_or_default());
     let total = with_kernel_page_table(|| ready.len());
     let mut written = 0;
     'out: while written < total {
@@ -527,9 +531,9 @@ fn deliver(instance: &Description, events_ptr: u64, max: usize) -> i64 {
         drop(ready);
     });
     if written == 0 && total > 0 {
-        return -EFAULT;
+        return (-EFAULT, again);
     }
-    written as i64
+    (written as i64, again)
 }
 
 /// EFD_SEMAPHORE.

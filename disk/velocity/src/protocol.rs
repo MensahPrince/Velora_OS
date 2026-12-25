@@ -62,6 +62,22 @@ pub mod surface {
     pub const ENTER: u16 = 0;
     pub const INVALID_SCALE: u32 = 0;
 }
+pub mod subcompositor {
+    pub const NAME: &str = "wl_subcompositor";
+    pub const DESTROY: u16 = 0;
+    pub const GET_SUBSURFACE: u16 = 1;
+    pub const BAD_SURFACE: u32 = 0;
+    pub const BAD_PARENT: u32 = 1;
+}
+pub mod subsurface {
+    pub const DESTROY: u16 = 0;
+    pub const SET_POSITION: u16 = 1;
+    pub const PLACE_ABOVE: u16 = 2;
+    pub const PLACE_BELOW: u16 = 3;
+    pub const SET_SYNC: u16 = 4;
+    pub const SET_DESYNC: u16 = 5;
+    pub const BAD_SURFACE: u32 = 0;
+}
 pub mod region {
     pub const DESTROY: u16 = 0;
     pub const ADD: u16 = 1;

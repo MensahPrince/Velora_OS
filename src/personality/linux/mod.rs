@@ -194,6 +194,9 @@ const SYS_EPOLL_CREATE: u64 = 213;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_TIMERFD_CREATE: u64 = 283;
+const SYS_TIMERFD_SETTIME: u64 = 286;
+const SYS_TIMERFD_GETTIME: u64 = 287;
 const SYS_EVENTFD: u64 = 284;
 const SYS_EVENTFD2: u64 = 290;
 const SYS_INOTIFY_INIT: u64 = 253;
@@ -312,6 +315,9 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         SYS_INOTIFY_RM_WATCH => kernel(|| file::remove_watch(a1, a2 as i32)),
         SYS_EVENTFD => crate::epoll::eventfd(a1, 0),
         SYS_EVENTFD2 => crate::epoll::eventfd(a1, a2),
+        SYS_TIMERFD_CREATE => linux_timerfd_create(a1, a2),
+        SYS_TIMERFD_SETTIME => linux_timerfd_settime(a1, a2, a3, a4),
+        SYS_TIMERFD_GETTIME => linux_timerfd_gettime(a1, a2),
         SYS_GETITIMER => linux_getitimer(a1, a2),
         SYS_ALARM => linux_alarm(a1),
         SYS_SETITIMER => linux_setitimer(a1, a2, a3),
@@ -2525,6 +2531,89 @@ fn linux_clock_getres(clock: u64, res: u64) -> i64 {
     let mut out = [0u8; 16];
     out[8..16].copy_from_slice(&1u64.to_le_bytes());
     copy_to_user(res, &out);
+    0
+}
+
+/// timerfd_create(clock, flags): EINVAL for a clock that timers can't have
+/// (Linux's five), EPERM for one that would wake the PC up, unless it's
+/// root's.
+fn linux_timerfd_create(clock: u64, flags: u64) -> i64 {
+    const REALTIME: i32 = 0;
+    const MONOTONIC: i32 = 1;
+    const BOOTTIME: i32 = 7;
+    const REALTIME_ALARM: i32 = 8;
+    const BOOTTIME_ALARM: i32 = 9;
+    let (clock, flags) = (clock as i32, flags as u32 as u64);
+    if flags & !(file::O_CLOEXEC | file::O_NONBLOCK) != 0 || !matches!(clock, REALTIME | MONOTONIC | BOOTTIME | REALTIME_ALARM | BOOTTIME_ALARM) {
+        return -EINVAL;
+    }
+    if matches!(clock, REALTIME_ALARM | BOOTTIME_ALARM) && !crate::scheduler::current_credentials().capable(crate::cred::CAP_WAKE_ALARM) {
+        return -EPERM;
+    }
+    let wall = matches!(clock, REALTIME | REALTIME_ALARM);
+    kernel(|| {
+        let handle = file::timer(flags, wall);
+        let fd = crate::scheduler::fd_install(handle, flags & file::O_CLOEXEC != 0, 0).ok_or(EMFILE)?;
+        Ok(fd as i64)
+    })
+}
+
+/// timerfd_settime(fd, flags, new, old): the new value is read and checked
+/// first, then `fd`, and the old value is written back after the timer is
+/// set. TFD_TIMER_CANCEL_ON_SET is taken, but the clock is never set here.
+fn linux_timerfd_settime(fd: u64, flags: u64, new: u64, old: u64) -> i64 {
+    const ABSOLUTE: u32 = 1;
+    const CANCEL_ON_SET: u32 = 2;
+    if !user_range_ok(new, 32, false) {
+        return -EFAULT;
+    }
+    let mut raw = [0u8; 32];
+    copy_from_user(new, &mut raw);
+    let word = |at: usize| i64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+    let nanos = |at: usize| (word(at) >= 0 && (0..1_000_000_000).contains(&word(at + 8))).then(|| word(at).saturating_mul(1_000_000_000).saturating_add(word(at + 8)));
+    let (Some(interval), Some(value)) = (nanos(0), nanos(16)) else { return -EINVAL };
+    let flags = flags as u32;
+    if flags & !(ABSOLUTE | CANCEL_ON_SET) != 0 {
+        return -EINVAL;
+    }
+    let previous = with_kernel_page_table(|| file::with_timer(fd, |timer| {
+        let now = crate::timerfd::now();
+        let previous = timer.left(now);
+        let next = match flags & ABSOLUTE != 0 {
+            // (A wall clock's time is counted from 1970, not since boot.)
+            true if timer.wall => value.saturating_sub(crate::time::boot_epoch_seconds() as i64 * 1_000_000_000),
+            true => value,
+            false => now.saturating_add(value),
+        };
+        timer.set((value != 0).then_some(next), interval);
+        previous
+    }));
+    match previous {
+        Err(errno) => -errno,
+        Ok(_) if old == 0 => 0,
+        Ok(previous) => write_itimerspec(old, previous),
+    }
+}
+
+/// timerfd_gettime(fd, value).
+fn linux_timerfd_gettime(fd: u64, value: u64) -> i64 {
+    match with_kernel_page_table(|| file::with_timer(fd, |timer| timer.left(crate::timerfd::now()))) {
+        Err(errno) => -errno,
+        Ok(left) => write_itimerspec(value, left),
+    }
+}
+
+/// A `struct itimerspec`: the interval, then the time left.
+fn write_itimerspec(ptr: u64, (value, interval): (i64, i64)) -> i64 {
+    if !user_range_ok(ptr, 32, true) {
+        return -EFAULT;
+    }
+    let mut out = [0u8; 32];
+    let words = [interval / 1_000_000_000, interval % 1_000_000_000, value / 1_000_000_000, value % 1_000_000_000];
+    for (to, word) in out.chunks_exact_mut(8).zip(words) {
+        to.copy_from_slice(&word.to_le_bytes());
+    }
+    copy_to_user(ptr, &out);
     0
 }
 

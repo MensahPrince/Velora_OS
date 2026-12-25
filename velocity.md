@@ -98,7 +98,7 @@ If a program doesn't answer, the second click on its cross, at least two seconds
 ### Not there yet
 
 - Menus that move along when their window changes its size while they're open.
-- A table of what the keys mean (`xkb`). Programs get only the keys' numbers, as `drawpad` needs. Most Linux programs want the table: step 5.
+- Keyboards other than the US one.
 - Copy and paste, a program's own pointers, and drawing with the graphics card's help.
 
 ### Tests
@@ -193,6 +193,18 @@ A menu, a list to choose from or a hint is a small window that belongs to a larg
 - The program draws all of it, its shadow included.
 
 How it's built: `server/popups.rs`. Tried on Linux with GNOME's calculator (all its menus, choosing, Escape, clicks beside, switching windows), with 9 rounds of random messages, and in QEMU with Alpine's calculator.
+
+## Surfaces inside of others
+
+Some programs put parts of a window on surfaces of their own (Wayland's `wl_subsurface`): `foot` does so with its search field and the labels of links. They change together with the surface that they're in, or on their own, as the program says.
+
+How it's built: `server/layers.rs` puts a window and what's in it together to one picture, so frames, round corners and menus needn't know. What reaches out of the window isn't shown. At most 1,000 for a program, 50 deep.
+
+`target/t/sub.py` (kept with the other test scripts, not in the repo) checks about 40 things: when something is seen, the order, who gets the mouse, and what's refused. There were 4 rounds of random messages too.
+
+## What the keys mean
+
+Programs are given a table of the keys (`server/keymap.rs`), in the language of xkb. It's made from the same list as Velora's own terminal uses: a US keyboard, whose number block always gives numbers. Without the table `foot` can't be typed in, and GNOME's calculator ignored digits after its menu had been closed.
 
 ## Copying and pasting
 

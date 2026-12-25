@@ -68,7 +68,7 @@ None at the moment.
 ## Terminal apps
 
 - **More of the terminal:** mouse reporting, wide and combining characters, and choosing the screen's size. See the end of `framebuffer.md`.
-- **signalfd and timerfd**, if a libuv-based program wants them.
+- **signalfd**, if a libuv-based program wants it.
 - **A bigger disk image**, or a second disk, for more programs.
 
 ## The system
