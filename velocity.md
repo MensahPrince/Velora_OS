@@ -18,7 +18,7 @@ The Wayland part is our own, written in Rust from the protocol's description. No
 
 ## One look for every window
 
-**Velocity draws the frame of every window itself:** the title bar, buttons to close, put away and fill the screen, the corners and the shadow. A program fills in only the inside.
+**Velocity draws the frame of every window itself:** the title bar, circles to close, put away and fill the screen, the corners and the shadow. A program fills in only the inside.
 
 - **Linux programs** are told that the desktop draws the frame (Wayland's `xdg-decoration`).
 - **Windows programs** get theirs from our `user32.dll`, which leaves the frame to Velocity. Message boxes and the windows to open and save files come from our DLLs too, in the same look.
@@ -78,9 +78,9 @@ Type `velocity` at the shell. It opens a terminal, or the programs named after i
 | --- | --- |
 | Move a window | Pull its title bar |
 | Change its size | Pull an edge or a corner |
-| Fill the screen, and back | The square button, or click the title bar twice |
-| Put it away | The line button, or click it on the bar. Another click there brings it back |
-| Close it | The cross, or Alt+F4 |
+| Fill the screen, and back | The green circle, or click the title bar twice |
+| Put it away | The yellow circle, or click it on the bar. Another click there brings it back |
+| Close it | The red circle, or Alt+F4 |
 | Go to the next window | Alt+Tab |
 | Open another terminal | The right button, on the background |
 | Start a program | The Velora button or the Windows key, then click it, or type some of its name and press Enter |

@@ -2,7 +2,7 @@
 
 The rules for everything Velocity and its programs draw. A program doesn't pick its own colours or sizes: it takes them from here. If a rule turns out wrong, change it here and in the code together.
 
-`design/look.html` is a drawing of it to click through in a browser. It shows more than what's built: see the end.
+`design/look.html` is a drawing of it to click through in a browser. It shows more than what's built: see the end. (Its windows still have the buttons from before the circles.)
 
 ## What it should feel like
 
@@ -10,7 +10,8 @@ The rules for everything Velocity and its programs draw. A program doesn't pick 
 - **Calm.** One accent colour, for what's chosen or in front. Space instead of lines.
 - **Honest.** Only controls that work. No sound slider before there's sound.
 - **Quick.** A press shows at once. Nothing makes anyone wait for an animation.
-- **Its own.** We learn from other desktops and don't copy their looks: no dock, and no red, yellow and green buttons.
+- **Its own.** We learn from other desktops and don't copy their looks: no dock, and the title is on a slanted tab. The one thing taken over is the three circles at the left of a window: red closes it, yellow puts it away, green fills the screen. The user wants them.
+  Their colours stay the same in light and dark and with every accent. Behind other windows they're grey, and under the pointer they show their signs.
 
 ## Colours
 
