@@ -90,7 +90,7 @@ None at the moment.
   2. **Touchpads and touch screens on I2C** (`touchpad.md`), which is what the HP's touchpad most likely is. To check on the HP: `dmesg | grep -e touch -e mouse`.
   3. **PS/2 touchpads** get the full second that some need to answer a reset. The ThinkPad's touchpad and red stick are of this kind, and still to be tried.
   4. **Still missing:** gestures (two fingers to scroll, tapping), the lights on USB keyboards, gamepads, and the older USB controllers.
-- **USB** (`usb.md`): the controller (xHCI) says what's plugged in, reads sticks and the files on them (`/usb`), and has mice and keyboards, behind hubs too. Next is writing to sticks.
+- **USB** (`usb.md`): the controller (xHCI) says what's plugged in, reads and writes the files on sticks (`/usb`), and has mice and keyboards, behind hubs too.
 
 ## Programs from Linux distributions
 

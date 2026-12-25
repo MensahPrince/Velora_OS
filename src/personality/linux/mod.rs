@@ -341,10 +341,12 @@ fn syscall(frame: &mut SyscallFrame) -> u64 {
         SYS_SYNCFS => kernel(|| {
             file::get_flags(a1)?; // EBADF; there's one filesystem to sync
             crate::cache::sync_all();
+            let _ = crate::usb::files::flush_all();
             Ok(0)
         }),
         SYS_SYNC => kernel(|| {
             crate::cache::sync_all();
+            let _ = crate::usb::files::flush_all();
             Ok(0)
         }),
         SYS_GETDENTS64 => told(IN_ACCESS, a1, linux_getdents64(a1, a2, a3)),
@@ -1204,6 +1206,8 @@ fn linux_statfs(path: Option<&str>, buf: u64) -> i64 {
     const EXT2_SUPER_MAGIC: u64 = 0xef53;
     const PROC_SUPER_MAGIC: u64 = 0x9fa0;
     const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
+    const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: u64 = 0x2011_BAB0;
     if !user_range_ok(buf, 120, true) {
         return -EFAULT;
     }
@@ -1211,10 +1215,22 @@ fn linux_statfs(path: Option<&str>, buf: u64) -> i64 {
         if let Some(path) = path
             && let Some(path) = file::made_up_path(path)?
         {
+            if path.starts_with(crate::usb::files::PATH)
+                && let Some((kind, usage)) = crate::usb::files::usage(&path)?
+            {
+                return Ok(Ok((if kind == crate::fat::Kind::ExFat { EXFAT_SUPER_MAGIC } else { MSDOS_SUPER_MAGIC }, crate::ext2::Usage {
+                    block_size: usage.cluster,
+                    blocks: usage.clusters,
+                    free_blocks: usage.free,
+                    available_blocks: usage.free,
+                    inodes: 0,
+                    free_inodes: 0,
+                })));
+            }
             let pts = path.starts_with(crate::procfs::PTS);
             return Ok(Err(if pts { DEVPTS_SUPER_MAGIC } else { PROC_SUPER_MAGIC }));
         }
-        Ok(Ok(crate::fs::lock()?.usage()?))
+        Ok(Ok((EXT2_SUPER_MAGIC, crate::fs::lock()?.usage()?)))
     });
     // struct statfs: type, bsize, blocks, bfree, bavail, files, ffree,
     // fsid (two ints), namelen, frsize, flags, 4 spare: 15 words.
@@ -1227,8 +1243,8 @@ fn linux_statfs(path: Option<&str>, buf: u64) -> i64 {
             words[8] = 255;
             words[9] = 4096;
         }
-        Ok(Ok(usage)) => {
-            words[0] = EXT2_SUPER_MAGIC;
+        Ok(Ok((magic, usage))) => {
+            words[0] = magic;
             words[1] = usage.block_size;
             words[2] = usage.blocks;
             words[3] = usage.free_blocks;
@@ -2785,7 +2801,10 @@ fn linux_reboot(magic1: u64, magic2: u64, cmd: u64) -> i64 {
     }
     use crate::power::{perform, set_ctrl_alt_del_restarts, Action};
     if !matches!(cmd as u32, 0 | 0x89AB_CDEF) {
-        with_kernel_page_table(crate::cache::sync_all);
+        with_kernel_page_table(|| {
+            crate::cache::sync_all();
+            let _ = crate::usb::files::flush_all();
+        });
     }
     match cmd as u32 {
         0x0123_4567 | 0xA1B2_C3D4 => perform(Action::Restart), // RESTART, RESTART2

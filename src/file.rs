@@ -238,7 +238,7 @@ impl RegularFile {
             Contents::Memory(data) => data.len(),
             Contents::Shared(file) => file.size() as usize,
             Contents::Disk(place) => place.bytes() as usize,
-            Contents::Stick(file) => file.found().item.size as usize,
+            Contents::Stick(file) => file.item().map_or(0, |item| item.size as usize),
             Contents::Null | Contents::Zero | Contents::Random { .. } | Contents::Wifi(_) | Contents::Screen(_) => 0,
         }
     }
@@ -405,14 +405,13 @@ impl Stat {
         Stat { device: PTS_DEVICE, ..Stat::of(procfs::pty_inode(pty.index), &pty.node(), 1024) }
     }
 
-    /// What's on a stick has no owner. Everybody may read it.
-    fn stick(path: &str, found: &files::Found) -> Stat {
-        let item = &found.item;
+    /// What's on a stick has no owner, so it's root's. Everybody may read it.
+    fn stick(path: &str, item: &crate::fat::Item, device: u64) -> Stat {
         // (The volume itself has no date, and neither may something in it.)
         let time = if item.modified == 0 { now() } else { Time { seconds: item.modified, nanos: 0 } };
-        let mode = if item.is_dir { ext2::S_IFDIR | 0o555 } else { ext2::S_IFREG | 0o444 };
+        let mode = if item.is_dir { ext2::S_IFDIR | 0o755 } else { ext2::S_IFREG | 0o644 };
         Stat {
-            device: found.device(),
+            device,
             links: if item.is_dir { 2 } else { 1 },
             size: item.size,
             sectors: item.size.div_ceil(512),
@@ -430,7 +429,7 @@ impl Stat {
             procfs::Node::Link(target) => {
                 Stat { mode: ext2::S_IFLNK | 0o777, size: target.len() as u64, ..Stat::proc(path, false) }
             }
-            procfs::Node::Stick(found) => Stat::stick(path, found),
+            procfs::Node::Stick(found) => Stat::stick(path, &found.item, found.device()),
             // Only for root: whatever permissions the files on it have,
             // they don't count here.
             procfs::Node::Disk(place) => {
@@ -1010,18 +1009,29 @@ pub fn open_peer(fd: u64, flags: u64) -> Result<u64, Error> {
     install(open_slave(terminal, flags)?, flags)
 }
 
-/// Why something at `path`, which isn't on the disk, can't be changed: on a
-/// stick because nothing can, elsewhere it's `why`.
-fn unchangeable(path: &str, why: Error) -> Error {
-    if path.starts_with(files::PATH) { Error::ReadOnly } else { why }
+/// Whether `path`, which isn't on the disk, is on a stick.
+fn on_stick(path: &str) -> bool {
+    path.starts_with(files::PATH)
 }
 
 /// `open_handle` for what's at `path` in /proc or /dev/pts.
 fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, Error> {
-    let node = match procfs::lookup(&path) {
-        Err(Error::NotFound) if flags & O_CREAT != 0 => return Err(unchangeable(&path, Error::NotFound)),
-        node => node?,
-    };
+    if on_stick(&path) {
+        let (access, create) = (flags & O_ACCMODE, flags & O_CREAT != 0);
+        let (readable, writable) = (access != O_WRONLY, access != O_RDONLY);
+        let exclusive = create && flags & O_EXCL != 0;
+        // Only to make sure that it's there, everybody may.
+        let there = || procfs::lookup(&path).is_ok_and(|node| !node.is_dir());
+        if writable || exclusive || create && !there() {
+            if flags & O_DIRECTORY != 0 {
+                return Err(Error::NotADirectory);
+            }
+            let contents = Contents::Stick(files::open(&path, create, exclusive, writable && flags & O_TRUNC != 0)?);
+            let name = path.clone();
+            return Ok(new_handle(Object::File(RegularFile { path, contents, offset: 0, readable, writable }), kept_flags, name));
+        }
+    }
+    let node = procfs::lookup(&path)?;
     let node = match node {
         procfs::Node::Stick(found) if found.item.is_dir => procfs::Node::Dir(found.list()?),
         node => node,
@@ -1039,7 +1049,7 @@ fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, Error>
         return open_slave(terminal, flags);
     }
     if flags & O_ACCMODE != O_RDONLY {
-        return Err(unchangeable(&path, Error::AccessDenied));
+        return Err(Error::AccessDenied);
     }
     let name = path.clone();
     Ok(match node {
@@ -1065,7 +1075,7 @@ fn open_proc(path: String, flags: u64, kept_flags: u64) -> Result<Handle, Error>
         }
         procfs::Node::Stick(_) if flags & O_DIRECTORY != 0 => return Err(Error::NotADirectory),
         procfs::Node::Stick(found) => {
-            let contents = Contents::Stick(found.open());
+            let contents = Contents::Stick(found.open()?);
             new_handle(Object::File(RegularFile { path, contents, offset: 0, readable: true, writable: false }), kept_flags, name)
         }
         procfs::Node::File(_) if flags & O_DIRECTORY != 0 => return Err(Error::NotADirectory),
@@ -1302,6 +1312,12 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, Error> {
     match &mut *object {
         Object::Console | Object::Slave(_) => Ok(Written::ToTerminal),
         Object::Master(master) => master.write(data).map(Written::Count),
+        Object::File(RegularFile { contents: Contents::Stick(file), offset, writable: true, .. }) => {
+            let at = (flags & O_APPEND == 0).then_some(*offset as u64);
+            let (count, end) = file.write(at, data)?;
+            *offset = end as usize;
+            Ok(Written::Count(count))
+        }
         Object::File(f) if f.writable => {
             if let Contents::Shared(file) = &f.contents {
                 if flags & O_APPEND != 0 {
@@ -1492,7 +1508,7 @@ pub fn fstat(fd: u64) -> Result<Stat, Error> {
     }
     let object = handle.object.lock();
     Ok(match &*object {
-        Object::File(RegularFile { path, contents: Contents::Stick(file), .. }) => Stat::stick(path, file.found()),
+        Object::File(RegularFile { path, contents: Contents::Stick(file), .. }) => Stat::stick(path, &file.item()?, file.device()),
         // (It has no name.)
         Object::File(RegularFile { contents: Contents::Shared(file), .. }) => {
             let (size, sectors) = (file.size(), file.taken() / 512);
@@ -1655,7 +1671,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, Error> {
             Contents::Cached(inode) => (inode.size() as usize).saturating_sub(f.offset),
             Contents::Memory(data) => data.len().saturating_sub(f.offset),
             Contents::Shared(file) => (file.size() as usize).saturating_sub(f.offset),
-            Contents::Stick(file) => (file.found().item.size as usize).saturating_sub(f.offset),
+            Contents::Stick(file) => (file.item()?.size as usize).saturating_sub(f.offset),
             // Linux's FIONREAD only answers for regular files, leaving the
             // rest to the device: /dev/null and /dev/zero have no ioctl
             // (NotForThisFile), and the random devices' say InvalidArgument.
@@ -1766,7 +1782,7 @@ fn find_inode(volume: &mut Locked, who: &Credentials, path: &str, last: Last) ->
         (walk, Some((number, inode))) => Ok((walk, number, inode)),
         (walk, None) => {
             procfs::lookup(&walk.path)?;
-            Err(unchangeable(&walk.path, Error::NotPermitted))
+            Err(Error::NotPermitted)
         }
     }
 }
@@ -1914,6 +1930,7 @@ pub fn truncate(fd: u64, length: u64) -> Result<(), Error> {
                 Ok(())
             }
             Contents::Shared(file) => file.set_size(length),
+            Contents::Stick(file) => file.set_size(length),
             // Not a regular file: InvalidArgument, as Linux's `do_ftruncate`.
             Contents::Memory(_) => Ok(()),
             _ => Err(Error::InvalidArgument),
@@ -1960,6 +1977,11 @@ pub fn truncate_path(path: &str, length: u64) -> Result<(), Error> {
     let (cached, walk) = {
         let mut volume = fs::lock()?;
         let who = cred::current();
+        let walk = fs::walk(&mut volume, &who, path, Last::Follow)?;
+        if walk.proc && on_stick(&walk.path) {
+            drop(volume);
+            return files::open(&walk.path, false, false, false)?.set_size(length);
+        }
         let (walk, number, inode) = find_inode(&mut volume, &who, path, Last::Follow)?;
         match inode.kind() {
             ext2::S_IFREG => {}
@@ -2005,13 +2027,26 @@ fn change(
                 (walk, Some((number, _))) => (volume, number, inotify::place(walk.parent, &walk.name)),
                 (walk, None) => match procfs::lookup(&walk.path)? {
                     procfs::Node::Terminal(terminal) => return change_pty(&terminal, &who, allowed, f),
-                    _ => return Err(unchangeable(&walk.path, Error::NotPermitted)),
+                    // Owners and permissions can't be kept there. Refusing
+                    // them would make `mv` and `cp -p` complain.
+                    procfs::Node::Stick(found) => {
+                        drop(volume);
+                        let before = Time { seconds: found.item.modified, nanos: 0 };
+                        let mut inode = Inode::made_up(0, (0, 0), 0, before);
+                        f(&who, &mut inode);
+                        return files::describe(&walk.path, (inode.modified != before).then_some(inode.modified.seconds));
+                    }
+                    _ => return Err(Error::NotPermitted),
                 },
             }
         }
         Target::Descriptor(fd) => {
             let handle = handle(fd)?;
             if handle.inode == 0 {
+                if on_stick(&handle.name) {
+                    // (By the name it was opened by.)
+                    return change(Target::Path(&fs::as_seen(&handle.name).ok_or(Error::NotFound)?, true), event, allowed, f);
+                }
                 let terminal = line_of(&handle.object.lock());
                 return terminal.map_or(Ok(()), |terminal| change_pty(&terminal, &who, allowed, f));
             }
@@ -2115,6 +2150,8 @@ pub fn sync(fd: u64) -> Result<(), Error> {
             inode.flush()?;
             fs::flush(false)
         }
+        Object::File(RegularFile { contents: Contents::Stick(file), .. }) => file.sync(),
+        Object::Dir(directory) if on_stick(&directory.path) => files::flush_all(),
         Object::Dir(_) => fs::flush(false),
         Object::File(RegularFile { contents: Contents::Shared(_), .. }) => Ok(()),
         _ => Err(Error::InvalidArgument), // nothing to write, as on Linux
@@ -2211,7 +2248,7 @@ fn new_name(volume: &mut Locked, who: &Credentials, path: &str, dir: bool) -> Re
         return Err(Error::AlreadyExists);
     }
     if walk.proc {
-        return Err(unchangeable(&walk.path, Error::NotFound));
+        return Err(if on_stick(&walk.path) { Error::NotPermitted } else { Error::NotFound });
     }
     if walk.slash && !dir {
         return Err(Error::NotFound);
@@ -2224,6 +2261,11 @@ fn new_name(volume: &mut Locked, who: &Credentials, path: &str, dir: bool) -> Re
 pub fn mkdir(path: &str, mode: u64) -> Result<(), Error> {
     let who = cred::current();
     let mut volume = fs::lock()?;
+    let walk = fs::walk(&mut volume, &who, path, Last::Name)?;
+    if walk.proc && on_stick(&walk.path) {
+        drop(volume);
+        return if procfs::lookup(&walk.path).is_ok() { Err(Error::AlreadyExists) } else { files::make_directory(&walk.path) };
+    }
     let (parent, name) = new_name(&mut volume, &who, path, true)?;
     let mode = new_mode(ext2::S_IFDIR, mode & 0o1777); // not set-user-ID or set-group-ID, as on Linux
     create(&mut volume, &who, parent, &name, mode, 0)?;
@@ -2318,8 +2360,12 @@ pub fn remove(path: &str, dir: bool) -> Result<(), Error> {
     let mut volume = fs::lock()?;
     let walk = fs::walk(&mut volume, &who, path, Last::Name)?;
     if walk.proc {
-        procfs::lookup(&walk.path)?;
-        return Err(if walk.path == "/proc" { Error::Busy } else { unchangeable(&walk.path, Error::NotPermitted) });
+        drop(volume);
+        let node = procfs::lookup(&walk.path)?;
+        if on_stick(&walk.path) {
+            return if walk.slash && !dir && !node.is_dir() { Err(Error::NotADirectory) } else { files::remove(&walk.path, dir) };
+        }
+        return Err(if walk.path == "/proc" { Error::Busy } else { Error::NotPermitted });
     }
     let number = walk.inode.ok_or(Error::NotFound)?;
     let inode = volume.inode(number)?;
@@ -2365,7 +2411,17 @@ pub fn rename(from: &str, to: &str, flags: u64) -> Result<(), Error> {
     let source = fs::walk(&mut volume, &who, from, Last::Name)?;
     let target = fs::walk(&mut volume, &who, to, Last::Name)?;
     if source.proc || target.proc {
-        return Err(if source.proc && target.proc { unchangeable(&target.path, Error::NotPermitted) } else { Error::OtherFilesystem });
+        drop(volume);
+        let sticks = [&source, &target].map(|walk| walk.proc && on_stick(&walk.path));
+        if sticks == [true, true] {
+            let is_dir = procfs::lookup(&source.path)?.is_dir();
+            return match flags & RENAME_EXCHANGE != 0 {
+                true => Err(Error::InvalidArgument), // as Linux's says too
+                false if (source.slash || target.slash) && !is_dir => Err(Error::NotADirectory),
+                false => files::rename(&source.path, &target.path, flags & RENAME_NOREPLACE != 0),
+            };
+        }
+        return Err(if source.proc && target.proc && sticks == [false, false] { Error::NotPermitted } else { Error::OtherFilesystem });
     }
     let number = source.inode.ok_or(Error::NotFound)?;
     let exchange = flags & RENAME_EXCHANGE != 0;
