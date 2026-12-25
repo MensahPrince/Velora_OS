@@ -5,12 +5,15 @@
 //! - `wire`, `protocol`: Wayland, which the two speak
 //! - `parts`, `field`, `style`, `font`, `icon`: what windows are made of, and
 //!   how it looks (see design.md)
+//! - `text`, `chooser`: a text of many lines, and the window in which one says
+//!   which file it's from
 //! - `programs`, `settings`, `clock`: what can be started, what can be chosen,
 //!   and the time
 //! - `files`: what the file manager does to files
 //! - `monitor`: how busy this PC is, and how full its battery
 //! - `devices`, `picture`, `sys`: the screen, drawing, and the system
 
+pub mod chooser;
 pub mod client;
 pub mod clock;
 pub mod devices;
@@ -28,4 +31,5 @@ pub mod settings;
 pub mod style;
 pub mod sys;
 pub mod terminal;
+pub mod text;
 pub mod wire;

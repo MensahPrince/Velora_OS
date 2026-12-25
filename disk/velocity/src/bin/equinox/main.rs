@@ -690,7 +690,7 @@ impl Equinox {
         let path = entry.path.as_os_str().to_os_string();
         match files::kind(&entry.path) {
             // ("--": whatever it's called, it's a file.)
-            Ok(Kind::Text) => self.run("terminal", &["--name".into(), "Neovim".into(), "nvim".into(), "--".into(), path], &folder),
+            Ok(Kind::Text) => self.run("meridian", &["--".into(), path], &folder),
             Ok(Kind::Program) => {
                 let script = "\"$0\"; echo; echo 'Enter closes this.'; read -r line";
                 self.run("terminal", &["--name".into(), entry.name.clone().into(), "/bin/sh".into(), "-c".into(), script.into(), path], &folder);

@@ -117,7 +117,7 @@ const MINGW: &str = "x86_64-w64-mingw32-gcc";
 /// Velocity, the desktop (see velocity.md): a crate of its own, and its
 /// programs, which go in /bin.
 const VELOCITY: &str = "disk/velocity";
-const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "equinox", "pointer", "settings", "terminal", "velocity", "velofetch"];
+const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "equinox", "meridian", "pointer", "settings", "terminal", "velocity", "velofetch"];
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of
@@ -199,6 +199,7 @@ SetEnv LANG=C.UTF-8
 /// program isn't there.
 const MENU: &[(&str, &str, &str, bool, &str)] = &[
     ("equinox", "Equinox", "/bin/equinox", false, "equinox"),
+    ("meridian", "Meridian", "/bin/meridian", false, "meridian"),
     ("terminal", "Terminal", "/bin/terminal", false, "terminal"),
     ("nvim", "Neovim", "/bin/nvim", true, "nvim"),
     ("drawpad", "Drawing", "/bin/drawpad", false, "drawing"),

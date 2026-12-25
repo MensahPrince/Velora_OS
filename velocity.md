@@ -1,6 +1,6 @@
 # Velocity, Velora's desktop: the plan
 
-Windows on the screen, a pointer, and programs from Linux and Windows side by side. Steps 1 to 4, the pointer, windows, a terminal and the desktop itself, are built, and a file manager. The rest isn't.
+Windows on the screen, a pointer, and programs from Linux and Windows side by side. Steps 1 to 4, the pointer, windows, a terminal and the desktop itself, are built, and a file manager and a text editor. The rest isn't.
 
 ## How it would work
 
@@ -219,7 +219,7 @@ Named after the project of the same name that it grew out of; the idea of its op
 - **To copy or move** one chooses, goes where it belongs, and presses "Copy here" or "Move here".
 - **Nothing is written over, and nothing is lost by a slip.** If a name is taken, it asks: keep both, or replace, and then the old one goes to the Trash. The Trash has "Undo" and "Put back". Only what's in the Trash can be deleted for good, after a question where Enter means no.
 - **What Velora needs** can't be moved or thrown away: what's straight in `/`, and the home folder. What's deeper, in `/bin` for example, can: as root, one still has to be careful.
-- **To open:** text goes to Neovim, programs of Linux and Windows to a terminal. Nothing shows pictures yet, and it says so.
+- **To open:** text goes to Meridian (below), programs of Linux and Windows to a terminal. Nothing shows pictures yet, and it says so.
 - **It follows** what other programs do in the folder, sticks that come and go, and the look when that's changed.
 
 `src/files.rs` does the work, in a thread of its own, and knows nothing about windows. `src/bin/equinox` has `draw.rs`, how it looks, and `main.rs`, what the mouse and the keys do. The Trash is where Linux's desktops have it (`~/.local/share/Trash`).
@@ -238,4 +238,42 @@ Named after the project of the same name that it grew out of; the idea of its op
 - **`files.rs`:** copies compared with what was copied, with links, odd names and dates; into itself; stopped, and with something that can't be copied; replaced and had back; the Trash and back when the place is taken or gone; that only the Trash is ever deleted from.
 - **On Linux:** 15 checks by mouse and keys in light and dark, 10,000 random steps in a sealed-off place without a crash or anything half done, and a folder with 20,000 files (110 ms to open; nothing used at rest).
 - **In QEMU:** folders, names, the Trash, Neovim, a Windows program, and copying a stick's files. That showed that `access` said yes to writing on a stick; it says no now, as on Linux.
+- **Not tried yet:** a real PC.
+
+## Meridian, the text editor
+
+`meridian [FILE]`, from the dock or the menu, or by opening a text in Equinox. Each file has a window of its own. The drawing is `design/meridian.html`.
+
+- **What's done most** is in one row above the text: undo, redo, find, a menu, and Save, which is in the accent colour only when there's something to save.
+- **Notes and code** look different: code has letters that are all as wide, and line numbers. Meridian goes by the file's name; pressing "Text" or "Code" below changes it. Long lines are folded between words, unless one switches that off.
+- **Undo** goes back word by word, also past the last time it was saved. What "Replace all" did is undone at once.
+- **Finding** marks everything that's found, and capitals don't matter. Enter goes to the next one, Shift+Enter back; Tab goes to "Replace with", where Enter replaces one and Ctrl+Enter all.
+- **The keys** are the usual ones: Ctrl with S, O, N, F, G (go to a line), Z, Y, A, C, X, V and W; Ctrl with + and - for the text's size; Shift chooses. Pressing twice chooses a word, three times a line.
+
+**What's written isn't lost:**
+
+- Closing a window with changes asks first.
+- A copy of what isn't saved is kept in `~/.local/share/meridian`, for its owner only, a moment after one stops typing. If Meridian or the PC stops, the next time the file is opened it offers the copy. (On a stick that forgets everything when it's turned off, the copies are forgotten too.)
+- A file is written beside the old one first, and takes its place only when it's complete, with the same owner and rights. Where that can't be done, because it has several names or its folder can't be written to, it's written over.
+- If another program has changed the file, or the name is taken, it asks, and Enter means no.
+- How lines end (as Windows has them, or not) stays as it was.
+
+### In the code
+
+- `src/text`: `mod.rs` has the lines, the cursor, undo and finding; `page.rs` folds, scrolls and draws them, and knows the keys and the mouse; `file.rs` reads and saves; `kept.rs` has the copies. Any program can have a text of many lines with it.
+- `src/chooser.rs`: the window for opening and saving, for all programs, later those of Windows too.
+- `src/bin/meridian`: `draw.rs`, how it looks, and `main.rs`, what's done.
+
+### Not there yet
+
+- Colours for code.
+- Files over 8 MB or 500,000 lines, and those that aren't UTF-8: it says so.
+- Remembering the text's size and what was open.
+- Scrolling sideways with the wheel needs Shift, and only counts when long lines aren't folded.
+
+### Tests
+
+- **`text`:** 12,000 random changes compared with a simpler way of making them, and all undone and done again; 9,000 random keys, presses and sizes, after each of which the layout is what it would be anew and the cursor is in sight; files that stay the same byte by byte; links, rights and second names.
+- **On Linux:** some 30 checks by mouse and keys in light and dark, among them killing it and having the text back, and 8,400 random steps in a sealed-off place: no crash, nothing left behind, and no differences between the screen drawn bit by bit and afresh. A file with 100,000 lines takes 50 ms of the processor to open and 15 MB, and each letter typed into it 4 ms; at rest it uses nothing.
+- **In QEMU:** writing, saving, opening from Equinox, killing it and having the text back.
 - **Not tried yet:** a real PC.

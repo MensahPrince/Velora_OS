@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::style::{Palette, ROUND_BUTTON};
 
 /// Those that are always on it, by what their windows go by.
-const ALWAYS: [&str; 5] = ["equinox", "terminal", "Neovim", "drawpad", "settings"];
+const ALWAYS: [&str; 6] = ["equinox", "meridian", "terminal", "Neovim", "drawpad", "settings"];
 
 /// Beside a program's sign, over it, and under it, where the line is.
 const BESIDE: i32 = 8;

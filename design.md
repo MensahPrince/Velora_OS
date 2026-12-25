@@ -82,7 +82,7 @@ All in `disk/velocity/src`:
 
 - `style.rs`: the colours and corners. Nothing else picks a colour of its own.
 - `font.rs`: draws the letters. `icon.rs`: the icons, by the names that a `.desktop` file can give with `Icon=`.
-- `parts.rs`: the shared parts. So far the button, the ring around what's chosen, the entry of a menu, the button that's only an icon, the scrollbar, the slider, and what menus, questions and the desktop's panels are on. `field.rs`: the text field.
+- `parts.rs`: the shared parts. So far the button, the ring around what's chosen, the entry of a menu, the button that's only an icon, the scrollbar, the slider, and what menus, questions and the desktop's panels are on. `field.rs`: the text field. `text/page.rs`: a text of many lines. `chooser.rs`: the window for opening and saving.
 - `server/look.rs`: the frame and the backgrounds. `server/panels.rs`: what floats over the windows, from `islands.rs`, `dock.rs` and `menu.rs`.
 
 ## Still to come
@@ -91,5 +91,5 @@ All in `disk/velocity/src`:
 - Workspaces and the panel on the right, as in the drawing.
 - More motion: windows and menus.
 - Kerning: moving pairs of letters such as "Te" closer.
-- A program that's open when the look is changed keeps its old colours inside, except `settings` and Equinox.
+- A program that's open when the look is changed keeps its old colours inside, except `settings`, Equinox and Meridian.
 - Pictures as backgrounds. The six drawn ones until then.
