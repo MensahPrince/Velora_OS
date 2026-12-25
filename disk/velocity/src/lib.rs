@@ -10,11 +10,15 @@
 pub mod client;
 pub mod clock;
 pub mod devices;
+pub mod font;
+pub mod icon;
+pub mod parts;
 pub mod picture;
 pub mod programs;
 pub mod protocol;
 pub mod server;
 pub mod settings;
+pub mod style;
 pub mod sys;
 pub mod terminal;
 pub mod wire;

@@ -1,47 +1,47 @@
 //! How it looks: the background, and the frames around windows. (The bar and
 //! the menu are in `bar`.)
 
-pub use crate::picture::mix;
-use crate::picture::{Area, LETTER_HEIGHT, LETTER_WIDTH, Picture};
+use crate::font::{self, BODY, TITLE as TITLE_WORDS};
+use crate::icon::{self, Icon, Sign};
+use crate::picture::{Area, Picture, mix};
+use crate::style::{Palette, ROUND_SMALL, ROUND_WINDOW as ROUND};
 
 /// How high the bar above a window is.
-pub const TITLE: i32 = 30;
-/// How round the corners are.
-const ROUND: i32 = 10;
+pub const TITLE: i32 = 34;
 /// How far a window's shadow goes, and how much further down.
 const SHADOW: i32 = 28;
 const SHADOW_DOWN: i32 = 8;
 
-const BAR: u32 = 0x2C2C31;
-const BAR_BEHIND: u32 = 0x232327;
-const WORDS: u32 = 0xE6E6EA;
-const WORDS_BEHIND: u32 = 0x85858C;
-/// The thin line around a window.
-const EDGE: u32 = 0xFFFFFF;
-const EDGE_SEEN: u32 = 28;
-const EMPTY: u32 = 0x1C1C1F;
-
 /// To close, to put away, and to make as large as the screen.
 pub const BUTTONS: usize = 3;
-const BUTTON_COLOURS: [u32; BUTTONS] = [0xFF5F57, 0xFEBC2E, 0x28C840];
-const BUTTON_BEHIND: u32 = 0x4A4A50;
-const BUTTON_ROUND: f32 = 6.0;
-const SIGNS: [[&str; 6]; BUTTONS] = [
-    ["#    #", " #  # ", "  ##  ", "  ##  ", " #  # ", "#    #"],
-    ["      ", "      ", "######", "######", "      ", "      "],
-    ["  ##  ", "  ##  ", "######", "######", "  ##  ", "  ##  "],
-];
+pub const CLOSE: usize = 0;
+pub const PUT_AWAY: usize = 1;
+const ICONS: [&Icon; BUTTONS] = [&icon::CLOSE, &icon::PUT_AWAY, &icon::FILL];
+/// Where they are, counted from the right end.
+const PLACES: [i32; BUTTONS] = [0, 2, 1];
+const BUTTON_WIDTH: i32 = 32;
+const BESIDE_BUTTONS: i32 = 4;
 
-/// The middle of button `which`, from the window's corner.
-fn button(which: usize) -> (i32, i32) {
-    (19 + 20 * which as i32, TITLE / 2)
+/// The title is on a tab, whose end leans as the strokes of Velora's V do.
+const SLANT: i32 = 13;
+const SIGN: i32 = 20;
+const SIGN_LEFT: i32 = 12;
+
+/// Where button `which` is on a window that's `width` wide, from its corner.
+fn button(which: usize, width: i32) -> Area {
+    Area::new(width - BESIDE_BUTTONS - BUTTON_WIDTH * (PLACES[which] + 1), 4, BUTTON_WIDTH, TITLE - 8)
 }
 
-/// The button at (`x`, `y`) from the window's corner.
-pub fn button_at(x: i32, y: i32) -> Option<usize> {
+/// The button at (`x`, `y`) from the window's corner. It can be hit above and
+/// below too, and the last one up to the edge, where the mouse stops when the
+/// window fills the screen.
+pub fn button_at(x: i32, y: i32, width: i32) -> Option<usize> {
+    if !(0..TITLE).contains(&y) || x >= width {
+        return None;
+    }
     (0..BUTTONS).find(|&which| {
-        let (middle, down) = button(which);
-        (x - middle).pow(2) + (y - down).pow(2) <= 81
+        let area = button(which, width);
+        x >= area.left && (x < area.right || which == CLOSE)
     })
 }
 
@@ -54,8 +54,10 @@ pub struct Frame<'a> {
     pub filling: bool,
     pub title: &'a str,
     pub in_front: bool,
-    /// The pointer is over the buttons, and one is pressed.
-    pub buttons_show: bool,
+    pub sign: &'a Sign,
+    pub palette: &'a Palette,
+    /// The button that the pointer is on, and the one that's pressed.
+    pub on: Option<usize>,
     pub pressed: Option<usize>,
     /// What the program drew, whether one can see through it, and which part
     /// of it is the window.
@@ -127,7 +129,13 @@ pub fn draw_window(to: &mut Picture, frame: &Frame, clip: Area) {
     let clip = clip.within(outer);
     let round = if frame.filling { 0 } else { ROUND };
     let bar_end = outer.top + if frame.bar { TITLE } else { 0 };
-    let bar = if frame.in_front { BAR } else { BAR_BEHIND };
+    let palette = frame.palette;
+    let tab = if frame.in_front { palette.accent } else { palette.ground };
+    let tab_end = (outer.left + tab_width(frame)) as f32;
+    let bar = |x: i32, y: i32| {
+        let end = tab_end - SLANT as f32 * ((y - outer.top) as f32 + 0.5) / TITLE as f32;
+        mix(palette.sunk, tab, ((end - x as f32).clamp(0.0, 1.0) * 255.0) as u32)
+    };
     for y in clip.top..clip.bottom {
         // The line as it would be without corners.
         let (from, columns) = ((y - bar_end + frame.from.1) as usize, clip.left..clip.right);
@@ -136,10 +144,10 @@ pub fn draw_window(to: &mut Picture, frame: &Frame, clip: Area) {
         let line = to.line_mut(y as usize);
         let colour = |x: i32, behind: u32| {
             if y < bar_end {
-                return bar;
+                return bar(x, y);
             }
             match inside.and_then(|inside| inside.get((x - outer.left + frame.from.0) as usize)) {
-                None => EMPTY,
+                None => palette.ground,
                 Some(&pixel) if !frame.clear || pixel >> 24 == 255 => pixel & 0xFFFFFF,
                 // (It has been multiplied by how much it hides already.)
                 Some(&pixel) => {
@@ -171,7 +179,7 @@ pub fn draw_window(to: &mut Picture, frame: &Frame, clip: Area) {
             if !frame.filling {
                 let inner = covered(outer.grown(-1), round - 1, x, y);
                 if inner < 1.0 {
-                    pixel = mix(pixel, EDGE, (EDGE_SEEN as f32 * (1.0 - inner)) as u32);
+                    pixel = mix(pixel, palette.line.0, (palette.line.1 as f32 * (1.0 - inner)) as u32);
                     pixel = mix(behind, pixel, (covered(outer, round, x, y) * 255.0) as u32);
                 }
             }
@@ -184,58 +192,56 @@ pub fn draw_window(to: &mut Picture, frame: &Frame, clip: Area) {
     }
 }
 
+/// How much of the title there's room for.
+fn title(frame: &Frame) -> String {
+    let style = if frame.in_front { TITLE_WORDS } else { BODY };
+    font::shortened(frame.title, style, frame.outer.width() - TITLE_LEFT - TITLE_RIGHT - BUTTONS_WIDTH)
+}
+
+const TITLE_LEFT: i32 = SIGN_LEFT + SIGN + 8;
+const TITLE_RIGHT: i32 = 12 + SLANT;
+const BUTTONS_WIDTH: i32 = BUTTON_WIDTH * BUTTONS as i32 + BESIDE_BUTTONS * 2;
+
+/// How wide the tab is at the top. A window that's too narrow has none.
+fn tab_width(frame: &Frame) -> i32 {
+    let title = title(frame);
+    let style = if frame.in_front { TITLE_WORDS } else { BODY };
+    let words = if title.is_empty() { 0 } else { 8 + font::width(&title, style) };
+    let width = SIGN_LEFT + SIGN + words + TITLE_RIGHT;
+    if width <= frame.outer.width() - BUTTONS_WIDTH { width } else { 0 }
+}
+
 fn draw_bar(to: &mut Picture, frame: &Frame, clip: Area) {
     if clip.is_empty() {
         return;
     }
-    let outer = frame.outer;
+    let (outer, palette) = (frame.outer, frame.palette);
     for which in 0..BUTTONS {
-        let (x, y) = button(which);
-        let (x, y) = (outer.left + x, outer.top + y);
-        let mut colour = if frame.in_front || frame.buttons_show { BUTTON_COLOURS[which] } else { BUTTON_BEHIND };
-        if frame.pressed == Some(which) {
-            colour = mix(colour, 0, 80);
+        let area = button(which, outer.width()).moved(outer.left, outer.top);
+        let mut colour = if frame.in_front { palette.words } else { palette.faint };
+        if frame.on == Some(which) || frame.pressed == Some(which) {
+            let under = if which == CLOSE { palette.danger } else { palette.soft };
+            colour = if which == CLOSE { palette.ground } else { palette.words };
+            let under = if frame.pressed == Some(which) { mix(under, palette.words, 50) } else { under };
+            draw_panel(to, area, ROUND_SMALL, under, 255, clip);
         }
-        draw_disc(to, x, y, BUTTON_ROUND, colour, clip);
-        if frame.buttons_show {
-            for (row, line) in SIGNS[which].iter().enumerate() {
-                for (column, _) in line.bytes().enumerate().filter(|(_, dot)| *dot == b'#') {
-                    let (x, y) = (x - 3 + column as i32, y - 3 + row as i32);
-                    if clip.has(x, y) {
-                        to.tint(x, y, 0, 130);
-                    }
-                }
-            }
-        }
+        icon::draw(to, Area::new(area.left + (area.width() - 12) / 2, area.top + (area.height() - 12) / 2, 12, 12), ICONS[which], colour, clip);
     }
-    // In the middle, unless that's where the buttons are.
-    let first = outer.left + button(BUTTONS - 1).0 + 18;
-    let title = shortened(frame.title, (outer.right - 12 - first) / LETTER_WIDTH);
-    let width = title.chars().count() as i32 * LETTER_WIDTH;
-    let left = ((outer.left + outer.right - width) / 2).max(first);
-    let colour = if frame.in_front { WORDS } else { WORDS_BEHIND };
-    to.text_within(left, outer.top + (TITLE - LETTER_HEIGHT) / 2, &title, colour, clip);
+    if tab_width(frame) == 0 {
+        return;
+    }
+    frame.sign.draw(to, outer.left + SIGN_LEFT, outer.top + (TITLE - SIGN) / 2, SIGN, clip);
+    let (style, colour) = if frame.in_front { (TITLE_WORDS, palette.on_accent) } else { (BODY, palette.faint) };
+    font::write(to, outer.left + TITLE_LEFT, outer.top + (TITLE - style.line) / 2, &title(frame), style, colour, clip);
 }
 
-pub fn shortened(text: &str, most: i32) -> String {
-    let most = most.max(0) as usize;
-    if text.chars().count() <= most {
-        return text.to_string();
-    }
-    if most < 3 {
-        return String::new();
-    }
-    text.chars().take(most - 2).chain("..".chars()).collect()
-}
-
-/// A disc around the corner where the pixel (`x`, `y`) begins.
-fn draw_disc(to: &mut Picture, x: i32, y: i32, round: f32, colour: u32, clip: Area) {
-    let far = round.ceil() as i32 + 1;
-    let area = Area::new(x - far, y - far, far * 2, far * 2).within(clip);
-    for at_y in area.top..area.bottom {
-        for at_x in area.left..area.right {
-            let away = ((at_x - x) as f32 + 0.5).hypot((at_y - y) as f32 + 0.5);
-            to.tint(at_x, at_y, colour, ((round + 0.5 - away).clamp(0.0, 1.0) * 255.0) as u32);
+/// `picture`, with its corner at that of `area` and round corners.
+pub fn draw_picture(to: &mut Picture, area: Area, round: i32, picture: &Picture, clip: Area) {
+    let clip = clip.within(area).within(to.whole()).within(picture.whole().moved(area.left, area.top));
+    for y in clip.top..clip.bottom {
+        for x in clip.left..clip.right {
+            let pixel = picture.line((y - area.top) as usize)[(x - area.left) as usize];
+            to.tint(x, y, pixel, (covered(area, round, x, y) * 255.0) as u32);
         }
     }
 }

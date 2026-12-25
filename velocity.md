@@ -18,13 +18,13 @@ The Wayland part is our own, written in Rust from the protocol's description. No
 
 ## One look for every window
 
-**Velocity draws the frame of every window itself:** the title bar, round buttons to close, minimize and maximize, the corners and the shadow. A program fills in only the inside.
+**Velocity draws the frame of every window itself:** the title bar, buttons to close, put away and fill the screen, the corners and the shadow. A program fills in only the inside.
 
 - **Linux programs** are told that the desktop draws the frame (Wayland's `xdg-decoration`).
 - **Windows programs** get theirs from our `user32.dll`, which leaves the frame to Velocity. Message boxes and the windows to open and save files come from our DLLs too, in the same look.
 - **The exception:** programs that insist on drawing their own title bar, such as many of GNOME's, and Chrome. Velocity must not add a second one. Where they let the desktop choose the buttons' order, it does.
 
-The frame is like a Mac's. The bar, the menu and the backgrounds are Velocity's own.
+The look is Velocity's own: the title is on a tab whose end leans like Velora's V, in the accent colour for the window in front. The rules for everything that's drawn are in `design.md`.
 
 ## What's there already
 
@@ -78,15 +78,15 @@ Type `velocity` at the shell. It opens a terminal, or the programs named after i
 | --- | --- |
 | Move a window | Pull its title bar |
 | Change its size | Pull an edge or a corner |
-| Fill the screen, and back | The green button, or click the title bar twice |
-| Put it away | The yellow button, or click it on the bar. Another click there brings it back |
-| Close it | The red button, or Alt+F4 |
+| Fill the screen, and back | The square button, or click the title bar twice |
+| Put it away | The line button, or click it on the bar. Another click there brings it back |
+| Close it | The cross, or Alt+F4 |
 | Go to the next window | Alt+Tab |
 | Open another terminal | The right button, on the background |
 | Start a program | The Velora button or the Windows key, then click it, or type some of its name and press Enter |
 | Leave the desktop, restart, turn off | At the end of the same menu, twice to be sure. Ctrl+Alt+Backspace leaves at once |
 
-If a program doesn't answer, the second click on its red button, at least two seconds after the first, shuts it out.
+If a program doesn't answer, the second click on its cross, at least two seconds after the first, shuts it out.
 
 - **`src/memfile.rs`**, in the kernel: memory that programs share through a descriptor, with Linux's seals.
 - **`disk/velocity/src/server`** is the desktop: `requests.rs` does what programs ask for, `windows.rs` knows where windows are and what the mouse and the keys do to them, `look.rs` draws the frames.
@@ -136,8 +136,8 @@ How it's built, in `disk/velocity/src/terminal`: `mod.rs` is the screen of chara
 ## The desktop itself, step 4
 
 - **The bar** at the top has the Velora button, the open windows in the order they were opened, the battery (if there is one: see `battery.md`) and the clock. A window that fills the screen by itself, as a film would, covers the bar. The Windows key brings it back with the menu.
-- **The menu** has the programs that can be started. Typing searches them, the arrows and Enter pick, and Esc closes it.
-- **`settings`** has six backgrounds, six colours, and the clock: 12 or 24 hours, and the time zone. A change counts at once. What's chosen is in `/etc/velocity/settings`, which can be edited by hand too. When Velora runs from a stick, it's gone when the PC is turned off, as all files are.
+- **The menu** has the programs that can be started, with their icons. Typing searches them, the arrows and Enter pick, and Esc closes it.
+- **`settings`** has a light and a dark look, six backgrounds, six colours, and the clock: 12 or 24 hours, and the time zone. A change counts at once. What's chosen is in `/etc/velocity/settings`, which can be edited by hand too. When Velora runs from a stick, it's gone when the PC is turned off, as all files are.
 
 **To add a program to the menu,** put a file that ends in `.desktop` in `/usr/share/applications`, as on Linux. The desktop sees it without a restart:
 
@@ -146,12 +146,15 @@ How it's built, in `disk/velocity/src/terminal`: `mod.rs` is the screen of chara
     Name=Notes
     Exec=/bin/nvim /home/velora/notes.md
     Terminal=true
+    Icon=drawing
+
+`Icon` is one of `folder`, `terminal`, `settings`, `drawing`, `nvim`, `activity` and `computer`. Without one it's the name's first letter.
 
 How it's built: `server/bar.rs` works out before each picture what the bar and the menu show, and draws them again only if that has changed. `programs.rs` reads the `.desktop` files, `settings.rs` and `clock.rs` do what they're called, and `bin/velocity.rs` reads the battery and starts what was chosen.
 
 ### Not there yet
 
-- Pictures as backgrounds, and programs' own icons: each has its first letter now.
+- Pictures as backgrounds, and icons from picture files, which Linux programs bring along.
 - The network, and a warning when the battery is nearly empty.
 - Summer time: the time zone is a fixed difference. It's for the desktop's clock only, and `date` in a shell still says UTC.
 - Windows side by side by pulling them to an edge, and other keys of one's own.
@@ -162,3 +165,12 @@ How it's built: `server/bar.rs` works out before each picture what the bar and t
 - **About 23,000 random steps,** comparing the screen drawn bit by bit with one drawn afresh. With the test before, this found two mistakes, both fixed: the button's light and the menu's colour stayed as they were.
 - **On Velora in QEMU,** checked in pictures: starting programs, all of the settings, a made-up battery, leaving, coming back and turning off; and from the stick's image, by UEFI.
 - **Not tried yet:** a real PC. The version before this, with steps 1 to 3, works on the HP (2026-12-25).
+
+## The look, step 4b
+
+Everything is drawn after `design.md` since then: smooth letters, line icons, light and dark, and our own window frame. It was tested as step 4 was, and besides:
+
+- **Letters:** a test draws every letter shape in the four fonts. A full-HD screen of terminal text takes about 6 ms on the ThinkPad under Linux, where the old font took 3.
+- **About 10,500 random steps** on screens of 400x300, 1024x768 and 1920x1080, with no differences.
+- **On Velora in QEMU,** from the disk and from the stick's image: the menu, light and dark, Settings by keyboard, Neovim, turning off.
+- **Not tried yet:** a real PC.

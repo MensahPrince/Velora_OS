@@ -195,15 +195,15 @@ SetEnv LANG=C.UTF-8
 ";
 
 /// What the desktop's menu has, as files in `/usr/share/applications`: a name,
-/// the command, and whether it needs a terminal. It leaves out those whose
+/// the command, whether it needs a terminal, and its icon. It leaves out those whose
 /// program isn't there.
-const MENU: &[(&str, &str, &str, bool)] = &[
-    ("terminal", "Terminal", "/bin/terminal", false),
-    ("nvim", "Neovim", "/bin/nvim", true),
-    ("drawpad", "Drawing", "/bin/drawpad", false),
-    ("settings", "Settings", "/bin/settings", false),
-    ("top", "What's running", "/bin/top", true),
-    ("velofetch", "About this PC", "/bin/sh -c \"velofetch; echo 'Enter closes this.'; read -r line\"", true),
+const MENU: &[(&str, &str, &str, bool, &str)] = &[
+    ("terminal", "Terminal", "/bin/terminal", false, "terminal"),
+    ("nvim", "Neovim", "/bin/nvim", true, "nvim"),
+    ("drawpad", "Drawing", "/bin/drawpad", false, "drawing"),
+    ("settings", "Settings", "/bin/settings", false, "settings"),
+    ("top", "What's running", "/bin/top", true, "activity"),
+    ("velofetch", "About this PC", "/bin/sh -c \"velofetch; echo 'Enter closes this.'; read -r line\"", true, "computer"),
 ];
 
 fn main() {
@@ -466,8 +466,8 @@ fn build_fs_image(
     for (name, contents, mode) in ETC_FILES {
         tree.write(&format!("etc/{name}"), contents.as_bytes(), *mode)?;
     }
-    for (file, name, command, terminal) in MENU {
-        let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={command}\nTerminal={terminal}\n");
+    for (file, name, command, terminal, icon) in MENU {
+        let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={command}\nTerminal={terminal}\nIcon={icon}\n");
         tree.write(&format!("usr/share/applications/{file}.desktop"), text.as_bytes(), 0o644)?;
     }
     tree.write("bin/netcheck", NETCHECK_SCRIPT.as_bytes(), 0o755)?;

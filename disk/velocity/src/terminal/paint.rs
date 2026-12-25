@@ -1,12 +1,13 @@
 //! A terminal's screen as a picture.
 
 use super::{BOLD, Cell, Colour, DIM, HIDDEN, REVERSE, SECOND_HALF, STRUCK, Shape, Terminal, UNDERLINE};
+use crate::font::write_cell;
 use crate::picture::{Area, LETTER_HEIGHT, LETTER_WIDTH, Picture, mix};
 
 /// What's left free around the characters.
 pub const MARGIN: i32 = 6;
-pub const LETTERS: u32 = 0xDCDCE0;
-pub const BEHIND: u32 = 0x1C1C1F;
+pub const LETTERS: u32 = crate::style::TERMINAL_WORDS;
+pub const BEHIND: u32 = crate::style::TERMINAL;
 const CURSOR: u32 = 0xB8C4FF;
 
 /// The first 16 of the 256 colours.
@@ -107,7 +108,7 @@ fn draw(picture: &mut Picture, row: usize, column: usize, cell: Cell, mark: Mark
     }
     picture.fill(area, behind);
     if marks & HIDDEN == 0 && !matches!(cell.character, ' ' | SECOND_HALF) {
-        picture.letter(area.left, area.top, cell.character, letters);
+        write_cell(picture, area.left, area.top, cell.character, marks & BOLD != 0, letters);
     }
     let line = |from: i32, high: i32| Area { top: area.top + from, bottom: area.top + from + high, ..area };
     if marks & UNDERLINE != 0 {

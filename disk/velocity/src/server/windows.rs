@@ -56,7 +56,7 @@ pub struct Window {
     pub most: (i32, i32),
     /// It has something to show.
     pub open: bool,
-    /// Put away, by its yellow button: only the bar has it still.
+    /// Put away, by its button: only the bar has it still.
     pub away: bool,
     /// Configurations that it hasn't acknowledged yet, and the mode in each;
     /// and what it has since the last picture.
@@ -111,7 +111,7 @@ pub enum Grab {
     Move((ClientId, u32), i32, i32),
     /// Its edges, and where the pointer and the window were.
     Resize((ClientId, u32), u32, (i32, i32), Area),
-    /// One of the round buttons.
+    /// One of the buttons on its bar.
     Button((ClientId, u32), usize),
     /// Something that needs no more than the press.
     Nothing,
@@ -162,14 +162,18 @@ impl Desktop {
             Grab::Button(of, which) if of == key => Some(which),
             _ => None,
         };
+        let (sign, palette) = (self.sign_of(window), self.palette);
+        let width = window.width;
         look::draw_window(&mut self.shown, &look::Frame {
             outer: window.outer(),
             bar: window.bar() > 0,
             filling: window.mode != Mode::Normal,
             title: &window.title,
             in_front: self.focus == Some(key),
-            buttons_show: self.lit == Some(key) || pressed.is_some(),
-            pressed: pressed.filter(|&which| look::button_at(x, y) == Some(which)),
+            sign: &sign,
+            palette: &palette,
+            on: self.lit.filter(|(of, _)| *of == key).map(|(_, which)| which),
+            pressed: pressed.filter(|&which| look::button_at(x, y, width) == Some(which)),
             inside: &content.picture,
             clear: content.clear,
             from: window.from,
@@ -187,7 +191,7 @@ impl Desktop {
                 if y >= outer.top + window.bar() {
                     Part::Inside
                 } else {
-                    look::button_at(x - outer.left, y - outer.top).map_or(Part::Bar, Part::Button)
+                    look::button_at(x - outer.left, y - outer.top, outer.width()).map_or(Part::Bar, Part::Button)
                 }
             } else if window.framed && window.mode == Mode::Normal && outer.grown(EDGE).has(x, y) {
                 let mut edges = 0;
@@ -252,7 +256,7 @@ impl Desktop {
         }
         self.over = self.over.filter(|over| *over != key);
         self.focus = self.focus.filter(|focus| *focus != key);
-        self.lit = self.lit.filter(|lit| *lit != key);
+        self.lit = self.lit.filter(|(of, _)| *of != key);
         self.look_again();
     }
 
@@ -510,10 +514,13 @@ impl Desktop {
             self.shape = shape;
             self.change(look::pointer_reach(self.pointer.0, self.pointer.1));
         }
-        // The buttons show what they're for.
-        let lit = found.filter(|(_, part)| matches!(part, Part::Button(_))).map(|(index, _)| (self.windows[index].client, self.windows[index].surface));
+        // The button that it's on lights up.
+        let lit = found.and_then(|(index, part)| match part {
+            Part::Button(which) => Some(((self.windows[index].client, self.windows[index].surface), which)),
+            _ => None,
+        });
         if lit != self.lit {
-            for index in [std::mem::replace(&mut self.lit, lit), lit].into_iter().flatten().filter_map(|key| self.index_of(key)).collect::<Vec<_>>() {
+            for index in [std::mem::replace(&mut self.lit, lit), lit].into_iter().flatten().filter_map(|(key, _)| self.index_of(key)).collect::<Vec<_>>() {
                 let outer = self.windows[index].outer();
                 self.change(Area { bottom: outer.top + TITLE, ..outer });
             }
@@ -669,12 +676,12 @@ impl Desktop {
             Grab::Button(key, which) => {
                 if let Some(index) = self.index_of(key) {
                     let window = &self.windows[index];
-                    let still = look::button_at(self.pointer.0 - window.x, self.pointer.1 - window.y) == Some(which);
+                    let still = look::button_at(self.pointer.0 - window.x, self.pointer.1 - window.y, window.width) == Some(which);
                     self.change_window(index);
                     match which {
                         _ if !still => {}
-                        0 => self.ask_to_close(index),
-                        1 => self.put_away(index),
+                        look::CLOSE => self.ask_to_close(index),
+                        look::PUT_AWAY => self.put_away(index),
                         _ => self.toggle_maximized(index),
                     }
                 }
