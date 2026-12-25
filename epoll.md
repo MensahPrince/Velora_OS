@@ -51,3 +51,13 @@ eventfd is another kind of open file, a 64-bit counter (`file::EventFd`), as Lin
 ## Still missing for Neovim
 
 epoll and eventfd were the first of the gaps found for Neovim. Still to do: Unix sockets and `socketpair`, `signalfd`/`timerfd` if libuv's build wants them, `sched_getaffinity`, `inotify`, more than 32 descriptors a process, a static musl build of Neovim itself, and room for it on the disk image.
+
+## timerfd
+
+`timerfd_create` (283), `timerfd_settime` (286) and `timerfd_gettime` (287): timers that are descriptors, so a program can wait for one along with everything else. `src/timerfd.rs`.
+
+- Nothing runs when a timer is due. It's worked out from the clock when somebody looks, and `PollStatus::due` tells `poll`, `select`, `epoll_wait` and `read` until when to sleep at most.
+- One that repeats wakes its program once, and again only after it was read. The times in between are counted, as on Linux.
+- `TFD_TIMER_CANCEL_ON_SET` is taken but does nothing: the wall clock can't be set in Velora.
+
+`disk/timertest.c` checks it in five parts: make, set, read, wait and share. All pass on Linux and on Velora, also six at once on four cores.

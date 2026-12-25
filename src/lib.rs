@@ -60,6 +60,7 @@ pub mod regions;
 pub mod pty;
 pub mod futex;
 pub mod time;
+pub mod timerfd;
 pub mod tty;
 pub mod procfs;
 pub mod signal;

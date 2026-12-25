@@ -16,7 +16,10 @@ use crate::{file, process};
 /// it's woken.
 pub fn sleep_on_fd(fd: u64, wait: &mut Option<scheduler::Wait>) {
     match wait {
-        Some(wait) => wait.sleep(),
+        Some(wait) => {
+            wait.until(with_kernel_page_table(|| file::due(fd)));
+            wait.sleep();
+        }
         None => {
             let channel = with_kernel_page_table(|| file::wait_channel(fd));
             *wait = Some(scheduler::Wait::new(channel.as_slice(), None));

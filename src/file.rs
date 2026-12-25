@@ -42,6 +42,7 @@ use crate::fs::{self, Last, Locked, Walk};
 use crate::procfs;
 use crate::pty;
 use crate::scheduler;
+use crate::timerfd::{self, Timer};
 use crate::tty;
 use crate::usb::files;
 use crate::usb::storage::Place;
@@ -107,6 +108,8 @@ enum Object {
     Input(Arc<input::Reader>),
     /// An eventfd: a 64-bit counter. Boxed for the same reason.
     EventFd(alloc::boxed::Box<EventFd>),
+    /// A timer (src/timerfd.rs). Boxed for the same reason.
+    Timer(alloc::boxed::Box<Timer>),
     /// An event, a mutex, a semaphore or a thread (src/waitable.rs).
     Waitable(Arc<crate::waitable::Waitable>),
     /// A Unix-domain socket (src/socket.rs).
@@ -753,6 +756,25 @@ pub fn epoll() -> Handle {
     new_handle(Object::Epoll(alloc::boxed::Box::new(crate::epoll::Epoll::new())), O_RDWR, String::from("anon_inode:[eventpoll]"))
 }
 
+/// A new timer that isn't set, of the wall clock if `wall`, with O_NONBLOCK from `flags`.
+pub fn timer(flags: u64, wall: bool) -> Handle {
+    new_handle(Object::Timer(alloc::boxed::Box::new(Timer::new(wall))), O_RDWR | (flags & O_NONBLOCK), String::from("anon_inode:[timerfd]"))
+}
+
+/// Do something with the timer that `fd` is. InvalidArgument if it's
+/// something else.
+pub fn with_timer<R>(fd: u64, f: impl FnOnce(&mut Timer) -> R) -> Result<R, Error> {
+    match &mut *handle(fd)?.object.lock() {
+        Object::Timer(timer) => Ok(f(timer)),
+        _ => Err(Error::InvalidArgument),
+    }
+}
+
+/// When a read of `fd` that waits should look again, whatever else happens.
+pub fn due(fd: u64) -> Option<u64> {
+    with_timer(fd, |timer| timer.status(timerfd::now()).2).ok()?
+}
+
 /// A new eventfd holding `count`, with O_NONBLOCK from `flags` and
 /// EFD_SEMAPHORE if `semaphore`.
 pub fn eventfd(count: u64, flags: u64, semaphore: bool) -> Handle {
@@ -1217,6 +1239,15 @@ pub fn read(fd: u64, buf: &mut [u8]) -> Result<usize, Error> {
             scheduler::wake(event.channel()); // room for a waiting writer
             Ok(8)
         }
+        // How often it was due, in 8 bytes too.
+        Object::Timer(timer) => {
+            if buf.len() < 8 {
+                return Err(Error::InvalidArgument);
+            }
+            let count = timer.take(timerfd::now()).ok_or(Error::MustWait)?;
+            buf[..8].copy_from_slice(&count.to_le_bytes());
+            Ok(8)
+        }
         Object::PipeRead(end) | Object::PipeBoth(end, _) => {
             let count = {
                 let mut pipe = end.pipe.buffer.lock();
@@ -1395,6 +1426,7 @@ pub fn write(fd: u64, data: &[u8]) -> Result<Written, Error> {
             scheduler::wake(event.channel()); // a waiting reader
             Ok(Written::Count(8))
         }
+        Object::Timer(_) => Err(Error::InvalidArgument),
         _ => Err(Error::NotOpen),
     }
 }
@@ -1425,7 +1457,7 @@ pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, Error> {
         Object::Dir(d) => (&mut d.next, d.entries.len()),
         // Seeking does nothing and gives the position, always 0, as
         // Linux's `noop_llseek`.
-        Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Inotify(_) | Object::Input(_) => return Ok(0),
+        Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Timer(_) | Object::Inotify(_) | Object::Input(_) => return Ok(0),
         _ => return Err(Error::NoPosition),
     };
     let base = match whence {
@@ -1524,7 +1556,7 @@ pub fn fstat(fd: u64) -> Result<Stat, Error> {
             Stat::other(ext2::S_IFIFO | 0o600, Arc::as_ptr(&end.pipe) as u64)
         }
         // Linux's "anonymous inode", the same one for all, with no type.
-        Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Inotify(_) | Object::Input(_) => Stat::other(0o600, 3),
+        Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Timer(_) | Object::Inotify(_) | Object::Input(_) => Stat::other(0o600, 3),
         Object::Socket(core) => Stat::other(ext2::S_IFSOCK | 0o777, Arc::as_ptr(core) as u64),
         Object::Inet(sock) => Stat::other(ext2::S_IFSOCK | 0o777, Arc::as_ptr(sock.sock()) as u64),
     })
@@ -1549,6 +1581,14 @@ pub struct PollStatus {
     /// How many times it has had new data or room, for edge-triggered
     /// epoll. Zero for files, which are always ready.
     pub events: EventCounts,
+    /// It'll be readable then (nanoseconds since boot) without anybody
+    /// waking those who wait for it: a timer. They have to look again.
+    pub due: Option<u64>,
+}
+
+/// The earlier of two times to look again, where None is never.
+pub fn sooner(one: Option<u64>, other: Option<u64>) -> Option<u64> {
+    one.into_iter().chain(other).min()
 }
 
 /// For `poll`: as Linux's `pipe_poll`, an empty read end with no writers
@@ -1628,6 +1668,10 @@ pub fn status_of(handle: &Description, depth: usize) -> PollStatus {
             let (readable, events) = reader.status();
             PollStatus { readable, events, ..status }
         }
+        Object::Timer(timer) => {
+            let (readable, events, due) = timer.status(timerfd::now());
+            PollStatus { readable, events, due, ..status }
+        }
         // As Linux's `eventfd_poll`.
         Object::EventFd(event) => PollStatus {
             readable: event.count > 0,
@@ -1682,7 +1726,7 @@ pub fn bytes_ready(fd: u64) -> Result<usize, Error> {
         Object::Socket(core) => Ok(crate::socket::bytes_ready(core)),
         Object::Inet(sock) => crate::net::inet::bytes_ready(sock.sock()),
         Object::Inotify(instance) => Ok(instance.bytes_ready()),
-        Object::Dir(_) | Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Input(_) => Err(Error::NotForThisFile),
+        Object::Dir(_) | Object::Epoll(_) | Object::Waitable(_) | Object::EventFd(_) | Object::Timer(_) | Object::Input(_) => Err(Error::NotForThisFile),
     }
 }
 
@@ -1716,6 +1760,7 @@ pub fn channels_of(handle: &Description, push: &mut dyn FnMut(scheduler::Channel
         Object::Slave(pty::Slave(terminal)) | Object::Master(pty::Master(terminal)) => push(terminal.channel()),
         Object::PipeRead(end) | Object::PipeWrite(end) | Object::PipeBoth(end, _) => push(end.channel()),
         Object::EventFd(event) => push(event.channel()),
+        Object::Timer(timer) => push(timer.channel()),
         Object::Inotify(instance) => push(instance.channel()),
         Object::Input(reader) => push(reader.channel()),
         Object::Epoll(epoll) => epoll.channels(push),

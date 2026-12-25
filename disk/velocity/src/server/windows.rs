@@ -163,7 +163,7 @@ impl Desktop {
         if !window.is_visible() || window.reach().within(area).is_empty() {
             return;
         }
-        let Some(content) = self.clients.get(&window.client).and_then(|client| client.surfaces.get(&window.surface)?.content.as_ref()) else { return };
+        let Some((picture, clear)) = self.clients.get(&window.client).and_then(|client| client.surfaces.get(&window.surface)?.looks()) else { return };
         let key = (window.client, window.surface);
         let (x, y) = (self.pointer.0 - window.x, self.pointer.1 - window.y);
         let pressed = match self.grab {
@@ -181,8 +181,8 @@ impl Desktop {
             palette: &palette,
             on: self.lit.filter(|(of, _)| *of == key).map(|(_, which)| which),
             pressed: pressed.filter(|&which| look::button_at(x, y) == Some(which)),
-            inside: &content.picture,
-            clear: content.clear,
+            inside: picture,
+            clear,
             from: window.from,
         }, area);
     }
@@ -526,11 +526,21 @@ impl Desktop {
 
     /// Where on a surface the pointer is.
     fn place_on(&self, surface: u32, who: ClientId) -> Option<(f64, f64)> {
-        let Some(index) = self.index_of((who, surface)) else { return self.place_on_popup((who, surface)) };
+        let (root, (x, y)) = self.root_layer((who, surface))?;
+        let (_, (left, top)) = self.shown_at(root)?;
+        Some(((self.pointer.0 - left - x) as f64, (self.pointer.1 - top - y) as f64))
+    }
+
+    /// Where one sees a window's or a menu's surface, and where its corner is
+    /// (which may be outside of that).
+    pub(super) fn shown_at(&self, key: (ClientId, u32)) -> Option<(Area, (i32, i32))> {
+        let Some(index) = self.index_of(key) else {
+            let area = self.popup_area(self.popup_of(key)?)?;
+            return Some((area, (area.left, area.top)));
+        };
         let window = &self.windows[index];
-        let x = self.pointer.0 - window.x + window.from.0;
-        let y = self.pointer.1 - window.y - window.bar() + window.from.1;
-        Some((x as f64, y as f64))
+        let top = window.y + window.bar();
+        Some((Area { top, ..window.outer() }, (window.x - window.from.0, top - window.from.1)))
     }
 
     /// See what the pointer is over, and tell those it left and came to.
@@ -559,8 +569,8 @@ impl Desktop {
             }
         }
         let over = found.and_then(|(index, part)| match part {
-            Part::Inside => Some((self.windows[index].client, self.windows[index].surface)),
-            Part::Popup(popup) => Some(self.popup_key(popup)),
+            Part::Inside => Some(self.layer_under_pointer((self.windows[index].client, self.windows[index].surface))),
+            Part::Popup(popup) => Some(self.layer_under_pointer(self.popup_key(popup))),
             _ => None,
         });
         if over == self.over {
@@ -685,10 +695,10 @@ impl Desktop {
     /// the button that's down on it now.
     pub(super) fn hand_over(&mut self, index: usize, edges: u32) {
         let key = (self.windows[index].client, self.windows[index].surface);
-        if self.grab != Grab::Inside || self.over != Some(key) {
+        let Some(over) = self.over.filter(|&over| self.grab == Grab::Inside && self.root_layer(over).is_some_and(|(root, _)| root == key)) else {
             return; // It was let go already.
-        }
-        self.leave(key);
+        };
+        self.leave(over);
         if edges != 0 {
             if self.windows[index].mode == Mode::Normal {
                 self.take_edges(index, edges);
