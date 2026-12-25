@@ -50,4 +50,4 @@ Tried in a virtual machine: Python (with its TLS and SQLite), Node, htop, file, 
 
 ## Tests
 
-`hometest` (what leads out of such a folder, and what doesn't), the `mremap` part of `vmtest`, and unit tests of the menu's list in `programs.rs`. By hand, in QEMU: no network, set-up cut short at three points, a disk too small for `gcc`, and starting the calculator from the menu.
+`hometest` (what leads out of such a folder, and what doesn't), the `mremap` part of `vmtest`, and unit tests of the menu's list in `programs.rs`. By hand, in QEMU: no network, set-up cut short at three points, a disk too small for `gcc`, and starting the calculator from the menu. On a copy of a stick: installed, then updated twice; the apps stayed.
