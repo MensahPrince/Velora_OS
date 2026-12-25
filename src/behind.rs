@@ -337,6 +337,11 @@ pub fn flush(id: u32) -> Result<(), Error> {
     }
 }
 
+/// Whether anything still has to go to the stick.
+pub fn is_waiting() -> bool {
+    WAITING.load(Ordering::Relaxed) > 0
+}
+
 /// For a program that's about to write to a file, while nothing is locked:
 /// one that writes much faster than the stick is held up here, a little at
 /// a time, rather than everybody where the line is full.
@@ -418,7 +423,6 @@ fn write_pieces(id: u32, pieces: &[(u64, &[u8])]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::boxed::Box;
 
     /// Random writes, reads and barriers against a plain copy, while a
     /// "stick" gets the batches one by one. Pulled out after any of them, it
@@ -426,7 +430,7 @@ mod tests {
     #[test_case]
     fn the_line_keeps_the_order() {
         const PIECES: usize = 8;
-        let mut line: Line<Box<[u8; 1]>> = Line::new();
+        let mut line: Line<Vec<u8>> = Line::new();
         let (mut now, mut stick) = ([0u8; PIECES], [0u8; PIECES]);
         // What was there at each barrier, by the number of the batch.
         let mut at_barrier: BTreeMap<u64, [u8; PIECES]> = BTreeMap::new();
@@ -441,7 +445,7 @@ mod tests {
             match next(10) {
                 0..=4 => {
                     let value = step as u8;
-                    let memory = (!line.has_place(piece)).then(|| Box::new([0u8; 1]));
+                    let memory = (!line.has_place(piece)).then(|| vec![0u8; 1]);
                     line.write(piece, &[value], memory);
                     now[piece as usize] = value;
                 }

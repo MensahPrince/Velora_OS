@@ -29,9 +29,11 @@ cp -r target/stick/* /run/media/you/VELORA/
 
 - **Finding it:** the files that go to memory have the partition's number (`/etc/velora-volume`). Velora waits up to 15 seconds for the stick that has it. Without one, it says so and runs from memory, and what's saved then is gone afterwards.
 - **Updating** (`src/update.rs`): the next start compares the files it started with to a list of what it put on the stick last time (`/etc/velora-system`). New versions replace the old ones. A file that somebody has changed stays, and what's been deleted from `/root` or `/home` doesn't come back.
+- **Saving takes no waiting** (`src/behind.rs`): what's written waits in memory, and a thread takes it to the stick, in the same order. A cheap stick may need a second or more to store something for good, and everything that has to do with files used to stand still for as long. Only `sync`, `fsync` and `poweroff` wait. Linux and Windows do the same.
+- **The desktop's programs** are read into memory as Velora starts (`/etc/preload`), so that starting them doesn't wait for the stick either.
 - **Pulled out too early:** Velora repairs the volume when it next starts (`ext2.md`). What was saved in the last few seconds may be gone. An update that was cut short is finished.
 - **Pulled out while it runs:** programs get "I/O error", and Velora has to be started again.
-- **Tried in QEMU:** volumes of 1 and 28 GB, the plug pulled while writing and during an update, no volume, and two such sticks at once. `write-stick.py` was tried on a file full of random bytes. **None of it has been tried on a real stick yet.**
+- **Tried in QEMU:** volumes of 1 and 28 GB, the plug pulled while writing and during an update, no volume, and two such sticks at once. `write-stick.py` was tried on a file full of random bytes. **On the HP** (2026-12-25) a file saved on a real stick was there after switching off and on. The first version froze for seconds with every save; the one that doesn't hasn't been tried there yet.
 
 ## How it works
 
@@ -68,5 +70,4 @@ If the last line on the screen is "Velora: starting the kernel", it stopped befo
 
 ## Not there yet
 
-- Keeping files on a real stick: it's only been tried in virtual machines.
 - This laptop's wired port (Intel I219-V): there's a driver, not tried on it yet (`i219.md`). Its Wi-Fi works (`wifi.md`).
