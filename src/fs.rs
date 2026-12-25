@@ -90,6 +90,18 @@ impl Disk {
         self.drive.read(self.lba(2, SECTOR_SIZE).ok()?, &mut [&mut sector]).ok()?;
         (sector[56..58] == [0x53, 0xEF]).then(|| sector[120..136] == *LABEL)
     }
+
+    /// Whether it's Velora's volume with this UUID.
+    fn is_volume(&self, uuid: &[u8; 16]) -> bool {
+        self.label() == Some(true) && self.uuid().is_some_and(|its| its == *uuid)
+    }
+
+    /// The number that tells its volume from all others.
+    fn uuid(&self) -> Option<[u8; 16]> {
+        let mut sector = [0u8; SECTOR_SIZE];
+        self.drive.read(self.lba(2, SECTOR_SIZE).ok()?, &mut [&mut sector]).ok()?;
+        sector[104..120].try_into().ok()
+    }
 }
 
 /// Mount the volume, wherever it is: on each drive in turn, the Linux
@@ -121,13 +133,128 @@ fn find() -> Option<Volume> {
             crate::serial_println!("[fs]    {}: a volume that isn't labelled `velora`, left alone", name);
             return None;
         }
-        let volume = Volume::mount(disk, CACHE_BYTES)?;
-        let (major, minor) = disk.drive.number(disk.partition);
-        DEVICE.store(crate::file::makedev(major, minor), Ordering::Relaxed);
-        crate::serial_println!("[fs]    the files are on {}", name);
-        *DEVICE_NAME.lock() = name;
-        Some(volume)
+        open(disk)
     })
+}
+
+/// In the files in memory: which volume on a stick has the real ones, by
+/// its number (its UUID). `make-stick.sh -k` puts it there.
+const KEPT_ON: &str = "/etc/velora-volume";
+/// How long that stick may take to show up.
+const STICK_TIME: u64 = 15_000_000_000;
+
+/// Where the files are, for whoever starts Velora to know.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// On a disk or a stick, so they stay.
+    Yes,
+    /// In memory.
+    No,
+    /// In memory too, but they should be on a stick, which isn't there.
+    StickMissing,
+}
+
+static STICK_MISSING: AtomicBool = AtomicBool::new(false);
+
+pub fn kept() -> Kept {
+    match lock_volume().as_mut().map(|volume| volume.device().drive) {
+        Some(Drive::Memory) if STICK_MISSING.load(Ordering::Relaxed) => Kept::StickMissing,
+        Some(Drive::Memory) => Kept::No,
+        _ => Kept::Yes,
+    }
+}
+
+/// Started from a stick, with the files in memory: go over to those on the
+/// stick, if there's a volume for them. Once, at boot, before anything has
+/// been opened. USB has to be started.
+///
+/// Only the volume that was made together with what's in memory: with two
+/// of Velora's sticks plugged in, each finds its own.
+pub fn keep_on_stick() {
+    let Some(wanted) = read_file(KEPT_ON).as_deref().and_then(uuid) else { return };
+    crate::serial_println!("[fs]    looking for the files on the stick...");
+    let deadline = crate::time::uptime_nanos() + STICK_TIME;
+    let mut looked_at: Vec<u32> = Vec::new();
+    let found = loop {
+        let new = crate::usb::storage::disks().into_iter().find(|disk| !disk.partitions.is_empty() && !looked_at.contains(&disk.id));
+        if let Some(disk) = new {
+            looked_at.push(disk.id);
+            let place = |p: &crate::partitions::Partition| Disk { drive: Drive::Usb(disk.id), start: p.start, sectors: p.sectors, partition: p.number as u64 };
+            if let Some(place) = disk.partitions.iter().map(place).find(|place| place.is_volume(&wanted)) {
+                break Some(place);
+            }
+            continue;
+        }
+        if crate::time::uptime_nanos() >= deadline {
+            break None;
+        }
+        crate::scheduler::Wait::new(&[], Some(crate::time::uptime_nanos() + 50_000_000)).sleep();
+    };
+    let Some(mut volume) = found.and_then(open) else {
+        STICK_MISSING.store(true, Ordering::Relaxed);
+        crate::serial_println!("[fs]    FAILED: no stick has them, so the files stay in memory");
+        return;
+    };
+    let mut guard = lock_volume();
+    if let Some(new) = guard.as_mut() {
+        bring_up_to_date(new, &mut volume);
+    }
+    // Nothing of the other volume may be taken for this one's.
+    crate::cache::forget_all();
+    *guard = Some(volume);
+}
+
+/// If the files Velora has started with are of another version than those
+/// on the stick, replace those (src/update.rs).
+fn bring_up_to_date(new: &mut Volume, kept: &mut Volume) {
+    let Some(uuid) = new.device().uuid() else { return };
+    let name: String = uuid.iter().map(|byte| alloc::format!("{byte:02x}")).collect();
+    let start = crate::time::uptime_nanos();
+    let result = crate::update::update(new, &name, kept);
+    let took = (crate::time::uptime_nanos() - start) / 1_000_000;
+    match result {
+        Ok(None) => {}
+        Ok(Some(done)) => {
+            crate::serial_println!("[fs]    Velora on the stick is up to date, after {} ms: {:?}", took, done);
+        }
+        Err(why) => {
+            crate::serial_println!("[fs]    FAILED: Velora on the stick can't be brought up to date ({:?}), so some of it is older", why);
+        }
+    }
+}
+
+/// The 16 bytes that a UUID's text stands for.
+fn uuid(text: &[u8]) -> Option<[u8; 16]> {
+    let digits: Vec<u8> = text.trim_ascii().iter().filter(|byte| **byte != b'-').map(|byte| (*byte as char).to_digit(16).map(|digit| digit as u8)).collect::<Option<_>>()?;
+    let bytes: Vec<u8> = digits.chunks(2).map(|pair| pair.iter().fold(0, |value, digit| value << 4 | digit)).collect();
+    (digits.len() == 32).then(|| bytes.try_into().ok())?
+}
+
+/// Mount what's on `disk`, and remember what it's called.
+fn open(disk: Disk) -> Option<Volume> {
+    if let Drive::Usb(id) = disk.drive {
+        crate::behind::start(id);
+    }
+    let name = disk.drive.name(disk.partition);
+    let mut volume = Volume::mount(disk, CACHE_BYTES)?;
+    let (major, minor) = disk.drive.number(disk.partition);
+    DEVICE.store(crate::file::makedev(major, minor), Ordering::Relaxed);
+    crate::serial_println!("[fs]    the files are on {}", name);
+    if !volume.was_clean() {
+        crate::serial_println!("[fs]    Velora wasn't shut down properly, so the files are looked through...");
+        let start = crate::time::uptime_nanos();
+        match volume.repair() {
+            Ok(done) => {
+                let took = (crate::time::uptime_nanos() - start) / 1_000_000;
+                crate::serial_println!("[fs]    they're in order again, after {} ms: {:?}", took, done);
+            }
+            Err(why) => {
+                crate::serial_println!("[fs]    FAILED: they can't be repaired ({:?}): run `e2fsck -f` on them from Linux", why);
+            }
+        }
+    }
+    *DEVICE_NAME.lock() = name;
+    Some(volume)
 }
 
 /// A partition's kind, when Linux made it.
@@ -143,6 +270,16 @@ impl Device for Disk {
     fn write(&mut self, sector: u64, buffers: &[&[u8]]) -> Result<(), Error> {
         UNFLUSHED.store(true, Ordering::Relaxed);
         self.drive.write(self.lba(sector, buffers.iter().map(|b| b.len()).sum())?, buffers)
+    }
+
+    fn store(&mut self) -> Result<(), Error> {
+        if UNFLUSHED.swap(false, Ordering::Relaxed)
+            && let Err(why) = self.drive.barrier()
+        {
+            UNFLUSHED.store(true, Ordering::Relaxed); // still to be done
+            return Err(why);
+        }
+        Ok(())
     }
 
     fn now(&self) -> Time {
@@ -189,26 +326,9 @@ fn lock_volume() -> MutexGuard<'static, Option<Volume>> {
 pub fn lock() -> Result<Locked, Error> {
     let mut guard = lock_volume();
     if guard.is_none() {
-        let volume = find().ok_or(Error::NotFound)?;
-        if !volume.was_clean() {
-            crate::serial_println!("[fs]    the disk wasn't unmounted cleanly: run `e2fsck -f` on it on the host");
-        }
-        *guard = Some(volume);
+        *guard = Some(find().ok_or(Error::NotFound)?);
     }
     Ok(Locked(guard))
-}
-
-/// Have the drive store what's been written for good. The lock must be
-/// held: the drive does one thing at a time.
-fn flush_drive(volume: &mut MutexGuard<'static, Option<Volume>>) -> Result<(), Error> {
-    if let Some(volume) = volume.as_mut()
-        && UNFLUSHED.swap(false, Ordering::Relaxed)
-        && let Err(errno) = volume.device().drive.flush()
-    {
-        UNFLUSHED.store(true, Ordering::Relaxed); // still to be done
-        return Err(errno);
-    }
-    Ok(())
 }
 
 /// Write everything but files' contents to the disk, and have the drive
@@ -216,8 +336,36 @@ fn flush_drive(volume: &mut MutexGuard<'static, Option<Volume>>) -> Result<(), E
 /// for sync and shutting down (see `ext2::Volume::flush`).
 pub fn flush(mark_clean: bool) -> Result<(), Error> {
     let mut guard = lock_volume();
-    let result = guard.as_mut().map_or(Ok(()), |volume| volume.flush(mark_clean));
-    result.and(flush_drive(&mut guard))
+    let Some(volume) = guard.as_mut() else { return Ok(()) };
+    volume.flush(mark_clean)?;
+    volume.device().store()?;
+    let drive = volume.device().drive;
+    drop(guard);
+    // A stick can take its time, but nobody else has to wait for it.
+    if let Drive::Usb(id) = drive { crate::behind::flush(id) } else { Ok(()) }
+}
+
+/// The programs that somebody will want soon, one to a line (build.rs).
+const PRELOAD: &str = "/etc/preload";
+
+/// A thread that reads the desktop's programs into memory while nothing
+/// else is going on, and ends. From a stick, that takes long enough to be
+/// noticed when they're started.
+pub fn preloader() -> ! {
+    crate::scheduler::set_current_name(b"preloader");
+    let list = read_file(PRELOAD).unwrap_or_default();
+    for path in core::str::from_utf8(&list).unwrap_or("").lines() {
+        let Ok(inode) = crate::file::open_inode(path) else { continue };
+        // A byte of each page brings that and those after it.
+        for at in (0..inode.size()).step_by(crate::ext2::PAGE_SIZE) {
+            if inode.read(at, &mut [0]).is_err() {
+                break;
+            }
+            // Whoever is waiting for the volume goes first.
+            crate::scheduler::yield_now();
+        }
+    }
+    crate::scheduler::exit_current_thread()
 }
 
 /// The thread that writes changes to the disk (Linux's writeback threads).
@@ -235,7 +383,11 @@ pub fn flusher() -> ! {
         if let Some(volume) = guard.as_mut()
             && volume.needs_flush()
         {
-            let _ = volume.flush(true);
+            // Marking it clean takes a stick long, and has to be undone for
+            // the next change. So that's for when nothing has changed since
+            // the last time.
+            let quiet = !volume.has_changes();
+            let _ = volume.flush(quiet);
         }
     }
 }

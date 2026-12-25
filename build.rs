@@ -744,6 +744,10 @@ fn build_velocity(manifest_dir: &Path, tree: &Tree) -> Result<(), String> {
     for name in VELOCITY_PROGRAMS {
         tree.program(&target_dir.join(TARGET).join("release").join(name), &format!("bin/{name}"))?;
     }
+    // What's read into memory as Velora starts (`preloader` in src/fs.rs):
+    // the desktop first, and what's in its dock.
+    let preload: String = ["velocity", "terminal", "equinox", "meridian", "settings"].iter().map(|name| format!("/bin/{name}\n")).collect();
+    tree.write("etc/preload", preload.as_bytes(), 0o644)?;
     Ok(())
 }
 

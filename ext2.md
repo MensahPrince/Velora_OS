@@ -43,6 +43,9 @@ These are single runs over the internet, so they're rough.
 
 - **`exttest`** (new): 112 checks. They pass on Linux too. `exttest full` fills the disk; it was run on an 80 MB one.
 - **Fuzzing:** `scripts/ext2fuzz.rs` does random things to the driver and to a simple model of a filesystem, on Linux, and compares them. `e2fsck` checks the disk as it goes. The final driver passed 45 runs of 15,000 steps, on several block sizes and on disks as small as 1 MB.
+- **Repairing** (`src/ext2/repair.rs`): a volume that wasn't unmounted is put in order when Velora starts. Whatever can be reached from the root counts, and what's free is worked out anew. Files that have lost their names go to `/lost+found`. For 28 GB with few files it takes about a second in QEMU.
+- **Testing the repair:** `scripts/ext2crash.rs` stops the driver at a random point, loses some of the last writes, repairs, and has `e2fsck` look. After more than a thousand such stops `e2fsck` found nothing, and files that had been stored and not touched since were the same.
+- **Marked clean only when it is:** the drive is told to store everything before that mark is written, and again after the mark is taken away.
 - **Pulling the plug:** Velora was killed while copying files. What had been written 5 seconds earlier was there, and `e2fsck` left a sound disk.
 - **Everything else:** `cargo test` and all the other test programs pass, and so do git (local work, GitHub, pushing) and Neovim. `e2fsck` found nothing wrong with the disk after any of those runs.
 
@@ -50,7 +53,7 @@ Three checks changed because they were about FAT: `crashtest` now finds the larg
 
 ## Where it falls short
 
-- **No journal.** If Velora stops without shutting down, up to about 2 seconds of changes can be lost, and the disk should be checked with `e2fsck` on the host. Velora says nothing about it itself and has no `fsck`.
+- **No journal.** If Velora stops without shutting down, up to about 2 seconds of changes can be lost. If the power goes at the very moment a file is being replaced by a new version, both can be: the repair can't tell what was meant.
 - ~~Everybody is root, so permissions are kept, but only the execute bit stops anything.~~ Enforced since `users.md`.
 - **Big directories** are searched from the start; there's no index.
 - **Not supported:** ext3 and ext4 features, extended attributes and ACLs, quotas, and mounting a second disk.

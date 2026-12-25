@@ -2884,13 +2884,16 @@ fn schedule(how: Switch) {
     let previous = state.current();
     // A core's idle thread never sleeps, which is what guarantees that a
     // sleeping thread always has something to switch to.
-    let blocking = how == Switch::Block && {
+    let (sleepless, armed) = {
         let thread = state.threads[previous].as_ref().expect("current thread missing from thread table");
         // Woken (or its deadline passed) while it was still checking
         // whether it needed to sleep: it goes round and checks again.
-        !thread.idle && thread.armed && !(thread.wake_at != 0 && crate::time::uptime_nanos() >= thread.wake_at)
+        (thread.idle, thread.armed && !(thread.wake_at != 0 && crate::time::uptime_nanos() >= thread.wake_at))
     };
-    if how == Switch::Block && !blocking {
+    let blocking = how == Switch::Block && armed && !sleepless;
+    // (The boot thread, which is to be the first core's idle thread, lets
+    // others run instead: what it's waiting for may need them to.)
+    if how == Switch::Block && !armed {
         drop(guard);
         if interrupts_were_enabled {
             interrupts::enable();

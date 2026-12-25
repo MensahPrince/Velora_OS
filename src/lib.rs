@@ -48,6 +48,8 @@ pub mod ext2;
 pub mod framebuffer;
 pub mod handoff;
 pub mod fs;
+pub mod update;
+pub mod behind;
 pub mod cache;
 pub mod fat;
 pub mod file;

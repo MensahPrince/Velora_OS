@@ -173,6 +173,13 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         serial_println!("[disk]  FAILED: no disk has a boot sector, so something is wrong with its driver");
     }
 
+    // Started from a stick, the files are in memory. If the stick has a
+    // volume to keep them on, that's used instead, which takes USB.
+    if files.is_some() {
+        velora_os::usb::init();
+        velora_os::fs::keep_on_stick();
+    }
+
     // The filesystem (src/fs.rs): read a file from a
     // subdirectory by its long name, as mke2fs wrote it (build.rs), then
     // make a directory, write a file into it, read it back, list it, and
@@ -423,7 +430,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // The network (src/net): the card, if QEMU gave one, and the thread
     // that handles packets, before anything that might use a socket.
     velora_os::net::init();
-    velora_os::usb::init();
+    if files.is_none() {
+        velora_os::usb::init();
+    }
     velora_os::i2c::init();
     velora_os::battery::init();
 
@@ -438,6 +447,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     {
         // What programs write reaches the disk through this thread.
         velora_os::scheduler::spawn(velora_os::fs::flusher);
+        if velora_os::fs::kept() == velora_os::fs::Kept::Yes {
+            velora_os::scheduler::spawn(velora_os::fs::preloader);
+        }
         // What they print too fast to draw at once, through this one.
         velora_os::scheduler::spawn(velora_os::vga_buffer::refresher);
         velora_os::scheduler::spawn(velora_os::mouse::run);
@@ -761,7 +773,12 @@ fn init_loop() -> ! {
     println!("BusyBox shell. Type `help` for the built-in commands, `busybox` for the rest.");
     println!("`poweroff`, `reboot` or `halt` (or `shutdown`) stops or restarts Velora.");
     if velora_os::disk::all().iter().any(|disk| disk.drive == velora_os::disk::Drive::Memory) {
-        println!("Everything is in memory: this PC's disks aren't touched, and what you save is gone when Velora stops.");
+        use velora_os::fs::Kept;
+        println!("{}", match velora_os::fs::kept() {
+            Kept::Yes => "Your files are on the stick: `poweroff` before you pull it out. This PC's disks aren't touched.",
+            Kept::No => "Everything is in memory: this PC's disks aren't touched, and what you save is gone when Velora stops.",
+            Kept::StickMissing => "The files on the stick can't be reached, so this is a copy in memory: what you save now is gone when Velora stops.",
+        });
     }
     scheduler::set_current_name(b"init");
     power::become_init();

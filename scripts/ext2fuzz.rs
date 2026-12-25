@@ -11,10 +11,14 @@
 
 extern crate alloc;
 
-#[path = "../src/ext2.rs"]
+#[path = "../src/error.rs"]
 #[allow(dead_code)]
+mod error;
+#[path = "../src/ext2.rs"]
+#[allow(dead_code, unused_imports)]
 mod ext2;
 
+use error::Error;
 use ext2::*;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
@@ -29,7 +33,7 @@ impl Device for Image {
         let mut at = sector * 512;
         for buffer in buffers {
             assert!(buffer.len() % 512 == 0);
-            self.file.read_exact_at(buffer, at).map_err(|_| 5)?;
+            self.file.read_exact_at(buffer, at).map_err(|_| Error::DeviceFailed)?;
             at += buffer.len() as u64;
         }
         Ok(())
@@ -38,9 +42,12 @@ impl Device for Image {
         let mut at = sector * 512;
         for buffer in buffers {
             assert!(buffer.len() % 512 == 0);
-            self.file.write_all_at(buffer, at).map_err(|_| 5)?;
+            self.file.write_all_at(buffer, at).map_err(|_| Error::DeviceFailed)?;
             at += buffer.len() as u64;
         }
+        Ok(())
+    }
+    fn store(&mut self) -> Result<()> {
         Ok(())
     }
     fn now(&self) -> Time {
@@ -228,39 +235,39 @@ fn main() {
                         m.things.insert(n, match mode & S_IFMT { S_IFREG => Thing::File(BTreeMap::new(), 0), S_IFDIR => Thing::Dir(BTreeMap::new()), _ => Thing::Device(mode, device) });
                         count(0);
                     }
-                    Err(17) => assert!(exists),
-                    Err(28) => full += 1,
-                    Err(e) => panic!("step {step}: create: {e}"),
+                    Err(Error::AlreadyExists) => assert!(exists),
+                    Err(Error::DiskFull) => full += 1,
+                    Err(e) => panic!("step {step}: create: {e:?}"),
                 }
             }
             18..=22 => {
                 let (name, target) = (new_name(&mut r), vec![b'x'; [1, 59, 60, 61, 700][r.next(5)]]);
                 match v.symlink(dir, &name, &target, (0, 0)) {
                     Ok(n) => { assert!(m.dir(dir).insert(name, n).is_none()); m.things.insert(n, Thing::Link(target)); count(1) }
-                    Err(17) => assert!(m.dir(dir).contains_key(&name)),
-                    Err(28) => full += 1,
-                    Err(e) => panic!("step {step}: symlink: {e}"),
+                    Err(Error::AlreadyExists) => assert!(m.dir(dir).contains_key(&name)),
+                    Err(Error::DiskFull) => full += 1,
+                    Err(e) => panic!("step {step}: symlink: {e:?}"),
                 }
             }
             23..=28 if !files.is_empty() => { // another name
                 let (n, name) = (files[r.next(files.len())], new_name(&mut r));
                 match v.link(n, dir, &name) {
                     Ok(()) => { assert!(m.dir(dir).insert(name, n).is_none()); count(2) }
-                    Err(17) => assert!(m.dir(dir).contains_key(&name)),
-                    Err(2) => assert!(m.open.contains(&n)),
-                    Err(28) => full += 1,
-                    Err(e) => panic!("step {step}: link: {e}"),
+                    Err(Error::AlreadyExists) => assert!(m.dir(dir).contains_key(&name)),
+                    Err(Error::NotFound) => assert!(m.open.contains(&n)),
+                    Err(Error::DiskFull) => full += 1,
+                    Err(e) => panic!("step {step}: link: {e:?}"),
                 }
             }
             29..=43 => { // unlink or rmdir
                 let Some((name, n)) = old_name(&mut r, &mut m, dir) else { continue };
                 if m.is_dir(n) {
-                    assert_eq!(v.unlink(dir, &name), Err(21));
+                    assert_eq!(v.unlink(dir, &name), Err(Error::IsADirectory));
                     let empty = m.dir(n).is_empty();
-                    assert_eq!(v.rmdir(dir, &name), if empty { Ok(()) } else { Err(39) }, "step {step}");
+                    assert_eq!(v.rmdir(dir, &name), if empty { Ok(()) } else { Err(Error::NotEmpty) }, "step {step}");
                     if empty { m.dir(dir).remove(&name); m.things.remove(&n); count(3) }
                 } else {
-                    assert_eq!(v.rmdir(dir, &name), Err(20));
+                    assert_eq!(v.rmdir(dir, &name), Err(Error::NotADirectory));
                     let gone = v.unlink(dir, &name).unwrap();
                     m.dir(dir).remove(&name);
                     assert_eq!(gone, (m.names(n) == 0).then_some(n), "step {step}");
@@ -279,21 +286,21 @@ fn main() {
                     let bad = (m.is_dir(n) && m.inside(dir2, n)) || (m.is_dir(t) && m.inside(dir, t));
                     let result = v.exchange(dir, &from, dir2, &to);
                     if n == t { assert_eq!(result, Ok(())); }
-                    else if bad { assert_eq!(result, Err(22), "step {step}"); }
+                    else if bad { assert_eq!(result, Err(Error::InvalidArgument), "step {step}"); }
                     else { result.unwrap(); m.dir(dir).insert(from, t); m.dir(dir2).insert(to, n); count(5) }
                     continue;
                 }
                 let result = v.rename(dir, &from, dir2, &to, false);
                 let expected = match there {
                     Some(t) if t == n => { assert_eq!(result, Ok(None)); continue }
-                    _ if m.is_dir(n) && m.inside(dir2, n) => Err(22),
-                    Some(t) if m.is_dir(n) && !m.is_dir(t) => Err(20),
-                    Some(t) if !m.is_dir(n) && m.is_dir(t) => Err(21),
-                    Some(t) if m.is_dir(t) && !m.dir(t).is_empty() => Err(39),
+                    _ if m.is_dir(n) && m.inside(dir2, n) => Err(Error::InvalidArgument),
+                    Some(t) if m.is_dir(n) && !m.is_dir(t) => Err(Error::NotADirectory),
+                    Some(t) if !m.is_dir(n) && m.is_dir(t) => Err(Error::IsADirectory),
+                    Some(t) if m.is_dir(t) && !m.dir(t).is_empty() => Err(Error::NotEmpty),
                     Some(t) if !m.is_dir(t) && m.names(t) == 1 => Ok(Some(t)),
                     _ => Ok(None),
                 };
-                if result == Err(28) { full += 1; continue }
+                if result == Err(Error::DiskFull) { full += 1; continue }
                 assert_eq!(result, expected, "step {step}: rename");
                 if result.is_ok() {
                     m.dir(dir).remove(&from);

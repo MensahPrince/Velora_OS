@@ -25,7 +25,7 @@
 // so once everything is written, and the first change after that unmarks it,
 // on the disk, before anything else is written. So a machine that stops at a
 // quiet moment leaves a clean disk, and one that stops in the middle leaves
-// one that says it needs `e2fsck`.
+// one that says it needs to be repaired: see ext2/repair.rs.
 //
 // Volumes with features this doesn't know are refused, as the format asks
 // (ext4's extents, journals that need replaying). Directory indexes are
@@ -41,6 +41,10 @@ use crate::error::Error;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+
+#[path = "ext2/repair.rs"]
+mod repair;
+pub use repair::Repaired;
 
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -79,6 +83,10 @@ pub trait Device {
     /// is a whole number of 512-byte sectors.
     fn read(&mut self, sector: u64, buffers: &mut [&mut [u8]]) -> Result<()>;
     fn write(&mut self, sector: u64, buffers: &[&[u8]]) -> Result<()>;
+    /// Have what's been written stored before anything that's written from
+    /// now on. Without that a drive may have any of it when the power goes,
+    /// whatever the order was.
+    fn store(&mut self) -> Result<()>;
     fn now(&self) -> Time;
 }
 
@@ -257,7 +265,7 @@ pub struct Volume<D: Device> {
     /// The superblock on the disk says the volume is consistent.
     marked_clean: bool,
     /// It said so when the volume was mounted. If not, it never will again
-    /// until `e2fsck` has looked at it.
+    /// until it's repaired.
     was_clean: bool,
     /// How many inodes have no name left but are still in use: on the disk,
     /// that's an inconsistency.
@@ -492,9 +500,14 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
-    /// Whether anything here has changed since the last `flush`.
+    /// Whether anything has changed that the disk hasn't got.
+    pub fn has_changes(&self) -> bool {
+        self.slots.iter().any(|slot| slot.dirty)
+    }
+
+    /// Whether `flush` has anything to do.
     pub fn needs_flush(&self) -> bool {
-        self.slots.iter().any(|slot| slot.dirty) || (self.was_clean && !self.marked_clean && self.orphans == 0)
+        self.has_changes() || (self.was_clean && !self.marked_clean && self.orphans == 0)
     }
 
     /// Write everything that's changed to the disk. With `mark_clean` (the
@@ -503,6 +516,8 @@ impl<D: Device> Volume<D> {
     pub fn flush(&mut self, mark_clean: bool) -> Result<()> {
         self.write_dirty()?;
         if mark_clean && self.was_clean && !self.marked_clean && self.orphans == 0 {
+            // It isn't before all of it is there.
+            self.device.store()?;
             self.write_state(1)?;
             self.marked_clean = true;
         }
@@ -512,6 +527,7 @@ impl<D: Device> Volume<D> {
     fn unmark_clean(&mut self) -> Result<()> {
         if self.marked_clean {
             self.write_state(0)?;
+            self.device.store()?;
             self.marked_clean = false;
         }
         Ok(())

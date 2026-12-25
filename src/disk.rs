@@ -7,10 +7,13 @@
 // Or there's a single one that isn't a disk: memory, which the UEFI loader
 // has filled from a USB stick (see stick.md). Then the drivers for real
 // disks are never started, so nothing on this machine's own can change.
+// The stick it was started from can have the files itself, then: see
+// `keep_on_stick` in src/fs.rs.
 // ============================================================
 
 use crate::error::Error;
-use crate::{ahci, ata, pci};
+use crate::usb::storage;
+use crate::{ahci, ata, behind, pci};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +30,9 @@ pub enum Drive {
     /// Counting from 0.
     Sata(usize),
     Memory,
+    /// A stick (src/usb/storage.rs), by its number there. It isn't among
+    /// `all`: it can come and go.
+    Usb(u32),
 }
 
 /// Where `Drive::Memory` is, in the map of physical memory.
@@ -91,6 +97,7 @@ impl Drive {
                 Ok(())
             }
             Drive::Sata(index) => ahci::read(index, lba, buffers),
+            Drive::Usb(id) => behind::read(id, lba, buffers),
             Drive::Memory => {
                 let mut from = in_memory(lba, buffers.iter().map(|buffer| buffer.len()).sum())?;
                 for buffer in buffers {
@@ -111,6 +118,7 @@ impl Drive {
                 Ok(())
             }
             Drive::Sata(index) => ahci::write(index, lba, buffers),
+            Drive::Usb(id) => behind::write(id, lba, buffers),
             Drive::Memory => {
                 let mut to = in_memory(lba, buffers.iter().map(|buffer| buffer.len()).sum())?;
                 for buffer in buffers {
@@ -130,7 +138,18 @@ impl Drive {
                 Ok(())
             }
             Drive::Sata(index) => ahci::flush(index),
+            Drive::Usb(id) => behind::flush(id),
             Drive::Memory => Ok(()),
+        }
+    }
+
+    /// Have what's written from now on only stored after what's been
+    /// written so far. That takes no waiting where a thread does the
+    /// writing (src/behind.rs).
+    pub fn barrier(self) -> Result<(), Error> {
+        match self {
+            Drive::Usb(id) => behind::barrier(id),
+            _ => self.flush(),
         }
     }
 
@@ -142,6 +161,7 @@ impl Drive {
             Drive::Ide(ata::Drive::Primary) => (3, partition),
             Drive::Ide(ata::Drive::Secondary) => (3, 64 + partition),
             Drive::Sata(index) => (8, 16 * index as u64 + partition),
+            Drive::Usb(id) => (8, 16 * storage::letter(id) as u64 + partition),
             Drive::Memory => (1, partition),
         }
     }
@@ -152,6 +172,7 @@ impl Drive {
             Drive::Ide(ata::Drive::Primary) => ("hd", 0),
             Drive::Ide(ata::Drive::Secondary) => ("hd", 1),
             Drive::Sata(index) => ("sd", index as u8),
+            Drive::Usb(id) => ("sd", storage::letter(id) as u8),
             Drive::Memory => return String::from("ram0"),
         };
         let letter = (b'a' + index) as char;

@@ -126,7 +126,11 @@ pub fn shut_down(action: Action) -> ! {
     // Long enough for them to run and exit, closing (and so writing
     // back) their files.
     pause_millis(200);
+    if crate::fs::kept() == crate::fs::Kept::Yes && crate::behind::is_waiting() {
+        println!("Storing your files on the stick: don't pull it out yet...");
+    }
     crate::cache::sync_all();
+    let _ = crate::usb::files::flush_all();
     crate::net::wifi::control::shut_down();
     crate::usb::shut_down();
     println!(

@@ -82,7 +82,7 @@ None at the moment.
 - **More of the filesystem:** a journal (ext3) or `fsck` on Velora itself, mounting a second disk, indexed directories.
 - **Loading programs by mapping their page-cache pages** instead of copying them.
 - **Address space randomisation** for PIE programs, the stack and `mmap`.
-- **A real PC:** Velora starts from a USB stick and runs from memory on two laptops (`stick.md`). The wired port works on one of them (`rtl8168.md`), Wi-Fi finds and joins networks on the other (`wifi.md`). It can't keep files yet.
+- **A real PC:** Velora starts from a USB stick and runs from memory on two laptops (`stick.md`). The wired port works on one of them (`rtl8168.md`), Wi-Fi finds and joins networks on the other (`wifi.md`). It can keep files on the stick (`stick.md`), which works on the HP.
 - **Power:** the power button, sleep, and an RTC alarm.
 - **More of the disks,** when something needs it: several commands at once (NCQ), disks plugged in while running, 4096-byte sectors, NVMe, and `/dev/sda` itself. See the end of `sata.md`.
 - **Mice and touchpads on real PCs.** On the HP (2026-12-24), neither its touchpad nor a mouse in a USB port moved the arrow in `pointer`. There are drivers for both now, tried in QEMU and not yet on a real PC:
@@ -90,7 +90,7 @@ None at the moment.
   2. **Touchpads and touch screens on I2C** (`touchpad.md`), which is what the HP's touchpad most likely is. To check on the HP: `dmesg | grep -e touch -e mouse`.
   3. **PS/2 touchpads** get the full second that some need to answer a reset. The ThinkPad's touchpad and red stick are of this kind, and still to be tried.
   4. **Still missing:** gestures (two fingers to scroll, tapping), the lights on USB keyboards, gamepads, and the older USB controllers.
-- **USB** (`usb.md`): the controller (xHCI) says what's plugged in, reads sticks and the files on them (`/usb`), and has mice and keyboards, behind hubs too. Next is writing to sticks.
+- **USB** (`usb.md`): the controller (xHCI) says what's plugged in, reads and writes the files on sticks (`/usb`), and has mice and keyboards, behind hubs too.
 
 ## Programs from Linux distributions
 
