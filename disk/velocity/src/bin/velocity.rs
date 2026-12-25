@@ -164,7 +164,7 @@ fn run(programs: &[String]) -> io::Result<()> {
     let place = settings.parent().unwrap_or(Path::new("/"));
     let _ = fs::create_dir_all(place);
     let mut watched = vec![place];
-    watched.extend(programs::PLACES.map(Path::new));
+    watched.extend(programs::WATCHED.map(Path::new));
     let files = sys::watch(&watched)?;
     read_files(&mut desktop);
     programs.iter().for_each(|program| started.start(std::slice::from_ref(program)));

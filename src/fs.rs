@@ -427,10 +427,28 @@ pub struct Walk {
 /// How many symbolic links one path may go through, as on Linux.
 const MAX_LINKS: usize = 40;
 
+/// Where apps from elsewhere live: each source in a directory of its own,
+/// which its programs have as their root (apps.md). So they find their own
+/// libraries, and can't get in the way of Velora's or another source's.
+const APPS: &str = "/apps/";
+
+/// What a program with such a root sees of Velora all the same, as if it was
+/// in there: a person's files, the devices, and how to reach the network.
+const SHARED: &[&str] = &["dev", "home", "proc", "root", "sys", "tmp", "usb", "etc/hosts", "etc/resolv.conf"];
+
+/// Whether `root` is a source's directory: that itself, nothing inside.
+fn is_home_of_apps(root: &str) -> bool {
+    root.strip_prefix(APPS).is_some_and(|name| !name.is_empty() && !name.contains('/'))
+}
+
 /// `path`, from the real root, as the running process would write it: from
 /// its own root (`chroot`). `None` if it's outside that.
 pub fn as_seen(path: &str) -> Option<String> {
     let root = crate::scheduler::current_root();
+    let within = |shared: &&str| path[1..].strip_prefix(*shared).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    if is_home_of_apps(&root) && path.starts_with('/') && SHARED.iter().any(within) {
+        return Some(String::from(path));
+    }
     match path.strip_prefix(root.as_str())? {
         "" => Some(String::from("/")),
         rest if rest.starts_with('/') => Some(String::from(rest)),
@@ -454,6 +472,7 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
     // Where absolute paths start, which `..` doesn't leave either.
     let root = crate::scheduler::current_root();
     let depth = root.split('/').filter(|part| !part.is_empty()).count();
+    let shares = is_home_of_apps(&root);
     let named = parts.len();
     push(&mut parts, &if path.starts_with('/') { root.clone() } else { crate::scheduler::current_cwd() });
     let mut unchecked = parts.len() - named;
@@ -472,6 +491,26 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
     };
     while let Some(part) = parts.pop() {
         let dir = way.last().map_or(ext2::ROOT, |&(_, inode)| inode);
+        if shares && unchecked == 0 && part != "." {
+            let here = joined(&mut way.iter().map(|(name, _)| name).chain(proc.iter()));
+            if part == ".." {
+                // Up from what's shared is the program's own root.
+                if SHARED.contains(&&here[1..]) {
+                    way.clear();
+                    proc.clear();
+                    push(&mut parts, &root);
+                    unchecked = depth;
+                    continue;
+                }
+            } else if let Some(inside) = here.strip_prefix(root.as_str()) {
+                let name = alloc::format!("{inside}/{part}");
+                if SHARED.contains(&&name[1..]) {
+                    way.clear();
+                    push(&mut parts, &name);
+                    continue;
+                }
+            }
+        }
         if unchecked > 0 {
             unchecked -= 1;
         } else if proc.is_empty() && !searches_all {

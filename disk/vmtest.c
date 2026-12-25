@@ -349,11 +349,96 @@ static void madvise_part(void) {
           "16 TiB is ENOMEM");
 }
 
+// ---- mremap: longer, shorter, elsewhere.
+
+static char *anon(char *at, size_t pages, int prot) {
+    return mmap(at, pages * PAGE, prot, MAP_PRIVATE | MAP_ANONYMOUS | (at ? MAP_FIXED : 0), -1, 0);
+}
+static int numbered(const char *p, size_t pages, int base) {
+    for (size_t i = 0; i < pages; i++)
+        if (p[i * PAGE] != (char)(base + i) || p[i * PAGE + PAGE - 1] != 0) return 0;
+    return 1;
+}
+static void number(char *p, size_t pages, int base) {
+    for (size_t i = 0; i < pages; i++) p[i * PAGE] = base + i;
+}
+static int fails(void *p, int wanted) { return p == MAP_FAILED && errno == wanted; }
+static int is_mapped(char *p) { return msync(p, PAGE, MS_ASYNC) == 0; }
+
+static void mremap_part(void) {
+    // A place of our own, so it's known what's free.
+    char *area = SPOT;
+    char *p = anon(area, 4, PROT_READ | PROT_WRITE);
+    number(p, 4, 1);
+    check(mremap(p, 4 * PAGE, 8 * PAGE, 0) == p && numbered(p, 4, 1) && p[7 * PAGE] == 0, "mremap: longer where it is");
+    p[7 * PAGE] = 9;
+    check(mremap(p, 8 * PAGE, 3 * PAGE + 1, 0) == p && numbered(p, 4, 1) && !is_mapped(p + 4 * PAGE), "...shorter: the rest is gone");
+    check(mremap(p, 4 * PAGE, 8 * PAGE, 0) == p && p[7 * PAGE] == 0, "...longer again: new zeros");
+    check(mremap(p, 8 * PAGE, 8 * PAGE, 0) == p, "...as long as it was");
+    char *wall = anon(area + 8 * PAGE, 1, PROT_READ);
+    check(fails(mremap(p, 8 * PAGE, 9 * PAGE, 0), ENOMEM) && numbered(p, 4, 1), "no room: ENOMEM");
+    char *q = mremap(p, 8 * PAGE, 600 * PAGE, MREMAP_MAYMOVE);
+    check(q != MAP_FAILED && q != p && numbered(q, 4, 1) && q[599 * PAGE] == 0 && !is_mapped(p), "...or elsewhere, with what's in it");
+    q[599 * PAGE] = 5;
+    char *to = area + 16 * PAGE;
+    anon(to, 6, PROT_READ | PROT_WRITE)[5 * PAGE] = 7;
+    check(mremap(q, 600 * PAGE, 4 * PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, to) == to && numbered(to, 4, 1) && !is_mapped(q) && !is_mapped(q + 599 * PAGE), "MREMAP_FIXED, shorter as well");
+    check(to[5 * PAGE] == 7, "...what's after it stays");
+    check(fails(mremap(to, 4 * PAGE, 4 * PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, to + PAGE), EINVAL), "onto itself: EINVAL");
+    check(fails(mremap(to, 4 * PAGE, 4 * PAGE, MREMAP_FIXED, area), EINVAL), "MREMAP_FIXED alone: EINVAL");
+    check(fails(mremap(to + 1, PAGE, PAGE, 0), EINVAL) && fails(mremap(to, PAGE, 0, 0), EINVAL) && fails(mremap(to, PAGE, PAGE, 64), EINVAL), "nonsense: EINVAL");
+    check(fails(mremap(area + 40 * PAGE, PAGE, 2 * PAGE, MREMAP_MAYMOVE), EFAULT), "nothing there: EFAULT");
+    munmap(wall, PAGE);
+
+    // The protection goes along, and is the new pages' too.
+    char *r = anon(area, 2, PROT_READ | PROT_WRITE);
+    r[0] = 3, r[PAGE] = 4;
+    mprotect(r, 2 * PAGE, PROT_READ);
+    r = mremap(r, 2 * PAGE, 4 * PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, area + 30 * PAGE);
+    check(r[0] == 3 && r[PAGE] == 4 && r[3 * PAGE] == 0, "read-only: still readable");
+    check(dies_of(touch, r) == SIGSEGV && dies_of(touch, r + 3 * PAGE) == SIGSEGV, "...and not writable, new pages neither");
+    munmap(r, 4 * PAGE);
+
+    // After a fork each has its own.
+    if (fork() == 0) {
+        char *mine = mremap(to, 4 * PAGE, 5000 * PAGE, MREMAP_MAYMOVE);
+        int ok = mine != MAP_FAILED && numbered(mine, 4, 1);
+        if (ok) number(mine, 5000, 50);
+        _exit(!ok || !numbered(mine, 5000, 50));
+    }
+    int status;
+    wait(&status);
+    check(status == 0 && numbered(to, 4, 1), "a child moves and writes its own");
+    munmap(area, 64 * PAGE);
+
+    // A file's pages stay the file's.
+    int fd = make_file("vmtest.map", 3 * PAGE);
+    p = mmap(NULL, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    q = anon(NULL, 3, PROT_NONE);
+    q = mremap(p, 3 * PAGE, 2 * PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, q);
+    q[PAGE] = 'M';
+    char byte = 0;
+    check(q != MAP_FAILED && pread(fd, &byte, 1, PAGE) == 1 && byte == 'M', "a shared file mapping, moved, still writes to it");
+    munmap(q, 3 * PAGE);
+    close(fd);
+
+    // As realloc does it, a page at a time.
+    p = anon(NULL, 1, PROT_READ | PROT_WRITE);
+    p[0] = 1;
+    size_t pages = 1;
+    for (; pages < 2000 && p != MAP_FAILED; pages++) {
+        p = mremap(p, pages * PAGE, (pages + 1) * PAGE, MREMAP_MAYMOVE);
+        if (p != MAP_FAILED) p[pages * PAGE] = 1 + pages;
+        if (pages % 100 == 0) anon(NULL, 1, PROT_READ); // in the way
+    }
+    check(p != MAP_FAILED && numbered(p, pages, 1), "2000 times a page more");
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         {"brk", brk_part}, {"munmap", munmap_part}, {"flags", flags_part}, {"eof", eof_part},
         {"grows", grows_part}, {"msync", msync_part}, {"stack", stack_part},
-        {"madvise", madvise_part},
+        {"madvise", madvise_part}, {"mremap", mremap_part},
     };
     for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) {
         int chosen = 0;

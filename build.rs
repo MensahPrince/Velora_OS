@@ -82,7 +82,7 @@ const DISK_PROGRAMS: &[(&str, &str)] = &[
 /// wrapper; on Fedora: `dnf install musl-gcc musl-devel musl-libc-static`).
 /// They run on Velora through its Linux syscall interface (src/personality/linux/mod.rs).
 /// Skipped, with a warning, if `musl-gcc` isn't installed.
-const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest"), ("ptytest", "ptytest"), ("locktest", "locktest"), ("inotifytest", "inotifytest"), ("coretest", "coretest"), ("inputtest", "inputtest"), ("sharetest", "sharetest")];
+const C_PROGRAMS: &[(&str, &str)] = &[("hello", "hello"), ("memtest", "memtest"), ("filetest", "filetest"), ("mmaptest", "mmaptest"), ("threadtest", "threadtest"), ("sigtest", "sigtest"), ("nxtest", "nxtest"), ("crashtest", "crashtest"), ("polltest", "polltest"), ("signaltest", "signaltest"), ("vmtest", "vmtest"), ("fstest", "fstest"), ("proctest", "proctest"), ("ttytest", "ttytest"), ("elftest", "elftest"), ("bigbss", "bigbss"), ("epolltest", "epolltest"), ("sockettest", "sockettest"), ("fdtest", "fdtest"), ("randomtest", "randomtest"), ("nettest", "nettest"), ("udptest", "udptest"), ("tcptest", "tcptest"), ("iftest", "iftest"), ("nltest", "nltest"), ("timetest", "timetest"), ("exttest", "exttest"), ("usertest", "usertest"), ("ptytest", "ptytest"), ("locktest", "locktest"), ("inotifytest", "inotifytest"), ("coretest", "coretest"), ("inputtest", "inputtest"), ("sharetest", "sharetest"), ("hometest", "hometest")];
 
 /// C programs built the same way but without a C library (`-nostdlib`):
 /// they start at their own `_start` and make raw syscalls. `bare` is what
@@ -117,7 +117,7 @@ const MINGW: &str = "x86_64-w64-mingw32-gcc";
 /// Velocity, the desktop (see velocity.md): a crate of its own, and its
 /// programs, which go in /bin.
 const VELOCITY: &str = "disk/velocity";
-const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "equinox", "meridian", "pointer", "settings", "terminal", "velocity", "velofetch"];
+const VELOCITY_PROGRAMS: &[&str] = &["apps", "drawpad", "equinox", "meridian", "pointer", "settings", "terminal", "velocity", "velofetch"];
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of
@@ -156,6 +156,11 @@ const GIT_SUBMODULE: &str = "disk/git-core";
 /// under other names: links to it.
 const GIT_CORE: &str = "usr/local/libexec/git-core";
 const GIT_LINKS: &[&str] = &["git", "git-upload-pack", "git-receive-pack", "git-upload-archive"];
+
+/// Alpine's package manager, for `apps` (apps.md), and the keys that Alpine's
+/// packages are signed with; `scripts/get-apk.sh` puts both here.
+const APK: &str = "disk/apk";
+const APK_KEYS: &str = "disk/apk-keys";
 
 /// A prebuilt static tmux, copied onto `fs.img` as `/bin/tmux` if it's
 /// there, and descriptions of the terminals it may meet, as
@@ -254,6 +259,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", manifest_dir.join(GIT_SUBMODULE).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(SSH).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(TMUX).display());
+    println!("cargo:rerun-if-changed={}", manifest_dir.join(APK).display());
     println!("cargo:rerun-if-changed={}", manifest_dir.join(TERMINFO).display());
     for script in SCRIPTS {
         println!("cargo:rerun-if-changed={}", manifest_dir.join("disk").join(script).display());
@@ -593,6 +599,12 @@ fn build_fs_image(
         }
         // It warns if there are no templates; an empty directory will do.
         tree.dir("usr/local/share/git-core/templates")?;
+    }
+
+    let (apk, keys) = (manifest_dir.join(APK), manifest_dir.join(APK_KEYS));
+    if apk.exists() && keys.is_dir() {
+        tree.program(&apk, "usr/libexec/apk")?;
+        tree.copy_dir(&keys, "usr/share/apk/keys")?;
     }
 
     let ssh = manifest_dir.join(SSH);

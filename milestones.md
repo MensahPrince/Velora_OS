@@ -97,7 +97,7 @@ None at the moment.
 The aim is to install and run other distributions' programs, in this order:
 
 1. **Keeping files on a real PC,** or nothing installed is there after a restart.
-2. **A package manager with Alpine's packages (`apk`):** they're built for musl, which Velora already runs.
+2. **A package manager with Alpine's packages (`apk`):** they're built for musl, which Velora already runs. *Works: `apps install` (see `apps.md`).*
 3. **glibc programs,** which is what Fedora, Arch, Debian and most others have: its dynamic linker, and the syscalls it wants.
-4. **A distribution in a folder of its own,** with its own libraries and package manager (`chroot`, then mounts and namespaces), so that they don't mix.
+4. **A distribution in a folder of its own,** with its own libraries and package manager (`chroot`, then mounts and namespaces), so that they don't mix. *Alpine's has one, without mounts; others would go next to it.*
 5. **AppImage:** glibc, and FUSE or unpacking it first. Most are graphical, so they also need the desktop.
