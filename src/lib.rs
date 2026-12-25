@@ -28,6 +28,7 @@ pub mod gdt;
 pub mod interrupts;
 pub mod serial;
 pub mod vga_buffer;
+pub mod memfile;
 pub mod memory;
 pub mod task;
 pub mod scheduler;
