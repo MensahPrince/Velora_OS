@@ -54,7 +54,10 @@ Users and permissions came on 2026-12-22 (branch `feat/users`), right after ext2
 
 ## Known bugs
 
-None at the moment.
+Both found by trying apps in VirtualBox (2026-12-25), on the branch `feat/lazy-files`:
+
+- **The first apps installed don't show in the menu until Velocity is started again.** Velocity asks to be told when something changes in `/apps`, but only when it starts, and on a new Velora `/apps` isn't there until the first `apps install`. A directory that isn't there is passed over (`sys::watch`), so nothing tells it later. Once `/apps` is there at the start, new apps should show by themselves. To do: have `/apps` there from the beginning, and test from a disk where nothing was ever installed.
+- **Velora's own commands don't work in an installed terminal,** such as `foot`: `velofetch`, `apps`, `equinox` and the rest are "not found". For everything started from there, `/` is Alpine's folder (`/apps/alpine`), and Velora's `/bin` is outside of it. Velora's own Terminal has both. To do: have an installed terminal start Velora's shell, outside of that folder, or make Velora's commands reachable from within.
 
 ## Networking
 

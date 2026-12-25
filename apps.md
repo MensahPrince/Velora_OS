@@ -30,7 +30,7 @@ On Linux this takes mounts, which Velora doesn't have. Here it's a rule of the p
 
 - **`apps`** (`disk/velocity/src/bin/apps.rs` and `apps.rs`) has Alpine's own `apk` do the work, with `/apps/alpine` as its root. `scripts/get-apk.sh` fetches `apk` and Alpine's keys when Velora is built, and checks their signature. `apk` checks everything that it downloads by those keys.
 - **`/apps/bin`** has a link to `apps` for each command that was installed. Under such a name, `apps` changes its root to the source's folder and goes on as that program. Commands that Velora has itself get no link, so `ls` stays Velora's. `apps run NAME` starts the other one.
-- **The menu** also looks for `.desktop` files in `/apps/alpine/usr/share/applications`. It notices a new app by itself.
+- **The menu** also looks for `.desktop` files in `/apps/alpine/usr/share/applications`. It notices a new app by itself, but not yet the first ones on a new Velora: then Velocity has to be started again (see `milestones.md`).
 - **When something goes wrong:** a set-up that was cut short goes on the next time. An app that doesn't fit on the disk can be removed again, which gives the room back.
 - **`mremap`** was missing, without which `apk` copied all it had read for every 4 KB more.
 - **The page cache** (`src/cache.rs`) looked through all its pages for each new one, once programs had more than a quarter of the memory mapped. A GTK program does, with its libraries, and never got to open its window.
