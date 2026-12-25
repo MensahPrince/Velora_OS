@@ -43,7 +43,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Windows on the desktop: Velocity shows programs in windows that can be moved, resized, put away and closed, through Wayland.
 - `velofetch`: which system this is, on what PC, and how full the battery is, on any PC whose firmware tells (see `battery.md`). To check on the HP and the ThinkPad: `velofetch`, and `dmesg | grep power`.
 - A terminal in a window: everything that runs in Velora's shell can be used from the desktop.
-- The desktop itself: a bar with the open windows, the battery and a clock, a menu to start programs, and settings.
+- The desktop itself: two islands at the top (the time and how busy the PC is; Wi-Fi, the battery and turning off), a dock with the programs that slides away, a menu, and settings.
 - Copying and pasting between windows, choosing text in the terminal, and a field to type in for all programs.
 - Equinox, the file manager: folders, copying, moving, renaming, and a Trash with "Undo" (see `velocity.md`). Root's home folder is `/root` now.
 

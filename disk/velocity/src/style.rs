@@ -2,6 +2,8 @@
 //! Nothing else picks a colour of its own.
 
 use crate::picture::mix;
+#[cfg(test)]
+use crate::settings::LEAST_SOLID;
 use crate::settings::{ACCENTS, Settings};
 
 /// The colours, by what they're for.
@@ -77,6 +79,18 @@ impl Palette {
     }
 }
 
+impl Palette {
+    /// For the desktop's own panels, of which one chooses how much shows
+    /// through: with more of that, the words on them stand out more.
+    pub fn on_glass(self, much: u32) -> Palette {
+        if much >= self.near() {
+            return self;
+        }
+        let words = if self.words > self.ground { 0xFFFFFF } else { self.words };
+        Palette { words, faint: words, ..self }
+    }
+}
+
 /// How round corners are.
 pub const ROUND_SMALL: i32 = 6;
 pub const ROUND_BUTTON: i32 = 8;
@@ -118,6 +132,17 @@ fn all_can_be_read() {
                 for behind in [ground, sunk, raised, soft, palette.accent, mix(ground, words, 90)] {
                     let under = mix(behind, palette.floating(), much);
                     pairs.extend([(words, under), (faint, under), (danger, under)]);
+                }
+            }
+            // The desktop's own can be over anything, even all white.
+            for solid in LEAST_SOLID..=100 {
+                let much = solid as u32 * 255 / 100;
+                let on_glass = palette.on_glass(much);
+                for behind in [0, 0xFFFFFF, ground, palette.accent] {
+                    let under = mix(behind, palette.floating(), much);
+                    if much < palette.near() || solid == 100 {
+                        pairs.extend([(on_glass.words, under), (on_glass.faint, under)]);
+                    }
                 }
             }
             for (above, under) in pairs {

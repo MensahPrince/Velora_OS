@@ -8,6 +8,7 @@
 //! - `programs`, `settings`, `clock`: what can be started, what can be chosen,
 //!   and the time
 //! - `files`: what the file manager does to files
+//! - `monitor`: how busy this PC is, and how full its battery
 //! - `devices`, `picture`, `sys`: the screen, drawing, and the system
 
 pub mod client;
@@ -17,6 +18,7 @@ pub mod field;
 pub mod files;
 pub mod font;
 pub mod icon;
+pub mod monitor;
 pub mod parts;
 pub mod picture;
 pub mod programs;

@@ -54,15 +54,54 @@ pub fn float(to: &mut Picture, area: Area, height: Height, palette: &Palette) {
     if height == Height::Far {
         draw_panel(to, whole, 0, 0x0A0C18, 80, whole);
     }
-    let area = area.within(whole);
-    let mut glass = to.part(area);
-    let all = glass.whole();
-    glass.soften(all, 12);
-    draw_panel(&mut glass, all, 0, palette.floating(), if height == Height::Far { FAR } else { palette.near() }, all);
-    draw_shadow(to, area, if height == Height::Far { 90.0 } else { 45.0 }, whole);
-    let (line, much) = palette.line;
-    draw_panel(to, area.grown(1), ROUND_PANEL + 1, line, much, whole);
-    draw_picture(to, area, ROUND_PANEL, &glass, whole);
+    let much = if height == Height::Far { FAR } else { palette.near() };
+    glass(to, area.within(whole), much, if height == Height::Far { 90.0 } else { 45.0 }, palette, whole);
+}
+
+/// A panel with a shadow, through which one sees what's behind, blurred.
+/// `much` of 255 is its own colour. `clip` has to have all of it, or nothing:
+/// a part would be blurred with what isn't drawn yet.
+pub fn glass(to: &mut Picture, area: Area, much: u32, shadow: f32, palette: &Palette, clip: Area) {
+    let there = area.within(to.whole());
+    let behind = (!there.within(clip).is_empty()).then(|| {
+        let mut behind = to.part(there);
+        let all = behind.whole();
+        if much < 255 {
+            behind.soften(all, 12);
+        }
+        draw_panel(&mut behind, all, 0, palette.floating(), much, all);
+        behind
+    });
+    draw_shadow(to, area, shadow, clip);
+    let (line, strength) = palette.line;
+    draw_panel(to, area.grown(1), ROUND_PANEL + 1, line, strength, clip);
+    if let Some(behind) = behind {
+        draw_picture(to, area, ROUND_PANEL, &behind, clip);
+    }
+}
+
+/// Something of which there can be more or less: `part` of a hundred.
+pub fn slider(to: &mut Picture, area: Area, part: u32, state: State, palette: &Palette, clip: Area) {
+    let middle = (area.top + area.bottom) / 2;
+    let line = Area { top: middle - 2, bottom: middle + 2, ..area };
+    let at = area.left + SLIDER / 2 + (area.width() - SLIDER) * part.min(100) as i32 / 100;
+    draw_panel(to, line, 2, mix(palette.sunk, palette.words, 40), 255, clip);
+    draw_panel(to, Area { right: at, ..line }, 2, palette.accent, 255, clip);
+    let knob = Area::new(at - SLIDER / 2, middle - SLIDER / 2, SLIDER, SLIDER);
+    if state.reached {
+        ring(to, knob, SLIDER / 2, palette.words, palette, clip);
+    }
+    let much = if state.pressed { 60 } else if state.on { 24 } else { 0 };
+    draw_panel(to, knob, SLIDER / 2, mix(palette.accent, palette.on_accent, much), 255, clip);
+}
+
+/// How large what one pulls is.
+const SLIDER: i32 = 16;
+
+/// Which part of a hundred is at `x`.
+pub fn slider_at(area: Area, x: i32) -> u32 {
+    let room = (area.width() - SLIDER).max(1);
+    ((x - area.left - SLIDER / 2).clamp(0, room) * 100 / room) as u32
 }
 
 /// How much room `action` needs.

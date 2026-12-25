@@ -39,8 +39,9 @@ pub enum State {
     Idle,
     Searching,
     Joining(String),
-    /// Its name, and more on it.
-    In(String, String),
+    /// Its name, its channel, and how strong it was when it was joined, in
+    /// dBm.
+    In(String, u16, i16),
     Failed(String),
 }
 
@@ -99,7 +100,7 @@ pub fn text() -> Vec<u8> {
         State::Idle => writeln!(out, "not connected"),
         State::Searching => writeln!(out, "searching"),
         State::Joining(name) => writeln!(out, "joining {name}"),
-        State::In(name, more) => writeln!(out, "connected to {name} ({more})"),
+        State::In(name, channel, strength) => writeln!(out, "connected to {name} (channel {channel}, {strength} dBm)"),
         State::Failed(why) => writeln!(out, "not connected: {why}"),
     };
     for network in &shared.networks {
@@ -178,6 +179,14 @@ pub fn shut_down() {
 
 pub fn link_up() -> bool {
     matches!(SHARED.lock().state, State::In(..))
+}
+
+/// Of what it's connected to, in dBm.
+pub fn strength() -> Option<i16> {
+    match SHARED.lock().state {
+        State::In(_, _, strength) => Some(strength),
+        _ => None,
+    }
 }
 
 /// Send an Ethernet frame, if there's a connection.

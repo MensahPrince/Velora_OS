@@ -136,7 +136,7 @@ fn may_look_into(pid: Pid) -> bool {
 }
 
 const SYSTEM_FILES: [&str; 10] = ["meminfo", "stat", "uptime", "loadavg", "mounts", "cpuinfo", "version", "filesystems", "usb", "cores"];
-const NET_FILES: [&str; 10] = ["arp", "dev", "raw", "raw6", "route", "tcp", "tcp6", "udp", "udp6", "unix"];
+const NET_FILES: [&str; 11] = ["arp", "dev", "raw", "raw6", "route", "tcp", "tcp6", "udp", "udp6", "unix", "wireless"];
 /// What the ones for IPv6 have, of which there are no sockets.
 const NO_SOCKETS: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 const PROCESS_FILES: [&str; 5] = ["stat", "status", "statm", "cmdline", "comm"];
@@ -197,6 +197,7 @@ fn made_up(path: &str) -> Option<Node> {
             Some("udp") => Some(Node::File(crate::net::inet::proc_datagrams(crate::net::inet::Kind::Udp).into_bytes())),
             Some("tcp6" | "udp6" | "raw6") => Some(Node::File(NO_SOCKETS.as_bytes().to_vec())),
             Some("unix") => Some(Node::File(crate::socket::proc_unix().into_bytes())),
+            Some("wireless") => Some(Node::File(crate::net::iface::proc_wireless().into_bytes())),
             Some(_) => None,
         };
     }

@@ -1,5 +1,5 @@
 //! velocity [PROGRAM ...]: Velora's desktop. It starts the programs, or a
-//! terminal, and goes on until somebody leaves it: by its menu, or with
+//! terminal, and goes on until somebody leaves it: by its power button, or with
 //! Ctrl+Alt+Backspace.
 
 use std::fs::{self, DirBuilder};
@@ -10,12 +10,13 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
 use velocity::devices::{self, Event, Input, Screen};
+use velocity::monitor::Monitor;
 use velocity::picture::{Area, Picture};
 use velocity::programs;
-use velocity::server::{self, Desktop, Output, Status, Wish};
+use velocity::server::{self, Desktop, Output, Wish};
 use velocity::settings::{self, Settings};
 use velocity::{clock, sys};
 
@@ -93,29 +94,7 @@ impl server::Input for Devices {
 
 fn read_files(desktop: &mut Desktop) {
     desktop.set(Settings::load());
-    desktop.programs = programs::find();
-}
-
-/// How full the battery is, in hundredths, and whether it's on the mains. With
-/// several, all together.
-fn battery() -> Option<(u32, bool)> {
-    const PLACE: &str = "/sys/class/power_supply";
-    let (mut sum, mut count, mut mains) = (0, 0, false);
-    for place in fs::read_dir(PLACE).ok()?.flatten().map(|entry| entry.path()) {
-        let read = |name: &str| fs::read_to_string(place.join(name)).map(|text| text.trim().to_string()).unwrap_or_default();
-        match read("type").as_str() {
-            "Mains" => mains |= read("online") == "1",
-            // (Not a wireless mouse's.)
-            "Battery" if read("scope") != "Device" => {
-                if let Ok(percent) = read("capacity").parse::<u32>() {
-                    (sum, count) = (sum + percent.min(100), count + 1);
-                }
-                mains |= read("status") == "Charging";
-            }
-            _ => {}
-        }
-    }
-    (count > 0).then(|| (sum / count, mains))
+    desktop.set_programs(programs::find());
 }
 
 struct OnScreen(Screen);
@@ -189,8 +168,7 @@ fn run(programs: &[String]) -> io::Result<()> {
     let files = sys::watch(&watched)?;
     read_files(&mut desktop);
     programs.iter().for_each(|program| started.start(std::slice::from_ref(program)));
-    let mut asked: Option<Instant> = None;
-    let mut power = None;
+    let mut monitor = Monitor::default();
     desktop.run(&listener, &mut Devices { keyboard, mouse, tablet, size, files }, &mut OnScreen(screen), |desktop| {
         for wish in std::mem::take(&mut desktop.wishes) {
             match wish {
@@ -201,12 +179,10 @@ fn run(programs: &[String]) -> io::Result<()> {
                 Wish::Leave => return Ok(false),
             }
         }
-        if asked.is_none_or(|when| when.elapsed() >= Duration::from_secs(5)) {
-            (asked, power) = (Some(Instant::now()), battery());
-        }
+        monitor.look(&mut desktop.status);
         let seconds = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_secs());
         let settings = desktop.settings();
-        desktop.status = Status { clock: clock::text(seconds as i64, settings.zone, settings.twelve_hours), battery: power };
+        desktop.status.clock = clock::text(seconds as i64, settings.zone, settings.twelve_hours);
         // (So that none is left behind as a zombie.)
         started.running.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
         Ok(true)

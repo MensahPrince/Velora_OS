@@ -38,7 +38,7 @@ The look is Velocity's own: the title is on a tab whose end leans like Velora's 
 1. **The pointer** (built): the PS/2 mouse, events for programs, and the screen for one program. `pointer` moves an arrow about. To try on the ThinkPad.
 2. **Windows** (built): Velocity shows windows that can be moved, resized, closed and put in front, for its own test programs.
 3. **A terminal in a window** (built), so that everything Velora runs today can be used from the desktop.
-4. **The desktop itself** (built): a bar with a clock and the open windows, a way to start programs, a background, settings.
+4. **The desktop itself** (built): islands with a clock and how busy the PC is, a dock with the programs, a menu, a background, settings.
 5. **Linux programs** made for Wayland, small ones first.
 6. **Windows programs with windows:** the first `user32.dll` and `gdi32.dll`. Exceptions and `LoadLibrary` probably come before that.
 
@@ -79,12 +79,13 @@ Type `velocity` at the shell. It opens a terminal, or the programs named after i
 | Move a window | Pull its title bar |
 | Change its size | Pull an edge or a corner |
 | Fill the screen, and back | The green circle, or click the title bar twice |
-| Put it away | The yellow circle, or click it on the bar. Another click there brings it back |
+| Put it away | The yellow circle, or click its program on the dock. Another click there brings it back |
 | Close it | The red circle, or Alt+F4 |
 | Go to the next window | Alt+Tab |
 | Open another terminal | The right button, on the background |
-| Start a program | The Velora button or the Windows key, then click it, or type some of its name and press Enter |
-| Leave the desktop, restart, turn off | At the end of the same menu, twice to be sure. Ctrl+Alt+Backspace leaves at once |
+| Start a program | Click it on the dock. For the others, the V on the dock or the Windows key, then click it, or type some of its name and press Enter |
+| Start one that's open once more | The middle button on the dock, or the menu |
+| Leave the desktop, restart, turn off | The power button at the top right, twice to be sure. Typing "turn off" in the menu works too. Ctrl+Alt+Backspace leaves at once |
 
 If a program doesn't answer, the second click on its cross, at least two seconds after the first, shuts it out.
 
@@ -139,9 +140,12 @@ How it's built, in `disk/velocity/src/terminal`: `mod.rs` is the screen of chara
 
 ## The desktop itself, step 4
 
-- **The bar** at the top has the Velora button, the open windows in the order they were opened, the battery (if there is one: see `battery.md`) and the clock. A window that fills the screen by itself, as a film would, covers the bar. The Windows key brings it back with the menu.
-- **The menu** has the programs that can be started, with their icons. Typing searches them, the arrows and Enter pick, and Esc closes it. The field at the top is one like all others: see "Copying and pasting".
-- **`settings`** has a light and a dark look, six backgrounds, six colours, and the clock: 12 or 24 hours, and the time zone. A change counts at once. What's chosen is in `/etc/velocity/settings`, which can be edited by hand too. When Velora runs from a stick, it's gone when the PC is turned off, as all files are.
+- **The long island,** at the top left, has the date and the time, and how busy the processor, the memory, the disk and the network are. On a narrow screen the last ones are left out.
+- **The short island,** at the top right, has Wi-Fi (if Velora can use the PC's: see `wifi.md`), the battery (if there is one: see `battery.md`) and the power button.
+- **The dock,** at the bottom, has the button for the menu and five programs that are always there, then any others that are open. An open program has a line under it, longer and in the accent colour for the one in front. All windows of a program are in one place: a click goes on to the next. The pointer on a program shows its window's title, or how many it has.
+- **While a window fills the screen the dock is away.** It slides in when the pointer goes to the bottom edge, and with the menu. A window that has the whole screen for itself, as a film would, covers the islands too, and only the Windows key brings them back.
+- **The menu** opens over the dock and has the programs that can be started, with their icons. Typing searches them, the arrows and Enter pick, and Esc closes it. The field at the top is one like all others: see "Copying and pasting".
+- **`settings`** has a light and a dark look, six backgrounds, six colours, how solid the islands, the dock and the menu are, the dock's size, and the clock: 12 or 24 hours, and the time zone. A change counts at once. What's chosen is in `/etc/velocity/settings`, which can be edited by hand too. When Velora runs from a stick, it's gone when the PC is turned off, as all files are.
 
 **To add a program to the menu,** put a file that ends in `.desktop` in `/usr/share/applications`, as on Linux. The desktop sees it without a restart:
 
@@ -152,21 +156,21 @@ How it's built, in `disk/velocity/src/terminal`: `mod.rs` is the screen of chara
     Terminal=true
     Icon=drawing
 
-`Icon` is one of `folder`, `terminal`, `settings`, `drawing`, `nvim`, `activity` and `computer`. Without one it's the name's first letter.
+`Icon` is one of `folder`, `equinox`, `terminal`, `settings`, `drawing`, `nvim`, `activity` and `computer`. Without one it's the name's first letter.
 
-How it's built: `server/bar.rs` works out before each picture what the bar and the menu show, and draws them again only if that has changed. `programs.rs` reads the `.desktop` files, `settings.rs` and `clock.rs` do what they're called, and `bin/velocity.rs` reads the battery and starts what was chosen.
+How it's built: `server/panels.rs` works out before each picture what the islands, the dock and the menu show (`islands.rs`, `dock.rs` and `menu.rs`), and draws them again only if that has changed. `monitor.rs` reads how busy the PC is every two seconds, from the files that Linux has for it. `programs.rs` reads the `.desktop` files, `settings.rs` and `clock.rs` do what they're called, and `bin/velocity.rs` starts what was chosen.
 
 ### Not there yet
 
 - Pictures as backgrounds, and icons from picture files, which Linux programs bring along.
-- The network, and a warning when the battery is nearly empty.
+- Choosing a network on the desktop, choosing which programs are always on the dock, and a warning when the battery is nearly empty.
 - Summer time: the time zone is a fixed difference. It's for the desktop's clock only, and `date` in a shell still says UTC.
 - Windows side by side by pulling them to an edge, and other keys of one's own.
 
 ### Tests
 
-- **On Linux, without a screen:** the bar and the menu by mouse and by keys, and that programs hear nothing of what's done there; turning off only after asking; full screen; 14 windows on the bar and 40 programs in the menu.
-- **About 23,000 random steps,** comparing the screen drawn bit by bit with one drawn afresh. With the test before, this found two mistakes, both fixed: the button's light and the menu's colour stayed as they were.
+- **On Linux, without a screen:** the islands, the dock and the menu by mouse and by keys, and that programs hear nothing of what's done there; turning off only after asking; the dock sliding away and back, also halfway; full screen; several windows of one program; 40 programs in the menu.
+- **About 23,000 random steps,** comparing the screen drawn bit by bit with one drawn afresh. With the test before, this found two mistakes, both fixed: the button's light and the menu's colour stayed as they were. With the islands and the dock, 8,900 more (2026-12-25) found a third: a window kept its old icon when the list of programs changed.
 - **On Velora in QEMU,** checked in pictures: starting programs, all of the settings, a made-up battery, leaving, coming back and turning off; and from the stick's image, by UEFI.
 - **Not tried yet:** a real PC. The version before this, with steps 1 to 3, works on the HP (2026-12-25).
 

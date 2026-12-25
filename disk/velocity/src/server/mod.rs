@@ -3,16 +3,19 @@
 //!
 //! - `requests`: what programs ask for
 //! - `windows`: where windows are, and what the mouse and the keys do to them
-//! - `bar`: the bar at the top, and the menu
+//! - `panels`: what floats over them: `islands`, `dock` and `menu`
 //! - `clipboard`: what was copied, for pasting
 //! - `look`: how it looks
 //!
 //! What a program draws is copied when it says that it's done, so it can do
 //! what it likes with its own memory after that, and can't harm this one.
 
-mod bar;
 mod clipboard;
+mod dock;
+mod islands;
 pub mod look;
+mod menu;
+mod panels;
 mod requests;
 mod windows;
 
@@ -30,9 +33,13 @@ use crate::settings::Settings;
 use crate::style::Palette;
 use crate::sys;
 use crate::wire::{Arguments, Wire};
-pub use bar::{Status, Wish};
-use bar::{Menu, Seen};
+pub use crate::monitor::Status;
 use clipboard::Copied;
+use dock::Slide;
+use islands::Power;
+use menu::Menu;
+pub use panels::Wish;
+use panels::Seen;
 use requests::Client;
 use windows::{Grab, Window};
 
@@ -89,15 +96,18 @@ pub struct Desktop {
     /// The button on a window's bar that the pointer is on.
     lit: Option<((ClientId, u32), usize)>,
     menu: Option<Menu>,
+    power: Option<Power>,
+    slide: Slide,
     copied: Option<Rc<Copied>>,
-    /// The bar and the menu as they were drawn last.
+    /// The islands, the dock and the rest as they were drawn last.
     seen: Seen,
     /// The Windows key went down, and nothing else since.
     tapped: bool,
     settings: Settings,
     palette: Palette,
-    /// What the menu has, and what the bar says at its end.
-    pub programs: Vec<Program>,
+    /// What the menu has.
+    programs: Vec<Program>,
+    /// What the islands say.
     pub status: Status,
     /// What somebody chose that isn't the desktop's to do.
     pub wishes: Vec<Wish>,
@@ -129,6 +139,8 @@ impl Desktop {
             shape: 0,
             lit: None,
             menu: None,
+            power: None,
+            slide: Slide::THERE,
             copied: None,
             seen: Seen::default(),
             tapped: false,
@@ -183,6 +195,14 @@ impl Desktop {
         (self.settings, self.palette) = (settings, Palette::of(&settings));
     }
 
+    /// What there is to start. (Its icons are on windows too.)
+    pub fn set_programs(&mut self, programs: Vec<Program>) {
+        if programs != self.programs {
+            self.programs = programs;
+            self.refresh();
+        }
+    }
+
     pub fn settings(&self) -> Settings {
         self.settings
     }
@@ -233,17 +253,23 @@ impl Desktop {
         self.look_again();
     }
 
+    /// Something is on its way to another place.
+    pub fn is_moving(&self) -> bool {
+        self.slide.is_moving()
+    }
+
     /// Whether a picture is due: something changed, or a program waits to
     /// draw its next one.
     fn is_due(&self) -> bool {
-        !self.changed.is_empty() || self.windows.iter().any(|window| {
+        !self.changed.is_empty() || self.is_moving() || self.windows.iter().any(|window| {
             window.is_visible() && self.clients.get(&window.client).and_then(|client| client.surfaces.get(&window.surface)).is_some_and(|surface| !surface.callbacks.is_empty())
         })
     }
 
     /// Draw what changed, and tell the programs that it's time for more.
     pub fn draw(&mut self, output: &mut dyn Output) {
-        self.look_at_bar();
+        self.look_at_panels();
+        self.change_glass();
         let changed = std::mem::take(&mut self.changed);
         for &area in &changed {
             self.shown.copy(&self.background, area);
@@ -251,7 +277,7 @@ impl Desktop {
             for index in 0..count {
                 self.draw_window(index, area);
             }
-            self.draw_bar(area);
+            self.draw_panels(area);
             look::draw_pointer(&mut self.shown, self.pointer.0, self.pointer.1, self.shape, area);
         }
         for area in changed {
@@ -280,7 +306,7 @@ impl Desktop {
         let mut last = Instant::now() - FRAME;
         loop {
             self.send_all();
-            self.look_at_bar();
+            self.look_at_panels();
             let mut files = vec![(listener.as_raw_fd(), false)];
             files.extend(input.descriptors().into_iter().map(|file| (file, false)));
             let inputs = files.len();
@@ -306,7 +332,7 @@ impl Desktop {
             if !each(self)? {
                 return Ok(());
             }
-            self.look_at_bar();
+            self.look_at_panels();
             if self.is_due() && last.elapsed() >= FRAME {
                 last = Instant::now();
                 self.draw(output);
