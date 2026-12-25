@@ -95,7 +95,7 @@ fn run(title: &str) -> std::io::Result<()> {
             Event::Key(code, down) => pad.key = Some((code, down)),
             Event::Front(front) => pad.in_front = front,
             Event::Close => return Ok(()),
-            Event::Held(_) | Event::File | Event::Free => {}
+            Event::Held(_) | Event::File | Event::Free | Event::Pasted => {}
         }
         window.show(changed);
     }

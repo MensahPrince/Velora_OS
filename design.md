@@ -66,7 +66,7 @@ All in `disk/velocity/src`:
 
 - `style.rs`: the colours and corners. Nothing else picks a colour of its own.
 - `font.rs`: draws the letters. `icon.rs`: the icons, by the names that a `.desktop` file can give with `Icon=`.
-- `parts.rs`: the shared parts. So far the button and the ring around what's chosen.
+- `parts.rs`: the shared parts. So far the button and the ring around what's chosen. `field.rs`: the text field.
 - `server/look.rs`: the frame and the backgrounds. `server/bar.rs`: the bar and the menu.
 
 ## Still to come

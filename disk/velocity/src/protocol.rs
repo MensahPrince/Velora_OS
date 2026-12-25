@@ -100,6 +100,37 @@ pub mod keyboard {
     pub const MODIFIERS: u16 = 4;
     pub const REPEAT_INFO: u16 = 5;
 }
+/// Copying and pasting.
+pub mod data_device_manager {
+    pub const NAME: &str = "wl_data_device_manager";
+    pub const VERSION: u32 = 3;
+    pub const CREATE_DATA_SOURCE: u16 = 0;
+    pub const GET_DATA_DEVICE: u16 = 1;
+}
+pub mod data_source {
+    pub const OFFER: u16 = 0;
+    pub const DESTROY: u16 = 1;
+    pub const SET_ACTIONS: u16 = 2;
+    pub const SEND: u16 = 1;
+    pub const CANCELLED: u16 = 2;
+}
+pub mod data_device {
+    pub const START_DRAG: u16 = 0;
+    pub const SET_SELECTION: u16 = 1;
+    pub const RELEASE: u16 = 2;
+    pub const DATA_OFFER: u16 = 0;
+    pub const SELECTION: u16 = 5;
+}
+pub mod data_offer {
+    pub const ACCEPT: u16 = 0;
+    pub const RECEIVE: u16 = 1;
+    pub const DESTROY: u16 = 2;
+    pub const FINISH: u16 = 3;
+    pub const SET_ACTIONS: u16 = 4;
+    pub const OFFER: u16 = 0;
+    /// What plain text is called, from the best name on. All of it is UTF-8.
+    pub const TEXTS: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
+}
 pub mod output {
     pub const NAME: &str = "wl_output";
     pub const VERSION: u32 = 3;

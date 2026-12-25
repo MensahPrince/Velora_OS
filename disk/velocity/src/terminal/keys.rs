@@ -45,6 +45,27 @@ pub fn pages(code: u32, held: u32) -> Option<isize> {
     }
 }
 
+/// What's done with what's copied.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Clipboard {
+    Copy,
+    Paste,
+}
+
+/// Ctrl+Shift+C and V, as Ctrl+C is for the program; or the old ones with
+/// Insert.
+pub fn clipboard(code: u32, held: u32) -> Option<Clipboard> {
+    const C: u32 = 46;
+    const V: u32 = 47;
+    const INSERT: u32 = 110;
+    match (code, held & (SHIFT | CONTROL | ALT)) {
+        (C, BOTH) | (INSERT, CONTROL) => Some(Clipboard::Copy),
+        (V, BOTH) | (INSERT, SHIFT) => Some(Clipboard::Paste),
+        _ => None,
+    }
+}
+const BOTH: u32 = SHIFT | CONTROL;
+
 impl Terminal {
     /// What `code` sends while `held` is held down.
     pub fn key(&self, code: u32, held: u32) -> Vec<u8> {

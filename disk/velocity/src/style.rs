@@ -70,6 +70,8 @@ pub const SIGNS: [u32; 7] = [0x2F7FA8, 0x2E8276, 0x66708A, 0xB4567A, 0x4F8447, 0
 /// The terminal is dark in both.
 pub const TERMINAL: u32 = 0x17191E;
 pub const TERMINAL_WORDS: u32 = 0xECEDF1;
+/// Behind what's chosen there.
+pub const TERMINAL_CHOSEN: u32 = 0x2B5F6E;
 
 #[test]
 fn all_can_be_read() {
@@ -84,6 +86,7 @@ fn all_can_be_read() {
         let (one, other) = (light(one), light(other));
         (one.max(other) + 0.05) / (one.min(other) + 0.05)
     };
+    assert!(contrast(TERMINAL_WORDS, TERMINAL_CHOSEN) >= 4.5);
     for dark in [false, true] {
         for accent in 0..ACCENTS.len() {
             let palette = Palette::of(&Settings { dark, accent, ..Settings::default() });

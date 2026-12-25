@@ -3,6 +3,8 @@
 //! - `server`: the desktop itself, which `velocity` runs
 //! - `client`: for programs that have a window
 //! - `wire`, `protocol`: Wayland, which the two speak
+//! - `parts`, `field`, `style`, `font`, `icon`: what windows are made of, and
+//!   how it looks (see design.md)
 //! - `programs`, `settings`, `clock`: what can be started, what can be chosen,
 //!   and the time
 //! - `devices`, `picture`, `sys`: the screen, drawing, and the system
@@ -10,6 +12,7 @@
 pub mod client;
 pub mod clock;
 pub mod devices;
+pub mod field;
 pub mod font;
 pub mod icon;
 pub mod parts;

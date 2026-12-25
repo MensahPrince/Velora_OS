@@ -44,6 +44,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - `velofetch`: which system this is, on what PC, and how full the battery is, on any PC whose firmware tells (see `battery.md`). To check on the HP and the ThinkPad: `velofetch`, and `dmesg | grep power`.
 - A terminal in a window: everything that runs in Velora's shell can be used from the desktop.
 - The desktop itself: a bar with the open windows, the battery and a clock, a menu to start programs, and settings.
+- Copying and pasting between windows, choosing text in the terminal, and a field to type in for all programs.
 
 ## Where we are
 
@@ -64,7 +65,7 @@ None at the moment.
 
 ## Terminal apps
 
-- **More of the terminal:** mouse reporting, a clipboard (OSC 52), wide and combining characters, and choosing the screen's size. See the end of `framebuffer.md`.
+- **More of the terminal:** mouse reporting, wide and combining characters, and choosing the screen's size. See the end of `framebuffer.md`.
 - **signalfd and timerfd**, if a libuv-based program wants them.
 - **A bigger disk image**, or a second disk, for more programs.
 

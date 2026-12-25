@@ -2,7 +2,7 @@
 //! the C library that every program is linked with anyway.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -142,6 +142,42 @@ pub fn wait(files: &[(RawFd, bool)], milliseconds: Option<u32>) -> io::Result<Ve
             Err(error) => return Err(error),
         }
     }
+}
+
+/// How long to wait for a program that gives or takes something.
+const PATIENCE: u32 = 5000;
+
+/// Read all that comes through a pipe, if that's no more than `most`.
+pub fn take(file: &mut std::fs::File, most: usize) -> io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    let mut bytes = [0; 16384];
+    while wait(&[(file.as_raw_fd(), false)], Some(PATIENCE))?[0] {
+        match file.read(&mut bytes) {
+            Ok(0) => return Ok(all),
+            Ok(count) if all.len() + count > most => return Err(io::ErrorKind::FileTooLarge.into()),
+            Ok(count) => all.extend_from_slice(&bytes[..count]),
+            Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+/// Write `bytes` into a pipe, as long as somebody reads them.
+pub fn give(file: &mut std::fs::File, mut bytes: &[u8]) -> io::Result<()> {
+    /// What a pipe that can take more takes without waiting.
+    const PIECE: usize = 4096;
+    while !bytes.is_empty() {
+        if !wait(&[(file.as_raw_fd(), true)], Some(PATIENCE))?[0] {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match file.write(&bytes[..bytes.len().min(PIECE)]) {
+            Ok(count) => bytes = &bytes[count..],
+            Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Memory to share with another program, as a file that has no name.

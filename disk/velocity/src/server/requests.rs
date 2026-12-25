@@ -1,11 +1,12 @@
 //! What programs ask for, in Wayland.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 
+use super::clipboard::Copied;
 use super::windows::{Mode, Window};
 use super::{ClientId, Desktop, Gone};
 use crate::picture::{Area, Picture};
@@ -21,11 +22,13 @@ pub struct Client {
     /// What it has, by the numbers that it gave them, and in which version of
     /// the protocol.
     objects: HashMap<u32, (Object, u32)>,
+    /// The number for the next one that the desktop gives it.
+    next_own: u32,
     pub surfaces: HashMap<u32, Surface>,
 }
 
 #[derive(Clone)]
-enum Object {
+pub(super) enum Object {
     Display,
     Registry,
     Compositor,
@@ -48,16 +51,21 @@ enum Object {
     Popup,
     FrameManager,
     Frame(u32),
+    DataManager,
+    DataDevice,
+    /// Something to paste, and the kinds that it can be had as.
+    DataSource(Rc<RefCell<Vec<String>>>),
+    DataOffer(Rc<Copied>),
 }
 
 /// Memory that a program shares.
-struct Pool {
+pub(super) struct Pool {
     file: File,
     size: Cell<i32>,
 }
 
 /// A picture in it.
-struct Buffer {
+pub(super) struct Buffer {
     pool: Rc<Pool>,
     start: i32,
     width: i32,
@@ -90,32 +98,40 @@ pub struct Content {
 
 /// A mistake, which ends the connection: about which object, and Wayland's
 /// number for it.
-struct Fault(u32, u32, String);
+pub(super) struct Fault(u32, u32, String);
 
-fn fault<T>(object: u32, code: u32, text: &str) -> Result<T, Fault> {
+pub(super) fn fault<T>(object: u32, code: u32, text: &str) -> Result<T, Fault> {
     Err(Fault(object, code, text.to_string()))
 }
 
 /// What's there to be used, and in which version.
-const GLOBALS: [(&str, u32); 6] = [
+const GLOBALS: [(&str, u32); 7] = [
     (compositor::NAME, compositor::VERSION),
     (shm::NAME, 1),
     (seat::NAME, seat::VERSION),
     (output::NAME, output::VERSION),
     (wm_base::NAME, wm_base::VERSION),
     (decoration_manager::NAME, 1),
+    (data_device_manager::NAME, data_device_manager::VERSION),
 ];
+
+/// Numbers from here on are the desktop's to give.
+const OWN: u32 = 0xFF00_0000;
 
 impl Client {
     pub fn new(wire: Wire) -> Client {
-        Client { wire, objects: HashMap::from([(DISPLAY, (Object::Display, 1))]), surfaces: HashMap::new() }
+        Client { wire, next_own: OWN, objects: HashMap::from([(DISPLAY, (Object::Display, 1))]), surfaces: HashMap::new() }
     }
 
     pub fn version(&self, id: u32) -> u32 {
         self.objects.get(&id).map_or(0, |(_, version)| *version)
     }
 
-    fn all(&self, which: impl Fn(&Object) -> bool) -> Vec<u32> {
+    pub(super) fn object(&self, id: u32) -> Option<&Object> {
+        self.objects.get(&id).map(|(object, _)| object)
+    }
+
+    pub(super) fn all(&self, which: impl Fn(&Object) -> bool) -> Vec<u32> {
         let mut ids: Vec<u32> = self.objects.iter().filter(|(_, (object, _))| which(object)).map(|(id, _)| *id).collect();
         ids.sort_unstable();
         ids
@@ -129,9 +145,7 @@ impl Client {
         self.all(|object| matches!(object, Object::WindowBase)).first().copied()
     }
 
-    fn add(&mut self, id: u32, object: Object, version: u32) -> Result<(), Fault> {
-        /// Those from here on are the desktop's to give, which it doesn't.
-        const OWN: u32 = 0xFF00_0000;
+    pub(super) fn add(&mut self, id: u32, object: Object, version: u32) -> Result<(), Fault> {
         if id == 0 || id >= OWN || self.objects.contains_key(&id) {
             return fault(DISPLAY, display::INVALID_OBJECT, "a number that can't be given to something new");
         }
@@ -142,9 +156,24 @@ impl Client {
         Ok(())
     }
 
-    fn remove(&mut self, id: u32) {
+    /// Give it something with a number of the desktop's, of the version that
+    /// `like` has. None if it has too much already.
+    pub(super) fn add_own(&mut self, object: Object, like: u32) -> Option<u32> {
+        if self.objects.len() >= MOST_OBJECTS || self.next_own == u32::MAX {
+            return None;
+        }
+        // (One after the other, as libwayland wants them.)
+        let id = self.next_own;
+        self.next_own += 1;
+        self.objects.insert(id, (object, self.version(like)));
+        Some(id)
+    }
+
+    pub(super) fn remove(&mut self, id: u32) {
         self.objects.remove(&id);
-        self.wire.say(DISPLAY, display::DELETE_ID, Arguments::new().number(id));
+        if id < OWN {
+            self.wire.say(DISPLAY, display::DELETE_ID, Arguments::new().number(id));
+        }
     }
 }
 
@@ -234,6 +263,10 @@ impl Desktop {
             Object::Toplevel(surface) => self.on_toplevel(who, id, surface, message.code, &mut arguments),
             Object::FrameManager => self.on_frame_manager(who, id, version, message.code, &mut arguments),
             Object::Frame(surface) => self.on_frame(who, id, surface, message.code),
+            Object::DataManager => self.on_data_manager(who, version, message.code, &mut arguments),
+            Object::DataDevice => self.on_data_device(who, id, message.code, &mut arguments),
+            Object::DataSource(kinds) => self.on_data_source(who, id, &kinds, message.code, &mut arguments),
+            Object::DataOffer(copied) => self.on_data_offer(who, id, &copied, message.code, &mut arguments),
         };
         known.unwrap_or_else(|| fault(id, display::INVALID_METHOD, &format!("request {} isn't known, or not as it should be", message.code)))
     }
@@ -275,6 +308,7 @@ impl Desktop {
             seat::NAME => Object::Seat,
             output::NAME => Object::Output,
             wm_base::NAME => Object::WindowBase,
+            data_device_manager::NAME => Object::DataManager,
             _ => Object::FrameManager,
         };
         let (width, height) = (self.width, self.height);

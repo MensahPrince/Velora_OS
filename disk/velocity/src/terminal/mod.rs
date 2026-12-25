@@ -5,6 +5,7 @@
 //! - this file: the screen, and what can be done to it
 //! - `read`: what programs write, among it the escape sequences
 //! - `keys`: what a key or the mouse sends
+//! - `select`: choosing text to copy, and pasting
 //! - `paint`: the screen as a picture
 //!
 //! The kernel's console (src/vga_buffer.rs) is a terminal too, of the kind
@@ -13,8 +14,11 @@
 pub mod keys;
 pub mod paint;
 mod read;
+mod select;
 
 use std::collections::VecDeque;
+
+pub use select::By;
 
 /// How many lines that left the top are kept.
 const HISTORY: usize = 5000;
@@ -132,12 +136,14 @@ struct Modes {
     mouse: Mouse,
     /// The mouse's place in decimal numbers (1006).
     mouse_numbers: bool,
+    /// Marks around what's pasted (2004).
+    paste: bool,
 }
 
 impl Modes {
     const START: Modes = Modes {
         cursor: true, wrap: true, origin: false, insert: false, new_line: false,
-        arrows: false, focus: false, mouse: Mouse::Nothing, mouse_numbers: false,
+        arrows: false, focus: false, mouse: Mouse::Nothing, mouse_numbers: false, paste: false,
     };
 }
 
@@ -146,6 +152,9 @@ pub struct Terminal {
     height: usize,
     lines: VecDeque<Line>,
     history: VecDeque<Line>,
+    /// How many lines were there before those.
+    dropped: usize,
+    chosen: Option<select::Chosen>,
     /// How many lines back is looked at.
     back: usize,
     cursor: Cursor,
@@ -160,6 +169,7 @@ pub struct Terminal {
     /// The character written last, for "again".
     last: Option<char>,
     title: Option<String>,
+    copied: Option<String>,
     reader: read::Reader,
     /// What it answers.
     answers: Vec<u8>,
@@ -173,6 +183,8 @@ impl Terminal {
             height,
             lines: vec![Line::blank(width, Cell::EMPTY); height].into(),
             history: VecDeque::new(),
+            dropped: 0,
+            chosen: None,
             back: 0,
             cursor: Cursor::default(),
             saved: Cursor::default(),
@@ -183,6 +195,7 @@ impl Terminal {
             other: None,
             last: None,
             title: None,
+            copied: None,
             reader: read::Reader::default(),
             answers: Vec::new(),
         }
@@ -195,6 +208,11 @@ impl Terminal {
     /// The title that a program gave it, if there's a new one.
     pub fn take_title(&mut self) -> Option<String> {
         self.title.take()
+    }
+
+    /// What a program copied, if it did.
+    pub fn take_copied(&mut self) -> Option<String> {
+        self.copied.take()
     }
 
     /// What it has to tell the program.
@@ -240,7 +258,7 @@ impl Terminal {
         if (width, height) == (self.width, self.height) {
             return;
         }
-        self.back = 0;
+        (self.back, self.chosen) = (0, None);
         match &mut self.other {
             // (The program that has the screen draws it anew by itself.)
             Some((lines, cursor)) => {
@@ -339,6 +357,7 @@ impl Terminal {
                 self.history.push_back(kept);
                 if self.history.len() > HISTORY {
                     self.history.pop_front();
+                    self.dropped += 1;
                 }
                 // Who looks back goes on seeing the same.
                 if self.back > 0 {

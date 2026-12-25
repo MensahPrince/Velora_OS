@@ -1,12 +1,13 @@
 //! A terminal's screen as a picture.
 
-use super::{BOLD, Cell, Colour, DIM, HIDDEN, REVERSE, SECOND_HALF, STRUCK, Shape, Terminal, UNDERLINE};
+use super::{BOLD, Cell, Colour, DIM, HIDDEN, REVERSE, SECOND_HALF, STRUCK, Shape, Style, Terminal, UNDERLINE};
 use crate::font::write_cell;
 use crate::picture::{Area, LETTER_HEIGHT, LETTER_WIDTH, Picture, mix};
+use crate::style::{TERMINAL_CHOSEN, TERMINAL_WORDS};
 
 /// What's left free around the characters.
 pub const MARGIN: i32 = 6;
-pub const LETTERS: u32 = crate::style::TERMINAL_WORDS;
+pub const LETTERS: u32 = TERMINAL_WORDS;
 pub const BEHIND: u32 = crate::style::TERMINAL;
 const CURSOR: u32 = 0xB8C4FF;
 
@@ -70,8 +71,13 @@ impl Painter {
         }
         let cursor = terminal.cursor();
         for row in 0..height {
+            let chosen = terminal.chosen_in(row);
             for column in 0..width {
-                let cell = terminal.cell(row, column);
+                let mut cell = terminal.cell(row, column);
+                if chosen.contains(&column) {
+                    let marks = cell.style.marks & !(REVERSE | DIM);
+                    cell.style = Style { letters: Colour::Exact(TERMINAL_WORDS), behind: Colour::Exact(TERMINAL_CHOSEN), marks };
+                }
                 let mark = match cursor {
                     Some((at, across, shape)) if (at, across) == (row, column) => if in_front { Mark::Cursor(shape) } else { Mark::Outline },
                     _ => Mark::None,

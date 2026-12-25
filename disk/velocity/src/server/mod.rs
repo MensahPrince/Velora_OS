@@ -4,12 +4,14 @@
 //! - `requests`: what programs ask for
 //! - `windows`: where windows are, and what the mouse and the keys do to them
 //! - `bar`: the bar at the top, and the menu
+//! - `clipboard`: what was copied, for pasting
 //! - `look`: how it looks
 //!
 //! What a program draws is copied when it says that it's done, so it can do
 //! what it likes with its own memory after that, and can't harm this one.
 
 mod bar;
+mod clipboard;
 pub mod look;
 mod requests;
 mod windows;
@@ -18,6 +20,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::picture::{Area, Picture};
@@ -29,6 +32,7 @@ use crate::sys;
 use crate::wire::{Arguments, Wire};
 pub use bar::{Status, Wish};
 use bar::{Menu, Seen};
+use clipboard::Copied;
 use requests::Client;
 use windows::{Grab, Window};
 
@@ -85,6 +89,7 @@ pub struct Desktop {
     /// The button on a window's bar that the pointer is on.
     lit: Option<((ClientId, u32), usize)>,
     menu: Option<Menu>,
+    copied: Option<Rc<Copied>>,
     /// The bar and the menu as they were drawn last.
     seen: Seen,
     /// The Windows key went down, and nothing else since.
@@ -124,6 +129,7 @@ impl Desktop {
             shape: 0,
             lit: None,
             menu: None,
+            copied: None,
             seen: Seen::default(),
             tapped: false,
             settings: Settings::default(),
@@ -223,6 +229,7 @@ impl Desktop {
         if let Some(mut client) = self.clients.remove(&who) {
             let _ = client.wire.send();
         }
+        self.source_gone(who, None);
         self.look_again();
     }
 

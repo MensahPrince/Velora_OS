@@ -6,6 +6,9 @@ use super::{BOLD, Colour, DIM, HIDDEN, Mouse, REVERSE, STRUCK, Shape, Style, Ter
 /// The most numbers a sequence has, and the longest text.
 const MOST_NUMBERS: usize = 32;
 const LONGEST: usize = 2048;
+/// But a program may copy more.
+const COPY: &[u8] = b"52;";
+const LONGEST_COPY: usize = 1 << 20;
 
 #[derive(Default)]
 pub struct Reader {
@@ -60,6 +63,7 @@ impl Terminal {
     /// A program wrote this.
     pub fn write(&mut self, bytes: &[u8]) {
         bytes.iter().for_each(|&byte| self.byte(byte));
+        self.check_chosen();
     }
 
     fn byte(&mut self, byte: u8) {
@@ -199,7 +203,9 @@ impl Terminal {
                     self.text_ends(if byte == BELL { "\x07" } else { "\x1b\\" });
                 }
             }
-            _ if self.reader.state == State::Text && self.reader.text.len() < LONGEST => self.reader.text.push(byte),
+            _ if self.reader.state == State::Text && self.reader.text.len() < if self.reader.text.starts_with(COPY) { LONGEST_COPY } else { LONGEST } => {
+                self.reader.text.push(byte);
+            }
             _ => {}
         }
     }
@@ -208,6 +214,11 @@ impl Terminal {
         let text = String::from_utf8_lossy(&std::mem::take(&mut self.reader.text)).into_owned();
         let Some((number, text)) = text.split_once(';') else { return };
         match number {
+            // (Nobody is told what others copied. And half of it is nothing.)
+            "52" if text.len() + COPY.len() < LONGEST_COPY => {
+                let bytes = text.split_once(';').and_then(|(_, text)| super::select::from_base64(text));
+                self.copied = bytes.filter(|bytes| !bytes.is_empty()).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            }
             "0" | "2" => self.title = Some(text.to_string()),
             // The colours of the letters and behind them, which programs ask
             // for to see if it's dark.
@@ -344,6 +355,7 @@ impl Terminal {
                     }
                     2 => (0..self.height).for_each(|row| self.erase(row, 0, self.width)),
                     3 => {
+                        self.dropped += self.history.len();
                         self.history.clear();
                         self.back = 0;
                     }
@@ -451,6 +463,7 @@ impl Terminal {
             1003 => self.modes.mouse = mouse(Mouse::Everything),
             1004 => self.modes.focus = on,
             1006 => self.modes.mouse_numbers = on,
+            2004 => self.modes.paste = on,
             _ => {}
         }
     }

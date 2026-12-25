@@ -4,16 +4,19 @@
 //! What they show is worked out anew before each picture, in `Seen`, and drawn
 //! again if it isn't as it was. So nothing else has to know what's on them.
 
+use std::time::{Duration, Instant};
+
 use super::look;
-use super::windows::{Mode, Window};
+use super::windows::{Grab, Mode, Window};
 use super::{ClientId, Desktop};
+use crate::field::{Did, Field};
 use crate::font::{self, BODY, NOTE, TITLE};
 use crate::icon::{self, Sign};
 use crate::parts::{self, State};
 use crate::picture::{Area, Picture};
 use crate::settings::Settings;
 use crate::style::{Palette, ROUND_BUTTON, ROUND_PANEL, ROUND_SMALL};
-use crate::terminal::keys::character;
+use crate::terminal::keys::{CONTROL, SHIFT};
 
 /// How high the bar is.
 pub const BAR: i32 = 32;
@@ -39,10 +42,9 @@ pub struct Status {
 }
 
 /// The menu, while it's open.
-#[derive(Default)]
 pub(super) struct Menu {
     /// What was typed: only what has it in its name is shown.
-    find: String,
+    find: Field,
     /// Which of those is picked, and in which row the programs that there's
     /// room for begin.
     picked: usize,
@@ -101,7 +103,7 @@ pub(super) struct Seen {
 #[derive(Clone, PartialEq, Eq)]
 struct SeenMenu {
     area: Area,
-    find: String,
+    find: Field,
     /// The programs that there's room for, in rows of so many, and how many
     /// come before them. Then what's at the bottom.
     programs: Vec<Item>,
@@ -133,7 +135,6 @@ const BIG_SIGN: i32 = 44;
 const FOOT: i32 = 32;
 
 const ESCAPE: u32 = 1;
-const BACKSPACE: u32 = 14;
 const TAB: u32 = 15;
 const ENTER: [u32; 2] = [28, 96];
 const UP: u32 = 103;
@@ -174,6 +175,12 @@ fn entry_areas(screen: i32, status: &Status, entries: &[Entry]) -> Vec<Area> {
         left += width + GAP;
         Area::new(left - width - GAP, INSIDE.0, width, INSIDE.1)
     }).collect()
+}
+
+/// The field in a menu, and where its text is.
+fn find_areas(menu: Area) -> (Area, Area) {
+    let field = Area::new(menu.left + PADDING, menu.top + PADDING, menu.width() - PADDING * 2, FIND);
+    (field, Area { left: field.left + 36, right: field.right - 10, ..field })
 }
 
 impl SeenMenu {
@@ -248,8 +255,8 @@ impl Desktop {
         });
         let rest = [("Leave the desktop", Wish::Leave), ("Restart", Wish::Restart), ("Turn off", Wish::TurnOff)];
         let rest = rest.into_iter().map(|(name, wish)| Item { name: name.to_string(), sign: None, wish });
-        let find = find.trim();
-        programs.chain(rest).filter(|item| item.name.to_lowercase().contains(find)).collect()
+        let find = find.trim().to_lowercase();
+        programs.chain(rest).filter(|item| item.name.to_lowercase().contains(&find)).collect()
     }
 
     /// How many programs the menu has in a row, and how many rows there's
@@ -260,18 +267,26 @@ impl Desktop {
         (columns, rows)
     }
 
+    fn menu_width(&self) -> i32 {
+        CELL.0 * self.grid().0 as i32 + PADDING * 2
+    }
+
+    fn new_menu(&self) -> Menu {
+        let room = find_areas(Area::new(0, 0, self.menu_width(), 0)).1.width();
+        Menu { find: Field::new(room), picked: 0, first: 0, sure: false }
+    }
+
     fn seen_menu(&self) -> Option<SeenMenu> {
         let menu = self.menu.as_ref()?;
         let (columns, rows) = self.grid();
-        let (programs, rest): (Vec<Item>, Vec<Item>) = self.items(&menu.find).into_iter().partition(|item| item.sign.is_some());
+        let (programs, rest): (Vec<Item>, Vec<Item>) = self.items(menu.find.text()).into_iter().partition(|item| item.sign.is_some());
         let (count, before) = (programs.len(), menu.first * columns);
         let programs: Vec<Item> = programs.into_iter().skip(before).take(rows * columns).collect();
         let mut seen = SeenMenu { area: Area::NONE, find: menu.find.clone(), programs, columns, before, rest, picked: menu.picked, sure: menu.sure, count };
         // (With nothing found there's a line that says so.)
         let grid = if count + seen.rest.len() == 0 { FOOT } else { seen.rows() * CELL.1 };
         let foot = if seen.rest.is_empty() { 0 } else { 8 + FOOT };
-        let width = CELL.0 * columns as i32 + PADDING * 2;
-        seen.area = Area::new(MARGIN, BAR + 8, width, PADDING + FIND + 8 + grid + foot + 8);
+        seen.area = Area::new(MARGIN, BAR + 8, self.menu_width(), PADDING + FIND + 8 + grid + foot + 8);
         Some(seen)
     }
 
@@ -328,7 +343,7 @@ impl Desktop {
     // --------------------------------------------------------------
 
     pub(super) fn toggle_menu(&mut self) {
-        self.menu = if self.menu.is_some() { None } else { Some(Menu::default()) };
+        self.menu = if self.menu.is_some() { None } else { Some(self.new_menu()) };
         self.look_under_pointer();
     }
 
@@ -353,6 +368,10 @@ impl Desktop {
         if let Some(seen) = self.seen_menu()
             && seen.area.has(x, y)
         {
+            if first && find_areas(seen.area).0.has(x, y) {
+                self.grab = Grab::Find;
+                self.press_find(false);
+            }
             if first && seen.at(x, y).is_some() {
                 self.point_at_menu();
                 self.choose();
@@ -377,6 +396,24 @@ impl Desktop {
             Spot::Other => self.close_menu(),
         }
         true
+    }
+
+    /// The button goes down on the menu's field, or is down and `pulled`.
+    pub(super) fn press_find(&mut self, pulled: bool) {
+        const TWICE: Duration = Duration::from_millis(400);
+        let Some(seen) = self.seen_menu() else { return };
+        let (x, y) = self.pointer;
+        let twice = !pulled && self.clicked.is_some_and(|(when, at, _)| when.elapsed() < TWICE && (x - at).abs() < 5);
+        if !pulled {
+            self.clicked = (!twice).then(|| (Instant::now(), x, y));
+        }
+        let Some(menu) = &mut self.menu else { return };
+        if twice {
+            self.grab = Grab::Nothing;
+            menu.find.choose_all();
+        } else {
+            menu.find.press(x - find_areas(seen.area).1.left, pulled);
+        }
     }
 
     /// Up is more than 0. False if the menu isn't there.
@@ -420,7 +457,7 @@ impl Desktop {
     fn choose(&mut self) {
         let Some(menu) = &self.menu else { return };
         let (picked, sure) = (menu.picked, menu.sure);
-        let Some(item) = self.items(&menu.find).into_iter().nth(picked) else { return };
+        let Some(item) = self.items(menu.find.text()).into_iter().nth(picked) else { return };
         if item.is_final() && !sure {
             if let Some(menu) = &mut self.menu {
                 menu.sure = true;
@@ -433,26 +470,39 @@ impl Desktop {
 
     /// A key goes down while the menu is open: nobody else gets it.
     pub(super) fn key_for_menu(&mut self, code: u32) {
+        let (down, locked) = self.modifiers();
+        let held = down | locked;
         let Some(menu) = &mut self.menu else { return };
+        // (Without Shift or Control, the arrows are for the programs.)
+        let plain = held & (SHIFT | CONTROL) == 0;
         match code {
-            ESCAPE if menu.find.is_empty() => self.close_menu(),
-            ESCAPE => *menu = Menu::default(),
+            ESCAPE if menu.find.text().is_empty() => return self.close_menu(),
+            ESCAPE => self.menu = Some(self.new_menu()),
             UP => self.pick_by(-1, true),
             DOWN => self.pick_by(1, true),
-            BACK => self.pick_by(-1, false),
-            ON | TAB => self.pick_by(1, false),
-            BACKSPACE => {
-                let find = menu.find.chars().take(menu.find.chars().count().saturating_sub(1)).collect();
-                *menu = Menu { find, ..Menu::default() };
-            }
+            BACK if plain => self.pick_by(-1, false),
+            ON if plain => self.pick_by(1, false),
+            TAB => self.pick_by(1, false),
             code if ENTER.contains(&code) => self.choose(),
             code => {
-                const MOST: usize = 30;
-                if let Some(letter) = character(code, 0)
-                    && menu.find.len() < MOST
+                let did = menu.find.key(code, held);
+                let changed = matches!(did, Did::Changed | Did::Cut(_) | Did::Paste);
+                match did {
+                    Did::Copy(text) | Did::Cut(text) => self.copy_text(text),
+                    Did::Paste => {
+                        let text = self.copied_text().unwrap_or_default();
+                        if let Some(menu) = &mut self.menu
+                            && !text.is_empty()
+                        {
+                            menu.find.insert(&text);
+                        }
+                    }
+                    Did::Nothing | Did::Moved | Did::Changed => {}
+                }
+                if let Some(menu) = &mut self.menu
+                    && changed
                 {
-                    let find = std::mem::take(&mut menu.find) + &letter.to_string();
-                    *menu = Menu { find, ..Menu::default() };
+                    (menu.picked, menu.first, menu.sure) = (0, 0, false);
                 }
             }
         }
@@ -565,14 +615,10 @@ impl SeenMenu {
         look::draw_shadow(to, area, true, clip);
         look::draw_panel(to, area, ROUND_PANEL, palette.ground, 255, clip);
         let clip = clip.within(area);
-        let find = Area::new(area.left + PADDING, area.top + PADDING, area.width() - PADDING * 2, FIND);
+        let (find, words) = find_areas(area);
         look::draw_panel(to, find, ROUND_BUTTON, palette.sunk, 255, clip);
         icon::draw(to, Area::new(find.left + 12, find.top + 10, 16, 16), &icon::SEARCH, palette.faint, clip);
-        let (words, colour) = if self.find.is_empty() { ("Type to search", palette.faint) } else { (self.find.as_str(), palette.words) };
-        let left = find.left + 38;
-        font::write(to, left, find.top + (FIND - BODY.line) / 2, words, BODY, colour, clip.within(find));
-        let cursor = if self.find.is_empty() { left - 3 } else { left + font::width(words, BODY) + 1 };
-        look::draw_panel(to, Area::new(cursor, find.top + 9, 2, FIND - 18), 0, palette.accent, 255, clip.within(find));
+        self.find.draw(to, words, "Type to search", palette, clip);
         if self.count + self.rest.len() == 0 {
             font::write(to, find.left + 12, find.bottom + 14, "Nothing by that name", BODY, palette.faint, clip);
         }
