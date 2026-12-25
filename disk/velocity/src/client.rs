@@ -5,12 +5,13 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io;
-use std::os::fd::RawFd;
+use std::io::{self, PipeReader, Read};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::picture::{Area, Picture};
@@ -38,6 +39,8 @@ pub enum Event {
     Close,
     /// The file that's watched is ready.
     File,
+    /// What was asked for with `paste` is there: see `pasted`.
+    Pasted,
     /// The last picture has been shown, after `is_free` said no.
     Free,
 }
@@ -61,7 +64,12 @@ const TOPLEVEL: u32 = 10;
 const FRAME: u32 = 11;
 const POINTER: u32 = 12;
 const KEYBOARD: u32 = 13;
-const FIRST_FREE: u32 = 14;
+const DATA_MANAGER: u32 = 14;
+const DATA_DEVICE: u32 = 15;
+const FIRST_FREE: u32 = 16;
+
+/// The longest text that's pasted.
+const LONGEST_PASTE: usize = 16 << 20;
 
 pub struct Window {
     wire: Wire,
@@ -83,6 +91,18 @@ pub struct Window {
     watched: Option<(RawFd, bool)>,
     /// The key that's held, and when it goes down again.
     repeating: Option<(u32, Instant)>,
+    /// The number of the last key or button.
+    serial: u32,
+    /// What it copied, which others may still ask for. The last one is what's
+    /// there to be pasted, until the desktop says that it isn't any more.
+    copied: Vec<(u32, Arc<str>)>,
+    /// What the desktop has to paste, by its numbers, and the best kind of
+    /// text that it can be had as. And which of them counts.
+    offers: Vec<(u32, Option<usize>)>,
+    offer: Option<u32>,
+    /// What's coming, and what has come.
+    pasting: Option<(PipeReader, Vec<u8>)>,
+    pasted: String,
 }
 
 /// What's shared with the desktop: two pictures, one of which it may be
@@ -132,17 +152,24 @@ impl Window {
             tell_when_free: false,
             watched: None,
             repeating: None,
+            serial: 0,
+            copied: Vec::new(),
+            offers: Vec::new(),
+            offer: None,
+            pasting: None,
+            pasted: String::new(),
         };
         window.wire.say(DISPLAY, display::GET_REGISTRY, Arguments::new().number(REGISTRY));
         let all = window.number();
         window.wire.say(DISPLAY, display::SYNC, Arguments::new().number(all));
         // What's there, until the desktop says that it's all.
-        const WANTED: [(&str, u32, u32); 5] = [
+        const WANTED: [(&str, u32, u32); 6] = [
             (compositor::NAME, COMPOSITOR, 4),
             (shm::NAME, MEMORY, 1),
             (seat::NAME, SEAT, 5),
             (wm_base::NAME, BASE, 1),
             (decoration_manager::NAME, FRAMES, 1),
+            (data_device_manager::NAME, DATA_MANAGER, 1),
         ];
         let mut found = 0;
         'all: loop {
@@ -166,6 +193,7 @@ impl Window {
         let number = |value: u32| Arguments::new().number(value);
         window.wire.say(SEAT, seat::GET_POINTER, number(POINTER));
         window.wire.say(SEAT, seat::GET_KEYBOARD, number(KEYBOARD));
+        window.wire.say(DATA_MANAGER, data_device_manager::GET_DATA_DEVICE, number(DATA_DEVICE).number(SEAT));
         window.wire.say(COMPOSITOR, compositor::CREATE_SURFACE, number(SURFACE));
         window.wire.say(BASE, wm_base::GET_XDG_SURFACE, number(XDG_SURFACE).number(SURFACE));
         window.wire.say(XDG_SURFACE, xdg_surface::GET_TOPLEVEL, number(TOPLEVEL));
@@ -218,6 +246,55 @@ impl Window {
         !self.tell_when_free
     }
 
+    /// Have `text` there for anybody to paste.
+    pub fn copy(&mut self, text: &str) {
+        let source = self.number();
+        self.wire.say(DATA_MANAGER, data_device_manager::CREATE_DATA_SOURCE, Arguments::new().number(source));
+        for kind in data_offer::TEXTS {
+            self.wire.say(source, data_source::OFFER, Arguments::new().text(kind));
+        }
+        self.wire.say(DATA_DEVICE, data_device::SET_SELECTION, Arguments::new().number(source).number(self.serial));
+        self.copied.push((source, text.into()));
+    }
+
+    /// Get the text that was copied last, here or elsewhere: when it has come,
+    /// if there's any, `Event::Pasted` says so.
+    pub fn paste(&mut self) -> io::Result<()> {
+        self.pasting = None;
+        if let Some((_, text)) = self.copied.last() {
+            self.pasted = text.to_string();
+            self.events.push_back(Event::Pasted);
+            return Ok(());
+        }
+        let kind = self.offers.iter().find(|(number, _)| Some(*number) == self.offer).and_then(|(number, kind)| Some((*number, (*kind)?)));
+        if let Some((offer, kind)) = kind {
+            let (from, to) = io::pipe()?;
+            self.wire.say(offer, data_offer::RECEIVE, Arguments::new().text(data_offer::TEXTS[kind]).file(to.into()));
+            self.pasting = Some((from, Vec::new()));
+        }
+        Ok(())
+    }
+
+    pub fn pasted(&mut self) -> String {
+        std::mem::take(&mut self.pasted)
+    }
+
+    /// Take in more of what's pasted.
+    fn take_paste(&mut self) {
+        let Some((from, text)) = &mut self.pasting else { return };
+        let mut bytes = [0; 16384];
+        match from.read(&mut bytes) {
+            Ok(count @ 1..) if text.len() + count <= LONGEST_PASTE => text.extend_from_slice(&bytes[..count]),
+            Ok(0) => {
+                self.pasted = String::from_utf8_lossy(text).into_owned();
+                self.pasting = None;
+                self.events.push_back(Event::Pasted);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            _ => self.pasting = None,
+        }
+    }
+
     /// Wait for this file too, until there's something to read, or also until
     /// it can take more.
     pub fn watch(&mut self, file: Option<(RawFd, bool)>) {
@@ -254,11 +331,15 @@ impl Window {
         self.wire.send()?;
         let mut files = vec![(self.wire.descriptor(), self.wire.is_full())];
         files.extend(self.watched);
+        files.extend(self.pasting.iter().map(|(from, _)| (from.as_raw_fd(), false)));
         let repeat = self.repeating.map(|(_, when)| when.saturating_duration_since(Instant::now()));
         let patience = [patience, repeat].into_iter().flatten().min();
         let ready = sys::wait(&files, patience.map(|time| time.as_millis() as u32 + 1))?;
-        if ready.get(1) == Some(&true) {
+        if self.watched.is_some() && ready[1] {
             self.events.push_back(Event::File);
+        }
+        if self.pasting.is_some() && ready.last() == Some(&true) {
+            self.take_paste();
         }
         let there = self.wire.receive()?;
         let messages = self.wire.messages()?;
@@ -380,7 +461,8 @@ impl Window {
             }
             (POINTER, pointer::LEAVE) => self.events.push_back(Event::Away),
             (POINTER, pointer::BUTTON) => {
-                let (_, _, code, state) = (words.number()?, words.number()?, words.number()?, words.number()?);
+                let (serial, _, code, state) = (words.number()?, words.number()?, words.number()?, words.number()?);
+                self.serial = serial;
                 self.events.push_back(Event::Button(code, state == DOWN));
             }
             (POINTER, pointer::AXIS_DISCRETE) => {
@@ -398,13 +480,41 @@ impl Window {
                 self.events.push_back(Event::Held(down | locked));
             }
             (KEYBOARD, keyboard::KEY) => {
-                let (_, _, code, state) = (words.number()?, words.number()?, words.number()?, words.number()?);
+                let (serial, _, code, state) = (words.number()?, words.number()?, words.number()?, words.number()?);
+                self.serial = serial;
                 if state == DOWN {
                     self.repeating = (!STAY_DOWN.contains(&code)).then(|| (code, Instant::now() + REPEAT_AFTER));
                 } else {
                     self.repeating = self.repeating.filter(|(held, _)| *held != code);
                 }
                 self.events.push_back(Event::Key(code, state == DOWN));
+            }
+            (DATA_DEVICE, data_device::DATA_OFFER) => self.offers.push((words.number()?, None)),
+            (DATA_DEVICE, data_device::SELECTION) => {
+                self.offer = Some(words.number()?).filter(|number| *number != 0);
+                // Those before it are of no use any more.
+                for (number, _) in self.offers.extract_if(.., |(number, _)| Some(*number) != self.offer) {
+                    self.wire.say(number, data_offer::DESTROY, Arguments::new());
+                }
+            }
+            (object, data_offer::OFFER) if self.offers.iter().any(|(number, _)| *number == object) => {
+                let name = words.text()?;
+                let kind = data_offer::TEXTS.iter().position(|text| *text == name);
+                if let Some((_, best)) = self.offers.iter_mut().find(|(number, _)| *number == object) {
+                    *best = [*best, kind].into_iter().flatten().min();
+                }
+            }
+            (object, data_source::SEND) if self.copied.iter().any(|(number, _)| *number == object) => {
+                let to = self.wire.file()?;
+                if let Some((_, text)) = self.copied.iter().find(|(number, _)| *number == object) {
+                    // (Whoever wants it may be slow to read it.)
+                    let text = text.clone();
+                    let _ = std::thread::Builder::new().spawn(move || sys::give(&mut File::from(to), text.as_bytes()));
+                }
+            }
+            (object, data_source::CANCELLED) if self.copied.iter().any(|(number, _)| *number == object) => {
+                self.copied.retain(|(number, _)| *number != object);
+                self.wire.say(object, data_source::DESTROY, Arguments::new());
             }
             (object, buffer::RELEASE) => {
                 if let Some((_, taken, _)) = self.memory.iter_mut().flat_map(|memory| &mut memory.buffers).find(|(number, ..)| *number == object) {

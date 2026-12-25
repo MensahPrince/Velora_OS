@@ -13,9 +13,9 @@ use velocity::client::{self, Event, Window};
 use velocity::devices::{LEFT_BUTTON, RIGHT_BUTTON};
 use velocity::picture::{LETTER_HEIGHT, LETTER_WIDTH};
 use velocity::sys;
-use velocity::terminal::keys;
+use velocity::terminal::keys::{self, Clipboard, SHIFT};
 use velocity::terminal::paint::{self, MARGIN, Painter};
-use velocity::terminal::Terminal;
+use velocity::terminal::{By, Terminal};
 
 const TITLE: &str = "Terminal";
 const SIZE: (usize, usize) = (80, 24);
@@ -25,6 +25,11 @@ const STEP: isize = 3;
 /// While the window is pulled larger or smaller: how long the program has to
 /// draw for one size before it's told the next.
 const SETTLE: Duration = Duration::from_millis(40);
+/// How soon and near a click has to follow another to belong to it.
+const TWICE: Duration = Duration::from_millis(400);
+/// So often a line comes, while text is chosen beyond the window's edge.
+const SCROLL: Duration = Duration::from_millis(40);
+
 const DONT_WAIT: i32 = 0o4000;
 const NOT_MINE: i32 = 0o400;
 const SET_SIZE: u64 = 0x5414;
@@ -75,6 +80,11 @@ struct Session {
     held: u32,
     place: (usize, usize),
     button: Option<u32>,
+    /// Where the pointer is in the picture, and whether it's choosing text.
+    pointer: (i32, i32),
+    choosing: bool,
+    /// The last click: when, on which cell, and how many there were.
+    clicked: Option<(Instant, (usize, usize), usize)>,
 }
 
 impl Session {
@@ -133,6 +143,41 @@ impl Session {
         self.send(&bytes);
     }
 
+    /// Row and half cells of the pointer, in the window.
+    fn halves(&self) -> (usize, usize) {
+        let row = ((self.pointer.1 - MARGIN).max(0) / LETTER_HEIGHT) as usize;
+        (row.min(self.terminal.size().1 - 1), ((self.pointer.0 - MARGIN).max(0) / (LETTER_WIDTH / 2)) as usize)
+    }
+
+    /// The first button goes down where no program wants it.
+    fn choose(&mut self) {
+        let clicks = match self.clicked {
+            Some((when, place, clicks)) if when.elapsed() < TWICE && place == self.place => clicks % 3 + 1,
+            _ => 1,
+        };
+        self.clicked = Some((Instant::now(), self.place, clicks));
+        let (row, halves) = self.halves();
+        self.terminal.choose(row, halves, [By::Letter, By::Word, By::Line][clicks - 1]);
+        self.choosing = true;
+    }
+
+    /// How many lines the pointer pulls the text by, while it's beyond the
+    /// top or the bottom.
+    fn pulls(&self) -> isize {
+        let bottom = MARGIN + self.terminal.size().1 as i32 * LETTER_HEIGHT;
+        match self.pointer.1 {
+            _ if !self.choosing => 0,
+            y if y < 0 => 1 + (-y / 30) as isize,
+            y if y >= bottom + MARGIN => -1 - ((y - bottom) / 30) as isize,
+            _ => 0,
+        }
+    }
+
+    fn choose_on(&mut self) {
+        let (row, halves) = self.halves();
+        self.terminal.choose_to(row, halves);
+    }
+
     fn wheel(&mut self, steps: i32) {
         const UP: u32 = 103;
         const DOWN: u32 = 108;
@@ -159,7 +204,7 @@ fn run(program: &[String], name: Option<&str>) -> io::Result<()> {
     window.set_least(across(20, LETTER_WIDTH) as i32, across(4, LETTER_HEIGHT) as i32);
     let size = paint::fits(window.picture.width, window.picture.height);
     let master = start(program, size)?;
-    let mut session = Session { master, terminal: Terminal::new(size.0, size.1), typed: Vec::new(), held: 0, place: (0, 0), button: None };
+    let mut session = Session { master, terminal: Terminal::new(size.0, size.1), typed: Vec::new(), held: 0, place: (0, 0), button: None, pointer: (0, 0), choosing: false, clicked: None };
     let mut painter = Painter::default();
     let (mut in_front, mut there) = (false, true);
     let mut resized = Instant::now() - SETTLE;
@@ -176,6 +221,9 @@ fn run(program: &[String], name: Option<&str>) -> io::Result<()> {
                 patience = Some(SETTLE - since);
             }
         }
+        if session.pulls() != 0 {
+            patience = Some(patience.map_or(SCROLL, |time: Duration| time.min(SCROLL)));
+        }
         // Only when the last picture has been shown: what comes faster than
         // the screen isn't drawn.
         if window.is_free() {
@@ -183,10 +231,21 @@ fn run(program: &[String], name: Option<&str>) -> io::Result<()> {
             window.show(changed);
         }
         window.watch(there.then(|| (session.master.as_raw_fd(), !session.typed.is_empty())));
-        let Some(event) = window.event(patience)? else { continue };
+        let Some(event) = window.event(patience)? else {
+            let lines = session.pulls();
+            if lines != 0 {
+                session.terminal.look_back(lines);
+                session.choose_on();
+            }
+            continue;
+        };
         match event {
             Event::File => {
                 there = session.exchange()?;
+                // (The desktop sees to it that only who's in front can.)
+                if let Some(text) = session.terminal.take_copied() {
+                    window.copy(&text);
+                }
                 if let Some(title) = session.terminal.take_title() {
                     window.set_title(if title.is_empty() { name.unwrap_or(TITLE) } else { &title });
                 }
@@ -195,16 +254,33 @@ fn run(program: &[String], name: Option<&str>) -> io::Result<()> {
                 painter.forget();
             }
             Event::Held(held) => session.held = held,
-            Event::Key(code, true) => session.key(code),
+            Event::Key(code, true) => match keys::clipboard(code, session.held) {
+                Some(Clipboard::Copy) => {
+                    if let Some(text) = session.terminal.chosen() {
+                        window.copy(text);
+                    }
+                }
+                Some(Clipboard::Paste) => window.paste()?,
+                None => session.key(code),
+            },
+            Event::Pasted => {
+                let bytes = session.terminal.paste(&window.pasted());
+                session.terminal.look_at_end();
+                session.send(&bytes);
+            }
             Event::Front(front) => {
                 in_front = front;
                 let bytes = session.terminal.front(front);
                 session.send(bytes);
             }
             Event::Pointer(x, y) => {
+                session.pointer = (x, y);
                 let at = |place: i32, letter: i32| ((place - MARGIN).max(0) / letter) as usize;
                 let place = (at(x, LETTER_WIDTH), at(y, LETTER_HEIGHT));
-                if place != std::mem::replace(&mut session.place, place) {
+                let moved = place != std::mem::replace(&mut session.place, place);
+                if session.choosing {
+                    session.choose_on();
+                } else if moved {
                     session.mouse(session.button, false, true);
                 }
             }
@@ -214,6 +290,12 @@ fn run(program: &[String], name: Option<&str>) -> io::Result<()> {
                     code if code == RIGHT_BUTTON as u32 => 2,
                     _ => 1,
                 };
+                // With Shift it's for the terminal, whatever the program wants.
+                let own = !session.terminal.wants_mouse() || session.held & SHIFT != 0;
+                if button == 0 && (own && down || session.choosing) {
+                    if down { session.choose() } else { session.choosing = false }
+                    continue;
+                }
                 session.button = down.then_some(button);
                 session.mouse(Some(button), down, false);
             }

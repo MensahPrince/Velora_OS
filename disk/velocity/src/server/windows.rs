@@ -113,6 +113,8 @@ pub enum Grab {
     Resize((ClientId, u32), u32, (i32, i32), Area),
     /// One of the buttons on its bar.
     Button((ClientId, u32), usize),
+    /// Text in the menu's field, which is being chosen.
+    Find,
     /// Something that needs no more than the press.
     Nothing,
 }
@@ -291,6 +293,8 @@ impl Desktop {
                 self.configure(index, width, height);
             }
             if let Some((who, _)) = front {
+                // (First what it could paste.)
+                self.offer(who);
                 for id in self.keyboards(who) {
                     self.give_keys(who, id);
                 }
@@ -458,6 +462,7 @@ impl Desktop {
                     self.change_window(index);
                 }
             }
+            Grab::Find => self.press_find(true),
             Grab::None | Grab::Inside | Grab::Nothing => {
                 self.point_at_menu();
                 self.look_under_pointer();
@@ -753,7 +758,7 @@ impl Desktop {
     // --------------------------------------------------------------
 
     /// Shift, Caps Lock, Control, Alt and the Windows key, as bits.
-    fn modifiers(&self) -> (u32, u32) {
+    pub(super) fn modifiers(&self) -> (u32, u32) {
         const WHICH: [(u32, u32); 8] = [(42, 1), (54, 1), (29, 4), (97, 4), (56, 8), (100, 8), (125, 64), (126, 64)];
         let down = WHICH.iter().filter(|(key, _)| self.keys.contains(key)).fold(0, |all, (_, bit)| all | bit);
         (down, (self.capitals as u32) << 1)

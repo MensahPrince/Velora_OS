@@ -117,6 +117,8 @@ If a program doesn't answer, the second click on its cross, at least two seconds
 - **The mouse** goes to programs that ask for it, such as Neovim.
 - **Changing the window's size** changes the terminal's, and programs are told. Long lines are wrapped anew for the new width, as in Linux's terminals, and what's typed stays.
 - **`clear`** empties the window and what one could scroll back to, as on Linux. Ctrl+L empties only the window.
+- **Choosing text:** pull the mouse over it, or click twice for a word and three times for a line. Beyond the top or bottom edge, the text moves along. In a program that uses the mouse itself, such as Neovim, hold Shift.
+- **Copying and pasting:** Ctrl+Shift+C and Ctrl+Shift+V, because Ctrl+C ends programs here, as on Linux. Ctrl+Insert and Shift+Insert do the same. Lines that were too long for the window are copied as one.
 - **What it says it is:** `xterm-256color`, with any colour. Neovim, tmux and machines reached with `ssh` know that kind. The text screen is still a `linux` terminal.
 
 **The shell had a part in this.** BusyBox took the signal that the window's size changed for an interruption, so each step of pulling a window dropped what was typed and began a new prompt. Its `clear` also left what had scrolled away. `disk/busybox.patch` mends both, and `scripts/build-busybox.sh` applies it.
@@ -125,7 +127,6 @@ How it's built, in `disk/velocity/src/terminal`: `mod.rs` is the screen of chara
 
 ### Not there yet
 
-- Selecting text with the mouse, copying and pasting.
 - Keyboards other than US ones, italics, and other letter sizes. Letters the font lacks, such as Chinese ones, show as ■.
 
 ### Tests
@@ -139,7 +140,7 @@ How it's built, in `disk/velocity/src/terminal`: `mod.rs` is the screen of chara
 ## The desktop itself, step 4
 
 - **The bar** at the top has the Velora button, the open windows in the order they were opened, the battery (if there is one: see `battery.md`) and the clock. A window that fills the screen by itself, as a film would, covers the bar. The Windows key brings it back with the menu.
-- **The menu** has the programs that can be started, with their icons. Typing searches them, the arrows and Enter pick, and Esc closes it.
+- **The menu** has the programs that can be started, with their icons. Typing searches them, the arrows and Enter pick, and Esc closes it. The field at the top is one like all others: see "Copying and pasting".
 - **`settings`** has a light and a dark look, six backgrounds, six colours, and the clock: 12 or 24 hours, and the time zone. A change counts at once. What's chosen is in `/etc/velocity/settings`, which can be edited by hand too. When Velora runs from a stick, it's gone when the PC is turned off, as all files are.
 
 **To add a program to the menu,** put a file that ends in `.desktop` in `/usr/share/applications`, as on Linux. The desktop sees it without a restart:
@@ -176,4 +177,31 @@ Everything is drawn after `design.md` since then: smooth letters, line icons, li
 - **Letters:** a test draws every letter shape in the four fonts. A full-HD screen of terminal text takes about 6 ms on the ThinkPad under Linux, where the old font took 3.
 - **About 10,500 random steps** on screens of 400x300, 1024x768 and 1920x1080, with no differences.
 - **On Velora in QEMU,** from the disk and from the stick's image: the menu, light and dark, Settings by keyboard, Neovim, turning off.
+- **In VirtualBox** it works on the user's own machine (2026-12-25).
+- **Not tried yet:** a real PC.
+
+## Copying and pasting
+
+What's copied in one window can be pasted in any other, also after the first has been closed. It's gone when the desktop is left.
+
+**In a field to type in** (so far the menu's search): Ctrl+C, Ctrl+X and Ctrl+V, Ctrl+A for all of it, Shift with the arrows, Home and End to choose, and Ctrl to go by words. The mouse sets the cursor and chooses, and two clicks take everything. In the menu the arrows alone still go through the programs. In the terminal it's with Shift: see step 3.
+
+**For programs** it's Wayland's own way (`wl_data_device`), so Linux programs with windows will find it as they expect. A program only says which kinds it can give, and is asked when somebody pastes. The desktop asks for text at once and keeps it, up to 16 MB, unless a password manager says that it's a password. Only the program in front can copy, and only it is told what there is.
+
+**Programs in a terminal** can copy too, by an escape sequence (OSC 52), also through `ssh`. They can't read what others copied. What's pasted has its control characters taken out, so a text can't press keys, and programs that ask for it get marks around it (bracketed paste).
+
+How it's built: `server/clipboard.rs` is the desktop's side, `client.rs` has `copy` and `paste`, `terminal/select.rs` chooses text in the terminal, and `field.rs` is the field for every program.
+
+### Not there yet
+
+- Pulling text or files from one window to another, and the middle button to paste.
+- Copying pictures works between programs, but isn't kept when the first one ends.
+- Undo in fields, and keys that repeat while held in the menu.
+
+### Tests
+
+- **On Linux, with the real `wl-copy` and `wl-paste`:** text both ways, 2.5 MB of it, a picture, clearing, and text that outlives its program. 387 kB pasted into a program in the terminal arrived whole.
+- **About 7,200 random steps** with copying and pasting among them, on two screen sizes: no differences between the screen drawn bit by bit and drawn afresh.
+- **4,700 messages of nonsense** to the new parts: no crash, and nothing left open.
+- **On Velora in QEMU:** from the terminal to itself, Neovim, the menu, and another terminal.
 - **Not tried yet:** a real PC.
