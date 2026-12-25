@@ -126,6 +126,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+/// Forget everything, because another volume takes this one's place. Only
+/// while nothing is open.
+pub fn forget_all() {
+    for inode in core::mem::take(&mut *lock(&INODES)).into_values() {
+        for page in core::mem::take(&mut lock(&inode.state).pages).into_values() {
+            free_page(page);
+        }
+    }
+}
+
 fn tick() -> u64 {
     CLOCK.fetch_add(1, Ordering::Relaxed)
 }

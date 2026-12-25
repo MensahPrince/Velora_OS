@@ -90,6 +90,13 @@ impl Disk {
         self.drive.read(self.lba(2, SECTOR_SIZE).ok()?, &mut [&mut sector]).ok()?;
         (sector[56..58] == [0x53, 0xEF]).then(|| sector[120..136] == *LABEL)
     }
+
+    /// Whether it's Velora's volume with this UUID.
+    fn is_volume(&self, uuid: &[u8; 16]) -> bool {
+        let mut sector = [0u8; SECTOR_SIZE];
+        let Ok(at) = self.lba(2, SECTOR_SIZE) else { return false };
+        self.label() == Some(true) && self.drive.read(at, &mut [&mut sector]).is_ok() && sector[104..120] == *uuid
+    }
 }
 
 /// Mount the volume, wherever it is: on each drive in turn, the Linux
@@ -121,13 +128,92 @@ fn find() -> Option<Volume> {
             crate::serial_println!("[fs]    {}: a volume that isn't labelled `velora`, left alone", name);
             return None;
         }
-        let volume = Volume::mount(disk, CACHE_BYTES)?;
-        let (major, minor) = disk.drive.number(disk.partition);
-        DEVICE.store(crate::file::makedev(major, minor), Ordering::Relaxed);
-        crate::serial_println!("[fs]    the files are on {}", name);
-        *DEVICE_NAME.lock() = name;
-        Some(volume)
+        open(disk)
     })
+}
+
+/// In the files in memory: which volume on a stick has the real ones, by
+/// its number (its UUID). `make-stick.sh -k` puts it there.
+const KEPT_ON: &str = "/etc/velora-volume";
+/// How long that stick may take to show up.
+const STICK_TIME: u64 = 15_000_000_000;
+
+/// Where the files are, for whoever starts Velora to know.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// On a disk or a stick, so they stay.
+    Yes,
+    /// In memory.
+    No,
+    /// In memory too, but they should be on a stick, which isn't there.
+    StickMissing,
+}
+
+static STICK_MISSING: AtomicBool = AtomicBool::new(false);
+
+pub fn kept() -> Kept {
+    match lock_volume().as_mut().map(|volume| volume.device().drive) {
+        Some(Drive::Memory) if STICK_MISSING.load(Ordering::Relaxed) => Kept::StickMissing,
+        Some(Drive::Memory) => Kept::No,
+        _ => Kept::Yes,
+    }
+}
+
+/// Started from a stick, with the files in memory: go over to those on the
+/// stick, if there's a volume for them. Once, at boot, before anything has
+/// been opened. USB has to be started.
+///
+/// Only the volume that was made together with what's in memory: with two
+/// of Velora's sticks plugged in, each finds its own.
+pub fn keep_on_stick() {
+    let Some(wanted) = read_file(KEPT_ON).as_deref().and_then(uuid) else { return };
+    crate::serial_println!("[fs]    looking for the files on the stick...");
+    let deadline = crate::time::uptime_nanos() + STICK_TIME;
+    let mut looked_at: Vec<u32> = Vec::new();
+    let found = loop {
+        let new = crate::usb::storage::disks().into_iter().find(|disk| !disk.partitions.is_empty() && !looked_at.contains(&disk.id));
+        if let Some(disk) = new {
+            looked_at.push(disk.id);
+            let place = |p: &crate::partitions::Partition| Disk { drive: Drive::Usb(disk.id), start: p.start, sectors: p.sectors, partition: p.number as u64 };
+            if let Some(place) = disk.partitions.iter().map(place).find(|place| place.is_volume(&wanted)) {
+                break Some(place);
+            }
+            continue;
+        }
+        if crate::time::uptime_nanos() >= deadline {
+            break None;
+        }
+        crate::scheduler::Wait::new(&[], Some(crate::time::uptime_nanos() + 50_000_000)).sleep();
+    };
+    let Some(volume) = found.and_then(open) else {
+        STICK_MISSING.store(true, Ordering::Relaxed);
+        crate::serial_println!("[fs]    FAILED: no stick has them, so the files stay in memory");
+        return;
+    };
+    // Nothing of the other volume may be taken for this one's.
+    crate::cache::forget_all();
+    *lock_volume() = Some(volume);
+}
+
+/// The 16 bytes that a UUID's text stands for.
+fn uuid(text: &[u8]) -> Option<[u8; 16]> {
+    let digits: Vec<u8> = text.trim_ascii().iter().filter(|byte| **byte != b'-').map(|byte| (*byte as char).to_digit(16).map(|digit| digit as u8)).collect::<Option<_>>()?;
+    let bytes: Vec<u8> = digits.chunks(2).map(|pair| pair.iter().fold(0, |value, digit| value << 4 | digit)).collect();
+    (digits.len() == 32).then(|| bytes.try_into().ok())?
+}
+
+/// Mount what's on `disk`, and remember what it's called.
+fn open(disk: Disk) -> Option<Volume> {
+    let name = disk.drive.name(disk.partition);
+    let volume = Volume::mount(disk, CACHE_BYTES)?;
+    let (major, minor) = disk.drive.number(disk.partition);
+    DEVICE.store(crate::file::makedev(major, minor), Ordering::Relaxed);
+    crate::serial_println!("[fs]    the files are on {}", name);
+    if !volume.was_clean() {
+        crate::serial_println!("[fs]    the disk wasn't unmounted cleanly: run `e2fsck -f` on it on the host");
+    }
+    *DEVICE_NAME.lock() = name;
+    Some(volume)
 }
 
 /// A partition's kind, when Linux made it.
@@ -189,11 +275,7 @@ fn lock_volume() -> MutexGuard<'static, Option<Volume>> {
 pub fn lock() -> Result<Locked, Error> {
     let mut guard = lock_volume();
     if guard.is_none() {
-        let volume = find().ok_or(Error::NotFound)?;
-        if !volume.was_clean() {
-            crate::serial_println!("[fs]    the disk wasn't unmounted cleanly: run `e2fsck -f` on it on the host");
-        }
-        *guard = Some(volume);
+        *guard = Some(find().ok_or(Error::NotFound)?);
     }
     Ok(Locked(guard))
 }

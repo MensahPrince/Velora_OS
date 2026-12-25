@@ -3,9 +3,12 @@
 # runs from memory: the PC's own disks aren't touched, and what's saved is
 # gone when it stops. See stick.md.
 #
-#   scripts/make-stick.sh [-s SIZE] [-n]
+#   scripts/make-stick.sh [-s SIZE] [-n] [-k SIZE]
 #
 #   -s SIZE   how big the volume in memory is, such as 1G (default: 256M)
+#   -k SIZE   a second partition of that size, which keeps the files: Velora
+#             runs from it, and only falls back on memory if it can't be
+#             reached. It's only in target/stick.img.
 #   -n        leave USB alone: for a PC that has only a USB keyboard, if
 #             Velora's driver fails there; the firmware may help with it
 #
@@ -22,16 +25,18 @@ set -euo pipefail
 
 fail() { echo "make-stick.sh: $*" >&2; exit 1; }
 
-size= no_usb=
+size= no_usb= keep=
 while [ $# -gt 0 ]; do
     case $1 in
         -s) [ $# -ge 2 ] || fail "-s needs a size"; size=$2; shift ;;
         -n) no_usb=1 ;;
+        -k) [ $# -ge 2 ] || fail "-k needs a size"; keep=$2; shift ;;
         -h | --help) sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"; exit ;;
         *) fail "no such option: $1" ;;
     esac
     shift
 done
+[ -z "$keep" ] || [ -z "$no_usb" ] || fail "-k needs USB, so it can't go with -n"
 cd "$(dirname "$0")/.."
 for tool in sfdisk mformat python3; do
     command -v $tool >/dev/null || fail "needs $tool"
@@ -52,6 +57,20 @@ fi
 if [ "$no_usb" ]; then
     debugfs -w -R "write /dev/null /etc/no-usb" "$work/files" >/dev/null 2>&1
     debugfs -R "stat /etc/no-usb" "$work/files" 2>/dev/null | grep -q Inode || fail "debugfs failed"
+fi
+if [ "$keep" ]; then
+    bytes=$(($(numfmt --from=iec "$keep") >> 20 << 20))
+    [ "$bytes" -ge "$(stat -c %s $files)" ] || fail "-k has to be at least $(stat -c %s $files | numfmt --to=iec)"
+    # The same files, in a volume of its own number, which those in memory
+    # know it by.
+    uuid=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    cp --reflink=auto --sparse=always $files "$work/kept"
+    truncate -s "$bytes" "$work/kept"
+    { e2fsck -fy "$work/kept"; resize2fs "$work/kept"; tune2fs -U "$uuid" "$work/kept"; } >/dev/null 2>&1 || true
+    e2fsck -fn "$work/kept" >/dev/null 2>&1 || fail "the volume for the files can't be made"
+    echo "$uuid" >"$work/uuid"
+    debugfs -w -R "write $work/uuid /etc/velora-volume" "$work/files" >/dev/null 2>&1
+    debugfs -R "cat /etc/velora-volume" "$work/files" 2>/dev/null | grep -q "$uuid" || fail "debugfs failed"
 fi
 e2fsck -fn "$work/files" >/dev/null 2>&1 || fail "the files' volume is damaged: $files"
 
@@ -88,7 +107,13 @@ truncate -s ${room}M "$work/partition"
 mformat -i "$work/partition" -F -v VELORA ::
 mcopy -s -i "$work/partition" "$work/stick/EFI" "$work/stick/VELORA" ::
 truncate -s $((start + room))M "$work/image"
-echo "start=$((start * 2048)), type=c, bootable" | sfdisk -q --label dos "$work/image"
+{
+    echo "start=$((start * 2048)), size=$((room * 2048)), type=c, bootable"
+    [ -z "$keep" ] || echo "start=$(((start + room) * 2048)), size=$((bytes / 512)), type=83"
+} >"$work/table"
+[ -z "$keep" ] || truncate -s $((start + room + (bytes >> 20)))M "$work/image"
+sfdisk -q --label dos "$work/image" <"$work/table"
+[ -z "$keep" ] || dd if="$work/kept" of="$work/image" bs=1M seek=$((start + room)) conv=notrunc,sparse status=none
 dd if="$work/partition" of="$work/image" bs=1M seek=$start conv=notrunc status=none
 
 rm -rf target/stick target/stick.img

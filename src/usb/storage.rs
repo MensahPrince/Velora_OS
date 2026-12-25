@@ -231,11 +231,63 @@ impl Place {
 
     /// Have the stick store for good what's been written.
     pub fn flush(&self) -> Result<(), Error> {
-        let (controller, _) = sectors_of(self.id).ok_or(Error::DeviceFailed)?;
-        // (That leaves the buffer as it is.)
-        let _turn = my_turn(controller);
-        ask(controller, Request { id: self.id, what: What::Flush, first: 0, count: 0 })
+        flush(self.id)
     }
+}
+
+// ---- One with Velora's own files, for src/disk.rs ----
+
+/// Its place among the names.
+pub fn letter(id: u32) -> usize {
+    without_interrupts(|| DISKS.lock().iter().find(|disk| disk.id == id).map_or(0, |disk| disk.letter))
+}
+
+pub fn read_sectors(id: u32, first: u64, buffers: &mut [&mut [u8]]) -> Result<(), Error> {
+    let mut at = first * SECTOR_SIZE as u64;
+    for buffer in buffers {
+        read(id, at, buffer)?;
+        at += buffer.len() as u64;
+    }
+    Ok(())
+}
+
+/// As many as fit go in one command: sticks take long for each.
+pub fn write_sectors(id: u32, mut first: u64, buffers: &[&[u8]]) -> Result<(), Error> {
+    let (controller, sectors) = sectors_of(id).ok_or(Error::DeviceFailed)?;
+    let mut left: usize = buffers.iter().map(|buffer| buffer.len()).sum::<usize>() / SECTOR_SIZE;
+    if first.checked_add(left as u64).is_none_or(|end| end > sectors) {
+        return Err(Error::DeviceFailed);
+    }
+    let mut buffers = buffers.iter();
+    let mut data: &[u8] = &[];
+    while left > 0 {
+        let count = left.min(MOST);
+        let mut held = my_turn(controller);
+        *held = None;
+        let mut done = 0;
+        while done < count * SECTOR_SIZE {
+            if data.is_empty() {
+                data = buffers.next().ok_or(Error::DeviceFailed)?;
+            }
+            let (now, later) = data.split_at(data.len().min(count * SECTOR_SIZE - done));
+            unsafe { core::ptr::copy_nonoverlapping(now.as_ptr(), xhci::sectors_at(controller).add(done), now.len()) };
+            done += now.len();
+            data = later;
+        }
+        let request = Request { id, what: What::Write, first, count: count as u16 };
+        ask(controller, request)?;
+        *held = Some(request);
+        first += count as u64;
+        left -= count;
+    }
+    Ok(())
+}
+
+pub fn flush(id: u32) -> Result<(), Error> {
+    let (controller, _) = sectors_of(id).ok_or(Error::DeviceFailed)?;
+    // (That leaves the buffer as it is.)
+    let _turn = my_turn(controller);
+    ask(controller, Request { id, what: What::Flush, first: 0, count: 0 })
 }
 
 // ---- Reading and writing them ----
