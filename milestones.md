@@ -45,6 +45,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - A terminal in a window: everything that runs in Velora's shell can be used from the desktop.
 - The desktop itself: a bar with the open windows, the battery and a clock, a menu to start programs, and settings.
 - Copying and pasting between windows, choosing text in the terminal, and a field to type in for all programs.
+- Equinox, the file manager: folders, copying, moving, renaming, and a Trash with "Undo" (see `velocity.md`). Root's home folder is `/root` now.
 
 ## Where we are
 

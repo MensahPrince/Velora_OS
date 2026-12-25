@@ -86,8 +86,11 @@ fn covered(area: Area, round: i32, x: i32, y: i32) -> f32 {
     (round as f32 + 0.5 - across.hypot(down)).clamp(0.0, 1.0)
 }
 
-pub fn draw_shadow(to: &mut Picture, outer: Area, in_front: bool, clip: Area) {
-    let dark = if in_front { 120.0 } else { 70.0 };
+/// How dark the shadows of windows are, in front and behind.
+pub const FRONT: f32 = 120.0;
+const BEHIND: f32 = 70.0;
+
+pub fn draw_shadow(to: &mut Picture, outer: Area, dark: f32, clip: Area) {
     let strength = |far: f32| {
         let left = (1.0 - far / SHADOW as f32).max(0.0);
         (dark * left * left) as u32
@@ -124,7 +127,7 @@ pub fn draw_window(to: &mut Picture, frame: &Frame, clip: Area) {
     let clip = clip.within(to.whole());
     let outer = frame.outer;
     if !frame.filling {
-        draw_shadow(to, outer, frame.in_front, clip);
+        draw_shadow(to, outer, if frame.in_front { FRONT } else { BEHIND }, clip);
     }
     let clip = clip.within(outer);
     let round = if frame.filling { 0 } else { ROUND };

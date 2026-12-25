@@ -1,6 +1,6 @@
 # Velocity, Velora's desktop: the plan
 
-Windows on the screen, a pointer, and programs from Linux and Windows side by side. Steps 1 to 4, the pointer, windows, a terminal and the desktop itself, are built. The rest isn't.
+Windows on the screen, a pointer, and programs from Linux and Windows side by side. Steps 1 to 4, the pointer, windows, a terminal and the desktop itself, are built, and a file manager. The rest isn't.
 
 ## How it would work
 
@@ -204,4 +204,34 @@ How it's built: `server/clipboard.rs` is the desktop's side, `client.rs` has `co
 - **About 7,200 random steps** with copying and pasting among them, on two screen sizes: no differences between the screen drawn bit by bit and drawn afresh.
 - **4,700 messages of nonsense** to the new parts: no crash, and nothing left open.
 - **On Velora in QEMU:** from the terminal to itself, Neovim, the menu, and another terminal.
+- **Not tried yet:** a real PC.
+
+## Equinox, the file manager
+
+Named after the project of the same name that it grew out of; the idea of its operations and its design (redrawn for Velora) come from there. `equinox [FOLDER]`, or from the menu.
+
+- **At the side** are the home folder and what's in it that everybody has, sticks, the whole of Velora, and the Trash. The rest is the folder, as pictures or as a list that can be sorted.
+- **What's chosen** brings a small bar with what can be done. The right button has the same as a menu, and the keys work too: Enter, F2, Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+N, Ctrl+H, Del, Backspace to go up, Alt with the arrows, and letters to find a name.
+- **To copy or move** one chooses, goes where it belongs, and presses "Copy here" or "Move here".
+- **Nothing is written over, and nothing is lost by a slip.** If a name is taken, it asks: keep both, or replace, and then the old one goes to the Trash. The Trash has "Undo" and "Put back". Only what's in the Trash can be deleted for good, after a question where Enter means no.
+- **What Velora needs** can't be moved or thrown away: what's straight in `/`, and the home folder. What's deeper, in `/bin` for example, can: as root, one still has to be careful.
+- **To open:** text goes to Neovim, programs of Linux and Windows to a terminal. Nothing shows pictures yet, and it says so.
+- **It follows** what other programs do in the folder, sticks that come and go, and the look when that's changed.
+
+`src/files.rs` does the work, in a thread of its own, and knows nothing about windows. `src/bin/equinox` has `draw.rs`, how it looks, and `main.rs`, what the mouse and the keys do. The Trash is where Linux's desktops have it (`~/.local/share/Trash`).
+
+**Root's home folder is `/root` now,** as on Linux. It was `/`, where a person's files would have been among the system's. Programs that the desktop starts begin there.
+
+### Not there yet
+
+- Search, the panel with all about a file, and folders pinned at the side: they're in the design.
+- Pulling things with the mouse, and choosing several by pulling around them.
+- Changing what's on a stick: Velora can't write to them yet.
+- Getting to the places at the side with the keyboard.
+
+### Tests
+
+- **`files.rs`:** copies compared with what was copied, with links, odd names and dates; into itself; stopped, and with something that can't be copied; replaced and had back; the Trash and back when the place is taken or gone; that only the Trash is ever deleted from.
+- **On Linux:** 15 checks by mouse and keys in light and dark, 10,000 random steps in a sealed-off place without a crash or anything half done, and a folder with 20,000 files (110 ms to open; nothing used at rest).
+- **In QEMU:** folders, names, the Trash, Neovim, a Windows program, and copying a stick's files. That showed that `access` said yes to writing on a stick; it says no now, as on Linux.
 - **Not tried yet:** a real PC.

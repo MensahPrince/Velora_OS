@@ -612,7 +612,7 @@ impl SeenMenu {
         if look::reach(area).within(clip).is_empty() {
             return;
         }
-        look::draw_shadow(to, area, true, clip);
+        look::draw_shadow(to, area, look::FRONT, clip);
         look::draw_panel(to, area, ROUND_PANEL, palette.ground, 255, clip);
         let clip = clip.within(area);
         let (find, words) = find_areas(area);

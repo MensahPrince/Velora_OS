@@ -1843,6 +1843,10 @@ pub fn access(path: &str, mode: u64, follow: bool, effective: bool) -> Result<()
             if let procfs::Node::Terminal(terminal) = &node {
                 return who.may(&terminal.pty().ok_or(Error::NotFound)?.node(), mode);
             }
+            // Not even root can write on a stick.
+            if mode & cred::WRITE != 0 && walk.path.starts_with(files::PATH) {
+                return Err(Error::ReadOnly);
+            }
             let is_dir = node.is_dir();
             let refused = (mode & cred::WRITE != 0 && !who.capable(cred::CAP_DAC_OVERRIDE)) || (mode & cred::EXECUTE != 0 && !is_dir);
             if refused { Err(Error::AccessDenied) } else { Ok(()) }

@@ -7,8 +7,8 @@ Bastion is a NvChad setup with 38 plugins, a file tree, a terminal, a git panel 
 The virtual machine needs **1 GB of memory** for this: the plugins are downloaded all at once. With 512 MB two of them ran out of it, and with 256 MB they didn't finish in 110 seconds. The usual 256 MB disk has room.
 
 ```
-~ # git clone git@github.com:YOU/nvim-config.git /.config/nvim
-~ # cd /.config/nvim
+~ # git clone git@github.com:YOU/nvim-config.git ~/.config/nvim
+~ # cd ~/.config/nvim
 ~ # nvim --headless "+Lazy! restore" +qa
 ~ # git checkout lazy-lock.json
 ~ # nvim --headless "+Lazy! restore" +qa

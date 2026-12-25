@@ -58,6 +58,25 @@ impl Palette {
     }
 }
 
+/// What floats over its window takes the window's colours: a little of the
+/// accent is in it, and what's behind shines through, blurred. The higher it
+/// floats, the less. How much of its own colour there is, from 0 to 255:
+const NEAR: u32 = 222;
+/// (In the dark, bright things shine through more.)
+const NEAR_DARK: u32 = 240;
+pub const FAR: u32 = 248;
+
+impl Palette {
+    pub fn floating(&self) -> u32 {
+        mix(self.raised, self.accent, 10)
+    }
+
+    pub fn near(&self) -> u32 {
+        // (Its words are lighter than what they're on.)
+        if self.words > self.ground { NEAR_DARK } else { NEAR }
+    }
+}
+
 /// How round corners are.
 pub const ROUND_SMALL: i32 = 6;
 pub const ROUND_BUTTON: i32 = 8;
@@ -94,6 +113,13 @@ fn all_can_be_read() {
             let mut pairs = vec![(palette.on_accent, palette.accent), (danger, ground), (ground, danger), (palette.accent, ground)];
             pairs.extend([ground, raised, sunk, soft].map(|under| (words, under)));
             pairs.extend([ground, raised, sunk].map(|under| (faint, under)));
+            // Whatever shines through, though never as sharp as a letter.
+            for much in [palette.near(), FAR] {
+                for behind in [ground, sunk, raised, soft, palette.accent, mix(ground, words, 90)] {
+                    let under = mix(behind, palette.floating(), much);
+                    pairs.extend([(words, under), (faint, under), (danger, under)]);
+                }
+            }
             for (above, under) in pairs {
                 let contrast = contrast(above, under);
                 assert!(contrast >= 4.5, "{above:06X} on {under:06X}: {contrast:.1} (dark {dark}, accent {accent})");

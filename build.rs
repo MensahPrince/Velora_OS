@@ -117,7 +117,7 @@ const MINGW: &str = "x86_64-w64-mingw32-gcc";
 /// Velocity, the desktop (see velocity.md): a crate of its own, and its
 /// programs, which go in /bin.
 const VELOCITY: &str = "disk/velocity";
-const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "pointer", "settings", "terminal", "velocity", "velofetch"];
+const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "equinox", "pointer", "settings", "terminal", "velocity", "velofetch"];
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of
@@ -198,6 +198,7 @@ SetEnv LANG=C.UTF-8
 /// the command, whether it needs a terminal, and its icon. It leaves out those whose
 /// program isn't there.
 const MENU: &[(&str, &str, &str, bool, &str)] = &[
+    ("equinox", "Equinox", "/bin/equinox", false, "equinox"),
     ("terminal", "Terminal", "/bin/terminal", false, "terminal"),
     ("nvim", "Neovim", "/bin/nvim", true, "nvim"),
     ("drawpad", "Drawing", "/bin/drawpad", false, "drawing"),
@@ -429,6 +430,10 @@ fn build_fs_image(
     }
     set_mode(&tree.root.join("tmp"), 0o1777)?;
     set_mode(&tree.dir(HOME.0)?, 0o700)?;
+    for name in ["Documents", "Downloads", "Pictures"] {
+        tree.dir(&format!("{ROOT_HOME}/{name}"))?;
+    }
+    set_mode(&tree.root.join(ROOT_HOME), 0o700)?;
     tree.dir("dev/pts")?; // the kernel fills it in (src/pty.rs)
     tree.dir("dev/input")?;
     tree.dir("dev/usb")?; // and this (src/usb/storage.rs)
@@ -933,11 +938,14 @@ exit 0
 /// Where the ordinary user in /etc/passwd lives, and its ids.
 const HOME: (&str, u32, u32) = ("home/velora", 1000, 1000);
 
+/// Where root lives: see DEFAULT_ENVIRONMENT in src/spawn.rs.
+const ROOT_HOME: &str = "root";
+
 /// The files in /etc, as (name, contents, permissions).
 const ETC_FILES: &[(&str, &str, u32)] = &[
     ("hosts", "127.0.0.1\tlocalhost velora\n", 0o644),
     ("network", NETWORK_SCRIPT, 0o755),
-    ("passwd", "root:x:0:0:root:/:/bin/sh\nvelora:x:1000:1000:Velora:/home/velora:/bin/sh\nsshd:x:22:22:sshd:/var/empty:/bin/false\nnobody:x:65534:65534:nobody:/:/bin/false\n", 0o644),
+    ("passwd", "root:x:0:0:root:/root:/bin/sh\nvelora:x:1000:1000:Velora:/home/velora:/bin/sh\nsshd:x:22:22:sshd:/var/empty:/bin/false\nnobody:x:65534:65534:nobody:/:/bin/false\n", 0o644),
     ("group", "root:x:0:\ntty:x:5:\nsshd:x:22:\nvelora:x:1000:\nnogroup:x:65534:\n", 0o644),
     // No passwords yet ("*": none fits): until `passwd` sets one, only root
     // can become another user, and nobody can become root. With "!", the

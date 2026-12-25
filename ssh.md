@@ -14,7 +14,7 @@ OpenSSH 10.6p2 runs on Velora, both the client and the server. This is branch `f
 ~ # git clone git@github.com:me/project.git
 ```
 
-10.0.2.2 is the PC that QEMU runs on. For GitHub, the new `/.ssh/id_ed25519.pub` has to be added to the account first.
+10.0.2.2 is the PC that QEMU runs on. For GitHub, the new `/root/.ssh/id_ed25519.pub` has to be added to the account first.
 
 **Into Velora:** the server isn't started at boot. In Velora, give `velora` a password and start it:
 
@@ -29,7 +29,7 @@ Then, on the PC (`cargo run` forwards its port 2222 to Velora, for programs on t
 $ ssh -p 2222 velora@localhost
 ```
 
-Root can log in too, but only with a key (in `/.ssh/authorized_keys`), not a password.
+Root can log in too, but only with a key (in `/root/.ssh/authorized_keys`), not a password.
 
 ## What's there
 
