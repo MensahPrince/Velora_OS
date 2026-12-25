@@ -59,9 +59,31 @@ impl Cell {
     pub const EMPTY: Cell = Cell { character: ' ', style: Style { letters: Colour::Default, behind: Colour::Default, marks: 0 } };
 }
 
-/// It may be longer than the screen is wide: what doesn't fit after the
-/// window got narrower is still there when it's wide again.
-type Line = Vec<Cell>;
+/// Those on the screen are at least as long as it's wide.
+#[derive(Clone, Debug, Default)]
+struct Line {
+    cells: Vec<Cell>,
+    /// It was too long for the screen: the next one is more of it.
+    goes_on: bool,
+}
+
+impl Line {
+    fn blank(width: usize, cell: Cell) -> Line {
+        Line { cells: vec![cell; width], goes_on: false }
+    }
+
+    /// Make it a blank one.
+    fn empty(&mut self, width: usize, cell: Cell) {
+        self.cells.clear();
+        self.cells.resize(width, cell);
+        self.goes_on = false;
+    }
+
+    /// How many cells there are up to the last that isn't as good as nothing.
+    fn used(&self) -> usize {
+        self.cells.iter().rposition(|cell| *cell != Cell::EMPTY).map_or(0, |at| at + 1)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Shape {
@@ -149,7 +171,7 @@ impl Terminal {
         Terminal {
             width,
             height,
-            lines: vec![vec![Cell::EMPTY; width]; height].into(),
+            lines: vec![Line::blank(width, Cell::EMPTY); height].into(),
             history: VecDeque::new(),
             back: 0,
             cursor: Cursor::default(),
@@ -190,7 +212,7 @@ impl Terminal {
     /// The cell that's to be seen at `row` and `column`.
     pub fn cell(&self, row: usize, column: usize) -> Cell {
         let line = if row < self.back { &self.history[self.history.len() - self.back + row] } else { &self.lines[row - self.back] };
-        line.get(column).copied().unwrap_or(Cell::EMPTY)
+        line.cells.get(column).copied().unwrap_or(Cell::EMPTY)
     }
 
     /// Where the cursor is to be seen, if it is.
@@ -219,39 +241,13 @@ impl Terminal {
             return;
         }
         self.back = 0;
-        let fit = |lines: &mut VecDeque<Line>, cursor: &mut Cursor, history: Option<&mut VecDeque<Line>>| {
-            let mut unused = VecDeque::new();
-            let history = history.unwrap_or(&mut unused);
-            while lines.len() > height {
-                // What's below the cursor goes first, then the oldest.
-                if cursor.row + 1 < lines.len() {
-                    lines.pop_back();
-                } else {
-                    history.extend(lines.pop_front());
-                    cursor.row = cursor.row.saturating_sub(1);
-                }
-            }
-            while lines.len() < height {
-                match history.pop_back() {
-                    Some(line) => {
-                        lines.push_front(line);
-                        cursor.row += 1;
-                    }
-                    None => lines.push_back(Vec::new()),
-                }
-            }
-            for line in lines.iter_mut().filter(|line| line.len() < width) {
-                line.resize(width, Cell::EMPTY);
-            }
-            cursor.column = cursor.column.min(width - 1);
-            cursor.wraps = false;
-        };
         match &mut self.other {
+            // (The program that has the screen draws it anew by itself.)
             Some((lines, cursor)) => {
-                fit(lines, cursor, Some(&mut self.history));
-                fit(&mut self.lines, &mut self.cursor, None);
+                wrap(lines, &mut self.history, cursor, width, height);
+                cut(&mut self.lines, &mut self.cursor, width, height);
             }
-            None => fit(&mut self.lines, &mut self.cursor, Some(&mut self.history)),
+            None => wrap(&mut self.lines, &mut self.history, &mut self.cursor, width, height),
         }
         self.saved.row = self.saved.row.min(height - 1);
         self.saved.column = self.saved.column.min(width - 1);
@@ -274,6 +270,7 @@ impl Terminal {
         }
         if self.cursor.wraps || columns == 2 && self.cursor.column + 1 == self.width {
             if self.modes.wrap {
+                self.lines[self.cursor.row].goes_on = true;
                 self.cursor.column = 0;
                 self.line_feed();
             } else {
@@ -287,7 +284,7 @@ impl Terminal {
         let (at, style) = (self.cursor.column, self.cursor.style);
         self.split(at);
         self.split(at + columns);
-        let line = &mut self.lines[self.cursor.row];
+        let line = &mut self.lines[self.cursor.row].cells;
         line[at] = Cell { character, style };
         if columns == 2 {
             line[at + 1] = Cell { character: SECOND_HALF, style };
@@ -303,7 +300,7 @@ impl Terminal {
     /// Something is about to change on one side of `column` in the cursor's
     /// line: a character that's on both can't stay.
     fn split(&mut self, column: usize) {
-        let line = &mut self.lines[self.cursor.row];
+        let line = &mut self.lines[self.cursor.row].cells;
         if column > 0 && line.get(column).is_some_and(|cell| cell.character == SECOND_HALF) {
             line[column - 1].character = ' ';
             line[column].character = ' ';
@@ -330,13 +327,15 @@ impl Terminal {
     fn scroll_up(&mut self, top: usize, count: usize) {
         let bottom = self.part.1;
         let blank = self.blank();
+        self.part_lines(top);
         for _ in 0..count.min(bottom + 1 - top) {
             let Some(mut line) = self.lines.remove(top) else { return };
             if top == 0 && self.other.is_none() {
                 let mut kept = line.clone();
-                let used = kept.iter().rposition(|cell| *cell != Cell::EMPTY).map_or(0, |at| at + 1);
-                kept.truncate(used);
-                kept.shrink_to_fit();
+                // (One that goes on is kept whole, or its parts wouldn't fit
+                // together again.)
+                kept.cells.truncate(if kept.goes_on { self.width } else { kept.used() });
+                kept.cells.shrink_to_fit();
                 self.history.push_back(kept);
                 if self.history.len() > HISTORY {
                     self.history.pop_front();
@@ -346,19 +345,26 @@ impl Terminal {
                     self.back = (self.back + 1).min(self.history.len());
                 }
             }
-            line.clear();
-            line.resize(self.width, blank);
+            line.empty(self.width, blank);
             self.lines.insert(bottom, line);
+        }
+    }
+
+    /// Lines from `top` on are about to move: those that stay aren't followed
+    /// by what they went on with any more.
+    fn part_lines(&mut self, top: usize) {
+        for row in [top.checked_sub(1), (self.part.1 + 1 < self.height).then_some(self.part.1)].into_iter().flatten() {
+            self.lines[row].goes_on = false;
         }
     }
 
     fn scroll_down(&mut self, top: usize, count: usize) {
         let bottom = self.part.1;
         let blank = self.blank();
+        self.part_lines(top);
         for _ in 0..count.min(bottom + 1 - top) {
             let Some(mut line) = self.lines.remove(bottom) else { return };
-            line.clear();
-            line.resize(self.width, blank);
+            line.empty(self.width, blank);
             self.lines.insert(top, line);
         }
     }
@@ -371,9 +377,11 @@ impl Terminal {
             self.split(to);
         }
         let line = &mut self.lines[row];
-        // (With what's out of sight on the right.)
-        let to = if to >= self.width { line.len() } else { to };
-        line[from.min(to)..to].fill(blank);
+        if to >= self.width {
+            line.goes_on = false;
+        }
+        let to = if to >= self.width { line.cells.len() } else { to };
+        line.cells[from.min(to)..to].fill(blank);
     }
 
     fn insert_cells(&mut self, count: usize) {
@@ -381,7 +389,7 @@ impl Terminal {
         let count = count.min(width - at);
         self.split(at);
         self.split(width - count);
-        let line = &mut self.lines[self.cursor.row][at..width];
+        let line = &mut self.lines[self.cursor.row].cells[at..width];
         line.rotate_right(count);
         line[..count].fill(blank);
     }
@@ -391,7 +399,7 @@ impl Terminal {
         let count = count.min(width - at);
         self.split(at);
         self.split(at + count);
-        let line = &mut self.lines[self.cursor.row][at..width];
+        let line = &mut self.lines[self.cursor.row].cells[at..width];
         line.rotate_left(count);
         let kept = line.len() - count;
         line[kept..].fill(blank);
@@ -409,7 +417,7 @@ impl Terminal {
     /// Give a program a screen for itself, or take it away again.
     fn set_other(&mut self, on: bool) {
         if on && self.other.is_none() {
-            let blank = vec![vec![self.blank(); self.width]; self.height].into();
+            let blank = vec![Line::blank(self.width, self.blank()); self.height].into();
             self.other = Some((std::mem::replace(&mut self.lines, blank), self.cursor));
             self.back = 0;
         } else if !on && let Some((lines, cursor)) = self.other.take() {
@@ -423,6 +431,112 @@ impl Terminal {
         let answers = std::mem::take(&mut self.answers);
         *self = Terminal { history, answers, ..Terminal::new(self.width, self.height) };
     }
+}
+
+/// Lines of another width and number, as they are: for a program that has the
+/// screen for itself.
+fn cut(lines: &mut VecDeque<Line>, cursor: &mut Cursor, width: usize, height: usize) {
+    while lines.len() > height {
+        // What's below the cursor goes first.
+        if cursor.row + 1 < lines.len() {
+            lines.pop_back();
+        } else {
+            lines.pop_front();
+            cursor.row = cursor.row.saturating_sub(1);
+        }
+    }
+    lines.resize(height, Line::default());
+    for line in lines.iter_mut().filter(|line| line.cells.len() < width) {
+        line.cells.resize(width, Cell::EMPTY);
+    }
+    (cursor.column, cursor.wraps) = (cursor.column.min(width - 1), false);
+}
+
+/// Wrap everything anew for another width, as Linux's terminals do: what was
+/// one line stays one. The cursor stays on its character.
+fn wrap(lines: &mut VecDeque<Line>, history: &mut VecDeque<Line>, cursor: &mut Cursor, width: usize, height: usize) {
+    let first = history.len();
+    let at = first + cursor.row;
+    // Blank lines at the end are no text, but room for it. If there's none,
+    // the end of the text stays at the bottom; else the beginning at the top.
+    let end = (0..lines.len()).rfind(|&row| lines[row].used() > 0).unwrap_or(0).max(cursor.row);
+    let full = end + 1 == lines.len();
+    lines.truncate(end + 1);
+    let mut all = std::mem::take(history);
+    all.append(lines);
+
+    let mut wrapped: VecDeque<Line> = VecDeque::with_capacity(all.len());
+    // Where the cursor and the top of the screen come to be.
+    let (mut place, mut top) = ((0, 0), 0);
+    let mut whole: Vec<Cell> = Vec::new();
+    let (mut cursor_at, mut top_at) = (None, None);
+    let count = all.len();
+    for (index, mut line) in all.into_iter().enumerate() {
+        if index == first {
+            top_at = Some(whole.len());
+        }
+        if index == at {
+            cursor_at = Some(whole.len() + cursor.column + cursor.wraps as usize);
+        }
+        let goes_on = line.goes_on && index + 1 < count;
+        if goes_on {
+            // (A character of two cells that didn't fit has left one free.)
+            whole.append(&mut line.cells);
+            continue;
+        }
+        // Behind the text there may be colour, which is kept if it fits.
+        let used = line.used();
+        let text = line.cells.iter().rposition(|cell| cell.character != ' ').map_or(0, |at| at + 1);
+        line.cells.truncate(if whole.len() + used <= width { used } else { text });
+        whole.append(&mut line.cells);
+        if let Some(cursor_at) = cursor_at {
+            whole.resize(whole.len().max(cursor_at), Cell::EMPTY);
+        }
+        // Cut it into pieces.
+        let mut from = 0;
+        loop {
+            let mut to = (from + width).min(whole.len());
+            if to < whole.len() && whole[to].character == SECOND_HALF && to > from + 1 {
+                to -= 1;
+            }
+            let last = to == whole.len();
+            let row = wrapped.len();
+            if let Some(at) = cursor_at.filter(|at| *at >= from && (*at < to || last)) {
+                place = (row, at - from);
+            }
+            if top_at.is_some_and(|at| at >= from && (at < to || last)) {
+                top = row;
+            }
+            wrapped.push_back(Line { cells: whole[from..to].to_vec(), goes_on: !last });
+            if last {
+                // Right behind a full row it's at the start of the next, as
+                // it would be had it been moved there.
+                if cursor_at == Some(to) && to - from == width && !cursor.wraps {
+                    wrapped[row].goes_on = true;
+                    wrapped.push_back(Line::default());
+                    place = (row + 1, 0);
+                }
+                break;
+            }
+            from = to;
+        }
+        whole.clear();
+        (cursor_at, top_at) = (None, None);
+    }
+
+    let lowest = wrapped.len().saturating_sub(height);
+    let top = if full { lowest } else { top.max(lowest) }.min(place.0);
+    *lines = wrapped.split_off(top);
+    lines.resize(height, Line::default());
+    for line in lines.iter_mut() {
+        line.cells.resize(width, Cell::EMPTY);
+    }
+    if wrapped.len() > HISTORY {
+        wrapped.drain(..wrapped.len() - HISTORY);
+    }
+    *history = wrapped;
+    cursor.row = place.0 - top;
+    (cursor.column, cursor.wraps) = (place.1.min(width - 1), place.1 >= width);
 }
 
 /// How many cells a character takes: two for those of East Asia and for
@@ -446,5 +560,129 @@ fn columns_of(character: char) -> usize {
         | 0x1F6DC..=0x1F6DF | 0x1F6EB..=0x1F6EC | 0x1F6F4..=0x1F6FC | 0x1F7E0..=0x1F7EB | 0x1F90C..=0x1F93A
         | 0x1F93C..=0x1F945 | 0x1F947..=0x1F9FF | 0x1FA70..=0x1FAFF | 0x20000..=0x3FFFD => 2,
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(terminal: &Terminal) -> String {
+        let (width, height) = terminal.size();
+        let rows: Vec<String> = (0..height).map(|row| (0..width).map(|column| terminal.cell(row, column).character).filter(|one| *one != SECOND_HALF).collect::<String>().trim_end().to_string()).collect();
+        rows.join("|").trim_end_matches('|').to_string()
+    }
+
+    fn place(terminal: &Terminal) -> (usize, usize) {
+        terminal.cursor().map(|(row, column, _)| (row, column)).unwrap()
+    }
+
+    #[test]
+    fn wraps_anew() {
+        let mut terminal = Terminal::new(10, 5);
+        terminal.write(b"one\r\n0123456789abcdefghijKLM\r\n~ # ab");
+        assert_eq!(text(&terminal), "one|0123456789|abcdefghij|KLM|~ # ab");
+        terminal.resize(8, 5);
+        assert_eq!(text(&terminal), "01234567|89abcdef|ghijKLM|~ # ab".replacen("01234567", "one|01234567", 1));
+        assert_eq!(place(&terminal), (4, 6));
+        terminal.resize(30, 5);
+        assert_eq!((text(&terminal).as_str(), place(&terminal)), ("one|0123456789abcdefghijKLM|~ # ab", (2, 6)));
+        // Narrow: the first ones leave, and come back.
+        terminal.resize(4, 5);
+        assert_eq!((text(&terminal).as_str(), place(&terminal)), ("cdef|ghij|KLM|~ #|ab", (4, 2)));
+        terminal.resize(10, 5);
+        assert_eq!(text(&terminal), "one|0123456789|abcdefghij|KLM|~ # ab");
+    }
+
+    #[test]
+    fn at_the_very_edge() {
+        let mut terminal = Terminal::new(10, 5);
+        terminal.write(b"top\r\n0123456789ab");
+        terminal.resize(6, 5);
+        assert_eq!((text(&terminal).as_str(), place(&terminal)), ("top|012345|6789ab", (3, 0)));
+        terminal.resize(12, 5);
+        assert_eq!((text(&terminal).as_str(), place(&terminal)), ("top|0123456789ab", (2, 0)));
+        terminal.resize(20, 5);
+        assert_eq!((text(&terminal).as_str(), place(&terminal)), ("top|0123456789ab", (1, 12)));
+    }
+
+    #[test]
+    fn clear_is_for_good() {
+        let mut terminal = Terminal::new(20, 4);
+        (0..30).for_each(|number| terminal.write(format!("{number}\r\n").as_bytes()));
+        // Only the screen: the rest isn't pulled down again by a taller one.
+        terminal.write(b"\x1b[H\x1b[J~ # ");
+        terminal.resize(20, 8);
+        assert_eq!((text(&terminal).as_str(), place(&terminal)), ("~ #", (0, 4)));
+        terminal.look_back(1);
+        assert_eq!(terminal.cell(0, 0).character, '2');
+        terminal.write(b"\x1b[H\x1b[2J\x1b[3J~ # ");
+        terminal.look_back(5);
+        assert_eq!((text(&terminal).as_str(), terminal.back), ("~ #", 0));
+    }
+
+    #[test]
+    fn a_taller_one_shows_more_and_a_lower_one_the_end() {
+        let mut terminal = Terminal::new(20, 3);
+        terminal.write(b"1\r\n2\r\n3\r\n4\r\n5");
+        terminal.resize(20, 5);
+        assert_eq!((text(&terminal).as_str(), place(&terminal)), ("1|2|3|4|5", (4, 1)));
+        terminal.resize(20, 2);
+        assert_eq!((text(&terminal).as_str(), place(&terminal)), ("4|5", (1, 1)));
+    }
+
+    #[test]
+    fn wide_characters_stay_whole() {
+        let mut terminal = Terminal::new(6, 4);
+        terminal.write("漢字漢字漢字".as_bytes());
+        for (width, wanted) in [(5, "漢字|漢字|漢字"), (4, "漢字|漢字|漢字"), (12, "漢字漢字漢字"), (3, "漢|字|漢|字")] {
+            let mut terminal = Terminal::new(6, 4);
+            terminal.write("漢字漢字漢字".as_bytes());
+            terminal.resize(width, 4);
+            let text = text(&terminal);
+            assert!(if width == 3 { text == "漢|字|漢|字" } else { text == wanted }, "{width}: {text}");
+        }
+        terminal.write(b"!");
+    }
+
+    /// Whatever is written and however it's pulled about, nothing breaks, and
+    /// the text on it stays the same.
+    #[test]
+    fn anything_goes() {
+        let mut number = 7u32;
+        let mut random = |most: usize| {
+            number = number.wrapping_mul(1664525).wrapping_add(1013904223);
+            (number >> 8) as usize % most
+        };
+        for round in 0..300 {
+            let mut terminal = Terminal::new(2 + random(40), 1 + random(12));
+            for _ in 0..60 {
+                match random(9) {
+                    0 => terminal.write("漢字".as_bytes()),
+                    1 => terminal.write(format!("\x1b[{};{}H", random(14), random(44)).as_bytes()),
+                    2 => terminal.write(format!("\x1b[{}{}", random(4), ["J", "K", "L", "M", "P", "@", "S", "T"][random(8)]).as_bytes()),
+                    3 => terminal.write(format!("\x1b[{};{}r", random(6), random(12)).as_bytes()),
+                    4 => terminal.write([&b"\x1b[?1049h"[..], b"\x1b[?1049l", b"\x1b[44m", b"\x1b[m", b"\x1b[?7l", b"\x1b[?7h"][random(6)]),
+                    5 => terminal.write(b"\r\n"),
+                    6 | 7 => terminal.resize(1 + random(50), random(14)),
+                    _ => terminal.write(&vec![b'a' + round as u8 % 26; random(70)]),
+                }
+                let (width, height) = terminal.size();
+                assert_eq!(terminal.lines.len(), height);
+                assert!(terminal.lines.iter().all(|line| line.cells.len() >= width));
+                assert!(terminal.cursor.row < height && terminal.cursor.column < width);
+                if terminal.other.is_none() && random(4) == 0 {
+                    let all = |terminal: &Terminal| terminal.history.iter().chain(&terminal.lines).flat_map(|line| &line.cells).map(|cell| cell.character).filter(|one| !" \0".contains(*one)).collect::<String>();
+                    let before = all(&terminal);
+                    // (What's behind the cursor may be pushed out below.)
+                    let (row, column) = (terminal.cursor.row, terminal.cursor.column);
+                    let below = terminal.lines.iter().skip(row + 1).any(|line| line.used() > 0) || terminal.lines[row].used() > column + 1;
+                    terminal.resize(2 + random(50), height);
+                    if !below {
+                        assert_eq!(all(&terminal), before);
+                    }
+                }
+            }
+        }
     }
 }

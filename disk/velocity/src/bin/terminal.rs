@@ -7,6 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 use velocity::client::{self, Event, Window};
 use velocity::devices::{LEFT_BUTTON, RIGHT_BUTTON};
@@ -21,6 +22,9 @@ const SIZE: (usize, usize) = (80, 24);
 /// How many lines a step of the wheel is.
 const STEP: isize = 3;
 
+/// While the window is pulled larger or smaller: how long the program has to
+/// draw for one size before it's told the next.
+const SETTLE: Duration = Duration::from_millis(40);
 const DONT_WAIT: i32 = 0o4000;
 const NOT_MINE: i32 = 0o400;
 const SET_SIZE: u64 = 0x5414;
@@ -158,7 +162,20 @@ fn run(program: &[String], name: Option<&str>) -> io::Result<()> {
     let mut session = Session { master, terminal: Terminal::new(size.0, size.1), typed: Vec::new(), held: 0, place: (0, 0), button: None };
     let mut painter = Painter::default();
     let (mut in_front, mut there) = (false, true);
+    let mut resized = Instant::now() - SETTLE;
     loop {
+        let size = paint::fits(window.picture.width, window.picture.height);
+        let mut patience = None;
+        if size != session.terminal.size() {
+            let since = resized.elapsed();
+            if since >= SETTLE {
+                session.terminal.resize(size.0, size.1);
+                set_size(&session.master, session.terminal.size())?;
+                resized = Instant::now();
+            } else {
+                patience = Some(SETTLE - since);
+            }
+        }
         // Only when the last picture has been shown: what comes faster than
         // the screen isn't drawn.
         if window.is_free() {
@@ -166,7 +183,7 @@ fn run(program: &[String], name: Option<&str>) -> io::Result<()> {
             window.show(changed);
         }
         window.watch(there.then(|| (session.master.as_raw_fd(), !session.typed.is_empty())));
-        let Some(event) = window.event(None)? else { continue };
+        let Some(event) = window.event(patience)? else { continue };
         match event {
             Event::File => {
                 there = session.exchange()?;
@@ -176,11 +193,6 @@ fn run(program: &[String], name: Option<&str>) -> io::Result<()> {
             }
             Event::Size => {
                 painter.forget();
-                let size = paint::fits(window.picture.width, window.picture.height);
-                if size != session.terminal.size() {
-                    session.terminal.resize(size.0, size.1);
-                    set_size(&session.master, session.terminal.size())?;
-                }
             }
             Event::Held(held) => session.held = held,
             Event::Key(code, true) => session.key(code),

@@ -416,10 +416,10 @@ impl Terminal {
     /// As `scroll_up`, but nobody will look back for these.
     fn delete_lines(&mut self, top: usize, count: usize) {
         let blank = self.blank();
+        self.part_lines(top);
         for _ in 0..count.min(self.part.1 + 1 - top) {
             if let Some(mut line) = self.lines.remove(top) {
-                line.clear();
-                line.resize(self.width, blank);
+                line.empty(self.width, blank);
                 self.lines.insert(self.part.1, line);
             }
         }
