@@ -57,6 +57,19 @@ pub const GRID: Icon = Icon { lines: &[&[(4.0, 4.0), (10.0, 4.0), (10.0, 10.0), 
 pub const LIST: Icon = Icon { lines: &[&[(4.0, 6.5), (20.0, 6.5)], &[(4.0, 12.0), (20.0, 12.0)], &[(4.0, 17.5), (20.0, 17.5)]], circles: &[] };
 pub const PLUS: Icon = Icon { lines: &[&[(12.0, 5.0), (12.0, 19.0)], &[(5.0, 12.0), (19.0, 12.0)]], circles: &[] };
 pub const EYE: Icon = Icon { lines: &[&[(2.5, 12.0), (6.0, 8.0), (12.0, 6.0), (18.0, 8.0), (21.5, 12.0), (18.0, 16.0), (12.0, 18.0), (6.0, 16.0), (2.5, 12.0)]], circles: &[(12.0, 12.0, 2.5)] };
+pub const UP: Icon = Icon { lines: &[&[(5.5, 14.5), (12.0, 8.0), (18.5, 14.5)]], circles: &[] };
+pub const DOWN: Icon = Icon { lines: &[&[(5.5, 9.5), (12.0, 16.0), (18.5, 9.5)]], circles: &[] };
+pub const UNDO: Icon = PUT_BACK;
+pub const REDO: Icon = Icon { lines: &[&[(16.0, 4.0), (20.0, 8.0), (16.0, 12.0)], &[(20.0, 8.0), (9.0, 8.0), (5.5, 9.5), (4.0, 13.0), (5.5, 16.5), (9.0, 18.0), (16.0, 18.0)]], circles: &[] };
+pub const DONE: Icon = Icon { lines: &[&[(5.0, 12.5), (9.5, 17.0), (19.0, 7.5)]], circles: &[] };
+/// A globe with the lines that go from pole to pole.
+const MERIDIAN: Icon = Icon {
+    lines: &[
+        &[(12.0, 3.0), (10.4, 5.0), (9.2, 7.2), (8.5, 9.6), (8.25, 12.0), (8.5, 14.4), (9.2, 16.8), (10.4, 19.0), (12.0, 21.0)],
+        &[(12.0, 3.0), (13.6, 5.0), (14.8, 7.2), (15.5, 9.6), (15.75, 12.0), (15.5, 14.4), (14.8, 16.8), (13.6, 19.0), (12.0, 21.0)],
+    ],
+    circles: &[(12.0, 12.0, 9.0)],
+};
 /// Day and night: a circle that's half full.
 const EQUINOX: Icon = Icon {
     lines: &[&[(12.0, 3.5), (12.0, 20.5)], &[(10.5, 4.5), (10.5, 19.5)], &[(9.0, 5.0), (9.0, 19.0)], &[(7.5, 6.0), (7.5, 18.0)], &[(6.0, 7.5), (6.0, 16.5)], &[(4.8, 9.5), (4.8, 14.5)]],
@@ -65,9 +78,10 @@ const EQUINOX: Icon = Icon {
 
 /// Those that a program's `.desktop` file can name with `Icon=`, and which of
 /// `SIGNS` is behind them.
-const NAMED: [(&str, Icon, usize); 11] = [
+const NAMED: [(&str, Icon, usize); 12] = [
     ("folder", FOLDER, 0),
     ("equinox", EQUINOX, 0),
+    ("meridian", MERIDIAN, 2),
     ("terminal", TERMINAL, 1),
     ("settings", SETTINGS, 2),
     ("drawing", PENCIL, 3),

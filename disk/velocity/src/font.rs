@@ -38,6 +38,16 @@ pub const LARGE: Style = Style { face: Face::Semibold, size: 2000, line: 28 };
 const CELL: Style = Style { face: Face::Mono, size: 1333, line: LETTER_HEIGHT };
 const CELL_BOLD: Style = Style { face: Face::MonoBold, ..CELL };
 
+/// For texts, as large as one likes: of letters that are as wide as they are,
+/// or that are all as wide.
+pub fn plain(size: u32) -> Style {
+    Style { face: Face::Regular, size: size * 100, line: (size as i32 * 12 + 3) / 7 }
+}
+
+pub fn even(size: u32) -> Style {
+    Style { face: Face::Mono, size: size * 100, line: (size as i32 * 20 + 6) / 13 }
+}
+
 static REGULAR: &[u8] = include_bytes!("../../../font/sans-regular.ttf");
 static SEMIBOLD: &[u8] = include_bytes!("../../../font/sans-semibold.ttf");
 static MONO: &[u8] = include_bytes!("../../../font/mono-regular.ttf");
@@ -392,6 +402,32 @@ pub fn width(text: &str, style: Style) -> i32 {
     })
 }
 
+/// How wide each letter is, for those who ask often.
+#[derive(Clone)]
+pub struct Ruler {
+    style: Style,
+    usual: [f32; 128],
+}
+
+impl Ruler {
+    pub fn new(style: Style) -> Ruler {
+        let mut ruler = Ruler { style, usual: [0.0; 128] };
+        ruler.usual = std::array::from_fn(|at| ruler.measure(at as u8 as char));
+        ruler
+    }
+
+    fn measure(&self, letter: char) -> f32 {
+        LETTERS.with_borrow_mut(|letters| {
+            let font = letters.font(self.style.face);
+            font.width(font.glyph(letter)) * self.style.size as f32 / 100.0
+        })
+    }
+
+    pub fn width(&self, letter: char) -> f32 {
+        self.usual.get(letter as usize).copied().unwrap_or_else(|| self.measure(letter))
+    }
+}
+
 /// `text`, or as much of its start as there's room for.
 pub fn shortened(text: &str, style: Style, room: i32) -> String {
     if width(text, style) <= room {
@@ -422,17 +458,29 @@ fn put(to: &mut Picture, letter: &Letter, x: i32, y: i32, colour: u32, clip: Are
 /// Write `text` in a line whose top left corner is (`x`, `y`): what's in
 /// `clip` of it.
 pub fn write(to: &mut Picture, x: i32, y: i32, text: &str, style: Style, colour: u32, clip: Area) {
+    write_on(to, (x, y), 0.0, text, style, colour, clip);
+}
+
+/// The same, but it begins `at` so far into the line.
+pub fn write_on(to: &mut Picture, (x, y): (i32, i32), mut at: f32, text: &str, style: Style, colour: u32, clip: Area) {
     LETTERS.with_borrow_mut(|letters| {
         let font = letters.font(style.face);
         let size = style.size as f32 / 100.0;
         let base = y + ((style.line as f32 - (font.up + font.down) * size) / 2.0 + font.up * size).round() as i32;
-        let mut at = 0.0f32;
         for character in text.chars() {
             let glyph = font.glyph(character);
             let quarters = (at * PARTS).round() as i32;
-            let letter = letters.letter(style, glyph, quarters.rem_euclid(PARTS as i32) as u8);
-            put(to, &letter, x + quarters.div_euclid(PARTS as i32), base, colour, clip);
             at += font.width(glyph) * size;
+            // (No letter reaches farther than twice its size.)
+            let left = x + quarters.div_euclid(PARTS as i32);
+            let reach = 2 * size as i32;
+            if left > clip.right + reach {
+                break;
+            }
+            if left >= clip.left - reach {
+                let letter = letters.letter(style, glyph, quarters.rem_euclid(PARTS as i32) as u8);
+                put(to, &letter, left, base, colour, clip);
+            }
         }
     });
 }

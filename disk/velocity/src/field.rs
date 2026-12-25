@@ -46,6 +46,13 @@ impl Field {
         Field { room, ..Field::default() }
     }
 
+    pub fn set_room(&mut self, room: i32) {
+        if room != self.room {
+            self.room = room;
+            self.follow();
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }

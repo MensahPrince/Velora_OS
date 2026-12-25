@@ -46,6 +46,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - The desktop itself: two islands at the top (the time and how busy the PC is; Wi-Fi, the battery and turning off), a dock with the programs that slides away, a menu, and settings.
 - Copying and pasting between windows, choosing text in the terminal, and a field to type in for all programs.
 - Equinox, the file manager: folders, copying, moving, renaming, and a Trash with "Undo" (see `velocity.md`). Root's home folder is `/root` now.
+- Meridian, the text editor: notes and code, undo, find and replace, and copies of what isn't saved yet (see `velocity.md`). With it come a text area and a window for opening and saving that other programs can use.
 
 ## Where we are
 
