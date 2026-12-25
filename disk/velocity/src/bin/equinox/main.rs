@@ -23,9 +23,10 @@ use velocity::field::{Did, Field};
 use velocity::files::{self, By, Clash, Entry, Kind, Outcome, Progress, Work, shown, size, why};
 use velocity::icon::{self, Icon};
 use velocity::picture::Area;
+use velocity::search::{self, Search};
 use velocity::settings::{self, Settings};
 use velocity::terminal::keys::{ALT, CONTROL, SHIFT, character};
-use velocity::{clock, sys};
+use velocity::{clock, pins, sys};
 
 const WIDTH: usize = 920;
 const HEIGHT: usize = 574;
@@ -35,12 +36,16 @@ const DOUBLE: Duration = Duration::from_millis(400);
 const NOTE: Duration = Duration::from_secs(8);
 /// What takes less isn't worth telling of.
 const SOON: Duration = Duration::from_millis(300);
+/// A search that takes longer than that shows what it has.
+const PARTLY: Duration = Duration::from_millis(250);
 /// Many changes at once are looked at together.
 const SETTLE: Duration = Duration::from_millis(80);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Place {
     Folder(PathBuf),
+    /// What was found in a folder.
+    Found { folder: PathBuf, words: String },
     Trash,
 }
 
@@ -57,6 +62,11 @@ enum Action {
     NewFolder,
     Hidden,
     Terminal,
+    Pin,
+    Unpin,
+    Info,
+    /// Go to the folder that it was found in.
+    Show,
     CopyHere,
     MoveHere,
     /// Not to copy or move after all; and to stop what's going on.
@@ -79,6 +89,10 @@ impl Action {
             Action::NewFolder => "New folder",
             Action::Hidden => "Show hidden files",
             Action::Terminal => "Open a terminal here",
+            Action::Pin => "Pin to the side",
+            Action::Unpin => "Unpin",
+            Action::Info => "Info",
+            Action::Show => "Show in its folder",
             Action::CopyHere => "Copy here",
             Action::MoveHere => "Move here",
             Action::Cancel => "Cancel",
@@ -96,6 +110,7 @@ impl Action {
             Action::Trash | Action::Erase => "Del",
             Action::NewFolder => "Ctrl N",
             Action::Hidden => "Ctrl H",
+            Action::Info => "Ctrl I",
             Action::CopyHere | Action::MoveHere => "Ctrl V",
             _ => "",
         }
@@ -112,6 +127,9 @@ impl Action {
             Action::NewFolder => &icon::PLUS,
             Action::Hidden => &icon::EYE,
             Action::Terminal => &icon::TERMINAL_SIGN,
+            Action::Pin | Action::Unpin => &icon::PIN,
+            Action::Info => &icon::INFO,
+            Action::Show => &icon::FOLDER_SIGN,
             Action::Cancel | Action::Stop | Action::Undo => return None,
         })
     }
@@ -140,6 +158,9 @@ enum Press {
     Scrollbar,
     /// The name that's being changed; and where its text is.
     Field(Area),
+    /// The field for searching, and where its text is; and to leave it.
+    Seek(Area),
+    EndSeek,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -206,6 +227,18 @@ struct Job {
     since: Instant,
 }
 
+/// What the panel at the right tells.
+#[derive(Clone)]
+struct About {
+    /// The one that it's about, if it's one.
+    entry: Option<Entry>,
+    name: String,
+    what: String,
+    facts: Vec<(&'static str, String)>,
+    /// How a text begins.
+    start: Option<String>,
+}
+
 struct Equinox {
     settings: Settings,
     place: Place,
@@ -222,7 +255,25 @@ struct Equinox {
     stale: Option<Instant>,
     now: i64,
 
+    /// The pinned folders, also those that aren't there now; and how many of
+    /// them are scrolled away.
+    pins: Vec<PathBuf>,
+    pins_shift: usize,
+    /// The one that the menu is about.
+    aimed: Option<PathBuf>,
+
+    /// What's looked for, and whether the keys go there.
+    seek: Field,
+    seeking: bool,
+    search: Option<Search>,
+
+    /// Whether the panel is there, and what it says, until something changes.
+    info: bool,
+    about: RefCell<Option<(Vec<PathBuf>, About)>>,
+
+    /// As pictures; and the same for what's found.
     grid: bool,
+    found_grid: bool,
     hidden: bool,
     by: By,
     backwards: bool,
@@ -297,7 +348,16 @@ impl Equinox {
             watcher: None,
             stale: None,
             now: seconds(),
+            pins: pins::load(),
+            pins_shift: 0,
+            aimed: None,
+            seek: Field::new(draw::SEEK_ROOM),
+            seeking: false,
+            search: None,
+            info: false,
+            about: RefCell::default(),
             grid: true,
+            found_grid: false,
             hidden: false,
             by: By::Name,
             backwards: false,
@@ -342,13 +402,48 @@ impl Equinox {
         (above, below)
     }
 
+    /// The pinned folders that are there.
+    fn pinned(&self) -> Vec<PathBuf> {
+        self.pins.iter().filter(|path| path.is_dir()).cloned().collect()
+    }
+
+    /// Whether a folder can be pinned: not if it's at the side already.
+    fn may_pin(&self, folder: &Path) -> bool {
+        let (above, below) = self.places();
+        !self.pins.iter().any(|pin| pin == folder) && !above.iter().chain(&below).any(|(_, _, place)| matches!(place, Place::Folder(there) if there == folder))
+    }
+
+    /// What a folder is called.
+    fn name_of(&self, folder: &Path) -> String {
+        if folder == files::home() {
+            "Home".into()
+        } else if folder == Path::new("/") {
+            "Velora".into()
+        } else if self.sticks.iter().any(|stick| stick == folder) {
+            self.stick_name(folder)
+        } else {
+            shown(folder)
+        }
+    }
+
+    fn is_grid(&self) -> bool {
+        if let Place::Found { .. } = self.place { self.found_grid } else { self.grid }
+    }
+
     fn stick_name(&self, path: &Path) -> String {
         if self.sticks.len() == 1 { "USB stick".into() } else { format!("USB stick {}", shown(path)) }
     }
 
     /// The way to here, each with its name.
     fn steps(&self) -> Vec<(String, Place)> {
-        let Place::Folder(folder) = &self.place else { return vec![("Trash".into(), Place::Trash)] };
+        let folder = match &self.place {
+            Place::Folder(folder) => folder,
+            Place::Found { folder, .. } => {
+                let found = if self.entries.len() >= search::MOST { "The first 1,000 found" } else { "Found" };
+                return vec![(format!("{found} in {}", self.name_of(folder)), self.place.clone())];
+            }
+            Place::Trash => return vec![("Trash".into(), Place::Trash)],
+        };
         let home = files::home();
         let mut steps = Vec::new();
         for path in folder.ancestors() {
@@ -444,6 +539,7 @@ impl Equinox {
     fn look(&mut self) {
         (self.stale, self.different, self.now) = (None, true, seconds());
         self.counts.borrow_mut().clear();
+        *self.about.borrow_mut() = None;
         // If the folder has gone, the nearest one that's still there.
         if let Place::Folder(folder) = &self.place
             && !folder.is_dir()
@@ -455,17 +551,33 @@ impl Equinox {
         let mut watched = vec![settings.parent().unwrap_or(Path::new("/"))];
         let bin = files::trash().join("files");
         watched.push(match &self.place {
-            Place::Folder(folder) => folder,
+            Place::Folder(folder) | Place::Found { folder, .. } => folder,
             Place::Trash => &bin,
         });
+        let pins = pins::place();
+        watched.extend(pins.parent().filter(|folder| folder.is_dir()));
         // (Before it's read, so that nothing is missed.)
         self.watcher = sys::watch(&watched).ok();
         let found = match &self.place {
             Place::Folder(folder) => files::list(folder, self.hidden),
             Place::Trash => Ok(files::trashed()),
+            // (What was found stays until it's known what there is now.)
+            Place::Found { folder, words } => {
+                self.search = Some(Search::start(folder, words, self.hidden));
+                let old = std::mem::take(&mut self.entries);
+                Ok(old.into_iter().filter(|entry| search::fits(&entry.name, words) && files::is_there(&entry.path)).collect())
+            }
         };
         self.trouble = found.as_ref().err().map(why);
         self.entries = found.unwrap_or_default();
+        self.settle();
+    }
+
+    /// There are other things here now: put them in order, and forget what has
+    /// gone.
+    fn settle(&mut self) {
+        self.different = true;
+        *self.about.borrow_mut() = None;
         files::sort(&mut self.entries, self.by, self.backwards);
         let there: BTreeSet<&PathBuf> = self.entries.iter().map(|entry| &entry.path).collect();
         self.chosen.retain(|path| there.contains(path));
@@ -485,10 +597,19 @@ impl Equinox {
     }
 
     fn layout(&self) -> Layout {
-        Layout::of(self.whole, self.grid)
+        Layout::of(self.whole, self.is_grid(), self.info)
     }
 
     fn arrive(&mut self, place: Place) {
+        self.search = None;
+        let words = if let Place::Found { words, .. } = &place { words.as_str() } else { "" };
+        if self.seek.text().trim() != words {
+            self.seek.choose_all();
+            self.seek.insert(words);
+        }
+        self.seeking = false;
+        // (What was here has nothing to do with what's found.)
+        self.entries.clear();
         self.place = place;
         self.chosen.clear();
         (self.at, self.from, self.shift, self.over) = (None, None, 0, Over::None);
@@ -518,7 +639,126 @@ impl Equinox {
         }
     }
 
+    /// Something else is looked for now.
+    fn seek_again(&mut self) {
+        let words = self.seek.text().trim().to_string();
+        let folder = match &self.place {
+            Place::Folder(folder) | Place::Found { folder, .. } => folder.clone(),
+            Place::Trash => return,
+        };
+        self.different = true;
+        if words.is_empty() {
+            return self.end_seeking(true);
+        }
+        let place = Place::Found { folder, words };
+        if let Place::Folder(_) = self.place {
+            self.go(place);
+        } else if place != self.place {
+            self.place = place;
+            self.shift = 0;
+            self.look();
+        }
+        self.seeking = true;
+    }
+
+    /// Back to the folder that was looked through.
+    fn end_seeking(&mut self, stay_in_field: bool) {
+        self.different = true;
+        if let Place::Found { folder, .. } = self.place.clone() {
+            let place = Place::Folder(folder);
+            // (As if nobody had looked.)
+            self.before.pop_if(|before| *before == place);
+            self.arrive(place);
+        }
+        self.seek.choose_all();
+        self.seek.insert("");
+        self.seeking = stay_in_field;
+    }
+
+    fn begin_seeking(&mut self) {
+        if self.place != Place::Trash {
+            (self.seeking, self.different) = (true, true);
+            self.seek.choose_all();
+        }
+    }
+
+    fn pin(&mut self, change: impl FnOnce(&mut Vec<PathBuf>)) {
+        // (Another window may have changed them.)
+        self.pins = pins::load();
+        change(&mut self.pins);
+        self.different = true;
+        if let Err(error) = pins::save(&self.pins) {
+            self.say(format!("The pinned folders can’t be kept: {}", why(&error)), true, Vec::new());
+        }
+    }
+
+    /// Something has another path now.
+    fn is_now(&mut self, from: &Path, to: &Path) {
+        if self.pins.iter().any(|pin| pin.starts_with(from)) {
+            self.pin(|all| _ = pins::follow(all, from, to));
+        }
+    }
+
+    /// What the panel at the right says: about what's chosen, or about the
+    /// folder.
+    fn about(&self) -> About {
+        let chosen = self.chosen_entries();
+        let key: Vec<PathBuf> = chosen.iter().map(|entry| entry.path.clone()).collect();
+        if let Some((_, about)) = self.about.borrow().as_ref().filter(|(known, _)| *known == key) {
+            return about.clone();
+        }
+        let when = |seconds: i64| clock::when(seconds, self.now, self.settings.zone, self.settings.twelve_hours);
+        let about = match &chosen[..] {
+            [entry] => {
+                let (what, start) = files::describe(entry);
+                let mut facts = vec![if entry.folder { ("Holds", self.count(entry)) } else { ("Size", size(entry.size)) }];
+                facts.push((if entry.from.is_some() { "Thrown away" } else { "Changed" }, when(entry.changed)));
+                let parent = entry.from.as_ref().unwrap_or(&entry.path).parent().map(|folder| self.name_of(folder)).unwrap_or_default();
+                facts.push((if entry.from.is_some() { "Was in" } else { "Folder" }, parent));
+                if let Ok(to) = fs::read_link(&entry.path) {
+                    facts.push(("Leads to", to.to_string_lossy().chars().map(|one| if one.is_control() { '\u{FFFD}' } else { one }).collect()));
+                }
+                if entry.from.is_none() {
+                    facts.push(("You may", files::may(&entry.path).into()));
+                }
+                About { entry: Some(entry.clone()), name: entry.name.clone(), what, facts, start }
+            }
+            [] => {
+                let (name, what) = match &self.place {
+                    Place::Folder(folder) => (self.name_of(folder), "Folder"),
+                    Place::Found { folder, .. } => (self.name_of(folder), "The folder that’s looked through"),
+                    Place::Trash => ("Trash".into(), "What was thrown away"),
+                };
+                let mut facts = vec![(if let Place::Found { .. } = self.place { "Found" } else { "Holds" }, many(self.entries.len()))];
+                if let Place::Folder(folder) = &self.place {
+                    if let Some(parent) = folder.parent().filter(|_| *folder != files::home()) {
+                        facts.push(("Folder", self.name_of(parent)));
+                    }
+                    facts.push(("You may", files::may(folder).into()));
+                }
+                About { entry: None, name, what: what.into(), facts, start: None }
+            }
+            several => {
+                let folders = several.iter().filter(|entry| entry.folder).count();
+                let mut facts = Vec::new();
+                if folders > 0 {
+                    facts.push(("Folders", folders.to_string()));
+                }
+                if folders < several.len() {
+                    facts.push(("Files", (several.len() - folders).to_string()));
+                    facts.push(("Their size", size(several.iter().map(|entry| entry.size).sum())));
+                }
+                About { entry: None, name: many(several.len()), what: "Chosen".into(), facts, start: None }
+            }
+        };
+        *self.about.borrow_mut() = Some((key, about.clone()));
+        about
+    }
+
     fn up(&mut self) {
+        if let Place::Found { .. } = self.place {
+            return self.end_seeking(false);
+        }
         let Place::Folder(folder) = self.place.clone() else { return };
         if let Some(above) = folder.parent() {
             self.go(Place::Folder(above.into()));
@@ -579,6 +819,14 @@ impl Equinox {
     fn finish_job(&mut self) {
         let Some(job) = self.job.take_if(|job| job.thread.is_finished()) else { return };
         let outcome = job.thread.join().unwrap_or_default();
+        if let Work::Put { what, moving: true, .. } = &job.work {
+            // (Nothing is said of which became which, but the name tells.)
+            for from in what.iter().filter(|from| !files::is_there(from)) {
+                if let Some(to) = outcome.done.iter().find(|to| to.file_name() == from.file_name()) {
+                    self.is_now(from, to);
+                }
+            }
+        }
         self.look();
         let done: Vec<PathBuf> = outcome.done.iter().filter(|path| self.entries.iter().any(|entry| entry.path == **path)).cloned().collect();
         if let Some(first) = done.first() {
@@ -664,6 +912,34 @@ impl Equinox {
                     self.run("terminal", &[], &folder);
                 }
             }
+            Action::Pin => {
+                let folder = match (&self.chosen_entries()[..], &self.place) {
+                    ([entry], _) if entry.folder => entry.path.clone(),
+                    ([], Place::Folder(folder)) => folder.clone(),
+                    _ => return,
+                };
+                self.pin(|pins| if !pins.contains(&folder) { pins.push(folder) });
+            }
+            Action::Unpin => {
+                if let Some(folder) = self.aimed.take() {
+                    self.pin(|pins| pins.retain(|pin| *pin != folder));
+                }
+            }
+            Action::Info => {
+                self.info = !self.info;
+                if let Some(index) = self.index(&self.at) {
+                    self.shift = self.layout().to_see(index, self.shift);
+                }
+                self.shift = self.shift.min(self.layout().most(self.entries.len()));
+            }
+            Action::Show => {
+                if let [entry] = &self.chosen_entries()[..]
+                    && let Some(folder) = entry.path.parent()
+                {
+                    self.go(Place::Folder(folder.into()));
+                    self.choose_only(&entry.path);
+                }
+            }
             Action::CopyHere | Action::MoveHere => self.put_here(),
             Action::Cancel => self.carried = None,
             Action::Stop => {
@@ -717,6 +993,7 @@ impl Equinox {
         let mut field = Field::new(room);
         field.insert(&entry.name);
         field.choose(0, files::stem(&entry.name, entry.folder));
+        self.seeking = false;
         self.over = Over::Naming(Naming { path: entry.path, field, fault: None });
         self.different = true;
     }
@@ -742,6 +1019,7 @@ impl Equinox {
         }
         match files::rename(&naming.path, naming.field.text()) {
             Ok(path) => {
+                self.is_now(&naming.path, &path);
                 self.look();
                 self.choose_only(&path);
             }
@@ -751,6 +1029,8 @@ impl Equinox {
 
     fn open_menu(&mut self, at: (i32, i32)) {
         let trash = self.place == Place::Trash;
+        self.aimed = None;
+        let found = matches!(self.place, Place::Found { .. });
         let here = self.carried.as_ref().map(|(_, moving)| if *moving { Action::MoveHere } else { Action::CopyHere });
         let actions = match (self.chosen.len(), trash) {
             (0, true) if self.entries.is_empty() => return,
@@ -759,11 +1039,28 @@ impl Equinox {
             (0, false) => {
                 let mut actions = vec![Some(Action::NewFolder)];
                 actions.extend(here.map(Some));
-                actions.extend([None, Some(Action::Hidden), Some(Action::Terminal)]);
+                if found {
+                    actions = vec![Some(Action::Hidden)];
+                } else {
+                    actions.extend([None, Some(Action::Hidden), Some(Action::Terminal)]);
+                    if matches!(&self.place, Place::Folder(folder) if self.may_pin(folder)) {
+                        actions.push(Some(Action::Pin));
+                    }
+                }
+                actions.extend([None, Some(Action::Info)]);
                 actions
             }
-            (1, false) => vec![Some(Action::Open), Some(Action::Rename), None, Some(Action::Copy), Some(Action::Move), None, Some(Action::Trash)],
-            _ => vec![Some(Action::Copy), Some(Action::Move), None, Some(Action::Trash)],
+            (1, false) => {
+                let mut actions = vec![Some(Action::Open), Some(Action::Rename)];
+                actions.extend(found.then_some(Some(Action::Show)));
+                actions.extend([None, Some(Action::Copy), Some(Action::Move)]);
+                if self.chosen_entries().iter().any(|entry| entry.folder && self.may_pin(&entry.path)) {
+                    actions.push(Some(Action::Pin));
+                }
+                actions.extend([None, Some(Action::Info), Some(Action::Trash)]);
+                actions
+            }
+            _ => vec![Some(Action::Copy), Some(Action::Move), None, Some(Action::Info), Some(Action::Trash)],
         };
         self.over = Over::Menu { at, actions, reached: None };
         self.different = true;
@@ -780,6 +1077,15 @@ impl Equinox {
             naming.field.press(x - area.left, self.held & SHIFT != 0);
             self.in_field = Some(*area);
             return;
+        }
+        if let (Press::Seek(area), Over::None, false) = (&press, &self.over, right) {
+            self.seeking = true;
+            self.seek.press(x - area.left, self.held & SHIFT != 0);
+            self.in_field = Some(*area);
+            return;
+        }
+        if !matches!(press, Press::Nothing) {
+            self.seeking = false;
         }
         // Elsewhere, so the name is done. (That may move things.)
         if matches!(self.over, Over::Naming(_)) {
@@ -827,12 +1133,17 @@ impl Equinox {
                 }
             }
             Press::Away => self.over = Over::None,
+            Press::Go(Place::Folder(folder)) if right && self.pins.contains(&folder) => {
+                self.aimed = Some(folder);
+                self.over = Over::Menu { at: (x, y), actions: vec![Some(Action::Unpin)], reached: None };
+            }
             _ if right => {}
+            Press::EndSeek => self.end_seeking(false),
             Press::Go(place) => self.go(place),
             Press::Back => self.back(false),
             Press::On => self.back(true),
             Press::Grid(grid) => {
-                self.grid = grid;
+                if let Place::Found { .. } = self.place { self.found_grid = grid } else { self.grid = grid }
                 let index = self.index(&self.at).unwrap_or(0);
                 self.shift = self.layout().to_see(index, 0);
             }
@@ -860,6 +1171,9 @@ impl Equinox {
             self.different = true;
         } else if let (Some(area), Over::Naming(naming)) = (self.in_field, &mut self.over) {
             naming.field.press(x - area.left, true);
+            self.different = true;
+        } else if let (Some(area), true) = (self.in_field, self.seeking) {
+            self.seek.press(x - area.left, true);
             self.different = true;
         } else if before != Some(self.under(x, y)) {
             self.different = true;
@@ -957,6 +1271,9 @@ impl Equinox {
             }
             Over::None => {}
         }
+        if self.seeking {
+            return self.key_in_search(code);
+        }
         let (columns, page) = (self.layout().columns as isize, self.layout().page() as isize);
         if self.held & ALT != 0 {
             match code {
@@ -975,6 +1292,8 @@ impl Equinox {
                 Some('v') if self.carried.is_some() => self.act(Action::CopyHere),
                 Some('n') => self.act(Action::NewFolder),
                 Some('h') => self.act(Action::Hidden),
+                Some('i') => self.act(Action::Info),
+                Some('f') => self.begin_seeking(),
                 Some('z') if self.note.as_ref().is_some_and(|note| !note.undo.is_empty()) => self.act(Action::Undo),
                 _ => {}
             }
@@ -983,8 +1302,8 @@ impl Equinox {
         match code {
             UP => self.step(-columns),
             DOWN => self.step(columns),
-            LEFT if self.grid => self.step(-1),
-            RIGHT if self.grid => self.step(1),
+            LEFT if self.is_grid() => self.step(-1),
+            RIGHT if self.is_grid() => self.step(1),
             HOME => self.step(isize::MIN),
             END => self.step(isize::MAX),
             PAGE_UP => self.step(-page),
@@ -1004,6 +1323,9 @@ impl Equinox {
             ESCAPE => {
                 // One thing after the other.
                 if self.note.take().is_none() && self.carried.take().is_none() {
+                    if self.chosen.is_empty() && matches!(self.place, Place::Found { .. }) {
+                        self.end_seeking(false);
+                    }
                     self.chosen.clear();
                 }
             }
@@ -1016,11 +1338,67 @@ impl Equinox {
         None
     }
 
+    /// It has been searching for a while.
+    fn is_long(&self) -> bool {
+        self.search.as_ref().is_some_and(|search| search.since.elapsed() >= PARTLY)
+    }
+
+    /// The keys go to the field for searching, but those that move go through
+    /// what's found.
+    fn key_in_search(&mut self, code: u32) -> Option<Did> {
+        let page = self.layout().page() as isize;
+        let columns = self.layout().columns as isize;
+        let control = self.held & CONTROL != 0;
+        match (code, character(code, 0)) {
+            (ESCAPE, _) => self.end_seeking(false),
+            (TAB, _) => self.seeking = false,
+            (UP | DOWN | PAGE_UP | PAGE_DOWN, _) => self.step(match code { UP => -columns, DOWN => columns, PAGE_UP => -page, _ => page }),
+            (ENTER | ENTER_TOO, _) => {
+                // The first one, if nobody says which.
+                if self.chosen.is_empty() && matches!(self.place, Place::Found { .. }) {
+                    self.step(0);
+                }
+                if !self.chosen.is_empty() {
+                    self.act(Action::Open);
+                }
+            }
+            (_, Some('f')) if control => self.seek.choose_all(),
+            (_, Some('i')) if control => self.act(Action::Info),
+            (_, Some('h')) if control => self.act(Action::Hidden),
+            _ => {
+                let did = self.seek.key(code, self.held);
+                if matches!(did, Did::Changed | Did::Cut(_)) {
+                    self.seek_again();
+                }
+                return Some(did);
+            }
+        }
+        None
+    }
+
+    /// What has been found meanwhile.
+    fn take_found(&mut self) {
+        let Some(search) = &self.search else { return };
+        let (done, found) = (search.is_done(), search.found());
+        // Until it's done there's never less to see than before.
+        if done || search.since.elapsed() >= PARTLY && found.len() > self.entries.len() {
+            self.entries = found;
+            self.settle();
+            self.shift = self.shift.min(self.layout().most(self.entries.len()));
+        }
+        if done {
+            self.search = None;
+        }
+    }
+
     /// What has to be done now and then, and when it's time to look again.
     fn tick(&mut self) -> Duration {
         self.finish_job();
+        self.take_found();
         self.started.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-        if self.stale.is_some_and(|when| when.elapsed() >= SETTLE) {
+        // (If things always changed, a search would never come to its end.)
+        if self.search.is_none() && self.stale.is_some_and(|when| when.elapsed() >= SETTLE) {
+            self.pins = pins::load();
             let settings = Settings::load();
             self.settings = settings;
             self.look();
@@ -1037,6 +1415,12 @@ impl Equinox {
             // (It says how far it is.)
             self.different |= job.since.elapsed() >= SOON;
             return Duration::from_millis(if job.since.elapsed() < SOON { 20 } else { 150 });
+        }
+        if let Some(search) = &self.search {
+            // (Only a long one is worth a word: see `draw`.)
+            let long = search.since.elapsed();
+            self.different |= (PARTLY..PARTLY + SETTLE).contains(&long);
+            return Duration::from_millis(if long < PARTLY { 10 } else { 50 });
         }
         if self.stale.is_some() { SETTLE } else { Duration::from_secs(2) }
     }
@@ -1096,7 +1480,11 @@ fn run() -> std::io::Result<()> {
                 }
             }
             Some(Event::Wheel(up)) => {
-                if matches!(equinox.over, Over::None | Over::Naming(_)) {
+                if draw::is_side(equinox.mouse) {
+                    let last = equinox.pinned().len().saturating_sub(1);
+                    equinox.pins_shift = equinox.pins_shift.saturating_add_signed(-up.signum() as isize).min(last);
+                    equinox.different = true;
+                } else if matches!(equinox.over, Over::None | Over::Naming(_)) {
                     let most = equinox.layout().most(equinox.entries.len());
                     equinox.shift = (equinox.shift - up.signum() * 60).clamp(0, most);
                     equinox.different = true;
@@ -1112,6 +1500,9 @@ fn run() -> std::io::Result<()> {
                 if let Over::Naming(naming) = &mut equinox.over {
                     naming.field.insert(&text);
                     equinox.check_name();
+                } else if equinox.seeking {
+                    equinox.seek.insert(&text);
+                    equinox.seek_again();
                 }
             }
             Some(Event::Held(held)) => equinox.held = held,

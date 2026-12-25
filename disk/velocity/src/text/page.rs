@@ -577,7 +577,7 @@ fn step(x: f32, letter: char, ruler: &Ruler) -> f32 {
 
 /// Where a line has to go on in the next row, to fit into `room`: before a
 /// word if possible. What's empty at the end of a row may stick out.
-fn fold(line: &str, room: f32, ruler: &Ruler) -> Vec<u32> {
+pub fn fold(line: &str, room: f32, ruler: &Ruler) -> Vec<u32> {
     let mut folds = Vec::new();
     let mut x = 0.0;
     // Where this row began, the last word in it, and where one looks now.

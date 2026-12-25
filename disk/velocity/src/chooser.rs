@@ -141,7 +141,7 @@ impl Chooser {
     fn is_text(&mut self, index: usize) -> bool {
         let entry = &self.entries[index];
         // (Reading what the system tells there may have to wait for something.)
-        let told = ["/proc", "/sys", "/dev"].iter().any(|place| entry.path.starts_with(place));
+        let told = files::is_told(&entry.path);
         entry.folder || *self.texts.entry(entry.path.clone()).or_insert_with(|| told || files::kind(&entry.path).map_or(true, |kind| kind == Kind::Text))
     }
 
