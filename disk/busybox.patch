@@ -1,0 +1,79 @@
+Changes to BusyBox 1.36.1 for Velora, applied by scripts/build-busybox.sh.
+They're under BusyBox's own licence, the GPL version 2.
+
+- The shell keeps what's typed when the window's size changes. It took the
+  signal for an interruption, and began a new prompt.
+- A long command goes on on the next line without a line's end, so that the
+  terminal can wrap it anew.
+- `clear` also empties what one can scroll back to, as on Linux.
+
+diff -ru a/console-tools/clear.c b/console-tools/clear.c
+--- a/console-tools/clear.c
++++ b/console-tools/clear.c
+@@ -28,6 +28,6 @@
+ int clear_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int clear_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
+ {
+-	/* home; clear to the end of screen */
+-	return full_write1_str(ESC"[H" ESC"[J") != 6;
++	/* home; clear the screen; forget what scrolled away, as ncurses' clear does */
++	return full_write1_str(ESC"[H" ESC"[2J" ESC"[3J") != 11;
+ }
+diff -ru a/libbb/lineedit.c b/libbb/lineedit.c
+--- a/libbb/lineedit.c
++++ b/libbb/lineedit.c
+@@ -170,6 +170,7 @@
+ 	unsigned SIGWINCH_saved;
+ 	volatile unsigned SIGWINCH_count;
+ 	volatile smallint ok_to_redraw;
++	volatile smallint redrawn;
+ #endif
+ 
+ #if ENABLE_FEATURE_EDITING_VI
+@@ -413,7 +414,9 @@
+ /* Put 'command_ps[cursor]', cursor++.
+  * Advance cursor on screen. If we reached right margin, scroll text up
+  * and remove terminal margin effect by printing 'next_char' */
+-#define HACK_FOR_WRONG_WIDTH 1
++/* Off: with it the terminal can't know that it's one line, which it wraps
++ * anew when the window's width changes */
++#define HACK_FOR_WRONG_WIDTH 0
+ static void put_cur_glyph_and_inc_cursor(void)
+ {
+ 	CHAR_T c = command_ps[cursor];
+@@ -2143,10 +2146,10 @@
+ 	int new_y;
+ 
+ 	cmdedit_termw = get_terminal_width(STDIN_FILENO);
+-	/* new y for current cursor */
++	/* new y for current cursor: terminals wrap the line anew by themselves */
+ 	new_y = (cursor + cmdedit_prmt_len) / cmdedit_termw;
+ 	/* redraw */
+-	redraw((new_y >= cmdedit_y ? new_y : cmdedit_y), command_len - cursor);
++	redraw(new_y, command_len - cursor);
+ }
+ 
+ static void win_changed(int nsig UNUSED_PARAM)
+@@ -2156,6 +2159,7 @@
+ 		int sv_errno = errno;
+ 		cmdedit_setwidth();
+ 		fflush_all();
++		S.redrawn = 1;
+ 		errno = sv_errno;
+ 	} else {
+ 		/* Signal main loop that redraw is necessary */
+@@ -2197,6 +2201,14 @@
+ 			IF_FEATURE_EDITING_WINCH(S.ok_to_redraw = 0;)
+ 			if (errno != EINTR)
+ 				break;
++#if ENABLE_FEATURE_EDITING_WINCH
++			/* Only the window's size changed, and that's dealt with:
++			 * no reason to give up the line */
++			if (S.redrawn && bb_got_signal == 0) {
++				S.redrawn = 0;
++				continue;
++			}
++#endif
+ 			if (state->flags & LI_INTERRUPTIBLE) {
+ 				/* LI_INTERRUPTIBLE bails out on EINTR,
+ 				 * but nothing really guarantees that bb_got_signal

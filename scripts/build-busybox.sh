@@ -20,6 +20,14 @@ if [ ! -d "busybox-$VERSION" ]; then
 fi
 cd "busybox-$VERSION"
 
+# Ours, unless they're in already from the last time.
+changes=$repo/disk/busybox.patch
+if patch -p1 --dry-run -sfN <"$changes" >/dev/null; then
+    patch -p1 -N <"$changes"
+else
+    patch -p1 --dry-run -sfR <"$changes" >/dev/null || { echo "disk/busybox.patch doesn't fit: remove $PWD and try again" >&2; exit 1; }
+fi
+
 make defconfig >/dev/null
 # Static (Velora has no dynamic linker). `tc` doesn't build against
 # current kernel headers.

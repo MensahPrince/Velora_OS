@@ -155,7 +155,7 @@ velora_os/
 │   ├── less, vi                 BusyBox's, as files in /bin for programs that run them by name
 │   └── shutdown                 The `shutdown` command (a shell script, put in /bin)
 ├── font/                  The console's font, Spleen (BSD licence), and the desktop's, Adwaita Sans and Mono (OFL)
-├── scripts/build-busybox.sh  Builds a static BusyBox into disk/busybox
+├── scripts/build-busybox.sh  Builds a static BusyBox into disk/busybox, with the changes in disk/busybox.patch
 ├── scripts/build-curl.sh     Builds a static curl with TLS into disk/curl
 ├── scripts/build-git.sh      Builds a static git with HTTPS into disk/git*
 ├── scripts/build-ssh.sh      Builds static OpenSSH programs into disk/ssh/

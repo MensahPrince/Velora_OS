@@ -115,21 +115,24 @@ If a program doesn't answer, the second click on its cross, at least two seconds
 
 - **Looking back:** the wheel, or Shift+PageUp and Shift+PageDown, through the last 5,000 lines.
 - **The mouse** goes to programs that ask for it, such as Neovim.
-- **Changing the window's size** changes the terminal's, and programs are told.
+- **Changing the window's size** changes the terminal's, and programs are told. Long lines are wrapped anew for the new width, as in Linux's terminals, and what's typed stays.
+- **`clear`** empties the window and what one could scroll back to, as on Linux. Ctrl+L empties only the window.
 - **What it says it is:** `xterm-256color`, with any colour. Neovim, tmux and machines reached with `ssh` know that kind. The text screen is still a `linux` terminal.
+
+**The shell had a part in this.** BusyBox took the signal that the window's size changed for an interruption, so each step of pulling a window dropped what was typed and began a new prompt. Its `clear` also left what had scrolled away. `disk/busybox.patch` mends both, and `scripts/build-busybox.sh` applies it.
 
 How it's built, in `disk/velocity/src/terminal`: `mod.rs` is the screen of characters, `read.rs` understands what programs write, `keys.rs` knows what keys and the mouse send, and `paint.rs` draws only what changed. `bin/terminal.rs` joins them to a window and a pty.
 
 ### Not there yet
 
 - Selecting text with the mouse, copying and pasting.
-- Long lines aren't wrapped anew when the window gets narrower. What doesn't fit is hidden, and comes back when it's wide again.
 - Keyboards other than US ones, italics, and other letter sizes. Letters the font lacks, such as Chinese ones, show as ■.
 
 ### Tests
 
 - **900 random mixtures of text and escape sequences,** each also given to tmux, comparing the screens. The 22 that differ were looked at: they come from how tmux stores tabs, or are rare cases where this follows xterm.
 - **83 MB of garbage** with random sizes: no crash.
+- **Changing the size:** 200 commands of random length, half typed, each with the window pulled through 12 random widths. Nothing was lost, doubled or eaten.
 - **On Velora in QEMU,** checked in pictures: colours, Neovim (also with its window pulled larger and filling the screen), tmux, Ctrl+C on a program that never stops, a held key, the wheel, and that nothing is left running after the window is closed. `cat` of 29,000 lines takes 0.03 s.
 - **On a real PC:** the HP (2026-12-25).
 
