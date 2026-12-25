@@ -85,7 +85,7 @@ None at the moment.
      - One thing to fix first: Linux waits up to 1 second for a touchpad to acknowledge a reset, and Velora 0.3 seconds (`send` in `src/mouse.rs`). A slow PS/2 touchpad would then be reported as "none" too.
      - If it's I2C, it takes four parts: finding it in the ACPI tables (which means running their code), the I2C controller, its interrupt, and its format. That's much more than a USB mouse.
   3. **Order:** USB mice first, since one driver serves both laptops, then the HP's touchpad. The ThinkPad's touchpad and red stick are on PS/2, and still to be tried.
-- **USB** (`usb.md`): the controller (xHCI) works in QEMU, and says what's plugged in, and reads sticks and the files on them (`/usb`). Next is writing to them, then hubs, keyboards and mice.
+- **USB** (`usb.md`): the controller (xHCI) works in QEMU, and says what's plugged in, and reads sticks and the files on them (`/usb`), behind hubs too. Next is writing to them, then keyboards and mice.
 
 ## Programs from Linux distributions
 

@@ -5,6 +5,7 @@
 //   ring.rs       the lists in memory by which the controller is talked to
 //   ports.rs      the controller's ports
 //   describe.rs   what a device says about itself
+//   hub.rs        what hubs say, and how they're asked
 //   storage.rs    sticks: their commands, and reading them
 //   files.rs      the files on them, in /usb
 //   xhci.rs       the controller itself, and the devices' addresses
@@ -20,6 +21,7 @@
 
 pub mod describe;
 pub mod files;
+pub mod hub;
 pub mod ports;
 pub mod ring;
 pub mod storage;

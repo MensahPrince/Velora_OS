@@ -167,6 +167,34 @@ pub fn storage(bytes: &[u8], speed: u32) -> Option<Storage> {
     Some(Storage { configuration, interface: interface?, gives: find(true)?, takes: find(false)? })
 }
 
+/// Where a hub reports what has changed at its ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watch {
+    pub configuration: u8,
+    pub address: u8,
+    pub packet: u32,
+    /// How often it wants to be asked, in its own way of saying it.
+    pub interval: u8,
+}
+
+pub fn hub(bytes: &[u8]) -> Option<Watch> {
+    let configuration = *bytes.get(5)?;
+    let mut inside = false;
+    for block in blocks(bytes) {
+        match block[1] {
+            INTERFACE if inside => break,
+            INTERFACE => inside = block.len() >= 9 && block[3] == 0 && block[5] == 0x09,
+            // (One that gives, and only now and then.)
+            ENDPOINT if inside && block.len() >= 7 && block[3] & 0b11 == 3 && block[2] & 0x80 != 0 && block[2] & 0xF != 0 => {
+                let packet = number(block, 4) as u32 & 0x7FF;
+                return (1..=1024).contains(&packet).then_some(Watch { configuration, address: block[2] & 0x8F, packet, interval: block[6] });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The first language it has texts in, from its text number 0.
 pub fn language(bytes: &[u8]) -> Option<u16> {
     (bytes.len() >= 4 && bytes[0] >= 4 && bytes[1] == TEXT).then(|| number(bytes, 2))

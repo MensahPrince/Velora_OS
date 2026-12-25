@@ -1,6 +1,6 @@
 # USB: what it takes
 
-**So far (branch `feat/usb`):** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Of step 3, sticks and the files on them can be read, but not changed. On the ThinkPad (2026-12-24) the commands ran, but no drive showed up, neither the stick nor an old hard disk. What's behind a hub can't be seen yet (step 5), and the stick was in one when Linux was asked, so that may be all it is. A stick straight in the laptop is still to be tried.
+**So far:** steps 1 and 2 of the order below work in QEMU and VirtualBox: Velora says what's plugged in (`usb`). Of step 3, sticks and the files on them can be read, but not changed. Of step 5, hubs work in QEMU (branch `feat/usb-hubs`). On the ThinkPad (2026-12-24) the commands ran, but no drive showed up, neither the stick nor an old hard disk. That was without hubs, and the stick was in one when Linux was asked, so that may be all it is. The ThinkPad is still to be tried again, with the stick in the hub and straight in the laptop.
 
 What follows was a study, before any code (2026-12-24). Linux's and ReactOS's drivers were read as reference only: Velora's own is to be written from the public xHCI and USB specifications, and nothing is copied.
 
@@ -102,7 +102,7 @@ If Velora takes the controller, the firmware can no longer imitate an old keyboa
 - **A device that fails** is tried three times and then left alone. A command or question that isn't answered is taken back, so the controller and the other devices go on.
 - **Why not `lsusb`:** the shell uses BusyBox's own, which reads `/sys`, and Velora has none.
 - **Tried in QEMU:** ten kinds of device, at 12 Mb/s, 480 Mb/s and 5 Gb/s, on both controllers; plugged in and pulled out 66 times, more than there are places; one swapped for another within 30 ms. With a kernel changed for it: a command and a question that aren't answered, and 200 refused ones.
-- **Not there yet:** what's behind a hub (step 5). PCs of about 2012 whose sockets are on the older controller until they're switched over (Intel's 7 series) aren't handled.
+- **Not there yet:** PCs of about 2012 whose sockets are on the older controller until they're switched over (Intel's 7 series) aren't handled.
 
 ## Step 3, first part: reading sticks
 
@@ -133,6 +133,18 @@ They're in `/usb`, by the name of the partition, for as long as the stick is plu
 - **Only to read:** everybody may, and changes are refused with "Read-only file system". Programs can't be started from a stick; copy them first.
 - **Compared with Linux:** volumes of all four kinds with 157 to 160 files each, broken up on purpose. FAT32 and exFAT read with the same checksums and names as Linux reads; FAT12 and FAT16 with the checksums of what was written. `tests/fat.rs` changes every byte of a volume's structures in 17 ways: nothing hangs or stops Velora.
 - **Not there:** NTFS and Linux's own ext4 on sticks, `df` for them, and mapping a file into memory (`mmap`), which few programs insist on.
+
+## Step 5, first part: hubs
+
+They came before writing, because the ThinkPad's stick is behind one. What's in a hub is listed and read like everything else, and messages name its port by the way to it: `5.2.1` is port 1 of the hub in port 2 of the hub in port 5.
+
+- **`hub.rs`:** what hubs say, and how they're asked. It touches no hub, so `tests/usb.rs` plays one.
+- **`xhci/hubs.rs`:** switches a hub on and adds its ports to the controller's own. From there on they're treated alike: a request to the hub takes the place of a register. Up to five hubs, one behind the other.
+- **A hub reports what has changed** by a transfer that always waits there; it isn't asked again and again.
+- **A stick pulled out of a hub in the middle of a read** is noticed by that report. Without it, the read went on for 20 seconds in QEMU, as only the controller's own ports were looked at.
+- **What can't be used** in a hub is cut off there, as it might listen at the address that the next new device has at first.
+- **Tried in QEMU:** both controllers; five hubs in a row; sticks, mice and hubs plugged in and pulled out, full hubs too, and more often than there are places; a stick, and a hub with one, pulled out during a read. All 157 files on FAT12, FAT16 and FAT32 volumes, behind two hubs, with the right checksums.
+- **QEMU can't show:** its hub is an old one, of 12 Mb/s. Faster ones, for USB 3 too, are only tested in what they say, and so is the way by which a fast hub talks to slow devices. The ThinkPad's hub is of that kind.
 
 ## Trying it
 
