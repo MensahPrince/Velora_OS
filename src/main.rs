@@ -134,6 +134,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         _ => serial_println!("[fb]    no display it knows: staying in text mode"),
     }
     velora_os::vga_buffer::enable_scrollback();
+    velora_os::smbios::init(handoff.map(|handoff| handoff.smbios).filter(|address| *address != 0));
     velora_os::acpi::init(handoff.map(|handoff| handoff.acpi).filter(|address| *address != 0));
 
     // The heap exists now, so the (heap-allocated) scancode queue and the
@@ -424,6 +425,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     velora_os::net::init();
     velora_os::usb::init();
     velora_os::i2c::init();
+    velora_os::battery::init();
 
     // The interactive shell. With BusyBox on the disk, that's its `sh`,
     // run (and re-run whenever it exits) by `init_loop` below, a kernel

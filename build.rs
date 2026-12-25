@@ -117,7 +117,7 @@ const MINGW: &str = "x86_64-w64-mingw32-gcc";
 /// Velocity, the desktop (see velocity.md): a crate of its own, and its
 /// programs, which go in /bin.
 const VELOCITY: &str = "disk/velocity";
-const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "pointer", "terminal", "velocity"];
+const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "pointer", "terminal", "velocity", "velofetch"];
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of
@@ -421,6 +421,7 @@ fn build_fs_image(
     tree.dir("dev/input")?;
     tree.dir("dev/usb")?; // and this (src/usb/storage.rs)
     tree.dir("usb")?; // and this (src/usb/files.rs)
+    tree.dir("sys")?; // and this (src/sysfs.rs)
 
     for (stem, name) in DISK_PROGRAMS {
         let object = out_dir.join(format!("{stem}.o"));

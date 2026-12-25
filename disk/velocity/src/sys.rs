@@ -1,10 +1,12 @@
 //! The few system calls that Rust's own library has no name for. They're in
 //! the C library that every program is linked with anyway.
 
-use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 
 unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
@@ -14,6 +16,8 @@ unsafe extern "C" {
     fn poll(descriptors: *mut Poll, count: c_ulong, milliseconds: c_int) -> c_int;
     fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
     fn sendmsg(socket: c_int, message: *const Message, flags: c_int) -> isize;
+    fn statfs(path: *const c_char, answer: *mut [u64; 32]) -> c_int;
+    fn gethostname(name: *mut c_char, length: usize) -> c_int;
     fn recvmsg(socket: c_int, message: *mut Message, flags: c_int) -> isize;
 }
 
@@ -33,6 +37,33 @@ pub fn tell(file: &impl AsRawFd, request: u64, value: u64) -> io::Result<()> {
 /// The request must be one that writes no more than a `T`.
 pub unsafe fn ask<T>(file: &impl AsRawFd, request: u64, answer: &mut T) -> io::Result<()> {
     worked(unsafe { ioctl(file.as_raw_fd(), request, answer as *mut T) }).map(drop)
+}
+
+/// How many bytes are free where `path` is, and how many there are.
+pub fn space(path: &Path) -> Option<(u64, u64)> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // (Its kind, the size of a block, how many there are, and how many are
+    // free; the whole answer is 120 bytes.)
+    let mut answer = [0u64; 32];
+    worked(unsafe { statfs(path.as_ptr(), &mut answer) }).ok()?;
+    let [_, block, all, free, ..] = answer;
+    Some((free.checked_mul(block)?, all.checked_mul(block)?))
+}
+
+/// What this PC calls itself.
+pub fn host() -> Option<String> {
+    let mut name = [0u8; 256];
+    worked(unsafe { gethostname(name.as_mut_ptr() as *mut c_char, name.len() - 1) }).ok()?;
+    let name = CStr::from_bytes_until_nul(&name).ok()?.to_string_lossy().into_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// How wide a terminal is, in letters.
+pub fn columns(terminal: &impl AsRawFd) -> Option<usize> {
+    const SIZE: u64 = 0x5413;
+    let mut size = [0u16; 4];
+    unsafe { ask(terminal, SIZE, &mut size) }.ok()?;
+    Some(size[1] as usize)
 }
 
 /// Leave the terminal that this was started from.

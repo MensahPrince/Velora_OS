@@ -67,6 +67,8 @@ struct Guid(u32, u16, u16, [u8; 8]);
 const GRAPHICS: Guid = Guid(0x9042a9de, 0x23dc, 0x4a38, [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a]);
 const LOADED_IMAGE: Guid = Guid(0x5b1b31a1, 0x9562, 0x11d2, [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 const FILE_SYSTEM: Guid = Guid(0x964e5b22, 0x6459, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+const SMBIOS: Guid = Guid(0xeb9d2d31, 0x2d88, 0x11d3, [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d]);
+const SMBIOS_3: Guid = Guid(0xf2fd1544, 0x9794, 0x4a2c, [0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94]);
 const ACPI_2: Guid = Guid(0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81]);
 
 #[repr(C)]
@@ -320,11 +322,12 @@ fn find_screen(firmware: &Firmware) -> (Screen, u64) {
     (screen, info.stride as u64 * info.height as u64 * 4)
 }
 
-fn find_acpi(firmware: &Firmware) -> u64 {
+/// Where one of the firmware's tables is, or 0.
+fn find_table(firmware: &Firmware, kind: &Guid) -> u64 {
     let system = unsafe { &*firmware.system };
     (0..system.table_count)
         .map(|i| unsafe { &*system.tables.add(i) })
-        .find(|table| (table.kind.0, table.kind.1, table.kind.2, table.kind.3) == (ACPI_2.0, ACPI_2.1, ACPI_2.2, ACPI_2.3))
+        .find(|table| (table.kind.0, table.kind.1, table.kind.2, table.kind.3) == (kind.0, kind.1, kind.2, kind.3))
         .map_or(0, |table| table.table)
 }
 
@@ -571,7 +574,8 @@ extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> Status
         firmware.fail("the firmware uses 5-level page tables");
     }
     let (screen, screen_size) = find_screen(&firmware);
-    let acpi = find_acpi(&firmware);
+    let acpi = find_table(&firmware, &ACPI_2);
+    let smbios = [&SMBIOS_3, &SMBIOS].into_iter().map(|kind| find_table(&firmware, kind)).find(|address| *address != 0).unwrap_or(0);
 
     let (files, files_size) = if STICK { load_files(&firmware, image) } else { (0, 0) };
     if STICK {
@@ -634,7 +638,7 @@ extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> Status
         asm!("cli", options(nomem, nostack));
         old_interrupts();
         (info as *mut BootInfo).write(BootInfo::new(memory_map(map), None, 0, PHYSICAL_OFFSET));
-        ((info + handoff::OFFSET as u64) as *mut Handoff).write(Handoff { magic: handoff::MAGIC, screen, acpi, files, files_size, low_pages: leap });
+        ((info + handoff::OFFSET as u64) as *mut Handoff).write(Handoff { magic: handoff::MAGIC, screen, acpi, smbios, files, files_size, low_pages: leap });
         // No-execute pages.
         const EFER: u32 = 0xC000_0080;
         write_msr(EFER, read_msr(EFER) | 1 << 11);

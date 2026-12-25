@@ -339,7 +339,7 @@ pub fn walk(volume: &mut Volume, who: &Credentials, path: &str, last: Last) -> R
             continue;
         }
         let in_dev = way.len() == 1 && way[0].0 == "dev";
-        if !proc.is_empty() || (way.is_empty() && (part == "proc" || part == "usb")) || (in_dev && (part == "pts" || part == "usb")) {
+        if !proc.is_empty() || (way.is_empty() && (part == "proc" || part == "usb" || part == "sys")) || (in_dev && (part == "pts" || part == "usb")) {
             proc.push(part);
             let more = !parts.is_empty();
             if (more || last == Last::Follow || (last == Last::Keep && slash))

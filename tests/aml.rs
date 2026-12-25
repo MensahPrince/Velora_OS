@@ -2,7 +2,8 @@
 // aml.rs (test)
 // The programs in the firmware's tables (src/aml.rs): instructions, names,
 // fields, and tables that make no sense. The programs are written out as
-// they're compiled. (The interpreter was compared with ACPICA's, Intel's
+// they're compiled. And what else is known about a PC: its name (src/smbios.rs)
+// and the files in /sys (src/sysfs.rs). (The interpreter was compared with ACPICA's, Intel's
 // own, on a real laptop's tables: see touchpad.md.)
 // ============================================================
 
@@ -19,7 +20,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
+use velora_os::aml::battery;
 use velora_os::aml::resources::{self, Resource};
+use velora_os::procfs::Node;
+use velora_os::{smbios, sysfs};
 use velora_os::aml::{self, identity, integer, Machine, Outcome, Programs, Value};
 
 entry_point!(main);
@@ -174,4 +178,68 @@ fn resources_of_a_touchpad() {
     for end in 0..all.len() {
         assert!(resources::read(&all[..end]).len() <= 3);
     }
+}
+
+#[test_case]
+fn batteries() {
+    // OLD has _BIF, in mAh, with a current below 0, and _BST only names what's
+    // left, LEFT. NEW has _BIX, in mWh, and doesn't know its rate. ODD's lists
+    // are none.
+    const TABLE: &[u8] = b"[\x82O\x04OLD_\x08LEFT\x0B4\x08\x08_BIF\x12(\x0D\x01\x0B0\x11\x0B\xA0\x0F\x01\x0B\x5C+\x00\x00\x00\x00\x0DHT03XL  \x00\x0D1\x00\x0DLION\x00\x0DHP\x00\x08_BST\x12\x0D\x04\x01\x0B\x18\xFCLEFT\x0B\x88,[\x82N\x04NEW_\x08_BIX\x12-\x15\x01\x00\x0BP\xC3\x0B\xC8\xAF\x01\x0B(<\x00\x00\x0A{\x00\x00\x00\x00\x00\x00\x00\x0DNEW\x00\x0D2\x00\x0DLiP\x00\x0DACME\x00\x00\x08_BST\x12\x0F\x04\x0A\x02\x0C\xFF\xFF\xFF\xFF\x0B0u\x0B\x1C>[\x82\x15ODD_\x08_BIF\x12\x03\x01\x01\x08_BST\x0A\x07";
+    let mut programs = load(TABLE);
+    assert_eq!(programs.complaints, Vec::<String>::new());
+    let mut ask = |name: &str| {
+        let node = programs.node(0, name).unwrap();
+        let about = battery::about(&mut programs, node).unwrap();
+        let state = battery::state(&mut programs, node, &about);
+        (about, state)
+    };
+    let (about, state) = ask("OLD");
+    let state = state.unwrap();
+    assert_eq!((about.watts, about.full, about.model.as_str(), about.maker.as_str()), (false, Some(4000), "HT03XL", "HP"));
+    assert_eq!((state.discharging, state.charging, state.rate, state.left), (true, false, Some(1000), Some(2100)));
+    assert_eq!(battery::percent(&about, &state), Some(53));
+    let (about, state) = ask("NEW");
+    let state = state.unwrap();
+    assert_eq!((about.watts, about.full, about.cycles, about.kind.as_str()), (true, Some(45000), Some(123), "LiP"));
+    assert_eq!((state.charging, state.rate, battery::percent(&about, &state)), (true, None, Some(67)));
+    let (about, state) = ask("ODD");
+    assert!(about.full.is_none() && state.is_err());
+    // Cut short anywhere, it does no harm.
+    for end in 0..TABLE.len() {
+        let mut programs = load(&TABLE[..end]);
+        for device in programs.devices() {
+            if let Ok(about) = battery::about(&mut programs, device) {
+                let _ = battery::state(&mut programs, device, &about);
+            }
+        }
+    }
+}
+
+#[test_case]
+fn ports_of_a_controller() {
+    // The embedded controller's two, one in each way that there is.
+    assert_eq!(resources::read(b"\x47\x01\x62\x00\x62\x00\x01\x01\x4B\x66\x00\x01\x79\x00"), [Resource::Port(0x62), Resource::Port(0x66)]);
+}
+
+#[test_case]
+fn reads_what_the_pc_is_called() {
+    let table = b"\x00\x09\0\0\x01\x02\0\0\x00Maker\x001.0\0\0\x20\x04\0\0\0\0\x01\x08\0\0\x01\x03\0\x02ACME \0x\0Laptop 3\0\0\x7F\x04\0\0\0\0";
+    let found = smbios::names(table);
+    let text = |name: &str| found.iter().find(|(known, _)| *known == name).map(|(_, text)| text.as_str());
+    assert_eq!((text("bios_vendor"), text("bios_version"), text("bios_date")), (Some("Maker"), Some("1.0"), None));
+    assert_eq!((text("sys_vendor"), text("product_name"), text("product_version")), (Some("ACME"), Some("Laptop 3"), None));
+    // Cut short anywhere, it does no harm.
+    (0..table.len()).for_each(|end| drop(smbios::names(&table[..end])));
+}
+
+#[test_case]
+fn finds_files_and_directories() {
+    let files = [("a/b/one", "1"), ("a/b/two", "2"), ("a/c/one", "3")].map(|(name, value)| (String::from(name), String::from(value)));
+    let count = |path| match sysfs::find(&files, path) {
+        Some(Node::Dir(entries)) => entries.len(),
+        Some(Node::File(bytes)) => 100 + bytes[0] as usize,
+        _ => 0,
+    };
+    assert_eq!(["", "a", "a/b", "a/b/two", "a/bb", "a/b/one/x"].map(count), [1, 2, 2, 100 + b'2' as usize, 0, 0]);
 }

@@ -943,8 +943,9 @@ pub fn init() {
     // The boot thread: no stack to allocate, it's already running on one.
     // `stack_pointer` is never read for it until the first time it's
     // switched *away* from, at which point `schedule` fills in a real
-    // value.
-    threads[0] = Some(Thread { idle: true, ..Thread::new(0, core::ptr::null_mut(), 0, None, None, None) });
+    // value. It stays on this core, whose idle thread it becomes: another
+    // that took it would leave this one with nothing to run.
+    threads[0] = Some(Thread { idle: true, affinity: 1 << this_core::number(), ..Thread::new(0, core::ptr::null_mut(), 0, None, None, None) });
     // Slot 0's own first (and only) generation — every other slot starts
     // at 0, meaning "never yet populated"; `spawn`/`spawn_isolated_inner`
     // bump a slot to its next generation right before creating the thread

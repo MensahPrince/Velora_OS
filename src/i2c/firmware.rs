@@ -9,15 +9,12 @@
 use super::pins::Pin;
 use crate::aml::resources::{self, Resource};
 use crate::aml::{self, buffer, Machine, Node, Outcome, Programs, Value};
-use crate::time::uptime_nanos;
-use crate::{acpi, memory, pci};
+use crate::{board, pci};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use x86_64::instructions::interrupts::without_interrupts;
-use x86_64::instructions::port::Port;
 
 /// Counts of the controller's clock, for its registers.
 #[derive(Clone, Copy, Debug)]
@@ -50,107 +47,11 @@ pub struct Found {
     pub pin: Option<Pin>,
 }
 
-/// This PC, for the programs.
-pub struct Board;
-
-impl Machine for Board {
-    fn read(&mut self, space: u8, address: u64, bits: u32) -> Outcome<u64> {
-        match space {
-            aml::MEMORY => {
-                let at = memory::map_registers(address, bits as u64 / 8).ok_or("memory out of reach")?;
-                Ok(unsafe {
-                    match bits {
-                        8 => (at as *const u8).read_volatile() as u64,
-                        16 => (at as *const u16).read_unaligned() as u64,
-                        32 => (at as *const u32).read_unaligned() as u64,
-                        _ => (at as *const u64).read_unaligned(),
-                    }
-                })
-            }
-            aml::PORTS => {
-                let port = u16::try_from(address).map_err(|_| "a port that can't be")?;
-                Ok(unsafe {
-                    match bits {
-                        8 => Port::<u8>::new(port).read() as u64,
-                        16 => Port::<u16>::new(port).read() as u64,
-                        _ => Port::<u32>::new(port).read() as u64,
-                    }
-                })
-            }
-            aml::PCI => {
-                let (bus, slot, function, register) = pci_register(address)?;
-                let word = pci::read32(bus, slot, function, register) as u64 >> (register as u32 % 4 * 8);
-                Ok(if bits >= 32 { word } else { word & ((1 << bits) - 1) })
-            }
-            // Mostly the "embedded controller": a chip that the PC's other
-            // chips are asked through. There's no driver for it yet.
-            other => Err(format!("an address space there's no driver for ({other})")),
-        }
-    }
-
-    fn write(&mut self, space: u8, address: u64, bits: u32, value: u64) -> Outcome<()> {
-        match space {
-            aml::MEMORY => {
-                let at = memory::map_registers(address, bits as u64 / 8).ok_or("memory out of reach")?;
-                unsafe {
-                    match bits {
-                        8 => (at as *mut u8).write_volatile(value as u8),
-                        16 => (at as *mut u16).write_unaligned(value as u16),
-                        32 => (at as *mut u32).write_unaligned(value as u32),
-                        _ => (at as *mut u64).write_unaligned(value),
-                    }
-                }
-            }
-            aml::PORTS => {
-                let port = u16::try_from(address).map_err(|_| "a port that can't be")?;
-                unsafe {
-                    match bits {
-                        8 => Port::<u8>::new(port).write(value as u8),
-                        16 => Port::<u16>::new(port).write(value as u16),
-                        _ => Port::<u32>::new(port).write(value as u32),
-                    }
-                }
-            }
-            aml::PCI => {
-                let (bus, slot, function, register) = pci_register(address)?;
-                without_interrupts(|| {
-                    let shift = register as u32 % 4 * 8;
-                    let mask = if bits >= 32 { !0 } else { ((1u32 << bits) - 1) << shift };
-                    let kept = if mask == !0 { 0 } else { pci::read32(bus, slot, function, register) & !mask };
-                    pci::write32(bus, slot, function, register, kept | (value as u32) << shift & mask);
-                });
-            }
-            other => return Err(format!("an address space there's no driver for ({other})")),
-        }
-        Ok(())
-    }
-
-    fn pause(&mut self, microseconds: u64) {
-        super::pause(microseconds.max(1));
-    }
-
-    fn clock(&mut self) -> u64 {
-        uptime_nanos() / 100
-    }
-}
-
-fn pci_register(address: u64) -> Outcome<(u8, u8, u8, u8)> {
-    let register = u8::try_from(address & 0xFFFF).map_err(|_| "a PCI register out of reach")?;
-    Ok(((address >> 24) as u8, (address >> 19 & 0x1F) as u8, (address >> 16 & 7) as u8, register))
-}
-
 /// Everything on the board that speaks HID over I2C. What was odd goes to the
 /// log.
 pub fn look() -> Vec<Found> {
-    let tables = acpi::programs();
-    if tables.is_empty() {
-        return Vec::new();
-    }
-    let mut programs = Programs::new(Board, tables.iter().map(|table| &table[..]));
-    drop(tables);
-    for complaint in &programs.complaints {
-        crate::serial_println!("[touch] the firmware's {}", complaint);
-    }
+    let _turn = board::take_turn();
+    let Some(mut programs) = board::programs("[touch]") else { return Vec::new() };
     let mut found = Vec::new();
     let mut started = Vec::new();
     let mut absent = 0;
@@ -174,36 +75,6 @@ pub fn look() -> Vec<Found> {
     found
 }
 
-/// Have the devices on the way to `device` start, as an operating system
-/// does for all. Whether it's there.
-fn start<M: Machine>(programs: &mut Programs<M>, started: &mut Vec<Node>, device: Node) -> bool {
-    let mut way = programs.way_to(device);
-    way.insert(0, 0);
-    for at in way {
-        const PRESENT: u64 = 1;
-        const WORKS: u64 = 1 << 3;
-        // (One that isn't there may still have others in it that are.)
-        let there = match programs.ask(at, b"_STA", &[]) {
-            Some(Ok(value)) => aml::integer(&value).unwrap_or(0),
-            Some(Err(why)) => {
-                crate::serial_println!("[touch] {}", why);
-                0
-            }
-            None => !0,
-        };
-        if there & (PRESENT | WORKS) == 0 || at == device && there & PRESENT == 0 {
-            return false;
-        }
-        if there & PRESENT != 0 && !started.contains(&at) {
-            started.push(at);
-            if let Some(Err(why)) = programs.ask(at, b"_INI", &[]) {
-                crate::serial_println!("[touch] {}", why);
-            }
-        }
-    }
-    true
-}
-
 /// Give it power, if that's up to the system.
 fn power<M: Machine>(programs: &mut Programs<M>, device: Node) {
     for supply in programs.named(device, b"_PR0") {
@@ -219,7 +90,7 @@ fn power<M: Machine>(programs: &mut Programs<M>, device: Node) {
 }
 
 fn read<M: Machine>(programs: &mut Programs<M>, started: &mut Vec<Node>, device: Node) -> Outcome<Option<Found>> {
-    if !start(programs, started, device) {
+    if !board::start(programs, started, device) {
         return Ok(None);
     }
     let uses = programs.bytes(device, b"_CRS").ok_or("it doesn't say what it uses")?;
@@ -229,7 +100,7 @@ fn read<M: Machine>(programs: &mut Programs<M>, started: &mut Vec<Node>, device:
         _ => None,
     }).ok_or("it isn't on an I2C bus")?;
     let bus = programs.node(device, &on).ok_or_else(|| format!("its bus, {on}, isn't there"))?;
-    if !start(programs, started, bus) {
+    if !board::start(programs, started, bus) {
         return Err(format!("its bus, {on}, is switched off"));
     }
     power(programs, bus);
@@ -284,7 +155,7 @@ fn controller<M: Machine>(programs: &mut Programs<M>, node: Node) -> Outcome<Con
     // Its place on the PCI bus; or, if that's hidden, its memory.
     if programs.own(node, b"_ADR").is_some() {
         let place = programs.pci_address(node)?;
-        let (bus, slot, function, _) = pci_register(place)?;
+        let (bus, slot, function, _) = board::pci_register(place)?;
         let device = pci::scan().into_iter().find(|device| (device.bus, device.slot, device.function) == (bus, slot, function));
         if let Some(device) = device {
             device.power_on();
