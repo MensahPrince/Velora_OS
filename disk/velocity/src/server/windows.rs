@@ -165,7 +165,6 @@ impl Desktop {
             _ => None,
         };
         let (sign, palette) = (self.sign_of(window), self.palette);
-        let width = window.width;
         look::draw_window(&mut self.shown, &look::Frame {
             outer: window.outer(),
             bar: window.bar() > 0,
@@ -175,7 +174,7 @@ impl Desktop {
             sign: &sign,
             palette: &palette,
             on: self.lit.filter(|(of, _)| *of == key).map(|(_, which)| which),
-            pressed: pressed.filter(|&which| look::button_at(x, y, width) == Some(which)),
+            pressed: pressed.filter(|&which| look::button_at(x, y) == Some(which)),
             inside: &content.picture,
             clear: content.clear,
             from: window.from,
@@ -193,7 +192,7 @@ impl Desktop {
                 if y >= outer.top + window.bar() {
                     Part::Inside
                 } else {
-                    look::button_at(x - outer.left, y - outer.top, outer.width()).map_or(Part::Bar, Part::Button)
+                    look::button_at(x - outer.left, y - outer.top).map_or(Part::Bar, Part::Button)
                 }
             } else if window.framed && window.mode == Mode::Normal && outer.grown(EDGE).has(x, y) {
                 let mut edges = 0;
@@ -681,7 +680,7 @@ impl Desktop {
             Grab::Button(key, which) => {
                 if let Some(index) = self.index_of(key) {
                     let window = &self.windows[index];
-                    let still = look::button_at(self.pointer.0 - window.x, self.pointer.1 - window.y, window.width) == Some(which);
+                    let still = look::button_at(self.pointer.0 - window.x, self.pointer.1 - window.y) == Some(which);
                     self.change_window(index);
                     match which {
                         _ if !still => {}
