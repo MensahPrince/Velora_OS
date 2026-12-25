@@ -205,12 +205,22 @@ fn uuid(text: &[u8]) -> Option<[u8; 16]> {
 /// Mount what's on `disk`, and remember what it's called.
 fn open(disk: Disk) -> Option<Volume> {
     let name = disk.drive.name(disk.partition);
-    let volume = Volume::mount(disk, CACHE_BYTES)?;
+    let mut volume = Volume::mount(disk, CACHE_BYTES)?;
     let (major, minor) = disk.drive.number(disk.partition);
     DEVICE.store(crate::file::makedev(major, minor), Ordering::Relaxed);
     crate::serial_println!("[fs]    the files are on {}", name);
     if !volume.was_clean() {
-        crate::serial_println!("[fs]    the disk wasn't unmounted cleanly: run `e2fsck -f` on it on the host");
+        crate::serial_println!("[fs]    Velora wasn't shut down properly, so the files are looked through...");
+        let start = crate::time::uptime_nanos();
+        match volume.repair() {
+            Ok(done) => {
+                let took = (crate::time::uptime_nanos() - start) / 1_000_000;
+                crate::serial_println!("[fs]    they're in order again, after {} ms: {:?}", took, done);
+            }
+            Err(why) => {
+                crate::serial_println!("[fs]    FAILED: they can't be repaired ({:?}): run `e2fsck -f` on them from Linux", why);
+            }
+        }
     }
     *DEVICE_NAME.lock() = name;
     Some(volume)

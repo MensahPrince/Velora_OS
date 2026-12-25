@@ -25,7 +25,7 @@
 // so once everything is written, and the first change after that unmarks it,
 // on the disk, before anything else is written. So a machine that stops at a
 // quiet moment leaves a clean disk, and one that stops in the middle leaves
-// one that says it needs `e2fsck`.
+// one that says it needs to be repaired: see ext2/repair.rs.
 //
 // Volumes with features this doesn't know are refused, as the format asks
 // (ext4's extents, journals that need replaying). Directory indexes are
@@ -41,6 +41,10 @@ use crate::error::Error;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+
+#[path = "ext2/repair.rs"]
+mod repair;
+pub use repair::Repaired;
 
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -257,7 +261,7 @@ pub struct Volume<D: Device> {
     /// The superblock on the disk says the volume is consistent.
     marked_clean: bool,
     /// It said so when the volume was mounted. If not, it never will again
-    /// until `e2fsck` has looked at it.
+    /// until it's repaired.
     was_clean: bool,
     /// How many inodes have no name left but are still in use: on the disk,
     /// that's an inconsistency.
