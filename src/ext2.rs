@@ -83,6 +83,9 @@ pub trait Device {
     /// is a whole number of 512-byte sectors.
     fn read(&mut self, sector: u64, buffers: &mut [&mut [u8]]) -> Result<()>;
     fn write(&mut self, sector: u64, buffers: &[&[u8]]) -> Result<()>;
+    /// Have what's been written stored for good. Until then a drive may
+    /// have any of it when the power goes, whatever the order was.
+    fn store(&mut self) -> Result<()>;
     fn now(&self) -> Time;
 }
 
@@ -507,6 +510,8 @@ impl<D: Device> Volume<D> {
     pub fn flush(&mut self, mark_clean: bool) -> Result<()> {
         self.write_dirty()?;
         if mark_clean && self.was_clean && !self.marked_clean && self.orphans == 0 {
+            // It isn't before all of it is there.
+            self.device.store()?;
             self.write_state(1)?;
             self.marked_clean = true;
         }
@@ -516,6 +521,7 @@ impl<D: Device> Volume<D> {
     fn unmark_clean(&mut self) -> Result<()> {
         if self.marked_clean {
             self.write_state(0)?;
+            self.device.store()?;
             self.marked_clean = false;
         }
         Ok(())

@@ -62,6 +62,9 @@ struct Work {
     attributes: BTreeMap<u32, u32>,
     /// Directories' blocks that aren't there.
     holes: Vec<(u32, u64)>,
+    /// Names of directories that say they belong elsewhere: the directory
+    /// the name is in, its block, where in that, and what it leads to.
+    doubtful: Vec<(u32, u32, usize, u32)>,
     done: Repaired,
 }
 
@@ -79,6 +82,7 @@ impl<D: Device> Volume<D> {
             copies: Vec::new(),
             attributes: BTreeMap::new(),
             holes: Vec::new(),
+            doubtful: Vec::new(),
             done: Repaired::default(),
         };
         let first_inode = self.note_structures(&mut work)?;
@@ -86,6 +90,20 @@ impl<D: Device> Volume<D> {
             return Err(Error::DeviceFailed); // no root: this is beyond it
         }
         self.walk(&mut work, ROOT, ROOT)?;
+        // One that has no better name keeps the one there is.
+        while let Some((dir, block, offset, number)) = work.doubtful.pop() {
+            if work.seen.contains_key(&number) || !self.look_at(&mut work, number)? {
+                put32(self.block_mut(block)?, offset, 0);
+                work.done.names += 1;
+                continue;
+            }
+            if self.typed_entries {
+                self.block_mut(block)?[offset + 7] = entry_type(S_IFDIR);
+            }
+            work.seen.entry(number).or_default().names += 1;
+            work.seen.entry(dir).or_default().directories += 1;
+            self.walk(&mut work, number, dir)?;
+        }
         let lost = self.find_lost(&mut work, first_inode)?;
         self.write_free(&mut work, first_inode)?;
         self.write_counts(&work)?;
@@ -349,7 +367,11 @@ impl<D: Device> Volume<D> {
                     let bytes = self.block(block)?.to_vec();
                     let (number, size, length) = self.entry(&bytes, offset)?;
                     let name = &bytes[offset + 8..offset + 8 + if number == 0 { 0 } else { length }];
-                    if number != 0 && !self.visit(work, dir, number, name, &mut names, &mut left)? {
+                    let good = number != 0 && self.is_name(number, name, &names);
+                    if good && !work.seen.contains_key(&number) && self.belongs_elsewhere(number, dir)? {
+                        names.insert(name.to_vec());
+                        work.doubtful.push((dir, block, offset, number));
+                    } else if number != 0 && !(good && self.visit(work, dir, number, name, &mut names, &mut left)?) {
                         put32(self.block_mut(block)?, offset, 0);
                         work.done.names += 1;
                     } else if number != 0 && self.typed_entries {
@@ -365,13 +387,29 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    /// Whether an entry with this name can lead to `number`, in a directory
+    /// that has `names` already.
+    fn is_name(&self, number: u32, name: &[u8], names: &BTreeSet<Vec<u8>>) -> bool {
+        let good = !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0);
+        good && (RESERVED..=self.inodes).contains(&number) && !names.contains(name)
+    }
+
+    /// Whether `number` is a directory that says it's in another than `dir`.
+    /// The block of a new directory may not have arrived, and then it has
+    /// the names of whatever was there before.
+    fn belongs_elsewhere(&mut self, number: u32, dir: u32) -> Result<bool> {
+        let inode = self.inode(number)?;
+        let first = inode.block[0];
+        if !inode.is_dir() || inode.links == 0 || !(self.first_data_block.max(1)..self.blocks).contains(&first) {
+            return Ok(false);
+        }
+        let bytes = self.block(first)?;
+        Ok(get32(bytes, 0) == number && bytes[DOT + 8..DOT + 10] == *b".." && get32(bytes, DOT) != dir)
+    }
+
     /// A name in directory `dir`: whether it can stay. If it leads to
     /// something new, that's looked at.
     fn visit(&mut self, work: &mut Work, dir: u32, number: u32, name: &[u8], names: &mut BTreeSet<Vec<u8>>, left: &mut Vec<(u32, u32)>) -> Result<bool> {
-        let good = !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0);
-        if !good || number < RESERVED || number > self.inodes || names.contains(name) {
-            return Ok(false);
-        }
         let new = !work.seen.contains_key(&number);
         if new && !self.look_at(work, number)? {
             return Ok(false);

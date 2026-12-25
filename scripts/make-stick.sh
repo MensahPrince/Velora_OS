@@ -3,12 +3,16 @@
 # runs from memory: the PC's own disks aren't touched, and what's saved is
 # gone when it stops. See stick.md.
 #
-#   scripts/make-stick.sh [-s SIZE] [-n] [-k SIZE]
+#   scripts/make-stick.sh [-s SIZE] [-n] [-k SIZE | -u DIRECTORY]
 #
 #   -s SIZE   how big the volume in memory is, such as 1G (default: 256M)
 #   -k SIZE   a second partition of that size, which keeps the files: Velora
 #             runs from it, and only falls back on memory if it can't be
 #             reached. It's only in target/stick.img.
+#   -u DIR    a newer Velora for a stick made with -k, whose first partition
+#             is at DIR: copy target/stick there. What's saved on the stick
+#             stays, and Velora's own files there are brought up to date
+#             when it next starts.
 #   -n        leave USB alone: for a PC that has only a USB keyboard, if
 #             Velora's driver fails there; the firmware may help with it
 #
@@ -25,18 +29,24 @@ set -euo pipefail
 
 fail() { echo "make-stick.sh: $*" >&2; exit 1; }
 
-size= no_usb= keep=
+size= no_usb= keep= update=
 while [ $# -gt 0 ]; do
     case $1 in
         -s) [ $# -ge 2 ] || fail "-s needs a size"; size=$2; shift ;;
         -n) no_usb=1 ;;
         -k) [ $# -ge 2 ] || fail "-k needs a size"; keep=$2; shift ;;
+        -u) [ $# -ge 2 ] || fail "-u needs the directory where the stick is"; update=$2; shift ;;
         -h | --help) sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"; exit ;;
         *) fail "no such option: $1" ;;
     esac
     shift
 done
 [ -z "$keep" ] || [ -z "$no_usb" ] || fail "-k needs USB, so it can't go with -n"
+[ -z "$update" ] || [ -z "$no_usb$keep" ] || fail "-u can't go with -k or -n"
+if [ "$update" ]; then
+    uuid=$(cat "$update/VELORA/VOLUME" 2>/dev/null) || fail "$update isn't a stick that keeps files: there's no VELORA/VOLUME"
+    [[ $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || fail "$update/VELORA/VOLUME is damaged"
+fi
 cd "$(dirname "$0")/.."
 for tool in sfdisk mformat python3; do
     command -v $tool >/dev/null || fail "needs $tool"
@@ -68,6 +78,8 @@ if [ "$keep" ]; then
     truncate -s "$bytes" "$work/kept"
     { e2fsck -fy "$work/kept"; resize2fs "$work/kept"; tune2fs -U "$uuid" "$work/kept"; } >/dev/null 2>&1 || true
     e2fsck -fn "$work/kept" >/dev/null 2>&1 || fail "the volume for the files can't be made"
+fi
+if [ "$keep$update" ]; then
     echo "$uuid" >"$work/uuid"
     debugfs -w -R "write $work/uuid /etc/velora-volume" "$work/files" >/dev/null 2>&1
     debugfs -R "cat /etc/velora-volume" "$work/files" 2>/dev/null | grep -q "$uuid" || fail "debugfs failed"
@@ -76,6 +88,7 @@ e2fsck -fn "$work/files" >/dev/null 2>&1 || fail "the files' volume is damaged: 
 
 mkdir -p "$work/stick/EFI/BOOT" "$work/stick/VELORA"
 cp target/STICK.EFI "$work/stick/EFI/BOOT/BOOTX64.EFI"
+[ -z "$keep$update" ] || cp "$work/uuid" "$work/stick/VELORA/VOLUME"
 # Only the parts that aren't zeros, as `load_files` in uefi/src/main.rs
 # reads them.
 python3 - "$work/files" "$work/stick/VELORA/FILES.PAK" <<'PYTHON'
@@ -118,7 +131,12 @@ dd if="$work/partition" of="$work/image" bs=1M seek=$start conv=notrunc status=n
 
 rm -rf target/stick target/stick.img
 mv "$work/stick" target/stick
-mv "$work/image" target/stick.img
+# (That would take the place of the files on the stick.)
+[ "$update" ] || mv "$work/image" target/stick.img
 # To make sense of the addresses on a crash screen, later.
 cp target/x86_64-velora_os/debug/velora_os target/stick-kernel
-echo "Made target/stick ($(du -sh target/stick | cut -f1)) and target/stick.img."
+if [ "$update" ]; then
+    echo "Made target/stick ($(du -sh target/stick | cut -f1)), an update for the stick at $update: copy what's in it there."
+else
+    echo "Made target/stick ($(du -sh target/stick | cut -f1)) and target/stick.img."
+fi

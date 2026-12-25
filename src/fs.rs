@@ -93,9 +93,14 @@ impl Disk {
 
     /// Whether it's Velora's volume with this UUID.
     fn is_volume(&self, uuid: &[u8; 16]) -> bool {
+        self.label() == Some(true) && self.uuid().is_some_and(|its| its == *uuid)
+    }
+
+    /// The number that tells its volume from all others.
+    fn uuid(&self) -> Option<[u8; 16]> {
         let mut sector = [0u8; SECTOR_SIZE];
-        let Ok(at) = self.lba(2, SECTOR_SIZE) else { return false };
-        self.label() == Some(true) && self.drive.read(at, &mut [&mut sector]).is_ok() && sector[104..120] == *uuid
+        self.drive.read(self.lba(2, SECTOR_SIZE).ok()?, &mut [&mut sector]).ok()?;
+        sector[104..120].try_into().ok()
     }
 }
 
@@ -185,14 +190,37 @@ pub fn keep_on_stick() {
         }
         crate::scheduler::Wait::new(&[], Some(crate::time::uptime_nanos() + 50_000_000)).sleep();
     };
-    let Some(volume) = found.and_then(open) else {
+    let Some(mut volume) = found.and_then(open) else {
         STICK_MISSING.store(true, Ordering::Relaxed);
         crate::serial_println!("[fs]    FAILED: no stick has them, so the files stay in memory");
         return;
     };
+    let mut guard = lock_volume();
+    if let Some(new) = guard.as_mut() {
+        bring_up_to_date(new, &mut volume);
+    }
     // Nothing of the other volume may be taken for this one's.
     crate::cache::forget_all();
-    *lock_volume() = Some(volume);
+    *guard = Some(volume);
+}
+
+/// If the files Velora has started with are of another version than those
+/// on the stick, replace those (src/update.rs).
+fn bring_up_to_date(new: &mut Volume, kept: &mut Volume) {
+    let Some(uuid) = new.device().uuid() else { return };
+    let name: String = uuid.iter().map(|byte| alloc::format!("{byte:02x}")).collect();
+    let start = crate::time::uptime_nanos();
+    let result = crate::update::update(new, &name, kept);
+    let took = (crate::time::uptime_nanos() - start) / 1_000_000;
+    match result {
+        Ok(None) => {}
+        Ok(Some(done)) => {
+            crate::serial_println!("[fs]    Velora on the stick is up to date, after {} ms: {:?}", took, done);
+        }
+        Err(why) => {
+            crate::serial_println!("[fs]    FAILED: Velora on the stick can't be brought up to date ({:?}), so some of it is older", why);
+        }
+    }
 }
 
 /// The 16 bytes that a UUID's text stands for.
@@ -239,6 +267,16 @@ impl Device for Disk {
     fn write(&mut self, sector: u64, buffers: &[&[u8]]) -> Result<(), Error> {
         UNFLUSHED.store(true, Ordering::Relaxed);
         self.drive.write(self.lba(sector, buffers.iter().map(|b| b.len()).sum())?, buffers)
+    }
+
+    fn store(&mut self) -> Result<(), Error> {
+        if UNFLUSHED.swap(false, Ordering::Relaxed)
+            && let Err(why) = self.drive.flush()
+        {
+            UNFLUSHED.store(true, Ordering::Relaxed); // still to be done
+            return Err(why);
+        }
+        Ok(())
     }
 
     fn now(&self) -> Time {
@@ -293,14 +331,7 @@ pub fn lock() -> Result<Locked, Error> {
 /// Have the drive store what's been written for good. The lock must be
 /// held: the drive does one thing at a time.
 fn flush_drive(volume: &mut MutexGuard<'static, Option<Volume>>) -> Result<(), Error> {
-    if let Some(volume) = volume.as_mut()
-        && UNFLUSHED.swap(false, Ordering::Relaxed)
-        && let Err(errno) = volume.device().drive.flush()
-    {
-        UNFLUSHED.store(true, Ordering::Relaxed); // still to be done
-        return Err(errno);
-    }
-    Ok(())
+    volume.as_mut().map_or(Ok(()), |volume| volume.device().store())
 }
 
 /// Write everything but files' contents to the disk, and have the drive

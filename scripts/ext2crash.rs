@@ -31,6 +31,7 @@ use std::rc::Rc;
 struct Stick {
     bytes: Vec<u8>,
     writes: Vec<(usize, Vec<u8>)>,
+    stored: Vec<u8>,
     clock: i64,
 }
 
@@ -54,6 +55,14 @@ impl Device for Image {
             stick.bytes.get_mut(at..at + buffer.len()).ok_or(Error::DeviceFailed)?.copy_from_slice(buffer);
             stick.writes.push((at, buffer.to_vec()));
             at += buffer.len();
+        }
+        Ok(())
+    }
+    fn store(&mut self) -> Result<()> {
+        let stick = &mut *self.0.borrow_mut();
+        // (Empty: nobody asks what's stored.)
+        for (at, data) in stick.writes.drain(..) {
+            if let Some(there) = stick.stored.get_mut(at..at + data.len()) { there.copy_from_slice(&data) }
         }
         Ok(())
     }
@@ -219,14 +228,14 @@ fn main() {
     let (mut unclean, mut total, mut checked) = (0, Repaired::default(), 0);
     for round in 0..rounds {
         let cache = [64 * 1024, 2 * 1024 * 1024][r.next(2)];
-        let stick = Rc::new(RefCell::new(Stick { bytes: bytes.clone(), writes: vec![], clock: round as i64 * 1000 }));
+        let stick = Rc::new(RefCell::new(Stick { bytes: bytes.clone(), writes: vec![], stored: vec![], clock: round as i64 * 1000 }));
         let mut v = Volume::mount(Image(stick.clone()), cache).expect("not an ext2 volume");
         assert!(v.was_clean());
         for _ in 0..r.next(40) { step(&mut v, &mut tree, &mut r); }
         v.flush(true).unwrap();
         // From here on it's not certain what arrives.
         let before = stick.borrow().bytes.clone();
-        stick.borrow_mut().writes.clear();
+        (stick.borrow_mut().writes, stick.borrow_mut().stored) = (vec![], before);
         let stored = tree.clone();
         let mut touched = BTreeSet::new();
         for _ in 0..1 + r.next(30) {
@@ -237,19 +246,19 @@ fn main() {
         let writes = core::mem::take(&mut stick.borrow_mut().writes);
         drop(v);
         // Either the first of the writes, the last of them in part, or any of
-        // them. (That it isn't clean is always the first to arrive.)
-        let mut now = before;
+        // them, since it was last told to store them.
+        let mut now = core::mem::take(&mut stick.borrow_mut().stored);
         let in_order = r.next(2) == 0;
         let stop = r.next(writes.len() + 1);
         for (index, (at, data)) in writes.iter().enumerate() {
-            let arrives = if in_order { index <= stop } else { index == 0 || r.next(100) < [50, 90, 98][stop % 3] };
+            let arrives = if in_order { index <= stop } else { r.next(100) < [50, 90, 98][stop % 3] };
             if arrives {
-                let length = if in_order && index == stop && index > 0 { r.next(data.len() / 512 + 1) * 512 } else { data.len() };
+                let length = if in_order && index == stop { r.next(data.len() / 512 + 1) * 512 } else { data.len() };
                 now[*at..at + length].copy_from_slice(&data[..length]);
             }
         }
         let stopped = now.clone();
-        let stick = Rc::new(RefCell::new(Stick { bytes: now, writes: vec![], clock: round as i64 * 1000 + 500 }));
+        let stick = Rc::new(RefCell::new(Stick { bytes: now, writes: vec![], stored: vec![], clock: round as i64 * 1000 + 500 }));
         let mut v = Volume::mount(Image(stick.clone()), cache).expect("not mounted after a stop");
         let fail = |what: String| -> ! {
             std::fs::write(format!("{file}.stopped"), &stopped).unwrap();
