@@ -15,18 +15,20 @@
 // and nothing more can be written.
 // ============================================================
 
-use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::{Mutex, MutexGuard};
 use x86_64::structures::paging::{FrameAllocator, FrameDeallocator, PhysFrame, Size4KiB};
 
+use self::line::Line;
 use crate::error::Error;
 use crate::memory::{self, GlobalFrameAllocator};
 use crate::scheduler::{self, Channel, Wait};
 use crate::time::uptime_nanos;
 use crate::usb::storage;
+
+pub mod line;
 
 /// What's kept is in pieces of this size.
 const PIECE: usize = 4096;
@@ -40,100 +42,6 @@ const WORK: Channel = 0xBE41 << 48;
 const DONE: Channel = 0xBE41 << 48 | 1;
 /// How often those who wait look for themselves.
 const LOOK: u64 = 500_000_000;
-
-// ---- The line, apart from where its memory and the stick are ----
-
-/// What's written between one barrier and the next.
-struct Batch<P> {
-    number: u64,
-    pieces: BTreeMap<u64, P>,
-    /// Nothing more is added to it: the thread is at it.
-    closed: bool,
-    /// The stick has to store all of it before the next.
-    barrier: bool,
-}
-
-struct Line<P> {
-    batches: VecDeque<Batch<P>>,
-    /// The last number given to a batch, and the last that's done with.
-    last: u64,
-    done: u64,
-    /// The stick has got something since it was last told to store it all.
-    unstored: bool,
-}
-
-impl<P: AsRef<[u8]> + AsMut<[u8]>> Line<P> {
-    const fn new() -> Line<P> {
-        Line { batches: VecDeque::new(), last: 0, done: 0, unstored: false }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.batches.iter().map(|batch| batch.pieces.len()).sum()
-    }
-
-    /// The batch that's written to now.
-    fn open(&mut self) -> &mut Batch<P> {
-        if self.batches.back().is_none_or(|batch| batch.closed || batch.barrier) {
-            self.last += 1;
-            self.batches.push_back(Batch { number: self.last, pieces: BTreeMap::new(), closed: false, barrier: false });
-        }
-        self.batches.back_mut().unwrap() // there's one now
-    }
-
-    /// Whether `piece` can be written without memory for it.
-    fn has_place(&mut self, piece: u64) -> bool {
-        self.open().pieces.contains_key(&piece)
-    }
-
-    /// Put `data` in the line as piece `piece`, in `memory` if it needs any.
-    fn write(&mut self, piece: u64, data: &[u8], memory: Option<P>) {
-        let pieces = &mut self.open().pieces;
-        if let Some(there) = pieces.get_mut(&piece) {
-            there.as_mut().copy_from_slice(data);
-        } else if let Some(mut memory) = memory {
-            memory.as_mut().copy_from_slice(data);
-            pieces.insert(piece, memory);
-        }
-    }
-
-    /// The newest there is of `piece`, if it's in the line.
-    fn read(&self, piece: u64) -> Option<&[u8]> {
-        self.batches.iter().rev().find_map(|batch| batch.pieces.get(&piece)).map(|data| data.as_ref())
-    }
-
-    /// What's written from now on comes after all that's been written so
-    /// far. Returns the number of the batch to wait for, to know it's stored.
-    fn barrier(&mut self) -> u64 {
-        match self.batches.back_mut() {
-            Some(batch) => {
-                batch.barrier = true;
-                batch.number
-            }
-            None if self.unstored => {
-                let batch = self.open();
-                batch.barrier = true;
-                batch.number
-            }
-            None => self.done,
-        }
-    }
-
-    /// The first batch, for the thread: nothing more is added to it.
-    fn close_first(&mut self) -> Option<&Batch<P>> {
-        let first = self.batches.front_mut()?;
-        first.closed = true;
-        Some(first)
-    }
-
-    /// The first batch is on the stick (and stored, if it had to be).
-    fn finish_first(&mut self) -> Option<Batch<P>> {
-        let first = self.batches.pop_front()?;
-        self.done = first.number;
-        self.unstored = !first.barrier;
-        Some(first)
-    }
-}
 
 // ---- The memory ----
 
@@ -418,64 +326,4 @@ fn write_pieces(id: u32, pieces: &[(u64, &[u8])]) -> Result<(), Error> {
         storage::write_sectors(id, run[0].0 * SECTORS, &data)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Random writes, reads and barriers against a plain copy, while a
-    /// "stick" gets the batches one by one. Pulled out after any of them, it
-    /// has to have what was there at some barrier, with none left out.
-    #[test_case]
-    fn the_line_keeps_the_order() {
-        const PIECES: usize = 8;
-        let mut line: Line<Vec<u8>> = Line::new();
-        let (mut now, mut stick) = ([0u8; PIECES], [0u8; PIECES]);
-        // What was there at each barrier, by the number of the batch.
-        let mut at_barrier: BTreeMap<u64, [u8; PIECES]> = BTreeMap::new();
-        let mut random = 12345u64;
-        let mut next = |limit: u64| {
-            random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (random >> 33) % limit
-        };
-        let mut closed = false;
-        for step in 0..20_000u32 {
-            let piece = next(PIECES as u64);
-            match next(10) {
-                0..=4 => {
-                    let value = step as u8;
-                    let memory = (!line.has_place(piece)).then(|| vec![0u8; 1]);
-                    line.write(piece, &[value], memory);
-                    now[piece as usize] = value;
-                }
-                5..=6 => {
-                    let there = line.read(piece).map_or(stick[piece as usize], |data| data[0]);
-                    assert_eq!(there, now[piece as usize]);
-                }
-                7 => {
-                    let number = line.barrier();
-                    at_barrier.insert(number, now);
-                }
-                8 if !closed => closed = line.close_first().is_some(),
-                _ if closed => {
-                    closed = false;
-                    let batch = line.finish_first().unwrap();
-                    batch.pieces.iter().for_each(|(piece, data)| stick[*piece as usize] = data[0]);
-                    if batch.barrier {
-                        assert_eq!(stick, at_barrier[&batch.number]);
-                        assert!(!line.unstored);
-                    }
-                }
-                _ => {}
-            }
-        }
-        while line.finish_first().is_some_and(|batch| {
-            batch.pieces.iter().for_each(|(piece, data)| stick[*piece as usize] = data[0]);
-            true
-        }) {}
-        assert_eq!(stick, now);
-        assert_eq!(line.len(), 0);
-        assert_eq!(line.done, line.last);
-    }
 }
