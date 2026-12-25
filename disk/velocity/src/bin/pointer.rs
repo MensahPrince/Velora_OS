@@ -181,7 +181,9 @@ fn run(trouble: Option<&str>) -> std::io::Result<()> {
                 },
             }
         }
-        let [typed, moved, placed] = sys::wait([keyboard.descriptor(), mouse.descriptor(), tablet.descriptor()], trouble.map(|_| 100))?;
+        let files = [keyboard.descriptor(), mouse.descriptor(), tablet.descriptor()].map(|fd| (fd, false));
+        let found = sys::wait(&files, trouble.map(|_| 100))?;
+        let (typed, moved, placed) = (found[0], found[1], found[2]);
         if typed && !board.handle(&keyboard.events()?) || moved && !board.handle(&mouse.events()?) || placed && !board.handle(&tablet.events()?) {
             return Ok(());
         }

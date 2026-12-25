@@ -1,15 +1,19 @@
 //! The few system calls that Rust's own library has no name for. They're in
 //! the C library that every program is linked with anyway.
 
-use std::ffi::{c_int, c_long, c_ulong, c_void};
+use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 
 unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn mmap(address: *mut c_void, length: usize, protection: c_int, flags: c_int, fd: c_int, offset: c_long) -> *mut c_void;
     fn munmap(address: *mut c_void, length: usize) -> c_int;
     fn poll(descriptors: *mut Poll, count: c_ulong, milliseconds: c_int) -> c_int;
+    fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
+    fn sendmsg(socket: c_int, message: *const Message, flags: c_int) -> isize;
+    fn recvmsg(socket: c_int, message: *mut Message, flags: c_int) -> isize;
 }
 
 fn worked(result: c_int) -> io::Result<c_int> {
@@ -67,17 +71,107 @@ struct Poll {
     found: i16,
 }
 
-/// Wait until one of `files` has something to read, or an error to tell of.
-/// Which do.
-pub fn wait<const N: usize>(files: [RawFd; N], milliseconds: Option<u32>) -> io::Result<[bool; N]> {
+/// Wait until one of `files` has something to read, or an error to tell of,
+/// or can take more, for those with `true`. Which do.
+pub fn wait(files: &[(RawFd, bool)], milliseconds: Option<u32>) -> io::Result<Vec<bool>> {
     const READABLE: i16 = 1;
-    let mut list = files.map(|fd| Poll { fd, wanted: READABLE, found: 0 });
+    const WRITABLE: i16 = 4;
+    let mut list: Vec<Poll> = files.iter().map(|&(fd, full)| Poll { fd, wanted: if full { READABLE | WRITABLE } else { READABLE }, found: 0 }).collect();
     let milliseconds = milliseconds.map_or(-1, |time| time.min(i32::MAX as u32) as c_int);
     loop {
-        match worked(unsafe { poll(list.as_mut_ptr(), N as c_ulong, milliseconds) }) {
-            Ok(_) => return Ok(list.map(|entry| entry.found != 0)),
+        match worked(unsafe { poll(list.as_mut_ptr(), list.len() as c_ulong, milliseconds) }) {
+            Ok(_) => return Ok(list.iter().map(|entry| entry.found != 0).collect()),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Memory to share with another program, as a file that has no name.
+pub fn shared_memory(name: &CStr, length: usize) -> io::Result<std::fs::File> {
+    const CLOSE_ON_EXEC: c_uint = 1;
+    let file = unsafe { std::fs::File::from_raw_fd(worked(memfd_create(name.as_ptr(), CLOSE_ON_EXEC))?) };
+    file.set_len(length as u64)?;
+    Ok(file)
+}
+
+#[repr(C)]
+struct Piece {
+    start: *mut c_void,
+    length: usize,
+}
+
+/// `struct msghdr`, as musl and glibc both have it on x86-64.
+#[repr(C)]
+struct Message {
+    name: *mut c_void,
+    name_length: c_uint,
+    pieces: *mut Piece,
+    piece_count: usize,
+    control: *mut c_void,
+    control_length: usize,
+    flags: c_int,
+}
+
+/// The most descriptors that go with one message.
+pub const MOST_FILES: usize = 28;
+const HEAD: usize = 16;
+/// Aligned as the headers in it have to be.
+#[repr(C, align(8))]
+struct Control([u8; HEAD + MOST_FILES * 4]);
+const SOL_SOCKET: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
+const DONT_WAIT: c_int = 0x40;
+
+/// Send bytes, and files with the first of them. How many bytes went.
+pub fn send(socket: &UnixStream, bytes: &[u8], files: &[RawFd]) -> io::Result<usize> {
+    const NO_SIGNAL: c_int = 0x4000;
+    assert!(files.len() <= MOST_FILES);
+    let mut control = Control([0; HEAD + MOST_FILES * 4]);
+    let length = HEAD + files.len() * 4;
+    control.0[..8].copy_from_slice(&length.to_le_bytes());
+    control.0[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+    control.0[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+    for (to, file) in control.0[HEAD..].chunks_exact_mut(4).zip(files) {
+        to.copy_from_slice(&file.to_le_bytes());
+    }
+    let mut piece = Piece { start: bytes.as_ptr() as *mut c_void, length: bytes.len() };
+    let message = Message {
+        name: std::ptr::null_mut(),
+        name_length: 0,
+        pieces: &mut piece,
+        piece_count: 1,
+        control: if files.is_empty() { std::ptr::null_mut() } else { control.0.as_mut_ptr() as *mut c_void },
+        control_length: if files.is_empty() { 0 } else { length.next_multiple_of(8) },
+        flags: 0,
+    };
+    let count = unsafe { sendmsg(socket.as_raw_fd(), &message, DONT_WAIT | NO_SIGNAL) };
+    if count < 0 { Err(io::Error::last_os_error()) } else { Ok(count as usize) }
+}
+
+/// Receive what's there, and the files that come with it. How many bytes: 0
+/// if the other side has gone.
+pub fn receive(socket: &UnixStream, bytes: &mut [u8], files: &mut impl Extend<OwnedFd>) -> io::Result<usize> {
+    const CLOSE_ON_EXEC: c_int = 0x4000_0000;
+    let mut control = Control([0; HEAD + MOST_FILES * 4]);
+    let mut piece = Piece { start: bytes.as_mut_ptr() as *mut c_void, length: bytes.len() };
+    let mut message = Message {
+        name: std::ptr::null_mut(),
+        name_length: 0,
+        pieces: &mut piece,
+        piece_count: 1,
+        control: control.0.as_mut_ptr() as *mut c_void,
+        control_length: control.0.len(),
+        flags: 0,
+    };
+    let count = unsafe { recvmsg(socket.as_raw_fd(), &mut message, DONT_WAIT | CLOSE_ON_EXEC) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let number = |at: usize| i32::from_le_bytes([control.0[at], control.0[at + 1], control.0[at + 2], control.0[at + 3]]);
+    if message.control_length >= HEAD && (number(8), number(12)) == (SOL_SOCKET, SCM_RIGHTS) {
+        let end = (number(0) as usize).min(message.control_length);
+        files.extend((HEAD..end).step_by(4).filter(|at| at + 4 <= end).map(|at| unsafe { OwnedFd::from_raw_fd(number(at)) }));
+    }
+    Ok(count as usize)
 }

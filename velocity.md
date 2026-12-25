@@ -1,6 +1,6 @@
 # Velocity, Velora's desktop: the plan
 
-Windows on the screen, a pointer, and programs from Linux and Windows side by side. Step 1, the pointer, is built, on branch `feat/velocity`. The rest isn't.
+Windows on the screen, a pointer, and programs from Linux and Windows side by side. Steps 1 and 2, the pointer and windows, are built. The rest isn't.
 
 ## How it would work
 
@@ -30,16 +30,13 @@ It starts out like a Mac's, and gets a character of its own in step 4.
 
 - A screen made of pixels, from a BIOS or UEFI. Velora draws on it without the graphics card's help, which is enough for windows but not for games.
 - Unix sockets that can pass descriptors, `epoll`, ptys for a terminal window, threads, and all the processor's cores.
+- Shared memory without a file (`memfd_create`).
 - Rust programs built for Linux (musl) run.
-
-## What's missing in the kernel
-
-- **Shared memory without a file** (`memfd_create`).
 
 ## Steps
 
 1. **The pointer** (built): the PS/2 mouse, events for programs, and the screen for one program. `pointer` moves an arrow about. To try on the ThinkPad.
-2. **Windows:** Velocity shows windows that can be moved, resized, closed and put in front, for its own test programs.
+2. **Windows** (built): Velocity shows windows that can be moved, resized, closed and put in front, for its own test programs.
 3. **A terminal in a window,** so that everything Velora runs today can be used from the desktop.
 4. **The desktop itself:** a bar with a clock and the open windows, a way to start programs, a background, settings.
 5. **Linux programs** made for Wayland, small ones first.
@@ -73,3 +70,41 @@ All of it is for root only, since who reads the keyboard reads passwords.
 - **Not tried yet:** a real touchpad.
 
 `timetest` failed once in the suite ("writing through a shared mapping"), with another project compiling on the PC, and never in 6,500 more runs. It now prints the times it saw. `sigtest` could fail on a busy machine because two signals became one, which is allowed: the test was wrong, and is fixed.
+
+## Windows, step 2
+
+Type `velocity` at the shell. It opens two windows to draw in, or the programs named after it: `velocity /bin/drawpad`.
+
+| To | Do this |
+| --- | --- |
+| Move a window | Pull its title bar |
+| Change its size | Pull an edge or a corner |
+| Fill the screen, and back | The green button, or click the title bar twice |
+| Put it away | The yellow button. It waits at the bottom of the screen: click it there |
+| Close it | The red button, or Alt+F4 |
+| Go to the next window | Alt+Tab |
+| Open another | The right button, on the background |
+| Leave the desktop | Ctrl+Alt+Backspace |
+
+If a program doesn't answer, the second click on its red button, at least two seconds after the first, shuts it out.
+
+- **`src/memfile.rs`**, in the kernel: memory that programs share through a descriptor, with Linux's seals.
+- **`disk/velocity/src/server`** is the desktop: `requests.rs` does what programs ask for, `windows.rs` knows where windows are and what the mouse and the keys do to them, `look.rs` draws the frames.
+- **`disk/velocity/src/client.rs`** is for our own programs: a window with a picture to draw on, and events. `drawpad` uses it.
+
+**Programs can't harm the desktop.** It copies what they draw with ordinary reads, so memory that a program takes away again is an error for that program, not a crash. A program that breaks Wayland's rules is told so and disconnected.
+
+### Not there yet
+
+- Menus and other small windows that belong to a window: a program that opens one is told at once that it's closed.
+- A table of what the keys mean (`xkb`). Programs get only the keys' numbers, as `drawpad` needs. Most Linux programs want the table: step 5.
+- Copy and paste, a program's own pointers, and drawing with the graphics card's help.
+
+### Tests
+
+- **On Linux, without a screen:** the server ran with windows from a C program that uses the real Wayland library, `libwayland-client`: moving, changing the size at two corners, filling the screen four ways, the shelf, keys, closing, and three kinds of misbehaving programs.
+- **12,000 random steps** with the mouse and keys, comparing the screen drawn bit by bit with one drawn afresh. This found two mistakes, both fixed: a title bar left behind when going from full screen to maximized, and signs left on the round buttons.
+- **5,800 messages of nonsense** from badly behaved connections: no crash, and nothing left open.
+- **On Velora in QEMU:** the same actions with a mouse, checked in pictures, and programs that end or are killed.
+- **`/sharetest`** checks the shared memory. It passes on Linux too.
+- **Not tried yet:** a real PC.

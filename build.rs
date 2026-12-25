@@ -117,7 +117,7 @@ const MINGW: &str = "x86_64-w64-mingw32-gcc";
 /// Velocity, the desktop (see velocity.md): a crate of its own, and its
 /// programs, which go in /bin.
 const VELOCITY: &str = "disk/velocity";
-const VELOCITY_PROGRAMS: &[&str] = &["pointer"];
+const VELOCITY_PROGRAMS: &[&str] = &["drawpad", "pointer", "velocity"];
 
 /// A prebuilt static BusyBox, copied onto `fs.img` as `busybox` if it's
 /// there. It isn't built here (that takes a download and a minute of

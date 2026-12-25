@@ -40,6 +40,7 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Files for Windows programs: `C:\` paths, names in any capitals, `CreateFile`, `FindFirstFile` and `fopen`.
 - Threads for Windows programs, on all cores, with what they wait for and MinGW's pthreads.
 - The first step of Velocity, the desktop: a mouse, and the screen and the keyboard for one program (see `velocity.md`).
+- Windows on the desktop: Velocity shows programs in windows that can be moved, resized, put away and closed, through Wayland.
 
 ## Where we are
 
