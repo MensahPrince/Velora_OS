@@ -29,8 +29,12 @@ struct Bytes {
 
 static BYTES: Mutex<Bytes> = Mutex::new(Bytes { bytes: [(0, 0); 256], start: 0, count: 0 });
 
+/// How many have come in all, up to 255.
+static BYTES_SEEN: AtomicU8 = AtomicU8::new(0);
+
 /// A byte from it. For the interrupt handlers: no heap.
 pub fn add_byte(byte: u8) {
+    BYTES_SEEN.store(BYTES_SEEN.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
     let now = crate::time::uptime_nanos();
     without_interrupts(|| {
         let mut waiting = BYTES.lock();
@@ -109,6 +113,7 @@ fn open_port() {
     crate::interrupts::unmask_own_irq(12);
 }
 
+const RESET: u8 = 0xFF;
 const ANSWERED: u8 = 0xFA;
 const AGAIN: u8 = 0xFE;
 const MILLISECOND: u64 = 1_000_000;
@@ -116,13 +121,15 @@ const MILLISECOND: u64 = 1_000_000;
 /// Send it `byte`. Whether it says it got that.
 fn send(byte: u8) -> bool {
     const TO_MOUSE: u8 = 0xD4;
+    // A touchpad may take most of a second to say that it got a reset.
+    let time = if byte == RESET { 1000 } else { 300 };
     for _ in 0..3 {
         while take_byte().is_some() {}
         without_interrupts(|| {
             write(0x64, TO_MOUSE);
             write(0x60, byte);
         });
-        let deadline = crate::time::uptime_nanos() + 300 * MILLISECOND;
+        let deadline = crate::time::uptime_nanos() + time * MILLISECOND;
         loop {
             match next_byte(Some(deadline)) {
                 Some((ANSWERED, _)) => return true,
@@ -146,7 +153,6 @@ const MOUSE: u8 = 0x00;
 
 /// Get it going from scratch. How long its packets are, if it answers.
 fn start() -> Option<Packets> {
-    const RESET: u8 = 0xFF;
     const DEFAULTS: u8 = 0xF6;
     const KIND: u8 = 0xF2;
     const RATE: u8 = 0xF3;
@@ -193,7 +199,12 @@ pub fn run() -> ! {
     open_port();
     let mut packets = start().or_else(start);
     if packets.is_none() {
-        serial_println!("[mouse] none on the keyboard controller");
+        // (By the settings one can tell whether the controller let it try.)
+        let bytes = BYTES_SEEN.load(Ordering::Relaxed);
+        serial_println!("[mouse] none on the keyboard controller ({}, settings {:02x})", match bytes {
+            0 => "nothing came from there",
+            _ => "something is there, but it doesn't answer as a mouse does",
+        }, SETTINGS.load(Ordering::Relaxed));
     }
     loop {
         let Some((byte, at)) = next_byte(None) else { continue };
@@ -294,9 +305,8 @@ impl Packets {
 
     /// These buttons are down now.
     fn press(&mut self, buttons: u8) -> Changes {
-        const BUTTONS: [u16; 5] = [input::BTN_LEFT, input::BTN_RIGHT, input::BTN_MIDDLE, input::BTN_SIDE, input::BTN_EXTRA];
         let mut changes = ([(0, 0, 0); 9], 0);
-        for (bit, code) in BUTTONS.into_iter().enumerate() {
+        for (bit, code) in input::BUTTONS.into_iter().enumerate() {
             if (buttons ^ self.buttons) & 1 << bit != 0 {
                 changes.0[changes.1] = (EV_KEY, code, (buttons >> bit & 1) as i32);
                 changes.1 += 1;

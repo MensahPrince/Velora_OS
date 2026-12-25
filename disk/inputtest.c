@@ -41,6 +41,7 @@ struct event { uint64_t seconds, micros; uint16_t kind, code; int32_t value; };
 #define EVIOCGPROP(n) _IOC(_IOC_READ, 'E', 9, n)
 #define EVIOCGKEY(n) _IOC(_IOC_READ, 'E', 0x18, n)
 #define EVIOCGBIT(kind, n) _IOC(_IOC_READ, 'E', 0x20 + (kind), n)
+#define EVIOCGABS(way) _IOC(_IOC_READ, 'E', 0x40 + (way), 24)
 #define EVIOCGRAB 0x40044590
 #define EVIOCSCLOCKID 0x400445a0
 #define FBIOGET_VSCREENINFO 0x4600
@@ -87,12 +88,18 @@ static void devices(void) {
     check("the mouse's kinds", ioctl(mouse, EVIOCGBIT(0, sizeof kinds), kinds) == 8 && bit(kinds, 1) && bit(kinds, 2));
     check("keys", ioctl(keyboard, EVIOCGBIT(1, sizeof keys), keys) == 96 && bit(keys, 1) && bit(keys, 30) && bit(keys, 103) && !bit(keys, 0x110));
     check("buttons", ioctl(mouse, EVIOCGBIT(1, sizeof buttons), buttons) == 96 && bit(buttons, 0x110) && bit(buttons, 0x112) && !bit(buttons, 30));
-    check("directions", ioctl(mouse, EVIOCGBIT(2, sizeof ways), ways) == 8 && ways[0] == 3 && ways[1] == 9);
+    check("directions", ioctl(mouse, EVIOCGBIT(2, sizeof ways), ways) == 8 && ways[0] == 0x43 && ways[1] == 0x19);
     check("a kind there isn't", ioctl(mouse, EVIOCGBIT(0x1e, sizeof ways), ways) < 0 && errno == EINVAL);
     check("properties", ioctl(mouse, EVIOCGPROP(sizeof props), props) == 8);
     check("a bad address", ioctl(mouse, EVIOCGPROP(8), (void *)8) < 0 && errno == EFAULT);
     memset(buttons, 0xff, sizeof buttons);
     check("no button is down", ioctl(mouse, EVIOCGKEY(sizeof buttons), buttons) == 96 && !bit(buttons, 0x110));
+    int tablet = open("/dev/input/event2", O_RDONLY | O_NONBLOCK), place[6] = {9, 9, 9, 9, 9, 9};
+    check("the tablet's kinds", ioctl(tablet, EVIOCGBIT(0, sizeof kinds), kinds) == 8 && kinds[0] == 0xf);
+    check("its ways", ioctl(tablet, EVIOCGBIT(3, sizeof ways), ways) == 8 && ways[0] == 3 && !ways[1]);
+    check("how far they go", ioctl(tablet, EVIOCGABS(1), place) == 0 && place[1] == 0 && place[2] == 32767 && !place[3] && !place[5]);
+    check("not the mouse's", ioctl(mouse, EVIOCGABS(1), place) < 0 && errno == EINVAL);
+    close(tablet);
     int clock = CLOCK_MONOTONIC;
     check("the clock", ioctl(mouse, EVIOCSCLOCKID, &clock) == 0);
     clock = CLOCK_PROCESS_CPUTIME_ID;

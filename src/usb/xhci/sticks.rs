@@ -17,11 +17,11 @@ use crate::usb::describe::{Endpoint, Storage};
 use crate::usb::storage::{self, Request, Trouble};
 use core::sync::atomic::fence;
 
-const CONFIGURE_ENDPOINT: u32 = 12;
-const NORMAL: u32 = 1;
+pub const CONFIGURE_ENDPOINT: u32 = 12;
+pub const NORMAL: u32 = 1;
 // Requests to a device: the kind, and which.
-const SET_CONFIGURATION: u32 = 9 << 8;
-const CLEAR_FEATURE: u32 = 0x02 | 1 << 8;
+pub const SET_CONFIGURATION: u32 = 9 << 8;
+pub const CLEAR_FEATURE: u32 = 0x02 | 1 << 8;
 
 /// A stick may think for long, when it moves things around inside.
 const DATA_TIME: u64 = 20_000 * MILLISECOND;
@@ -135,8 +135,9 @@ impl Controller<'_> {
         self.clear_input();
         let last = pipes.iter().map(|(pipe, _)| pipe.number).max().unwrap_or(1);
         self.write_input(0, 1, pipes.iter().fold(1, |which, (pipe, _)| which | 1 << pipe.number));
-        self.write_input(1, 0, last << 27 | device.speed << 20);
-        self.write_input(1, 1, (device.port as u32) << 16);
+        self.write_input(1, 0, last << 27 | device.place[0]);
+        self.write_input(1, 1, device.place[1]);
+        self.write_input(1, 2, device.place[2]);
         for (pipe, endpoint) in pipes {
             const THREE_TRIES: u32 = 3 << 1;
             let kind = if pipe.address & 0x80 != 0 { 6 } else { 2 };
@@ -273,7 +274,7 @@ impl Controller<'_> {
             let Some(mut device) = self.ports[disk.port - 1].device.take() else { break };
             let read = self.read_sectors(&mut device, request.first, request.count, self.buffers.sectors);
             self.ports[disk.port - 1].device = Some(device);
-            let place = format!("{}: port {} ({})", self.name, disk.port, disk.name());
+            let place = format!("{}: port {} ({})", self.name, self.port_name(disk.port), disk.name());
             let say = |what: String| {
                 crate::serial_println!("[usb]   {}: {}", place, what);
             };
@@ -294,7 +295,7 @@ impl Controller<'_> {
                 }
                 Err(Fault::Device(why)) => {
                     // (Pulled out: the port will tell.)
-                    if again || self.run.read(port_register(disk.port)) & ports::CONNECTED == 0 {
+                    if again || !self.connected(disk.port)? {
                         break;
                     }
                     say(format!("{why}, so it's reset"));

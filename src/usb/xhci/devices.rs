@@ -8,7 +8,8 @@
 //      address.
 //   3. Ask what it is, by its control endpoint, which all devices have.
 //
-// Then its driver switches it on, if there's one: so far, sticks.rs.
+// Then its driver switches it on, if there's one: sticks.rs,
+// hubs.rs or inputs.rs.
 //
 // A device that doesn't do its part is tried again, and then left alone. It
 // doesn't cost the controller, and with that the other devices, anything.
@@ -30,7 +31,7 @@ const SET_DEQUEUE: u32 = 16;
 const SETUP: u32 = 2;
 const DATA: u32 = 3;
 const STATUS: u32 = 4;
-const TRANSFER_DONE: u32 = 32;
+pub const TRANSFER_DONE: u32 = 32;
 
 pub const TELL_IF_SHORT: u32 = 1 << 2;
 pub const TELL_WHEN_DONE: u32 = 1 << 5;
@@ -43,17 +44,20 @@ const SETUP_THEN_TO_US: u32 = 3 << 16;
 const NOT_IN_TIME: u32 = 0;
 const NOT_ANSWERED: u32 = 4;
 pub const REFUSED: u32 = 6;
-const SHORT: u32 = 13;
+pub const SHORT: u32 = 13;
 
 /// The control endpoint's number for the controller.
 const CONTROL: u32 = 1;
 /// Asking a device for a block about itself.
-const GET_DESCRIPTION: u32 = 0x80 | 6 << 8;
+pub const GET_DESCRIPTION: u32 = 0x80 | 6 << 8;
 
 const TRIES: u32 = 3;
 const RESET_TIME: u64 = 1000 * MILLISECOND;
 /// It has half a second for each part of an answer.
 const ANSWER_TIME: u64 = 1000 * MILLISECOND;
+/// How often a hub is asked whether a device that keeps us waiting is still
+/// there.
+const ASK_HUB: u64 = 200 * MILLISECOND;
 /// What it may take to get over a reset, and to take its address, in
 /// milliseconds: more than the 10 and 2 of the specification.
 const AFTER_RESET: u64 = 50;
@@ -64,6 +68,8 @@ pub struct Device {
     pub slot: u32,
     pub port: usize,
     pub speed: u32,
+    /// Where it is and how fast, as the controller is told each time.
+    pub place: [u32; 3],
     /// What the controller keeps about it, and the ring to its control
     /// endpoint: a page each.
     context: u64,
@@ -71,6 +77,14 @@ pub struct Device {
     control: Ring,
     /// If it's a stick, and switched on.
     pub stick: Option<Stick>,
+}
+
+/// The part of a device that Velora has a driver for.
+enum Driver {
+    Stick(describe::Storage),
+    Hub(describe::Watch),
+    /// Mice and keyboards: a device may be several at once.
+    Inputs(Vec<describe::Input>),
 }
 
 /// Whose fault it was.
@@ -114,11 +128,12 @@ impl Controller<'_> {
                 Err(Fault::Device(why)) => last = why,
                 Err(Fault::Sector(why) | Fault::Medium(why)) => last = format!("it can't be read ({why:?})"),
             }
-            if self.run.read(port_register(number)) & ports::CONNECTED == 0 {
+            if !self.connected(number)? {
                 return Ok(()); // pulled out again, which the port will tell
             }
         }
-        crate::serial_println!("[usb]   {}: port {} (USB {}): something that can't be used: {}", self.name, number, self.ports[number - 1].usb, last);
+        crate::serial_println!("[usb]   {}: port {} (USB {}): something that can't be used: {}", self.name, self.port_name(number), self.ports[number - 1].usb, last);
+        self.switch_off(number)?;
         Ok(())
     }
 
@@ -135,10 +150,12 @@ impl Controller<'_> {
             return Err(Fault::Controller(format!("it gave out place {slot}")));
         }
         let control = unsafe { Ring::new(virt(ring) as *mut Entry, ring, ENTRIES) };
-        let mut device = Device { slot, port: number, speed, context, ring, control, stick: None };
-        match self.introduce(&mut device).and_then(|(text, storage)| self.switch_on(&mut device, text, storage, last)) {
+        let way = self.way(number, speed);
+        let place = [way.route | speed << 20, (way.root as u32) << 16, way.translator.map_or(0, |(slot, port)| slot | (port as u32) << 8)];
+        let mut device = Device { slot, port: number, speed, place, context, ring, control, stick: None };
+        match self.introduce(&mut device).and_then(|(text, driver)| self.switch_on(&mut device, text, driver, last)) {
             Ok(text) => {
-                crate::serial_println!("[usb]   {}: port {} (USB {}): {}", self.name, number, self.ports[number - 1].usb, text);
+                crate::serial_println!("[usb]   {}: port {} (USB {}): {}", self.name, self.port_name(number), self.ports[number - 1].usb, text);
                 crate::usb::add_to_list(self.index, slot, text);
                 self.ports[number - 1].device = Some(device);
                 Ok(())
@@ -153,15 +170,20 @@ impl Controller<'_> {
 
     /// Start the driver for it, if there's one. What to say about it. If the
     /// driver can't after all the tries, it's at least known what it is.
-    fn switch_on(&mut self, device: &mut Device, text: String, parts: Option<describe::Storage>, last: bool) -> Result<String, Fault> {
-        let Some(parts) = parts else { return Ok(text) };
-        match self.start_stick(device, &parts, &text) {
+    fn switch_on(&mut self, device: &mut Device, text: String, driver: Option<Driver>, last: bool) -> Result<String, Fault> {
+        let started = match driver {
+            None => return Ok(text),
+            Some(Driver::Stick(parts)) => self.start_stick(device, &parts, &text),
+            Some(Driver::Hub(watch)) => self.start_hub(device, &watch),
+            Some(Driver::Inputs(parts)) => self.start_inputs(device, &parts),
+        };
+        match started {
             Ok(what) => Ok(format!("{text}: {what}")),
             Err(Fault::Controller(why)) => Err(Fault::Controller(why)),
             Err(fault) if last => {
                 storage::remove(self.index, Some(device.port));
                 Ok(match fault {
-                    Fault::Controller(why) | Fault::Device(why) => format!("{text}: can't be read: {why}"),
+                    Fault::Controller(why) | Fault::Device(why) => format!("{text}: can't be used: {why}"),
                     Fault::Sector(why) | Fault::Medium(why) => format!("{text}: can't be read ({why:?})"),
                 })
             }
@@ -171,15 +193,15 @@ impl Controller<'_> {
 
     /// Reset what's in a port, if it needs it, and give its speed.
     fn reset_port(&mut self, number: usize, again: bool) -> Result<u32, Fault> {
-        let (at, usb) = (port_register(number), self.ports[number - 1].usb);
-        let state = self.run.read(at);
+        let usb = self.ports[number - 1].usb;
+        let state = self.port_state(number)?;
         if usb == 2 || again || state & ports::ENABLED == 0 {
-            self.run.write(at, ports::with(state, if usb == 3 { ports::RESET_ALL } else { ports::RESET }));
+            self.begin_reset(number)?;
             let until = uptime_nanos() + RESET_TIME;
             loop {
                 pause(10);
                 self.listen(|_| {})?;
-                let state = self.run.read(at);
+                let state = self.port_state(number)?;
                 if state & (ports::RESET | ports::ENABLED) == ports::ENABLED {
                     break;
                 }
@@ -193,10 +215,13 @@ impl Controller<'_> {
             }
             pause(AFTER_RESET);
             self.listen(|_| {})?;
+            if self.ports[number - 1].hub.is_some() {
+                self.hub_port_changed(number)?;
+            }
             // That was the reset, not somebody plugging in another one.
             self.ports[number - 1].replaced = false;
         }
-        let state = self.run.read(at);
+        let state = self.port_state(number)?;
         if state & ports::CONNECTED == 0 || state & ports::ENABLED == 0 {
             return Err(device_fault("it's gone again"));
         }
@@ -206,9 +231,9 @@ impl Controller<'_> {
         }
     }
 
-    /// Give it an address, and have it say what it is, and whether it's a
-    /// disk.
-    fn introduce(&mut self, device: &mut Device) -> Result<(String, Option<describe::Storage>), Fault> {
+    /// Give it an address, and have it say what it is, and what
+    /// driver it needs.
+    fn introduce(&mut self, device: &mut Device) -> Result<(String, Option<Driver>), Fault> {
         let first = describe::first_packet(device.speed);
         self.write_device(device, first, true);
         unsafe { (virt(self.buffers.devices) as *mut u64).add(device.slot as usize).write_volatile(device.context) };
@@ -251,7 +276,14 @@ impl Controller<'_> {
             text.push(' ');
         }
         text += &format!("({}, {})", describe::kind(about.class, &parts), ports::speed_name(device.speed));
-        Ok((text, describe::storage(&configuration, device.speed)))
+        let driver = match describe::storage(&configuration, device.speed) {
+            Some(parts) => Some(Driver::Stick(parts)),
+            None => describe::hub(&configuration).map(Driver::Hub).or_else(|| {
+                let parts = describe::inputs(&configuration);
+                (!parts.is_empty()).then_some(Driver::Inputs(parts))
+            }),
+        };
+        Ok((text, driver))
     }
 
     /// What the controller is to know about the device: all, or only how
@@ -262,8 +294,9 @@ impl Controller<'_> {
         write(0, 1, if all { 0b11 } else { 0b10 });
         if all {
             const ONE_ENDPOINT: u32 = 1 << 27;
-            write(1, 0, ONE_ENDPOINT | device.speed << 20);
-            write(1, 1, (device.port as u32) << 16);
+            write(1, 0, ONE_ENDPOINT | device.place[0]);
+            write(1, 1, device.place[1]);
+            write(1, 2, device.place[2]);
         }
         const THREE_TRIES: u32 = 3 << 1;
         const IS_CONTROL: u32 = 4 << 3;
@@ -313,7 +346,7 @@ impl Controller<'_> {
     fn ask_if_it_has(&mut self, device: &mut Device, number: u8, language: u16, length: usize) -> Result<Option<Vec<u8>>, Fault> {
         match self.ask(device, describe::TEXT, number, language, length) {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(Fault::Device(_)) if self.run.read(port_register(device.port)) & ports::CONNECTED != 0 => Ok(None),
+            Err(Fault::Device(why)) => if self.connected(device.port)? { Ok(None) } else { Err(Fault::Device(why)) },
             Err(fault) => Err(fault),
         }
     }
@@ -330,10 +363,16 @@ impl Controller<'_> {
     /// and what it's about. Up to `length` bytes come back, into the page
     /// for what devices say. How many it was.
     pub fn control(&mut self, device: &mut Device, request: u32, about: u32, length: usize) -> Result<usize, Fault> {
+        let to = self.buffers.data;
+        self.control_to(device, request, about, to, length)
+    }
+
+    /// The same, with what comes back going to `to`.
+    pub fn control_to(&mut self, device: &mut Device, request: u32, about: u32, to: u64, length: usize) -> Result<usize, Fault> {
         let setup = request as u64 | (about as u64) << 32 | (length as u64) << 48;
         let answer = [
             Entry::new(SETUP, setup, 8, IMMEDIATE | SETUP_THEN_TO_US),
-            Entry::new(DATA, self.buffers.data, length as u32, TO_US | TELL_IF_SHORT),
+            Entry::new(DATA, to, length as u32, TO_US | TELL_IF_SHORT),
             Entry::new(STATUS, 0, 0, TELL_WHEN_DONE),
         ];
         let no_answer = [Entry::new(SETUP, setup, 8, IMMEDIATE), Entry::new(STATUS, 0, 0, TELL_WHEN_DONE | TO_US)];
@@ -355,6 +394,7 @@ impl Controller<'_> {
     pub fn finish(&mut self, slot: u32, port: usize, endpoint: u32, last: u64, time: u64) -> Result<Result<usize, u32>, Fault> {
         let give_up = uptime_nanos() + time;
         let (mut missing, mut end) = (0, None);
+        let mut ask_again = 0;
         loop {
             let look = Wait::new(&[channel(self.index)], Some(uptime_nanos() + LOOK));
             self.listen(|event| {
@@ -378,7 +418,15 @@ impl Controller<'_> {
                     return Ok(Ok(missing));
                 }
                 Some(code) => return Ok(Err(code)),
-                None if self.run.read(port_register(port)) & ports::CONNECTED == 0 => return Err(device_fault("it's gone again")),
+                None if !self.root_connected(port) => return Err(device_fault("it's gone again")),
+                // If it was pulled out of a hub, that has told us. (Not all
+                // transfers to what isn't there fail by themselves.)
+                None if uptime_nanos() >= ask_again && self.hub_has_news(port) => {
+                    ask_again = uptime_nanos() + ASK_HUB;
+                    if !self.connected(port)? {
+                        return Err(device_fault("it's gone again"));
+                    }
+                }
                 None if uptime_nanos() >= give_up => return Ok(Err(NOT_IN_TIME)),
                 None => look.sleep(),
             }
@@ -397,6 +445,8 @@ impl Controller<'_> {
 
     /// It has been pulled out, or can't be used.
     pub fn forget(&mut self, device: Device) -> Result<(), String> {
+        let hub = self.forget_hub(device.slot)?;
+        let inputs = self.forget_inputs(device.slot);
         crate::usb::take_off_list(self.index, Some(device.slot));
         storage::remove(self.index, Some(device.port));
         // Without that its memory may still be written to, so it's kept.
@@ -404,6 +454,8 @@ impl Controller<'_> {
             unsafe { (virt(self.buffers.devices) as *mut u64).add(device.slot as usize).write_volatile(0) };
             self.buffers.spare.extend([device.context, device.ring]);
             self.buffers.spare.extend(device.stick.iter().flat_map(Stick::pages));
+            self.buffers.spare.extend(hub);
+            self.buffers.spare.extend(inputs);
         }
         Ok(())
     }

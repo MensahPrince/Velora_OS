@@ -167,6 +167,87 @@ pub fn storage(bytes: &[u8], speed: u32) -> Option<Storage> {
     Some(Storage { configuration, interface: interface?, gives: find(true)?, takes: find(false)? })
 }
 
+/// Where a hub reports what has changed at its ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watch {
+    pub configuration: u8,
+    pub address: u8,
+    pub packet: u32,
+    /// How often it wants to be asked, in its own way of saying it.
+    pub interval: u8,
+}
+
+pub fn hub(bytes: &[u8]) -> Option<Watch> {
+    let configuration = *bytes.get(5)?;
+    let mut inside = false;
+    for block in blocks(bytes) {
+        match block[1] {
+            INTERFACE if inside => break,
+            INTERFACE => inside = block.len() >= 9 && block[3] == 0 && block[5] == 0x09,
+            // (One that gives, and only now and then.)
+            ENDPOINT if inside && block.len() >= 7 && block[3] & 0b11 == 3 && block[2] & 0x80 != 0 && block[2] & 0xF != 0 => {
+                let packet = number(block, 4) as u32 & 0x7FF;
+                return (1..=1024).contains(&packet).then_some(Watch { configuration, address: block[2] & 0x8F, packet, interval: block[6] });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A part of a device that's a mouse, a keyboard or the like (see hid.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Input {
+    pub configuration: u8,
+    pub interface: u8,
+    /// It knows the simple format too: as a keyboard, or as a mouse.
+    pub simple: Option<bool>,
+    /// How long its description is.
+    pub description: usize,
+    pub address: u8,
+    pub packet: u32,
+    pub interval: u8,
+}
+
+/// The most of them that are used in one device.
+const MOST_INPUTS: usize = 8;
+
+pub fn inputs(bytes: &[u8]) -> Vec<Input> {
+    const ABOUT_INPUT: u8 = 0x21;
+    const REPORTS: u8 = 0x22;
+    let mut found: Vec<Input> = Vec::new();
+    let Some(&configuration) = bytes.get(5) else { return found };
+    // The one that's being read, until its endpoint has come.
+    let mut open: Option<Input> = None;
+    for block in blocks(bytes) {
+        match block[1] {
+            INTERFACE => {
+                let right = block.len() >= 9 && block[3] == 0 && block[5] == 0x03;
+                open = right.then(|| Input {
+                    configuration,
+                    interface: block[2],
+                    simple: (block[6] == 1 && matches!(block[7], 1 | 2)).then_some(block[7] == 1),
+                    description: 0, address: 0, packet: 0, interval: 0,
+                });
+            }
+            ABOUT_INPUT if block.len() >= 9 && let Some(input) = &mut open => {
+                if let Some(entry) = block[6..].chunks_exact(3).find(|entry| entry[0] == REPORTS) {
+                    input.description = number(entry, 1) as usize;
+                }
+            }
+            ENDPOINT if block.len() >= 7 && block[3] & 0b11 == 3 && block[2] & 0x80 != 0 && block[2] & 0xF != 0 => {
+                let packet = number(block, 4) as u32 & 0x7FF;
+                let new = !found.iter().any(|other| other.address == block[2] & 0x8F);
+                if let Some(input) = open.take().filter(|_| (1..=1024).contains(&packet) && new && found.len() < MOST_INPUTS) {
+                    found.push(Input { address: block[2] & 0x8F, packet, interval: block[6], ..input });
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// The first language it has texts in, from its text number 0.
 pub fn language(bytes: &[u8]) -> Option<u16> {
     (bytes.len() >= 4 && bytes[0] >= 4 && bytes[1] == TEXT).then(|| number(bytes, 2))

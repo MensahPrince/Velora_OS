@@ -26,6 +26,7 @@ pub type Change = (u16, u16, i32);
 pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
+pub const EV_ABS: u16 = 3;
 pub const EV_MSC: u16 = 4;
 const EV_REP: u16 = 0x14;
 
@@ -38,15 +39,23 @@ pub const MSC_SCAN: u16 = 4;
 
 pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
+pub const REL_HWHEEL: u16 = 6;
 pub const REL_WHEEL: u16 = 8;
-/// The wheel again, in 120ths of a step.
+/// The wheels again, in 120ths of a step.
 pub const REL_WHEEL_HI_RES: u16 = 11;
+pub const REL_HWHEEL_HI_RES: u16 = 12;
+
+/// A place, from 0 to `hid::FARTHEST` each way.
+pub const ABS_X: u16 = 0;
+pub const ABS_Y: u16 = 1;
 
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
 pub const BTN_SIDE: u16 = 0x113;
 pub const BTN_EXTRA: u16 = 0x114;
+/// In the order that mice have them.
+pub const BUTTONS: [u16; 5] = [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA];
 
 /// How many bytes an event is: when (two u64s), then a `Change`.
 const EVENT: usize = 24;
@@ -59,6 +68,7 @@ const KEY_BYTES: usize = 0x300 / 8;
 pub enum Device {
     Keyboard,
     Mouse,
+    Tablet,
 }
 
 struct State {
@@ -67,38 +77,43 @@ struct State {
     readers: Vec<Weak<Reader>>,
     /// The one that gets everything, if one asked for that.
     alone: Weak<Reader>,
+    /// Where it last pointed.
+    place: [i32; 2],
 }
 
 static KEYBOARD: Mutex<State> = Mutex::new(State::new());
 static MOUSE: Mutex<State> = Mutex::new(State::new());
+static TABLET: Mutex<State> = Mutex::new(State::new());
 
 impl State {
     const fn new() -> State {
-        State { down: [0; KEY_BYTES], readers: Vec::new(), alone: Weak::new() }
+        State { down: [0; KEY_BYTES], readers: Vec::new(), alone: Weak::new(), place: [0; 2] }
     }
 }
 
 impl Device {
     /// The one with this device number, if it's one of them.
     pub fn numbered(number: u64) -> Option<Device> {
-        [Device::Keyboard, Device::Mouse].into_iter().find(|device| device.number() == number)
+        [Device::Keyboard, Device::Mouse, Device::Tablet].into_iter().find(|device| device.number() == number)
     }
 
     pub fn number(self) -> u64 {
-        crate::file::makedev(13, if self == Device::Keyboard { 64 } else { 65 })
+        crate::file::makedev(13, 64 + self as u64)
     }
 
     fn state(self) -> &'static Mutex<State> {
         match self {
             Device::Keyboard => &KEYBOARD,
             Device::Mouse => &MOUSE,
+            Device::Tablet => &TABLET,
         }
     }
 
     fn name(self) -> &'static [u8] {
         match self {
-            Device::Keyboard => b"PS/2 keyboard\0",
-            Device::Mouse => b"PS/2 mouse\0",
+            Device::Keyboard => b"Keyboard\0",
+            Device::Mouse => b"Mouse\0",
+            Device::Tablet => b"Tablet or touch screen\0",
         }
     }
 
@@ -108,13 +123,16 @@ impl Device {
         match (self, kind) {
             (Device::Keyboard, EV_SYN) => [EV_SYN, EV_KEY, EV_MSC, EV_REP].into_iter().for_each(set),
             (Device::Mouse, EV_SYN) => [EV_SYN, EV_KEY, EV_REL].into_iter().for_each(set),
+            (Device::Tablet, EV_SYN) => [EV_SYN, EV_KEY, EV_REL, EV_ABS].into_iter().for_each(set),
             (Device::Keyboard, EV_KEY) => {
                 (1..=0x58).filter(|&code| !matches!(code, 84 | 85)).for_each(&mut set);
                 EXTENDED.iter().for_each(|&(_, key)| set(key));
                 set(KEY_PAUSE);
             }
-            (Device::Mouse, EV_KEY) => (BTN_LEFT..=BTN_EXTRA).for_each(set),
-            (Device::Mouse, EV_REL) => [REL_X, REL_Y, REL_WHEEL, REL_WHEEL_HI_RES].into_iter().for_each(set),
+            (Device::Mouse | Device::Tablet, EV_KEY) => BUTTONS.into_iter().for_each(set),
+            (Device::Mouse, EV_REL) => [REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES].into_iter().for_each(set),
+            (Device::Tablet, EV_REL) => [REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES].into_iter().for_each(set),
+            (Device::Tablet, EV_ABS) => [ABS_X, ABS_Y].into_iter().for_each(set),
             (Device::Keyboard, EV_MSC) => set(MSC_SCAN),
             _ => {}
         }
@@ -129,6 +147,11 @@ impl Device {
         let (seconds, nanos) = crate::time::now();
         without_interrupts(|| {
             let mut state = self.state().lock();
+            for &(_, code, value) in changes.iter().filter(|(kind, ..)| *kind == EV_ABS) {
+                if let Some(place) = state.place.get_mut(code as usize) {
+                    *place = value;
+                }
+            }
             for &(_, code, value) in changes.iter().filter(|(kind, ..)| *kind == EV_KEY) {
                 let (byte, bit) = (&mut state.down[code as usize / 8], 1 << (code % 8));
                 *byte = if value != 0 { *byte | bit } else { *byte & !bit };
@@ -283,7 +306,7 @@ impl Reader {
         fn bits(kind: u16) -> Option<usize> {
             Some(match kind {
                 EV_KEY => KEY_BYTES,
-                EV_SYN | EV_REL | 3 | EV_MSC | 5 | 0x11 | 0x12 => 8,
+                EV_SYN | EV_REL | EV_ABS | EV_MSC | 5 | 0x11 | 0x12 => 8,
                 0x15 => 16,
                 _ => return None,
             })
@@ -294,6 +317,7 @@ impl Reader {
         };
         match number {
             0x01 => put(&0x01_0001u32.to_le_bytes()), // the version of all this
+            0x02 if self.device == Device::Tablet => put(&[0x03, 0, 0, 0, 0, 0, 0, 0]), // by USB
             // On the keyboard controller (0x11): maker, product, version.
             0x02 if self.device == Device::Keyboard => put(&[0x11, 0, 1, 0, 1, 0, 0x41, 0xAB]),
             0x02 => put(&[0x11, 0, 2, 0, 1, 0, 0, 0]),
@@ -303,7 +327,8 @@ impl Reader {
             0x03 => Err(Error::NoSuchCall),
             0x06 => put(self.device.name()),
             0x07 if self.device == Device::Keyboard => put(b"isa0060/serio0/input0\0"),
-            0x07 => put(b"isa0060/serio1/input0\0"),
+            0x07 if self.device == Device::Mouse => put(b"isa0060/serio1/input0\0"),
+            0x07 => Err(Error::NotFound),
             0x08 => Err(Error::NotFound), // no serial number
             0x09 => Ok(8),                // nothing special about it
             0x18 => without_interrupts(|| put(&self.device.state().lock().down)),
@@ -313,6 +338,14 @@ impl Reader {
                 let size = bits(kind).ok_or(Error::InvalidArgument)?;
                 self.device.abilities(kind, answer);
                 Ok(size)
+            }
+            // Where it is, the least and the most, and how coarse it is
+            // (three numbers, all 0).
+            0x40 | 0x41 if self.device == Device::Tablet => {
+                let place = without_interrupts(|| self.device.state().lock().place[number as usize & 1]);
+                answer[0..4].copy_from_slice(&place.to_le_bytes());
+                answer[8..12].copy_from_slice(&crate::hid::FARTHEST.to_le_bytes());
+                Ok(24)
             }
             _ => Err(Error::InvalidArgument),
         }

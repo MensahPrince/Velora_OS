@@ -64,6 +64,7 @@ pub mod power;
 pub mod entry;
 pub mod epoll;
 pub mod error;
+pub mod hid;
 pub mod inotify;
 pub mod input;
 pub mod socket;
