@@ -16,6 +16,7 @@ mod bus;
 mod firmware;
 mod pins;
 
+use crate::board::{self, pause};
 use crate::hid::{Decoder, Layout};
 use crate::scheduler::{self, Wait};
 use crate::time::uptime_nanos;
@@ -28,9 +29,6 @@ use pins::Pin;
 use spin::Mutex;
 
 const MILLISECOND: u64 = 1_000_000;
-/// The firmware's programs nest deeply (aml.rs), so whoever runs them needs
-/// more room than others: about 100 KiB at the depth where aml.rs gives up.
-const ROOM: usize = 512 * 1024;
 /// If there's such a file, they're left alone.
 const LEAVE_ALONE: &str = "/etc/no-touchpad";
 
@@ -42,7 +40,7 @@ pub fn init() {
     if crate::fs::read_file(LEAVE_ALONE).is_some() {
         crate::serial_println!("[touch] left alone, because there's {}", LEAVE_ALONE);
     } else {
-        scheduler::spawn_with_stack(look, ROOM);
+        scheduler::spawn_with_stack(look, board::ROOM);
     }
 }
 
@@ -55,19 +53,6 @@ fn look() -> ! {
         scheduler::spawn(run);
     }
     scheduler::exit_current_thread();
-}
-
-fn pause(microseconds: u64) {
-    let until = uptime_nanos() + microseconds * 1000;
-    // (The clock that wakes threads ticks every 4 ms.)
-    if microseconds < 1000 {
-        while uptime_nanos() < until {
-            core::hint::spin_loop();
-        }
-    }
-    while uptime_nanos() < until {
-        Wait::new(&[], Some(until)).sleep();
-    }
 }
 
 /// The second.

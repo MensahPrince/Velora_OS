@@ -1,6 +1,6 @@
 # Velocity, Velora's desktop: the plan
 
-Windows on the screen, a pointer, and programs from Linux and Windows side by side. Steps 1 and 2, the pointer and windows, are built. The rest isn't.
+Windows on the screen, a pointer, and programs from Linux and Windows side by side. Steps 1 to 3, the pointer, windows and a terminal, are built. The rest isn't.
 
 ## How it would work
 
@@ -37,7 +37,7 @@ It starts out like a Mac's, and gets a character of its own in step 4.
 
 1. **The pointer** (built): the PS/2 mouse, events for programs, and the screen for one program. `pointer` moves an arrow about. To try on the ThinkPad.
 2. **Windows** (built): Velocity shows windows that can be moved, resized, closed and put in front, for its own test programs.
-3. **A terminal in a window,** so that everything Velora runs today can be used from the desktop.
+3. **A terminal in a window** (built), so that everything Velora runs today can be used from the desktop.
 4. **The desktop itself:** a bar with a clock and the open windows, a way to start programs, a background, settings.
 5. **Linux programs** made for Wayland, small ones first.
 6. **Windows programs with windows:** the first `user32.dll` and `gdi32.dll`. Exceptions and `LoadLibrary` probably come before that.
@@ -73,7 +73,7 @@ All of it is for root only, since who reads the keyboard reads passwords.
 
 ## Windows, step 2
 
-Type `velocity` at the shell. It opens two windows to draw in, or the programs named after it: `velocity /bin/drawpad`.
+Type `velocity` at the shell. It opens a terminal, or the programs named after it: `velocity /bin/drawpad /bin/drawpad` gives two windows to draw in.
 
 | To | Do this |
 | --- | --- |
@@ -83,7 +83,7 @@ Type `velocity` at the shell. It opens two windows to draw in, or the programs n
 | Put it away | The yellow button. It waits at the bottom of the screen: click it there |
 | Close it | The red button, or Alt+F4 |
 | Go to the next window | Alt+Tab |
-| Open another | The right button, on the background |
+| Open another terminal | The right button, on the background |
 | Leave the desktop | Ctrl+Alt+Backspace |
 
 If a program doesn't answer, the second click on its red button, at least two seconds after the first, shuts it out.
@@ -107,4 +107,28 @@ If a program doesn't answer, the second click on its red button, at least two se
 - **5,800 messages of nonsense** from badly behaved connections: no crash, and nothing left open.
 - **On Velora in QEMU:** the same actions with a mouse, checked in pictures, and programs that end or are killed.
 - **`/sharetest`** checks the shared memory. It passes on Linux too.
+- **Not tried yet:** a real PC.
+
+## The terminal, step 3
+
+`terminal` is a window with a shell in it, or with the program named after it: `terminal /bin/nvim notes.md`. Everything that runs in Velora's shell runs there. When the program ends, the window closes, and closing the window ends the program.
+
+- **Looking back:** the wheel, or Shift+PageUp and Shift+PageDown, through the last 5,000 lines.
+- **The mouse** goes to programs that ask for it, such as Neovim.
+- **Changing the window's size** changes the terminal's, and programs are told.
+- **What it says it is:** `xterm-256color`, with any colour. Neovim, tmux and machines reached with `ssh` know that kind. The text screen is still a `linux` terminal.
+
+How it's built, in `disk/velocity/src/terminal`: `mod.rs` is the screen of characters, `read.rs` understands what programs write, `keys.rs` knows what keys and the mouse send, and `paint.rs` draws only what changed. `bin/terminal.rs` joins them to a window and a pty.
+
+### Not there yet
+
+- Selecting text with the mouse, copying and pasting.
+- Long lines aren't wrapped anew when the window gets narrower. What doesn't fit is hidden, and comes back when it's wide again.
+- Keyboards other than US ones, italics, and other letter sizes. Letters the font lacks, such as Chinese ones, show as ■.
+
+### Tests
+
+- **900 random mixtures of text and escape sequences,** each also given to tmux, comparing the screens. The 22 that differ were looked at: they come from how tmux stores tabs, or are rare cases where this follows xterm.
+- **83 MB of garbage** with random sizes: no crash.
+- **On Velora in QEMU,** checked in pictures: colours, Neovim (also with its window pulled larger and filling the screen), tmux, Ctrl+C on a program that never stops, a held key, the wheel, and that nothing is left running after the window is closed. `cat` of 29,000 lines takes 0.03 s.
 - **Not tried yet:** a real PC.

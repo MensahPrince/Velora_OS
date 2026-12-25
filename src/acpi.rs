@@ -128,7 +128,7 @@ pub fn power_off() -> bool {
 }
 
 /// `size` bytes of physical memory.
-fn read(address: u64, size: usize) -> Option<Vec<u8>> {
+pub fn read(address: u64, size: usize) -> Option<Vec<u8>> {
     // The map of physical memory is one top-level entry, 512 GiB, at most.
     if address == 0 || address.checked_add(size as u64)? > 1 << 39 {
         return None;
@@ -138,13 +138,13 @@ fn read(address: u64, size: usize) -> Option<Vec<u8>> {
     Some((0..size).map(|i| unsafe { ((at + i as u64) as *const u8).read_volatile() }).collect())
 }
 
-fn number<const N: usize>(bytes: &[u8], at: usize) -> Option<u64> {
+pub fn number<const N: usize>(bytes: &[u8], at: usize) -> Option<u64> {
     let mut value = [0; 8];
     value[..N].copy_from_slice(bytes.get(at..at + N)?);
     Some(u64::from_le_bytes(value))
 }
 
-fn adds_up(bytes: &[u8]) -> bool {
+pub fn adds_up(bytes: &[u8]) -> bool {
     bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) == 0
 }
 

@@ -11,4 +11,5 @@ pub mod picture;
 pub mod protocol;
 pub mod server;
 pub mod sys;
+pub mod terminal;
 pub mod wire;

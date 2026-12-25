@@ -9,6 +9,7 @@
 //   aml.rs      the names in the tables, and what they stand for
 //   run.rs      the instructions
 //   fields.rs   parts of registers and buffers that have names
+//   battery.rs  what they say about a battery
 //
 // A program is only run when something is asked of it, and only what's asked:
 // nothing here sets a PC up. It may touch the PC's registers, by way of
@@ -16,6 +17,7 @@
 // sense ends with an error, and costs only the answer.
 // ============================================================
 
+pub mod battery;
 mod fields;
 pub mod resources;
 mod run;
@@ -46,6 +48,8 @@ pub const PORTS: u8 = 1;
 /// The address has the bus from bit 24 on, the slot from 19, the function
 /// from 16, and then the register.
 pub const PCI: u8 = 2;
+/// The embedded controller's: see ec.rs.
+pub const EMBEDDED: u8 = 3;
 
 type Bytes = Rc<RefCell<Vec<u8>>>;
 type List = Rc<RefCell<Vec<Value>>>;

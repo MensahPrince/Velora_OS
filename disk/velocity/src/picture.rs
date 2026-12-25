@@ -147,16 +147,24 @@ impl Picture {
     pub fn text_within(&mut self, x: i32, y: i32, text: &str, colour: u32, clip: Area) -> Area {
         let mut at = x;
         for character in text.chars() {
-            for (row, bits) in glyph(character).enumerate() {
-                for column in 0..LETTER_WIDTH {
-                    if bits & 0x8000 >> column != 0 && clip.has(at + column, y + row as i32) {
-                        self.set(at + column, y + row as i32, colour);
-                    }
-                }
-            }
+            self.letter_within(at, y, character, colour, clip);
             at += LETTER_WIDTH;
         }
         Area::new(x, y, at - x, LETTER_HEIGHT)
+    }
+
+    pub fn letter(&mut self, x: i32, y: i32, character: char, colour: u32) {
+        self.letter_within(x, y, character, colour, self.whole());
+    }
+
+    fn letter_within(&mut self, x: i32, y: i32, character: char, colour: u32, clip: Area) {
+        for (row, bits) in glyph(character).enumerate() {
+            for column in 0..LETTER_WIDTH {
+                if bits & 0x8000 >> column != 0 && clip.has(x + column, y + row as i32) {
+                    self.set(x + column, y + row as i32, colour);
+                }
+            }
+        }
     }
 }
 
@@ -179,8 +187,17 @@ static FONT: &[u8] = include_bytes!("../../../font/spleen-8x16.font");
 fn glyph(character: char) -> impl Iterator<Item = u16> {
     let number = |index: usize| u16::from_le_bytes([FONT[index * 2], FONT[index * 2 + 1]]);
     let count = number(2) as usize; // after its width and height
-    let find = |wanted: char| (0..count).find(|&index| number(3 + index) as u32 == wanted as u32);
-    let index = find(character).or_else(|| find('?')).unwrap_or(0);
+    // (They're in order.)
+    let find = |wanted: char| {
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let middle = (low + high) / 2;
+            if (number(3 + middle) as u32) < wanted as u32 { low = middle + 1 } else { high = middle }
+        }
+        (low < count && number(3 + low) as u32 == wanted as u32).then_some(low)
+    };
+    const UNKNOWN: char = '■';
+    let index = find(character).or_else(|| find(UNKNOWN)).unwrap_or(0);
     let height = LETTER_HEIGHT as usize;
     (0..height).map(move |row| number(3 + count + index * height + row))
 }

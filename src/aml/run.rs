@@ -220,7 +220,7 @@ impl<M: Machine> Programs<M> {
     }
 
     /// The value itself, if this only says where it is.
-    fn follow(&mut self, value: Value) -> Outcome<Value> {
+    pub(super) fn follow(&mut self, value: Value) -> Outcome<Value> {
         let mut value = self.look_up(value)?;
         for _ in 0..8 {
             let Value::At(place) = &value else { return Ok(value) };

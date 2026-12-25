@@ -30,6 +30,8 @@ pub fn items(list: &[u8]) -> impl Iterator<Item = &[u8]> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resource {
     Memory { start: u64, length: u64 },
+    /// The first of some ports.
+    Port(u16),
     /// Its place on an I2C bus: the address, how many bits a second, and the
     /// controller's name.
     I2c { address: u16, speed: u32, controller: String },
@@ -52,6 +54,9 @@ pub fn read(list: &[u8]) -> Vec<Resource> {
 }
 
 fn resource(item: &[u8]) -> Option<Resource> {
+    /// (These two have their length in the lowest bits.)
+    const PORTS: u8 = 0x47;
+    const FIXED_PORTS: u8 = 0x4B;
     const MEMORY_32: u8 = 0x85;
     const FIXED_MEMORY_32: u8 = 0x86;
     const INTERRUPT: u8 = 0x89;
@@ -61,6 +66,8 @@ fn resource(item: &[u8]) -> Option<Resource> {
     const ADDRESS_32: u8 = 0x87;
     const ADDRESS_64: u8 = 0x8A;
     Some(match item[0] {
+        PORTS => Resource::Port(number(item, 2, 2)? as u16),
+        FIXED_PORTS => Resource::Port(number(item, 1, 2)? as u16),
         MEMORY_32 => Resource::Memory { start: number(item, 4, 4)?, length: number(item, 16, 4)? },
         FIXED_MEMORY_32 => Resource::Memory { start: number(item, 4, 4)?, length: number(item, 8, 4)? },
         ADDRESS_32 if item.get(3) == Some(&0) => Resource::Memory { start: number(item, 10, 4)?, length: number(item, 22, 4)? },

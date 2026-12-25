@@ -41,6 +41,8 @@ Where Velora stands, and what's still to do, roughly in the order each piece nee
 - Threads for Windows programs, on all cores, with what they wait for and MinGW's pthreads.
 - The first step of Velocity, the desktop: a mouse, and the screen and the keyboard for one program (see `velocity.md`).
 - Windows on the desktop: Velocity shows programs in windows that can be moved, resized, put away and closed, through Wayland.
+- `velofetch`: which system this is, on what PC, and how full the battery is, on any PC whose firmware tells (see `battery.md`). To check on the HP and the ThinkPad: `velofetch`, and `dmesg | grep power`.
+- A terminal in a window: everything that runs in Velora's shell can be used from the desktop.
 
 ## Where we are
 

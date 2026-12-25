@@ -16,7 +16,7 @@
 //
 // And /dev/pts, which has a terminal for each pty (src/pty.rs): it's looked
 // up the same way. So is /dev/usb, with the sticks (src/usb/storage.rs), and
-// /usb, with the files on them (src/usb/files.rs).
+// /usb, with the files on them (src/usb/files.rs), and /sys (src/sysfs.rs).
 //
 // The formats are the ones documented in proc(5), so programs written for
 // Linux parse them unchanged. Times are in clock ticks of 1/100 s (what
@@ -161,6 +161,9 @@ fn made_up(path: &str) -> Option<Node> {
     if let Some(rest) = path.strip_prefix("/dev/usb") {
         return lookup_stick(rest);
     }
+    if let Some(rest) = path.strip_prefix("/sys") {
+        return crate::sysfs::lookup(rest);
+    }
     let rest = path.strip_prefix("/proc").unwrap_or("").trim_start_matches('/');
     let mut parts = rest.split('/').filter(|p| !p.is_empty());
     let Some(first) = parts.next() else { return Some(Node::Dir(root_listing())) };
@@ -205,10 +208,10 @@ fn made_up(path: &str) -> Option<Node> {
         "stat" => system_stat(),
         "uptime" => uptime(),
         "loadavg" => loadavg(),
-        "mounts" => alloc::format!("/dev/{} / ext2 rw,noatime 0 0\nproc /proc proc rw 0 0\ndevpts /dev/pts devpts rw,gid=5,mode=620 0 0\n", crate::fs::device_name()),
+        "mounts" => alloc::format!("/dev/{} / ext2 rw,noatime 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs ro 0 0\ndevpts /dev/pts devpts rw,gid=5,mode=620 0 0\n", crate::fs::device_name()),
         "cpuinfo" => cpuinfo(),
         "version" => format!("Velora OS version {} (rustc, no_std)\n", env!("CARGO_PKG_VERSION")),
-        "filesystems" => String::from("\text2\nnodev\tproc\nnodev\tdevpts\n"),
+        "filesystems" => String::from("\text2\nnodev\tproc\nnodev\tdevpts\nnodev\tsysfs\n"),
         "usb" => crate::usb::list(),
         "cores" => crate::cores::list(),
         _ => return None,
@@ -236,11 +239,11 @@ pub fn owner(path: &str) -> (u32, u32) {
 }
 
 /// `inode` is filled in by src/file.rs, which knows the whole path.
-fn file_entry(name: &str) -> DirEntry {
+pub fn file_entry(name: &str) -> DirEntry {
     DirEntry { name: name.to_string(), inode: 0, kind: crate::ext2::S_IFREG }
 }
 
-fn dir_entry(name: &str) -> DirEntry {
+pub fn dir_entry(name: &str) -> DirEntry {
     DirEntry { name: name.to_string(), inode: 0, kind: crate::ext2::S_IFDIR }
 }
 

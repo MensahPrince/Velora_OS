@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
+use std::os::fd::RawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -25,13 +26,26 @@ pub enum Event {
     Away,
     /// Mouse buttons and keys, by Linux's numbers, and whether they're down.
     Button(u32, bool),
+    /// (While one is held it goes down again and again.)
     Key(u32, bool),
+    /// Shift and the like, as the bits in `terminal::keys`.
+    Held(u32),
     /// Up is more than 0.
     Wheel(i32),
     /// The keys go to it, or don't any more.
     Front(bool),
     Close,
+    /// The file that's watched is ready.
+    File,
+    /// The last picture has been shown, after `is_free` said no.
+    Free,
 }
+
+const REPEAT_AFTER: Duration = Duration::from_millis(400);
+const REPEAT_EVERY: Duration = Duration::from_millis(33);
+/// Shift, Control, Alt, the Windows key and those that lock: these don't
+/// repeat.
+const STAY_DOWN: [u32; 11] = [29, 97, 42, 54, 56, 100, 125, 126, 58, 69, 70];
 
 // What it has with the desktop.
 const REGISTRY: u32 = 2;
@@ -64,6 +78,10 @@ pub struct Window {
     asked: Option<u32>,
     /// The desktop will tell when it's time for the next picture.
     called: Option<u32>,
+    tell_when_free: bool,
+    watched: Option<(RawFd, bool)>,
+    /// The key that's held, and when it goes down again.
+    repeating: Option<(u32, Instant)>,
 }
 
 /// What's shared with the desktop: two pictures, one of which it may be
@@ -99,6 +117,9 @@ impl Window {
             size: (width as i32, height as i32),
             asked: None,
             called: None,
+            tell_when_free: false,
+            watched: None,
+            repeating: None,
         };
         window.wire.say(DISPLAY, display::GET_REGISTRY, Arguments::new().number(REGISTRY));
         let all = window.number();
@@ -167,6 +188,19 @@ impl Window {
         self.changed = self.changed.with(area.within(self.picture.whole()));
     }
 
+    /// Whether a new picture would be shown at once. If not, `Event::Free`
+    /// says when.
+    pub fn is_free(&mut self) -> bool {
+        self.tell_when_free = self.called.is_some();
+        !self.tell_when_free
+    }
+
+    /// Wait for this file too, until there's something to read, or also until
+    /// it can take more.
+    pub fn watch(&mut self, file: Option<(RawFd, bool)>) {
+        self.watched = file;
+    }
+
     /// The next thing that happens. None if there's nothing for `patience`.
     pub fn event(&mut self, patience: Option<Duration>) -> io::Result<Option<Event>> {
         let until = patience.map(|time| Instant::now() + time);
@@ -183,13 +217,26 @@ impl Window {
             for message in self.wait(left)? {
                 self.hear(&message)?;
             }
+            // (After what came: that may say that it was let go.)
+            if let Some((code, when)) = &mut self.repeating
+                && Instant::now() >= *when
+            {
+                *when = Instant::now() + REPEAT_EVERY;
+                self.events.push_back(Event::Key(*code, true));
+            }
         }
     }
 
     fn wait(&mut self, patience: Option<Duration>) -> io::Result<Vec<Message>> {
         self.wire.send()?;
-        let file = (self.wire.descriptor(), self.wire.is_full());
-        sys::wait(&[file], patience.map(|time| time.as_millis() as u32 + 1))?;
+        let mut files = vec![(self.wire.descriptor(), self.wire.is_full())];
+        files.extend(self.watched);
+        let repeat = self.repeating.map(|(_, when)| when.saturating_duration_since(Instant::now()));
+        let patience = [patience, repeat].into_iter().flatten().min();
+        let ready = sys::wait(&files, patience.map(|time| time.as_millis() as u32 + 1))?;
+        if ready.get(1) == Some(&true) {
+            self.events.push_back(Event::File);
+        }
         let there = self.wire.receive()?;
         let messages = self.wire.messages()?;
         if !there && messages.is_empty() {
@@ -274,7 +321,12 @@ impl Window {
             }
             (DISPLAY, display::DELETE_ID) => {
                 let id = words.number()?;
-                self.called = self.called.filter(|called| *called != id);
+                if self.called == Some(id) {
+                    self.called = None;
+                    if std::mem::take(&mut self.tell_when_free) {
+                        self.events.push_back(Event::Free);
+                    }
+                }
                 self.free.push(id);
             }
             (BASE, wm_base::PING) => self.wire.say(BASE, wm_base::PONG, Arguments::new().number(words.number()?)),
@@ -314,9 +366,21 @@ impl Window {
             }
             (KEYBOARD, keyboard::KEYMAP) => drop(self.wire.file()),
             (KEYBOARD, keyboard::ENTER) => self.events.push_back(Event::Front(true)),
-            (KEYBOARD, keyboard::LEAVE) => self.events.push_back(Event::Front(false)),
+            (KEYBOARD, keyboard::LEAVE) => {
+                self.repeating = None;
+                self.events.push_back(Event::Front(false));
+            }
+            (KEYBOARD, keyboard::MODIFIERS) => {
+                let (_, down, _, locked) = (words.number()?, words.number()?, words.number()?, words.number()?);
+                self.events.push_back(Event::Held(down | locked));
+            }
             (KEYBOARD, keyboard::KEY) => {
                 let (_, _, code, state) = (words.number()?, words.number()?, words.number()?, words.number()?);
+                if state == DOWN {
+                    self.repeating = (!STAY_DOWN.contains(&code)).then(|| (code, Instant::now() + REPEAT_AFTER));
+                } else {
+                    self.repeating = self.repeating.filter(|(held, _)| *held != code);
+                }
                 self.events.push_back(Event::Key(code, state == DOWN));
             }
             (object, buffer::RELEASE) => {
