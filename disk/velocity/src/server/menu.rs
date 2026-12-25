@@ -80,7 +80,7 @@ impl SeenMenu {
 impl Desktop {
     /// By the program that it belongs to, if the menu has that.
     pub(super) fn sign_of(&self, window: &Window) -> Sign {
-        let known = self.programs.iter().find(|program| program.known_as == window.app);
+        let known = self.programs.iter().find(|program| program.is_known_as(&window.app));
         let name = if window.app.is_empty() { &window.title } else { &window.app };
         known.map_or_else(|| Sign { icon: String::new(), name: name.clone() }, |program| Sign { icon: program.icon.clone(), name: program.name.clone() })
     }

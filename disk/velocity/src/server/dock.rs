@@ -215,7 +215,7 @@ impl Desktop {
             let known = entries.iter().position(|entry| !window.app.is_empty() && entry.known_as == window.app);
             let index = known.unwrap_or_else(|| {
                 let sign = self.sign_of(window);
-                let words = self.programs.iter().find(|program| program.known_as == window.app).map(|program| program.words.clone());
+                let words = self.programs.iter().find(|program| program.is_known_as(&window.app)).map(|program| program.words.clone());
                 entries.push(Entry { known_as: window.app.clone(), name: sign.name.clone(), sign, words, windows: Vec::new(), in_front: false });
                 entries.len() - 1
             });

@@ -18,11 +18,20 @@ pub struct Program {
     pub name: String,
     /// The program, and what it's told.
     pub words: Vec<String>,
-    /// What its windows go by: its file's name, or its own if it's in a
+    /// What its windows go by: the program's name, or its own if it's in a
     /// terminal.
     pub known_as: String,
+    /// The name of its file, which is what they should go by on Linux.
+    pub file: String,
     /// Its icon's name: see `icon`.
     pub icon: String,
+}
+
+impl Program {
+    /// Whether windows that go by `name` are its own.
+    pub fn is_known_as(&self, name: &str) -> bool {
+        !name.is_empty() && (self.known_as == name || self.file == name)
+    }
 }
 
 /// All that are there, by name.
@@ -41,8 +50,10 @@ pub fn find() -> Vec<Program> {
 
 fn find_in(root: &str, is_there: &dyn Fn(&str) -> bool) -> Vec<Program> {
     let files = PLACES.iter().filter_map(|place| fs::read_dir(format!("{root}{place}")).ok()).flatten().flatten().map(|entry| entry.path());
-    let texts = files.filter(|path| path.extension().is_some_and(|end| end == "desktop")).filter_map(|path| fs::read_to_string(path).ok());
-    texts.filter_map(|text| read(&text, is_there)).collect()
+    files
+        .filter(|path| path.extension().is_some_and(|end| end == "desktop"))
+        .filter_map(|path| Some(Program { file: path.file_stem()?.to_string_lossy().into_owned(), ..read(&fs::read_to_string(&path).ok()?, is_there)? }))
+        .collect()
 }
 
 fn is_there(program: &str) -> bool {
@@ -73,7 +84,7 @@ fn read(text: &str, is_there: &dyn Fn(&str) -> bool) -> Option<Program> {
         known_as = name.clone();
         words.splice(..0, [TERMINAL, "--name", &name].map(String::from));
     }
-    (!name.is_empty()).then_some(Program { name, words, known_as, icon: fact("Icon").unwrap_or_default().to_string() })
+    (!name.is_empty()).then_some(Program { name, words, known_as, file: String::new(), icon: fact("Icon").unwrap_or_default().to_string() })
 }
 
 /// The words of a command. Those with spaces are in quotes, in which some
@@ -117,4 +128,19 @@ fn reads_what_files_tell() {
     for bad in ["", "Exec=", "Exec=\"open", "Exec=%", "Exec=\"\\"] {
         assert_eq!(read(&format!("[Desktop Entry]\nType=Application\nName=x\n{bad}"), &all), None, "{bad}");
     }
+}
+
+#[test]
+fn finds_those_of_a_root() {
+    let root = std::env::temp_dir().join(format!("velora-programs-{}", std::process::id()));
+    let place = root.join("usr/share/applications");
+    fs::create_dir_all(&place).unwrap();
+    let entry = |program: &str| format!("[Desktop Entry]\nType=Application\nName=Sums\nExec={program}\n");
+    fs::write(place.join("org.sums.Sums.desktop"), entry("sums")).unwrap();
+    fs::write(place.join("gone.desktop"), entry("gone")).unwrap();
+    fs::write(place.join("notes.txt"), entry("sums")).unwrap();
+    let found = find_in(root.to_str().unwrap(), &|program| program == "sums");
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(["sums", "org.sums.Sums"].iter().all(|name| found[0].is_known_as(name)) && !found[0].is_known_as(""));
 }

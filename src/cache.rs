@@ -17,10 +17,11 @@
 // Each page is a physical frame from the frame allocator, reached through
 // the bootloader's map of all physical memory, rather than heap memory:
 // the cache can grow past the 16 MiB heap, and a frame is what a
-// file-backed `mmap` would map into a program later. The cache is held to
-// a quarter of physical memory (`limit`). When it's full, or the frame
-// allocator runs out, the least recently used clean pages are dropped,
-// after writing their file back if needed (`evict`).
+// file-backed `mmap` maps into a program. The cache is held to a quarter of
+// physical memory (`limit`), not counting what programs have mapped, which
+// can't be dropped. When it's full, or the frame allocator runs out, the
+// least recently used clean pages are dropped, after writing their file back
+// if needed (`evict`).
 //
 // `mmap` maps cache pages straight into programs (`Inode::map_page`). A
 // mapped page counts one more sharer of its frame (`memory::share_frame`,
@@ -110,6 +111,10 @@ static INODES: Mutex<BTreeMap<u32, Arc<Inode>>> = Mutex::new(BTreeMap::new());
 static CHANGED: AtomicBool = AtomicBool::new(false);
 /// How many pages the cache holds, across every inode.
 static CACHED_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// How many there have to be before it's worth looking for some to drop
+/// again: what programs have mapped alone can be more than the limit, and
+/// looking for others at each new page then took nearly all the time.
+static LOOK_AT: AtomicUsize = AtomicUsize::new(0);
 /// How many pages are `shared_writable`, so `sync_shared` has nothing to
 /// do (and nothing to lock) when it's 0.
 static SHARED_WRITABLE: AtomicUsize = AtomicUsize::new(0);
@@ -211,8 +216,9 @@ impl State {
     /// A frame for a new page of this file, zeroed. Makes room first if
     /// the cache is full; `None` if memory has run out even after that.
     fn new_frame(&mut self) -> Option<PhysFrame> {
-        if CACHED_PAGES.load(Ordering::Relaxed) >= limit() {
+        if CACHED_PAGES.load(Ordering::Relaxed) >= limit().max(LOOK_AT.load(Ordering::Relaxed)) {
             evict(self, evict_batch());
+            LOOK_AT.store(CACHED_PAGES.load(Ordering::Relaxed) + evict_batch(), Ordering::Relaxed);
         }
         let frame = GlobalFrameAllocator.allocate_frame().or_else(|| {
             evict(self, evict_batch());
@@ -338,7 +344,7 @@ impl State {
 }
 
 /// Drop up to `count` of the least recently used clean pages from the
-/// cache, from `own` (the inode the caller has locked) and whichever other
+/// cache (more if there'd still be more of those than the limit), from `own` (the inode the caller has locked) and whichever other
 /// inodes aren't busy. If too few pages are clean, files are written back
 /// first so their pages can go.
 fn evict(own: &mut State, count: usize) {
@@ -358,7 +364,8 @@ fn evict(own: &mut State, count: usize) {
     if ages.is_empty() {
         return;
     }
-    let nth = count.min(ages.len()) - 1;
+    let too_many = (ages.len() + evict_batch()).saturating_sub(limit());
+    let nth = count.max(too_many).min(ages.len()) - 1;
     let threshold = *ages.select_nth_unstable(nth).1;
     for state in states.iter_mut() {
         let old: Vec<u64> =

@@ -14,7 +14,7 @@ It builds Velora and makes `velora.vdi`, with the boot loader, the kernel and al
 | `scripts/make-disk.sh velora.vmdk` | for VMware |
 | `scripts/make-disk.sh velora.qcow2` | for QEMU, GNOME Boxes and virt-manager |
 | `scripts/make-disk.sh velora.img` | a plain disk |
-| `scripts/make-disk.sh -s 2G` | with 2 GB for files instead of 256 MB |
+| `scripts/make-disk.sh -s 20G` | with 20 GB for files instead of 4 GB (256 MB on a plain disk). Except for a plain disk, the file only takes the room that's in use |
 | `scripts/make-disk.sh --mine` | with the files from your own `fs.img` |
 
 The files are fresh ones, not those in `fs.img`, the disk `cargo run` uses. `--mine` takes those instead, with everything you've left there: whoever you give that disk to gets your keys and passwords too. Making a disk again replaces the old one, and what was on it.
@@ -24,7 +24,7 @@ The files are fresh ones, not those in `fs.img`, the disk `cargo run` uses. `--m
 | Setting | Value |
 |---|---|
 | Type | Other, 64-bit |
-| Memory | 256 MB; 1 GB for Neovim with many plugins (`bastion.md`) |
+| Memory | 256 MB; 1 GB for Neovim with many plugins (`bastion.md`) or large apps (`apps.md`) |
 | Processors | 1 |
 | EFI | on or off (`uefi.md`); Secure Boot off |
 | Disk | on a **SATA** (AHCI) controller; IDE works too, but is much slower |

@@ -90,7 +90,7 @@ pub fn set_up() -> io::Result<()> {
     fs::write(at("/etc/apk/repositories"), REPOSITORIES)?;
     let words: Vec<&str> = ["--initdb", "--update-cache", "add"].into_iter().chain(BASE).collect();
     if !apk(&words)?.success() {
-        return Err(io::Error::other("Alpine's first packages couldn't be installed"));
+        return Err(io::Error::other("Alpine's first packages couldn't be installed: is there a network?"));
     }
     // To be seen in a list of the root, like the rest of what's shared.
     fs::create_dir_all(at("/usb"))?;

@@ -6,7 +6,8 @@
 #
 #   scripts/make-disk.sh [-s SIZE] [--mine] [FILE]     (default: velora.vdi)
 #
-#   -s SIZE   how big the partition is, such as 2G (default: 256M)
+#   -s SIZE   how big the partition is, such as 20G (default: 4G, of which the
+#             file only takes what's in use; 256M for .img)
 #   --mine    with the files as they are now in fs.img, the disk `cargo run`
 #             uses, instead of new ones. Whoever gets the disk then gets
 #             everything you left there, keys and passwords included. Shut
@@ -38,6 +39,7 @@ case $file in
     *) fail "the name has to end in .vdi, .vmdk, .qcow2 or .img" ;;
 esac
 [ ! -b "$file" ] || fail "$file is a real disk; this only makes files"
+[ $format = raw ] || [ "$mine" ] || size=${size:-4G}
 [ $format = raw ] || command -v qemu-img >/dev/null || fail "needs qemu-img (Fedora: dnf install qemu-img)"
 command -v sfdisk >/dev/null || fail "needs sfdisk (util-linux)"
 
